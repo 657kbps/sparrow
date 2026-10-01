@@ -1,0 +1,13 @@
+[package]
+name = "sparrow"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "sparrow"
+path = "tui/main.rs"
+
+[dependencies]
+crossterm = "0.29.0"
+ratatui = "0.30.2"
+tokio = "1.53.1"
