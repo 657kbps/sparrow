@@ -1,0 +1,321 @@
+use super::{
+    render,
+    render_test::{app, screen},
+};
+use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+use serde_json::json;
+use tokio::sync::mpsc;
+
+fn mouse(kind: MouseEventKind, x: u16, y: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+#[test]
+fn messages_and_wrapped_input_have_two_columns_of_horizontal_padding() {
+    for kind in ["user", "assistant", "thinking", "toolCall", "notice"] {
+        let mut app = app();
+        app.state.items =
+            vec![serde_json::from_value(json!({"kind":kind,"text":"X".repeat(80)})).unwrap()];
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let row = if kind == "user" || kind == "toolCall" {
+            1
+        } else {
+            0
+        };
+        assert_ne!(
+            terminal.backend().buffer()[(2, row)].symbol(),
+            " ",
+            "{kind}"
+        );
+        for x in [0, 1, 78, 79] {
+            assert_eq!(
+                terminal.backend().buffer()[(x, row)].symbol(),
+                " ",
+                "{kind}"
+            );
+        }
+        if kind == "user" || kind == "assistant" || kind == "notice" {
+            for x in 2..78 {
+                assert_eq!(terminal.backend().buffer()[(x, row)].symbol(), "X");
+            }
+            assert_eq!(terminal.backend().buffer()[(2, row + 1)].symbol(), "X");
+        }
+    }
+    let mut app = app();
+    app.editor.insert_str("X".repeat(80));
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    for y in [18, 19, 21] {
+        for x in [0, 1, 78, 79] {
+            assert_eq!(terminal.backend().buffer()[(x, y)].symbol(), " ");
+        }
+    }
+    for x in 2..78 {
+        assert_eq!(terminal.backend().buffer()[(x, 18)].symbol(), "X");
+    }
+    assert_eq!(terminal.backend().buffer()[(2, 21)].symbol(), "0");
+    assert_eq!(terminal.backend().buffer()[(77, 21)].symbol(), "h");
+    terminal.backend_mut().assert_cursor_position((6, 19));
+}
+
+#[test]
+fn unsent_drafts_show_zero_context_without_an_estimate_marker() {
+    let mut app = app();
+    app.editor.insert_str("unsent draft");
+    app.state.context_estimated = true;
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    for tokens in [0, 544, 27200] {
+        app.state.context_tokens = tokens;
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            screen(&terminal)
+                .lines()
+                .nth(21)
+                .unwrap()
+                .contains("0.0%/272K")
+        );
+        assert!(!screen(&terminal).lines().nth(21).unwrap().contains('~'));
+        assert_eq!(app.state.context_tokens, tokens);
+    }
+}
+
+#[test]
+fn sent_messages_keep_estimated_or_actual_context_and_new_sessions_reset_the_display() {
+    let mut app = app();
+    app.state.items = vec![serde_json::from_value(json!({"kind":"user","text":"sent"})).unwrap()];
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    for (estimated, expected) in [(true, "~10.0%/272K"), (false, "10.0%/272K")] {
+        app.state.context_estimated = estimated;
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            screen(&terminal)
+                .lines()
+                .nth(21)
+                .unwrap()
+                .contains(expected)
+        );
+    }
+    app.state.items.clear();
+    app.state.session_id = "fresh".into();
+    app.state.context_estimated = true;
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(
+        screen(&terminal)
+            .lines()
+            .nth(21)
+            .unwrap()
+            .contains("0.0%/272K")
+    );
+    assert!(!screen(&terminal).lines().nth(21).unwrap().contains('~'));
+}
+
+#[test]
+fn expanded_thinking_has_body_padding_without_padding_its_collapsed_heading() {
+    let mut app = app();
+    app.state.items =
+        vec![serde_json::from_value(json!({"kind":"thinking","text":"private body"})).unwrap()];
+    let (commands, _) = mpsc::channel(8);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(
+        screen(&terminal)
+            .lines()
+            .next()
+            .unwrap()
+            .contains("+ Thought")
+    );
+    assert!(!screen(&terminal).contains("private body"));
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 2, 0),
+        &commands,
+    );
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = screen(&terminal);
+    assert!(text.lines().next().unwrap().contains("- Thought"));
+    for (y, symbol) in [(1, "╷"), (3, "╵")] {
+        assert_eq!(terminal.backend().buffer()[(2, y)].symbol(), symbol);
+        assert_eq!(text.lines().nth(usize::from(y)).unwrap().trim(), symbol);
+    }
+    assert!(text.lines().nth(2).unwrap().contains("│  private body"));
+    assert_eq!(terminal.backend().buffer()[(3, 2)].symbol(), " ");
+    assert_eq!(terminal.backend().buffer()[(4, 2)].symbol(), " ");
+    assert_eq!(terminal.backend().buffer()[(5, 2)].symbol(), "p");
+    for y in 0..4 {
+        for x in [0, 1, 78, 79] {
+            assert_eq!(terminal.backend().buffer()[(x, y)].symbol(), " ");
+        }
+    }
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 5, 2),
+        &commands,
+    );
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(
+        screen(&terminal)
+            .lines()
+            .next()
+            .unwrap()
+            .contains("+ Thought")
+    );
+    assert!(!screen(&terminal).contains("private body"));
+}
+
+#[test]
+fn panel_padding_cannot_start_a_selection_or_freeze_the_screen() {
+    let mut app = app();
+    app.editor.insert_str("value");
+    let (commands, _) = mpsc::channel(8);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    for (x, y) in [
+        (0, 19),
+        (1, 19),
+        (78, 19),
+        (79, 19),
+        (2, 18),
+        (2, 20),
+        (2, 22),
+        (0, 21),
+        (79, 21),
+    ] {
+        app.handle(
+            mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+            &commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 4, 19),
+            &commands,
+        );
+        assert!(app.selection.frozen().is_none());
+        app.handle(
+            mouse(MouseEventKind::Up(MouseButton::Left), 4, 19),
+            &commands,
+        );
+        assert!(app.clipboard.is_none());
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            !terminal.backend().buffer()[(x, y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+}
+
+#[test]
+fn cross_panel_selection_skips_padding_in_both_highlighting_and_clipboard_text() {
+    for reverse in [false, true] {
+        let mut app = app();
+        app.editor.insert_str("value");
+        let (commands, _) = mpsc::channel(8);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let status = screen(&terminal).lines().nth(21).unwrap().trim().to_owned();
+        let (start, end) = if reverse {
+            ((77, 21), (0, 18))
+        } else {
+            ((2, 19), (79, 22))
+        };
+        app.handle(
+            mouse(MouseEventKind::Down(MouseButton::Left), start.0, start.1),
+            &commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Drag(MouseButton::Left), end.0, end.1),
+            &commands,
+        );
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        for y in 18..=22 {
+            for x in 0..80 {
+                if [18, 20, 22].contains(&y) || [0, 1, 78, 79].contains(&x) {
+                    assert!(
+                        !terminal.backend().buffer()[(x, y)]
+                            .modifier
+                            .contains(Modifier::REVERSED)
+                    );
+                }
+            }
+        }
+        assert!(
+            terminal.backend().buffer()[(2, 19)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            terminal.backend().buffer()[(2, 21)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        app.handle(
+            mouse(MouseEventKind::Up(MouseButton::Left), end.0, end.1),
+            &commands,
+        );
+        assert_eq!(app.clipboard.take(), Some(format!("value\n{status}")));
+    }
+}
+
+#[test]
+fn selection_keeps_its_original_permissions_when_content_moves_before_dragging() {
+    let mut app = app();
+    app.editor.insert_str("value");
+    let (commands, _) = mpsc::channel(8);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, 19),
+        &commands,
+    );
+    app.editor.insert_str("\nnew");
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    app.handle(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 77, 18),
+        &commands,
+    );
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(
+        !terminal.backend().buffer()[(77, 18)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 77, 18),
+        &commands,
+    );
+    assert_eq!(app.clipboard.as_deref(), Some("v"));
+}

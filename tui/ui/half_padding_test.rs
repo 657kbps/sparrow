@@ -1,0 +1,89 @@
+use super::{
+    render,
+    render_test::{app, screen},
+};
+use ratatui::{Terminal, backend::TestBackend};
+
+#[test]
+fn multiline_editor_keeps_full_padding_and_half_status_edge_outside_editable_rows() {
+    let mut app = app();
+    app.editor.insert_str("first\nsecond\nthird");
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = screen(&terminal);
+    assert!(text.lines().nth(17).unwrap().contains("first"));
+    assert!(text.lines().nth(18).unwrap().contains("second"));
+    assert!(text.lines().nth(19).unwrap().contains("third"));
+    for (y, symbol) in [(16, " "), (20, " "), (22, "▀")] {
+        assert_eq!(terminal.backend().buffer()[(0, y)].symbol(), symbol);
+    }
+    assert!(text.lines().nth(21).unwrap().contains("0.0%/272K"));
+    assert!(text.lines().nth(23).unwrap().starts_with(" /core/project"));
+    terminal.backend_mut().assert_cursor_position((7, 19));
+    assert_eq!(app.editor.lines(), ["first", "second", "third"]);
+}
+#[test]
+fn directory_has_only_left_padding_and_clips_safely_in_narrow_windows() {
+    let mut app = app();
+    app.state.cwd = format!("/{}", "x".repeat(80));
+    for width in [1_u16, 2, 3, 5, 80] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let expected = format!(
+            "{}{}",
+            " ".repeat(usize::from(width.min(1))),
+            app.state
+                .cwd
+                .chars()
+                .take(usize::from(width.saturating_sub(1)))
+                .collect::<String>()
+        );
+        assert_eq!(screen(&terminal).lines().nth(23).unwrap(), expected);
+    }
+}
+
+#[test]
+fn tiny_terminals_drop_decoration_and_keep_the_input_cursor() {
+    let mut app = app();
+    app.editor.insert_str("tiny");
+    for height in 3..=5 {
+        let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("tiny"));
+        assert!(!text.contains('▀') && !text.contains('▄'));
+        assert!(terminal.backend().cursor_visible());
+        terminal
+            .backend_mut()
+            .assert_cursor_position((6, height - 3));
+        assert!(
+            text.lines()
+                .nth(usize::from(height - 2))
+                .unwrap()
+                .contains("0.0%/272K")
+        );
+    }
+}
+#[test]
+fn resizing_across_the_padding_threshold_keeps_content_and_cursor_valid() {
+    let mut app = app();
+    app.editor.insert_str("draft");
+    let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
+    for (height, cursor_y, padded) in [(6, 1, true), (5, 2, false), (24, 19, true)] {
+        terminal.backend_mut().resize(40, height);
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("draft"));
+        assert!(!text.contains('▄'));
+        assert_eq!(text.contains('▀'), padded);
+        terminal.backend_mut().assert_cursor_position((7, cursor_y));
+    }
+}

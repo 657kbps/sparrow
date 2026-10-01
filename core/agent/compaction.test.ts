@@ -1,0 +1,266 @@
+import assert from 'node:assert/strict';
+import { it } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import type { Context, Message } from '@earendil-works/pi-ai';
+import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
+import { agentOptions, waitIdle } from '../testing/agent';
+import {
+  assistant,
+  exampleConfig,
+  MemoryStore,
+  responseStream,
+  testModels,
+} from '../testing/support';
+import { Agent } from './agent';
+import { findCut } from './compaction';
+import { projectedMessages } from './context';
+
+function setup() {
+  const models = testModels();
+  const model = models.providers.openai?.models[0];
+  assert.ok(model);
+  model.contextWindow = 6000;
+  model.maxTokens = 1000;
+  return {
+    models,
+    config: {
+      ...exampleConfig,
+      compaction: { enabled: true, reserveTokens: 1500, keepRecentTokens: 0 },
+    },
+  };
+}
+it('compacts projected context, preserves the complete transcript and resumes the summary', async () => {
+  const store = new MemoryStore();
+  const contexts: Context[] = [];
+  let normal = 0;
+  const settings = setup();
+  const stream: NonNullable<ReturnType<typeof agentOptions>['stream']> = (
+    _connection,
+    context,
+    request,
+  ) => {
+    contexts.push(structuredClone(context));
+    if (context.systemPrompt?.startsWith('Summarize')) {
+      assert.equal(request.cacheRetention, 'none');
+      return responseStream(
+        assistant([
+          {
+            type: 'text',
+            text: 'Goal: fix src/main.ts. Preserve the build command and previous decisions.',
+          },
+        ]),
+      );
+    }
+    const response = assistant([{ type: 'text', text: 'done' }]);
+    response.usage.input = ++normal === 1 ? 5000 : 100;
+    response.usage.totalTokens = response.usage.input + 20;
+    return responseStream(response);
+  };
+  const agent = await Agent.create(
+    agentOptions({ ...settings, store, stream, instructions: 'Keep files recoverable' }),
+  );
+  agent.prompt('Fix src/main.ts');
+  await waitIdle(agent);
+  agent.prompt('Run the tests');
+  await waitIdle(agent);
+  assert.equal(agent.state().error, null);
+  assert.equal(store.session?.messages.length, 4);
+  assert.equal(store.session?.compaction?.firstKeptIndex, 2);
+  assert.match(JSON.stringify(contexts[1]), /src\/main.ts|Keep files recoverable/);
+  assert.match(JSON.stringify(contexts[2]?.messages), /Previous conversation summary/);
+  assert.equal(agent.state().items.filter((item) => item.kind === 'user').length, 2);
+  const resumed = await Agent.create(agentOptions({ ...settings, store, resume: true, stream }));
+  resumed.prompt('Continue');
+  await waitIdle(resumed);
+  assert.match(JSON.stringify(contexts.at(-1)?.messages), /Previous conversation summary/);
+  assert.doesNotMatch(contexts.at(-1)?.systemPrompt ?? '', /Keep files recoverable/);
+});
+it('leaves the previous projection untouched when summarization fails', async () => {
+  const store = new MemoryStore();
+  let count = 0;
+  const settings = setup();
+  const agent = await Agent.create(
+    agentOptions({
+      ...settings,
+      store,
+      stream: (_connection, context) => {
+        if (context.systemPrompt?.startsWith('Summarize'))
+          return responseStream({ ...assistant([], 'error'), errorMessage: 'summary failed' });
+        const result = assistant([{ type: 'text', text: 'done' }]);
+        result.usage.input = ++count === 1 ? 5000 : 100;
+        result.usage.totalTokens = result.usage.input + 20;
+        return responseStream(result);
+      },
+    }),
+  );
+  agent.prompt('First');
+  await waitIdle(agent);
+  agent.prompt('Second');
+  await waitIdle(agent);
+  assert.match(agent.state().error ?? '', /summary failed/);
+  assert.equal(store.session?.compaction, undefined);
+  assert.equal(store.session?.messages.length, 3);
+});
+it('retries one provider overflow after compaction and omits only the failed response from model input', async () => {
+  const store = new MemoryStore();
+  const contexts: Context[] = [];
+  let normal = 0;
+  const settings = setup();
+  const agent = await Agent.create(
+    agentOptions({
+      ...settings,
+      store,
+      stream: (_connection, context) => {
+        contexts.push(structuredClone(context));
+        if (context.systemPrompt?.startsWith('Summarize'))
+          return responseStream(assistant([{ type: 'text', text: 'Retain the task.' }]));
+        normal++;
+        return responseStream(
+          normal === 2
+            ? { ...assistant([], 'error'), errorMessage: 'maximum context length exceeded' }
+            : assistant([{ type: 'text', text: 'done' }]),
+        );
+      },
+    }),
+  );
+  agent.prompt('First');
+  await waitIdle(agent);
+  agent.prompt('Second');
+  await waitIdle(agent);
+  assert.equal(agent.state().error, null);
+  assert.equal(normal, 3);
+  assert.equal(store.session?.messages.length, 5);
+  assert.equal(store.session?.omittedResponses?.length, 1);
+  assert.ok(
+    !contexts
+      .at(-1)
+      ?.messages.some((message) => message.role === 'assistant' && message.stopReason === 'error'),
+  );
+});
+it('cancels an active summary without installing a partial projection', {
+  timeout: 5000,
+}, async () => {
+  const settings = setup();
+  const store = new MemoryStore();
+  let summarizing = false;
+  const agent = await Agent.create(
+    agentOptions({
+      ...settings,
+      store,
+      stream: (_connection, context, request) => {
+        if (context.systemPrompt?.startsWith('Summarize')) {
+          summarizing = true;
+          const stream = new AssistantMessageEventStream();
+          request.signal?.addEventListener(
+            'abort',
+            () =>
+              stream.push({ type: 'error', reason: 'aborted', error: assistant([], 'aborted') }),
+            { once: true },
+          );
+          return stream;
+        }
+        const response = assistant([{ type: 'text', text: 'done' }]);
+        response.usage.totalTokens = 5000;
+        return responseStream(response);
+      },
+    }),
+  );
+  agent.prompt('First');
+  await waitIdle(agent);
+  agent.prompt('Second');
+  while (!summarizing) await setImmediate();
+  assert.ok(agent.state().items.some((item) => item.text === 'Compacting context...'));
+  await agent.cancel();
+  assert.equal(store.session?.compaction, undefined);
+  assert.equal(store.session?.messages.length, 3);
+  assert.match(agent.state().error ?? '', /Compaction cancelled/);
+});
+it('carries the previous summary forward and summarizes only the next raw span', async () => {
+  const settings = setup();
+  const store = new MemoryStore();
+  const summaries: Context[] = [];
+  const agent = await Agent.create(
+    agentOptions({
+      ...settings,
+      store,
+      stream: (_connection, context) => {
+        if (context.systemPrompt?.startsWith('Summarize')) {
+          summaries.push(structuredClone(context));
+          return responseStream(assistant([{ type: 'text', text: `Summary ${summaries.length}` }]));
+        }
+        const response = assistant([{ type: 'text', text: 'done' }]);
+        response.usage.totalTokens = 5000;
+        return responseStream(response);
+      },
+    }),
+  );
+  for (const text of ['Unique first request', 'Unique second request', 'Third request']) {
+    agent.prompt(text);
+    await waitIdle(agent);
+  }
+  assert.equal(summaries.length, 2);
+  assert.match(JSON.stringify(summaries[1]), /Summary 1/);
+  assert.match(JSON.stringify(summaries[1]), /Unique second request/);
+  assert.doesNotMatch(JSON.stringify(summaries[1]), /Unique first request/);
+  assert.equal(store.session?.compaction?.firstKeptIndex, 4);
+  assert.equal(store.session?.messages.length, 6);
+});
+it('does not compact or retry when disabled', async () => {
+  const settings = setup();
+  const config = {
+    ...settings.config,
+    compaction: { ...settings.config.compaction, enabled: false },
+  };
+  let count = 0;
+  const agent = await Agent.create(
+    agentOptions({
+      ...settings,
+      config,
+      stream: () => {
+        count++;
+        return responseStream({
+          ...assistant([], 'error'),
+          errorMessage: 'maximum context length exceeded',
+        });
+      },
+    }),
+  );
+  agent.prompt('First');
+  await waitIdle(agent);
+  assert.equal(count, 1);
+  assert.match(agent.state().error ?? '', /maximum context/);
+});
+it('keeps call/result pairs together and never uses a tool result as the boundary', () => {
+  const messages: Message[] = [
+    { role: 'user', content: 'old', timestamp: 1 },
+    assistant([{ type: 'text', text: 'old' }]),
+    { role: 'user', content: 'current', timestamp: 2 },
+    assistant(
+      [{ type: 'toolCall', id: 'a', name: 'bash', arguments: { command: 'pwd' } }],
+      'toolUse',
+    ),
+    {
+      role: 'toolResult',
+      toolCallId: 'a',
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'output' }],
+      isError: false,
+      timestamp: 3,
+    },
+  ];
+  assert.equal(findCut(messages, 0, 0), 2);
+  assert.equal(findCut(messages, 0, 1), 2);
+  assert.equal(findCut(messages, 0, 100000), null);
+  assert.equal(
+    projectedMessages({
+      version: 1,
+      id: 'test',
+      cwd: '.',
+      provider: 'test',
+      model: 'test',
+      thinkingLevel: 'off',
+      messages,
+    }).length,
+    5,
+  );
+});

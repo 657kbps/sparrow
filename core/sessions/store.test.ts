@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { assistant, temporaryDirectory } from '../testing/support';
+import { recoverInterruptedTools } from './recovery';
+import type { Session } from './schema';
+import { SessionStore } from './store';
+
+function session(cwd: string): Session {
+  return {
+    version: 1,
+    id: randomUUID(),
+    cwd,
+    provider: 'openai',
+    model: 'gpt-4.1',
+    thinkingLevel: 'off',
+    messages: [{ role: 'user', content: 'hello', timestamp: 1 }],
+  };
+}
+describe('session persistence', () => {
+  it('lists only current-directory snapshots with first-user-message names without changing the latest pointer', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    assert.deepEqual(await store.list(), []);
+    const first = session(process.cwd());
+    first.messages = [{ role: 'user', content: 'First user\nmessage', timestamp: 1 }];
+    await store.save(first);
+    const empty = session(process.cwd());
+    empty.messages = [];
+    await store.save(empty);
+    const [directory] = await readdir(root);
+    assert.ok(directory);
+    const corruptId = randomUUID();
+    await writeFile(path.join(root, directory, `${corruptId}.json`), '{broken');
+    const other = new SessionStore(root, '/another/project');
+    await other.save(session('/another/project'));
+    const summaries = await store.list();
+    assert.equal(summaries.length, 2);
+    assert.equal(summaries.find((item) => item.id === first.id)?.title, 'First user\nmessage');
+    assert.equal(summaries.find((item) => item.id === empty.id)?.title, 'New session');
+    assert.ok(summaries[0] && summaries[1] && summaries[0].updatedAt >= summaries[1].updatedAt);
+    assert.deepEqual(await store.load(first.id), first);
+    assert.deepEqual(await store.load(), empty);
+    await assert.rejects(store.load('../escape'));
+    await assert.rejects(store.load(randomUUID()));
+    assert.equal(
+      await readFile(path.join(root, directory, `${corruptId}.json`), 'utf8'),
+      '{broken',
+    );
+  });
+  it('atomically saves, resumes and retains older sessions with private permissions', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    assert.equal(await store.load(), null);
+    const first = session(process.cwd());
+    await store.save(first);
+    assert.deepEqual(await store.load(), first);
+    const second = session(process.cwd());
+    await store.save(second);
+    assert.deepEqual(await store.load(), second);
+    const [project] = await readdir(root);
+    assert.ok(project);
+    const directory = path.join(root, project);
+    assert.equal((await readdir(directory)).filter((name) => name.endsWith('.tmp')).length, 0);
+    assert.deepEqual(
+      JSON.parse(await readFile(path.join(directory, `${first.id}.json`), 'utf8')),
+      first,
+    );
+    assert.equal((await stat(path.join(directory, `${first.id}.json`))).mode & 0o777, 0o600);
+    assert.equal(await new SessionStore(root, '/another/project').load(), null);
+  });
+  it('rejects corrupt data without overwriting it', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    const current = session(process.cwd());
+    await store.save(current);
+    const [project] = await readdir(root);
+    assert.ok(project);
+    const file = path.join(root, project, `${current.id}.json`);
+    await writeFile(file, '{broken');
+    await assert.rejects(store.load());
+    assert.equal(await readFile(file, 'utf8'), '{broken');
+  });
+  it('preserves provider metadata and reasoning signatures through validation and persistence', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    const current = session(process.cwd());
+    const message = Object.assign(
+      assistant([
+        { type: 'thinking', thinking: 'analysis', thinkingSignature: 'signed-reasoning' },
+      ]),
+      { providerMetadata: { cacheKey: 'keep-me' } },
+    );
+    Object.assign(message.usage, { providerUsage: 42 });
+    current.messages.push(message);
+    await store.save(current);
+    assert.deepEqual(await store.load(), current);
+  });
+  it('rejects mismatched session identity and directory without overwriting data', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    const current = session(process.cwd());
+    await store.save(current);
+    const [project] = await readdir(root);
+    assert.ok(project);
+    const directory = path.join(root, project);
+    const file = path.join(directory, `${current.id}.json`);
+    for (const changed of [
+      { ...current, id: randomUUID() },
+      { ...current, cwd: '/different/project' },
+    ]) {
+      const raw = JSON.stringify(changed);
+      await writeFile(file, raw);
+      await assert.rejects(store.load(), /Cannot read saved session/);
+      assert.equal(await readFile(file, 'utf8'), raw);
+    }
+    await assert.rejects(store.save({ ...current, cwd: '/different/project' }), /directory/);
+    assert.equal(
+      JSON.parse(await readFile(path.join(directory, 'latest.json'), 'utf8')),
+      current.id,
+    );
+  });
+  it('fills missing tool results in place, preserves existing results and is idempotent', () => {
+    const messages: Session['messages'] = [
+      assistant(
+        [
+          { type: 'toolCall', id: 'first', name: 'bash', arguments: { command: 'echo first' } },
+          { type: 'toolCall', id: 'second', name: 'bash', arguments: { command: 'echo second' } },
+        ],
+        'toolUse',
+      ),
+      {
+        role: 'toolResult',
+        toolCallId: 'first',
+        toolName: 'bash',
+        isError: false,
+        content: [{ type: 'text', text: 'first' }],
+        timestamp: 1,
+      },
+      { role: 'user', content: 'continue', timestamp: 2 },
+    ];
+    recoverInterruptedTools(messages);
+    assert.equal(messages.length, 4);
+    assert.equal(messages[2]?.role, 'toolResult');
+    assert.match(JSON.stringify(messages[2]), /interrupted/);
+    recoverInterruptedTools(messages);
+    assert.equal(messages.length, 4);
+  });
+  it('rejects unsafe session IDs and invalid message shapes', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    await assert.rejects(store.save({ ...session(process.cwd()), id: '../../escape' }));
+    const invalid = { ...session(process.cwd()), messages: [{ role: 'assistant' }] };
+    await assert.rejects(store.save(invalid as Session));
+  });
+});

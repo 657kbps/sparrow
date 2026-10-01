@@ -1,6 +1,7 @@
 import process from 'node:process';
 import type { ServerType } from '@hono/node-server';
-import type { RPCServer } from './rpc-server';
+import { reportError } from '../logging/logger';
+import type { RPCServer } from '../rpc/server';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -10,9 +11,12 @@ export class RPCServerLifecycle {
   private closing: Promise<void> | null = null;
   private failed = false;
 
-  constructor(private readonly rpc: RPCServer) {}
+  constructor(
+    private readonly rpc: RPCServer,
+    private readonly beforeClose: () => Promise<void> = async () => {},
+  ) {}
 
-  async start(): Promise<void> {
+  async start(): Promise<ServerType | null> {
     process.on('SIGINT', this.onSIGINT);
     process.on('SIGTERM', this.onSIGTERM);
 
@@ -21,24 +25,26 @@ export class RPCServerLifecycle {
       // A signal may have arrived while startup was pending.
       if (this.closing !== null) {
         await this.closing;
-        return;
+        return null;
       }
       this.http.on('error', this.onServerError);
+      return this.http;
     } catch (error) {
       await this.fail('Failed to start RPC server', error);
+      return null;
     }
   }
 
   private fail(context: string, error: unknown): Promise<void> {
     if (!this.failed) {
       this.failed = true;
-      console.error(`${context}:`, error);
+      reportError(context, error);
     }
     process.exitCode = 1;
     return this.shutdown('server error');
   }
 
-  private shutdown(reason: string): Promise<void> {
+  shutdown(reason: string): Promise<void> {
     this.closing ??= this.close(reason);
     return this.closing;
   }
@@ -46,14 +52,15 @@ export class RPCServerLifecycle {
   private async close(reason: string): Promise<void> {
     // Keep the timer referenced so stalled cleanup still terminates the process.
     const timer = setTimeout(() => {
-      console.error('RPC server shutdown timed out.');
+      reportError('RPC server shutdown timed out.');
       process.exit(1);
     }, SHUTDOWN_TIMEOUT_MS);
 
     try {
+      await this.beforeClose();
       await this.rpc.close(reason);
     } catch (error) {
-      console.error('Failed to close RPC server:', error);
+      reportError('Failed to close RPC server', error);
       // Resources may still be active after failed cleanup.
       process.exit(1);
     } finally {

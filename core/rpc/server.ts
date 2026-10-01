@@ -1,13 +1,19 @@
+import { timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { promisify } from 'node:util';
 import type { ServerType } from '@hono/node-server';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import type { SimpleJSONRPCMethod } from 'json-rpc-2.0';
-import { JSONRPCServer } from 'json-rpc-2.0';
+import { JSONRPCErrorException, JSONRPCServer } from 'json-rpc-2.0';
+import type { Log } from '../logging/logger';
+import { log } from '../logging/logger';
 
 export interface RPCServerOptions {
   hostname?: string;
+  authToken?: string;
+  logger?: Log;
   /** TCP port to listen on. Defaults to 0, which lets the OS pick a free port. */
   port?: number;
 }
@@ -41,9 +47,17 @@ const closeHTTPServer = async (server: ServerType | null): Promise<void> => {
 export const createRPCServer = ({
   hostname = '127.0.0.1',
   port = 0,
+  authToken,
+  logger = log,
 }: RPCServerOptions = {}): RPCServer => {
   const app = new Hono();
-  const server = new JSONRPCServer();
+  const server = new JSONRPCServer({
+    errorListener(_message, error) {
+      // Declared operation/validation failures are already returned to the client.
+      if (!(error instanceof JSONRPCErrorException))
+        logger('error', 'RPC method failed', { error });
+    },
+  });
 
   let httpServer: ServerType | null = null;
   let httpServerPromise: Promise<ServerType> | null = null;
@@ -62,7 +76,7 @@ export const createRPCServer = ({
 
   const stop = async (reason: string | null): Promise<void> => {
     if (reason !== null) {
-      console.log(`\nReceived ${reason}, shutting down RPC server...`);
+      logger('info', 'RPC server shutdown started', { reason });
     }
 
     try {
@@ -75,12 +89,24 @@ export const createRPCServer = ({
       httpServerPromise = null;
 
       if (reason !== null) {
-        console.log('Shut down.');
+        logger('info', 'RPC server shutdown completed');
       }
     } finally {
       shutdownPromise = null;
     }
   };
+
+  app.use('/rpc', bodyLimit({ maxSize: 4 * 1024 * 1024 }));
+  if (authToken !== undefined) {
+    app.use('/rpc', async (c, next) => {
+      const expected = Buffer.from(`Bearer ${authToken}`);
+      const received = Buffer.from(c.req.header('Authorization') ?? '');
+      if (expected.length !== received.length || !timingSafeEqual(expected, received)) {
+        return c.json({ error: 'Unauthorized' }, 401);
+      }
+      await next();
+    });
+  }
 
   app.post('/rpc', async (c) => {
     // Let the RPC library handle parsing, validation and protocol errors.
@@ -93,7 +119,17 @@ export const createRPCServer = ({
     server,
 
     addMethod(name: string, method: SimpleJSONRPCMethod) {
-      server.addMethod(name, method);
+      server.addMethod(name, async (params, serverParams) => {
+        const started = Date.now();
+        try {
+          return await method(params, serverParams);
+        } finally {
+          logger('debug', 'RPC method completed', {
+            method: name,
+            durationMs: Date.now() - started,
+          });
+        }
+      });
     },
 
     removeMethod(name: string) {

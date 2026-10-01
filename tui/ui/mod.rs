@@ -1,0 +1,35 @@
+pub(super) const HORIZONTAL_PADDING: u16 = 2;
+
+mod app;
+#[cfg(test)]
+mod app_test;
+mod clipboard;
+mod commands;
+mod display;
+#[cfg(test)]
+mod half_padding_test;
+#[cfg(test)]
+mod interaction_test;
+mod keyboard;
+mod markdown;
+mod message;
+mod mouse;
+mod overlays;
+#[cfg(test)]
+mod panel_test;
+mod render;
+#[cfg(test)]
+mod render_test;
+mod selection;
+mod terminal;
+#[cfg(test)]
+mod terminal_test;
+mod theme;
+mod thinking;
+#[cfg(test)]
+mod thinking_layout_test;
+mod transcript;
+
+pub(crate) use app::{App, Screen};
+pub(crate) use commands::{Action, Command, Update};
+pub(crate) use terminal::run;

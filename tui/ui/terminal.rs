@@ -1,0 +1,99 @@
+use std::time::Duration;
+
+use anyhow::Result;
+use crossterm::{
+    SynchronizedUpdate,
+    event::{
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        EventStream,
+    },
+    execute,
+    terminal::EndSynchronizedUpdate,
+};
+use futures_util::StreamExt;
+use tokio::sync::mpsc;
+
+use super::render;
+use super::{App, Command, Update};
+use crate::logging::{Level, log};
+use serde_json::json;
+
+struct TerminalGuard;
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = execute!(
+            std::io::stdout(),
+            EndSynchronizedUpdate,
+            DisableBracketedPaste,
+            DisableMouseCapture
+        );
+        ratatui::restore();
+        log(Level::Info, "Terminal restored", json!({}));
+    }
+}
+
+/// Hide before writing any diff, then position before showing: this also works without synchronized updates.
+pub(super) fn draw_frame<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+    app: &mut App,
+) -> std::result::Result<(), B::Error> {
+    terminal.hide_cursor()?;
+    let mut cursor = None;
+    terminal.draw(|frame| {
+        cursor = render::render_frame(frame, app);
+    })?;
+    if let Some(position) = cursor {
+        terminal.set_cursor_position(position)?;
+        terminal.show_cursor()?;
+    }
+    Ok(())
+}
+
+/// Own terminal setup, input events and restoration, independently of core startup.
+pub(crate) async fn run(
+    app: &mut App,
+    commands: &mpsc::Sender<Command>,
+    updates: &mut mpsc::Receiver<Update>,
+) -> Result<()> {
+    // Restore even if terminal initialization fails partway through.
+    let _guard = TerminalGuard;
+    let mut terminal = ratatui::try_init()?;
+    execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+    match super::theme::initialize() {
+        Ok(pending) => {
+            if !pending.is_empty() {
+                app.editor.insert_str(pending);
+            }
+        }
+        Err(error) => log(
+            Level::Warn,
+            "Terminal palette unavailable; using fallback colors",
+            json!({"error":error.to_string()}),
+        ),
+    }
+    log(Level::Info, "Terminal initialized", json!({}));
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    loop {
+        if let Some(text) = app.clipboard.take() {
+            match super::clipboard::copy(&text) {
+                Ok(()) => app.copied(std::time::Instant::now()),
+                Err(error) => app.notice = Some(format!("Cannot copy selection: {error}")),
+            }
+        }
+        std::io::stdout().sync_update(|_| draw_frame(&mut terminal, app))??;
+        tokio::select! {
+            event = events.next() => match event {
+                Some(Ok(event)) => if app.handle(event, commands) { break; },
+                Some(Err(error)) => return Err(error.into()),
+                None => break,
+            },
+            update = updates.recv() => match update {
+                Some(update) => app.update(update),
+                None => anyhow::bail!("Core worker disconnected"),
+            },
+            _ = tick.tick() => {},
+        }
+    }
+    Ok(())
+}

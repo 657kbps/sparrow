@@ -1,0 +1,157 @@
+import type { Config } from '../config/schema';
+import { log } from '../logging/logger';
+import type { ModelsConfig } from '../models/schema';
+import type { AgentState, SessionSummary } from '../protocol/state';
+
+export interface AgentInitialization {
+  config: Config;
+  models: ModelsConfig;
+  cwd: string;
+  sessionDir: string;
+  home?: string;
+  resume: boolean;
+  sessionId?: string;
+}
+export interface ActiveAgent {
+  state(): AgentState;
+  prompt(text: string): void;
+  cancel(): Promise<void>;
+  configuration(): Config;
+  cycleModel(): void;
+  cycleThinking(): void;
+  listSessions(): Promise<SessionSummary[]>;
+}
+export type AgentFactory = (options: AgentInitialization) => Promise<ActiveAgent>;
+export type InitializationLoader = (resume: boolean) => Promise<AgentInitialization>;
+
+/** Core-owned single-session service. RPC clients only choose whether to resume. */
+export class AgentService {
+  private agent: ActiveAgent | null = null;
+  private initialization: AgentInitialization | null = null;
+  private pending: Promise<ActiveAgent> | null = null;
+  private closing = false;
+  private shutdown: Promise<void> | null = null;
+
+  constructor(
+    private readonly createAgent: AgentFactory,
+    private readonly loadInitialization: InitializationLoader,
+  ) {}
+
+  async initialize(resume: boolean): Promise<AgentState> {
+    this.ensureOpen();
+    if (this.agent !== null || this.pending !== null)
+      throw new Error('Agent is already initialized');
+    log('info', 'Agent initialization requested', { resume });
+    const next = await this.replace(() => this.loadInitialization(resume));
+    return next.state();
+  }
+
+  state(): AgentState {
+    return this.current().state();
+  }
+
+  prompt(text: string): AgentState {
+    if (this.pending !== null) throw new Error('Wait for session initialization to finish');
+    const agent = this.current();
+    agent.prompt(text);
+    return agent.state();
+  }
+
+  async cancel(): Promise<AgentState> {
+    if (this.pending !== null) throw new Error('Wait for session initialization to finish');
+    const agent = this.current();
+    await agent.cancel();
+    return agent.state();
+  }
+
+  async newSession(): Promise<AgentState> {
+    if (this.pending !== null || this.current().state().busy)
+      throw new Error('Wait for the active operation to finish');
+    const options = this.initialization;
+    if (options === null) throw new Error('Initialize the agent first');
+    const config = this.current().configuration();
+    const next = await this.replace(async () => ({
+      config,
+      models: options.models,
+      cwd: options.cwd,
+      sessionDir: options.sessionDir,
+      ...(options.home === undefined ? {} : { home: options.home }),
+      resume: false,
+    }));
+    return next.state();
+  }
+
+  cycleModel(): AgentState {
+    this.ensureSelectionAvailable();
+    this.current().cycleModel();
+    return this.state();
+  }
+  cycleThinking(): AgentState {
+    this.ensureSelectionAvailable();
+    this.current().cycleThinking();
+    return this.state();
+  }
+  listSessions(): Promise<SessionSummary[]> {
+    return this.current().listSessions();
+  }
+  async resumeSession(id: string): Promise<AgentState> {
+    if (this.pending !== null || this.current().state().busy)
+      throw new Error('Wait for the active operation to finish');
+    const options = this.initialization;
+    if (options === null) throw new Error('Initialize the agent first');
+    const previous = this.current();
+    const next = await this.replace(async () => {
+      await previous.cancel();
+      return { ...options, resume: true, sessionId: id };
+    });
+    return next.state();
+  }
+  private ensureSelectionAvailable(): void {
+    if (this.pending !== null) throw new Error('Wait for session initialization to finish');
+    this.ensureOpen();
+  }
+
+  close(): Promise<void> {
+    this.closing = true;
+    this.shutdown ??= this.stop();
+    return this.shutdown;
+  }
+
+  private async stop(): Promise<void> {
+    await this.pending?.catch(() => {});
+    await this.agent?.cancel();
+    log('info', 'Agent service closed');
+  }
+
+  private async replace(load: () => Promise<AgentInitialization>): Promise<ActiveAgent> {
+    const pending = Promise.resolve().then(async () => {
+      const options = await load();
+      const next = await this.createAgent(options);
+      this.initialization = options;
+      return next;
+    });
+    this.pending = pending;
+    try {
+      const next = await pending;
+      this.agent = next;
+      this.ensureOpen();
+      log('info', 'Agent session ready', {
+        sessionId: next.state().sessionId,
+        cwd: next.state().cwd,
+      });
+      return next;
+    } finally {
+      this.pending = null;
+    }
+  }
+
+  private ensureOpen(): void {
+    if (this.closing) throw new Error('Core is shutting down');
+  }
+
+  private current(): ActiveAgent {
+    this.ensureOpen();
+    if (this.agent === null) throw new Error('Initialize the agent first');
+    return this.agent;
+  }
+}

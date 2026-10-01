@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <title>Sparrow · 基础色微调</title>
+  <style>
+    :root { color-scheme:dark; font:14px/1.5 system-ui,sans-serif; background:#101217; color:#e5e7eb; }
+    * { box-sizing:border-box; } body { margin:0; }
+    header, main, footer { max-width:1600px; margin:auto; padding:20px; }
+    h1 { margin:0; font-size:24px; } h2 { margin:0 0 10px; font-size:17px; }
+    p { margin:8px 0; } .muted { color:#a5acb8; }
+    button, select, input, textarea { font:inherit; }
+    button, select, input[type=number] { border:1px solid #414856; border-radius:5px; padding:6px 10px; background:#20252e; color:#e5e7eb; }
+    button { cursor:pointer; } button:hover { outline:1px solid #a5acb8; }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline:2px solid #8ab4ff; }
+    button[aria-pressed=true] { outline:2px solid #8ab4ff; }
+    button:disabled { opacity:.5; cursor:default; }
+    .layout { display:grid; grid-template-columns:285px minmax(330px,1fr) minmax(350px,460px); gap:20px; align-items:start; }
+    .section { padding:14px; border:1px solid #353c48; border-radius:8px; background:#171b22; }
+    .targets { display:grid; gap:6px; }
+    .target { display:grid; grid-template-columns:1fr 60px 60px; align-items:center; gap:5px; padding:4px; }
+    .target.active { background:#293343; border-radius:4px; }
+    .target-label { padding:3px; } .color-button { padding:4px; font-size:11px; }
+    .chip { display:inline-block; width:12px; height:12px; vertical-align:middle; border:1px solid #77808e; background:var(--sample); }
+    .toolbar, .actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+    .terminal { font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace; background:var(--surface-bg); color:var(--surface-fg); min-height:670px; display:flex; flex-direction:column; border:1px solid #414856; }
+    .messages { flex:1; } .message { padding:0 1ch; margin-bottom:1.55em; }
+    .user, .tool { padding-top:1.55em; padding-bottom:1.55em; }
+    .user { color:var(--user-fg); background:var(--user-bg); }
+    .assistant { color:var(--assistant-fg); background:var(--assistant-bg); }
+    .thinking { color:var(--thinking-fg); background:var(--thinking-bg); font-style:italic; }
+    .thinking summary { cursor:pointer; list-style:none; } .thinking summary::-webkit-details-marker { display:none; }
+    .thinking pre { margin:0; font:inherit; white-space:pre-wrap; }
+    .thinking-block { display:grid; grid-template-columns:1ch minmax(0,1fr); margin-top:.3em; }
+    .thinking-border { border-left:1px solid var(--thinkingBorder-fg); background:var(--thinkingBorder-bg); }
+    .thinking summary:focus-visible { outline:1px solid currentColor; }
+    .tool { color:var(--tool-fg); background:var(--tool-bg); }
+    .tool-success { color:var(--toolSuccess-fg); background:var(--toolSuccess-bg); }
+    .tool-failure { color:var(--toolFailure-fg); background:var(--toolFailure-bg); }
+    .tool-name { color:var(--toolName-fg); background:var(--toolName-bg); }
+    .tool-error { color:var(--toolError-fg); background:var(--toolError-bg); }
+    .notice { color:var(--notice-fg); background:var(--notice-bg); }
+    .input { padding:0 1ch; color:var(--input-fg); background:var(--input-bg); }
+    .draft { min-height:1.55em; } .cursor { display:inline-block; width:1ch; background:var(--input-fg); color:var(--input-bg); }
+    .status { display:flex; justify-content:space-between; gap:10px; padding-top:1.55em; }
+    .context { color:var(--context-fg); background:var(--context-bg); }
+    .model { color:var(--model-fg); background:var(--model-bg); }
+    .path { color:var(--path-fg); background:var(--path-bg); white-space:nowrap; overflow:hidden; }
+    .code { font:inherit; white-space:pre-wrap; margin:0; color:var(--code-fg); background:var(--code-bg); }
+    .keyword { color:var(--keyword-fg); background:var(--keyword-bg); }
+    .function { color:var(--function-fg); background:var(--function-bg); }
+    .string { color:var(--string-fg); background:var(--string-bg); }
+    .number { color:var(--number-fg); background:var(--number-bg); }
+    .type { color:var(--type-fg); background:var(--type-bg); }
+    .comment { color:var(--comment-fg); background:var(--comment-bg); font-style:italic; }
+    .base-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px; }
+    .base-button { display:grid; grid-template-columns:30px 1fr; gap:8px; align-items:center; text-align:left; padding:6px; }
+    .base-sample { width:30px; height:30px; border:1px solid #77808e; background:var(--sample); }
+    .base-info { font-size:12px; } .hex { display:block; font:11px monospace; color:#b2bbc9; }
+    .adjust { display:flex; gap:8px; align-items:center; margin:14px 0; }
+    #lightness { flex:1; min-width:0; accent-color:#8ab4ff; } #percent { width:88px; }
+    .quick { display:flex; flex-wrap:wrap; gap:6px; margin:12px 0; }
+    .quick button { padding:4px 7px; }
+    .result { padding:12px; border-radius:5px; background:var(--result-bg); color:var(--result-fg); border:1px solid #77808e; }
+    #selected { font:12px/1.6 monospace; overflow-wrap:anywhere; margin:10px 0; }
+    #output { width:100%; min-height:220px; background:#101217; color:#e5e7eb; border:1px solid #414856; border-radius:5px; padding:10px; font:12px/1.5 monospace; }
+    #message, #draft-note { min-height:1.5em; color:#b6d3ff; }
+    @media(max-width:1200px) { .layout { grid-template-columns:285px minmax(300px,1fr); } .picker { grid-column:1/-1; } }
+    @media(max-width:700px) { .layout { grid-template-columns:1fr; } .picker { grid-column:auto; } header, main, footer { padding:12px; } .terminal { min-height:0; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Sparrow · 基础色微调</h1>
+    <p>选择界面部分的前景 / 背景，再选一个基础色并调整亮度。配方只记录基础色引用与微调参数，不固定最终 RGB。</p>
+    <p class="muted">基础色包含终端默认前景、默认背景和 ANSI 0–15。已载入你的 Ghostty「Adwaita Dark」配色快照；其他主题仅供模拟比较。网页不是实时终端查询，不能还原透明度、对比度增强或运行中临时修改的颜色。</p>
+    <p id="draft-note" role="status"></p>
+  </header>
+  <main class="layout">
+    <section class="section">
+      <h2>选择界面部分</h2>
+      <div class="target muted"><span>部分</span><span>前景</span><span>背景</span></div>
+      <div id="targets" class="targets"></div>
+    </section>
+    <section>
+      <div class="toolbar">
+        <label for="theme">终端基础色</label>
+        <select id="theme"><option value="ghostty-adwaita-dark">Ghostty · Adwaita Dark（配置导出）</option><option value="night">模拟 · 冷色深色</option><option value="dark">模拟 · 中性深色</option><option value="warm">模拟 · 暖色深色</option><option value="day">模拟 · 冷色浅色</option><option value="light">模拟 · 中性浅色</option><option value="paper">模拟 · 暖色浅色</option></select>
+        <button type="button" id="use-terminal">使用导出配色</button>
+      </div>
+      <p class="muted" id="theme-source"></p>
+      <div class="toolbar">
+        <button id="restart-thinking" type="button">重新演示思考</button><button id="finish-thinking" type="button">结束思考示例</button>
+        <label for="thought-duration">已完成示例时长</label><select id="thought-duration"><option value="1000">1.0s</option><option value="59900">59.9s</option><option value="60000">1m</option><option value="120000">2m</option><option value="3600000">1h</option><option value="7200000">2h</option></select>
+      </div>
+      <div class="terminal" id="terminal">
+        <div class="messages">
+          <div class="message user">检查配置读取逻辑，并补充测试。</div>
+          <details class="message thinking" id="thinking-live"><summary><span id="thinking-live-label">⠋ Thinking</span></summary><div class="thinking-block"><span class="thinking-border" aria-hidden="true"></span><pre>正在检查配置读取和迁移逻辑。
+展开时用左边框标识思考内容。</pre></div></details>
+          <details class="message thinking" id="thinking-completed"><summary><span id="thinking-completed-label">+ Thought · 1.0s</span></summary><div class="thinking-block"><span class="thinking-border" aria-hidden="true"></span><pre>先检查 schema 和迁移逻辑，再补充边界测试。
+需要确保缺失配置不会覆盖已有文件。</pre></div></details>
+          <div class="message tool tool-success"><div class="tool-name">bash ✓</div><div>pnpm run test:core</div><div>90 tests passed</div></div>
+          <div class="message assistant"><strong>已补充校验。</strong><br />代码默认颜色与正文一致：<pre class="code">```typescript
+<span class="keyword">const</span> retries = <span class="number">3</span>;
+<span class="keyword">function</span> <span class="function">readConfig</span>(file: <span class="type">string</span>) {
+  <span class="comment">// 不覆盖用户配置</span>
+  <span class="keyword">return</span> <span class="function">parse</span>(file, <span class="string">"utf8"</span>);
+}
+```</pre></div>
+          <div class="message tool tool-failure"><div class="tool-error">bash ×</div><div>cargo test</div><div>error: test failed</div></div>
+          <div class="message notice">请求失败，请检查连接后重试。</div>
+        </div>
+        <div class="input"><div class="draft">继续修复失败的测试<span class="cursor"> </span></div><div class="status"><span class="context">10.0%/272K</span><span class="model">deepseek-flash · high</span></div></div>
+        <div class="path">~/Projects/sparrow</div>
+      </div>
+    </section>
+    <section class="section picker">
+      <h2 id="editing">正在选择</h2>
+      <div class="base-grid" id="bases"></div>
+      <p><button id="inherit" type="button">继承所在区域（不覆盖）</button></p>
+      <label for="lightness">亮度调整：负数调暗，正数调亮，0% 保留原色</label>
+      <div class="adjust"><input id="lightness" type="range" min="-100" max="100" step="0.1" value="0" /><input id="percent" type="number" min="-100" max="100" step="any" value="0" aria-label="亮度调整百分比" /><span>%</span></div>
+      <div id="quick" class="quick"></div>
+      <button id="reset-adjustment" type="button">仅重置当前亮度</button>
+      <div id="selected"></div>
+      <div class="result" id="result">生成色 · 中文 Aa 123</div>
+      <p class="muted">计算方式与 OpenCode 的背景层次生成类似：按加权亮度缩放 RGB 通道，尽量保留原来的色调；接近纯黑时使用灰色。通道达到上限后不再变亮。</p>
+      <p class="muted">正负号不会随主题自动翻转。可切换浅色主题检查效果；若需要浅色主题变暗，请使用负数。未来应用配方时根据终端基础色重新计算；生成色需要真彩色支持。</p>
+    </section>
+  </main>
+  <footer>
+    <h2>复制基础色＋微调配方</h2>
+    <p class="muted">每项记录 {base, lightness}；例如 terminal.background + 0.10。在当前 Ghostty 配色下生成 #333338。terminalPreviewTheme 仅标记网页使用的快照，不把这套配色锁定为运行时颜色。此页不修改 TUI。</p>
+    <div class="actions"><button id="copy" type="button">复制配方</button><button id="download" type="button">下载配方 JSON</button><button id="import" type="button">导入下方配方</button><button id="reset" type="button">重置所有配方</button><button id="legacy" type="button" hidden>下载旧版草稿</button></div>
+    <textarea id="output" aria-label="基础色与亮度调整配方 JSON" spellcheck="false"></textarea>
+    <div id="message" role="status" aria-live="polite"></div>
+    <p class="muted">配方规则与计算公式见 <a href="tui-colors.md">配色说明</a>。页面可直接从本地打开，无需网络。</p>
+  </footer>
+  <script>
+    const definitions = [
+      ['surface','全局默认'], ['user','用户消息'], ['assistant','LLM 正文'], ['thinking','思考'], ['thinkingBorder','思考 · 左边框'], ['tool','工具内容 · 基础'], ['toolSuccess','工具内容 · 成功'], ['toolFailure','工具内容 · 失败'],
+      ['toolName','工具名称 / 成功'], ['toolError','工具名称 / 失败'], ['input','输入面板'], ['context','上下文状态'], ['model','模型状态'],
+      ['path','目录'], ['notice','错误提示'], ['code','代码默认'], ['keyword','代码 · 关键字'], ['function','代码 · 函数'], ['string','代码 · 字符串'],
+      ['number','代码 · 数值 / 常量'], ['type','代码 · 类型'], ['comment','代码 · 注释']
+    ];
+    const addedParts = new Set(['thinkingBorder','toolSuccess','toolFailure']);
+    const parents = {thinkingBorder:'thinking',toolSuccess:'tool',toolFailure:'tool',toolName:'toolSuccess',toolError:'toolFailure',context:'input',model:'input',code:'assistant',keyword:'code',function:'code',string:'code',number:'code',type:'code',comment:'code'};
+    const ansiNames = ['黑','红','绿','黄','蓝','品红','青','白','亮黑','亮红','亮绿','亮黄','亮蓝','亮品红','亮青','亮白'];
+    const bases = [['terminal.foreground','默认前景'],['terminal.background','默认背景'],...ansiNames.map((name,index) => [`ansi.${index}`,`${index} · ${name}`])];
+    const baseNames = Object.fromEntries([...bases,['inherit','继承所在区域']]);
+    const algorithm = 'weighted-rgb-lightness-v1';
+    const terminalTheme = 'ghostty-adwaita-dark';
+    // The foreground omitted by +show-config was verified using this build's --default output.
+    const themes = {
+      [terminalTheme]: ['#1d1d20','#ffffff',['#241f31','#c01c28','#2ec27e','#f5c211','#1e78e4','#9841bb','#0ab9dc','#c0bfbc','#5e5c64','#ed333b','#57e389','#f8e45c','#51a1ff','#c061cb','#4fd2fd','#f6f5f4']],
+      night: ['#16181d','#dde1e8',['#20232b','#f7768e','#9ece6a','#e0af68','#82aaff','#bb9af7','#7dcfff','#dde1e8','#333844','#ff8d9f','#b1df87','#f3c783','#a1beff','#d1b4ff','#a0ddff','#ffffff']],
+      dark: ['#181818','#dedede',['#252525','#e06c75','#a3be8c','#e5c07b','#7aa2df','#bd93d6','#78c5cc','#eeeeee','#3c3c3c','#ef8c93','#bad2a6','#f4d79c','#9fbde8','#d2b1e2','#9bdae0','#ffffff']],
+      warm: ['#211e1b','#e4dbce',['#2d2925','#d98a78','#b0bd8c','#d4b478','#93b8c2','#bc9cbd','#97c4b8','#f0e6d6','#494138','#e8a28f','#c3d0a3','#e9cc90','#b0d0d7','#d1b3d0','#b1dacd','#fff8ed']],
+      day: ['#f4f6fb','#283347',['#e9edf5','#b94055','#497c36','#8c681e','#386ac9','#8553b6','#287b8c','#283347','#dce2ec','#cc566a','#608e4a','#a17e30','#5685df','#9c6fc8','#4093a4','#0e1626']],
+      light: ['#fafafa','#303030',['#efefef','#b44747','#507c38','#896d25','#3765a4','#805299','#287880','#303030','#e0e0e0','#c66262','#698f50','#9f813c','#537fb6','#996fac','#459199','#101010']],
+      paper: ['#f8f3e8','#453d32',['#eee6d8','#a34f3d','#617c43','#8f6e2f','#496f93','#895e86','#427c73','#453d32','#e0d6c5','#b96b59','#7b935e','#aa8949','#658aa9','#a17b9e','#5e968d','#241e15']]
+    };
+    function recipe(base, lightness=0) { return {base,lightness}; }
+    function defaults() {
+      const colors = Object.fromEntries(definitions.map(([id]) => [id,{foreground:recipe('inherit'),background:recipe('inherit')}]));
+      colors.surface = {foreground:recipe('terminal.foreground'),background:recipe('terminal.background')};
+      for(const id of ['user','input']) colors[id].background = recipe('terminal.background',0.10);
+      colors.tool.background = recipe('terminal.background',0.066667);
+      colors.toolSuccess.background = recipe('terminal.background',0.066667);
+      colors.toolFailure.background = recipe('terminal.background',0.12);
+      colors.thinking.foreground = recipe('terminal.foreground',-0.35);
+      for(const [id,index] of [['toolName',4],['toolError',1],['notice',1],['keyword',5],['function',4],['string',2],['number',3],['type',6],['comment',2]]) colors[id].foreground = recipe(`ansi.${index}`);
+      return colors;
+    }
+    function baseColor(base, theme) {
+      const palette = themes[theme];
+      if(base === 'terminal.foreground') return palette[1];
+      if(base === 'terminal.background') return palette[0];
+      return palette[2][Number(base.slice(5))];
+    }
+    function adjustLightness(hex, amount) {
+      if(!/^#[0-9a-f]{6}$/i.test(hex) || !Number.isFinite(amount) || amount < -1 || amount > 1) throw new Error('无效颜色或亮度');
+      if(amount === 0) return hex.toLowerCase();
+      const channels = [1,3,5].map(offset => Number.parseInt(hex.slice(offset,offset+2),16));
+      const luminance = channels[0]*0.299 + channels[1]*0.587 + channels[2]*0.114;
+      const adjusted = amount < 0 ? channels.map(value => value*(1+amount))
+        : luminance < 10 ? channels.map(() => 255*amount)
+        : channels.map(value => value*(luminance+(255-luminance)*amount)/luminance);
+      return `#${adjusted.map(value => Math.floor(Math.min(255,Math.max(0,value))).toString(16).padStart(2,'0')).join('')}`;
+    }
+    function effectiveColor(id, channel, colors, theme) {
+      const item = colors[id][channel];
+      if(item.base !== 'inherit') return adjustLightness(baseColor(item.base,theme),item.lightness);
+      if(id === 'surface') return baseColor(`terminal.${channel}`,theme);
+      return effectiveColor(parents[id] ?? 'surface',channel,colors,theme);
+    }
+    function validate(data) {
+      if(data?.version !== 2 || data.algorithm !== algorithm || typeof data.terminalPreviewTheme !== 'string' || !Object.hasOwn(themes,data.terminalPreviewTheme)) throw new Error('需要版本 2 的基础色微调配方，且计算方式及预览主题必须有效');
+      const result = {}; const fallback = defaults();
+      for(const [id] of definitions) {
+        const existing = data.colors?.[id];
+        const entry = existing === undefined && addedParts.has(id) ? fallback[id] : existing; result[id] = {};
+        for(const channel of ['foreground','background']) {
+          const item = entry?.[channel];
+          if(!item || typeof item.base !== 'string' || Object.keys(item).length !== 2 || !Object.hasOwn(baseNames,item.base) || !Number.isFinite(item.lightness) || item.lightness < -1 || item.lightness > 1 || (item.base === 'inherit' && item.lightness !== 0)) throw new Error(`无效配方：${id}.${channel}`);
+          result[id][channel] = recipe(item.base,item.lightness);
+        }
+      }
+      return result;
+    }
+    const spinnerFrames = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'];
+    function spinnerFrame(elapsedMs) { return spinnerFrames[Math.floor(Math.max(0,elapsedMs)/80)%spinnerFrames.length]; }
+    function formatThinkingDuration(elapsedMs) {
+      if(!Number.isFinite(elapsedMs)) throw new Error('无效思考时长');
+      const elapsed = Math.max(0,elapsedMs);
+      if(elapsed >= 3600000) return `${Math.floor(elapsed/3600000)}h`;
+      if(elapsed >= 60000) return `${Math.floor(elapsed/60000)}m`;
+      return `${(elapsed/1000).toFixed(1)}s`;
+    }
+    function thoughtLabel(expanded,elapsedMs) { return `${expanded ? '-' : '+'} Thought · ${formatThinkingDuration(elapsedMs)}`; }
+    // Browser editor. Pure calculation and validation above also run in Node tests.
+    const byId = id => document.getElementById(id);
+    const storageKey = 'sparrow-tui-color-recipes-v2';
+    let colors = defaults(); let theme = terminalTheme; let active = {id:'input',channel:'background'};
+    let legacy = null;
+    try {
+      legacy = localStorage.getItem('sparrow-tui-custom-colors-v1');
+      const saved = JSON.parse(localStorage.getItem(storageKey));
+      if(saved) { colors = validate(saved); theme = saved.terminalPreviewTheme; }
+    } catch { byId('draft-note').textContent = '浏览器存储不可用或草稿无效；仍可复制和导入配方。'; }
+    if(legacy !== null) { byId('legacy').hidden = false; byId('draft-note').textContent = '旧版 256 色 / RGB 草稿未删除。新配方使用独立存储，可下载旧版草稿备份。'; }
+    const percentLabel = amount => `${amount > 0 ? '+' : ''}${Number((amount*100).toFixed(4))}%`;
+    function exportData() { return {version:2,algorithm,terminalPreviewTheme:theme,colors}; }
+    function save() { try { localStorage.setItem(storageKey,JSON.stringify(exportData())); } catch { byId('draft-note').textContent = '无法保存到浏览器，请复制或下载配方备份。'; } }
+    function shortLabel(item) { return item.base === 'inherit' ? '继承' : `${item.base === 'terminal.foreground' ? '前景' : item.base === 'terminal.background' ? '背景' : item.base.slice(5)}${item.lightness ? percentLabel(Math.round(item.lightness*1000)/1000) : ''}`; }
+    for(const [id,name] of definitions) {
+      const row = document.createElement('div'); row.className = 'target'; row.dataset.part = id;
+      const title = document.createElement('span'); title.className = 'target-label'; title.textContent = name; row.append(title);
+      for(const channel of ['foreground','background']) {
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'color-button'; button.dataset.part = id; button.dataset.channel = channel;
+        const chip = document.createElement('span'); chip.className = 'chip'; const label = document.createElement('span'); button.append(chip,label);
+        button.addEventListener('click',() => { active = {id,channel}; render(); }); row.append(button);
+      }
+      byId('targets').append(row);
+    }
+    for(const [base,name] of bases) {
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'base-button'; button.dataset.base = base;
+      const sample = document.createElement('span'); sample.className = 'base-sample';
+      const info = document.createElement('span'); info.className = 'base-info'; info.append(document.createTextNode(name));
+      const hex = document.createElement('span'); hex.className = 'hex'; info.append(hex); button.append(sample,info);
+      button.addEventListener('click',() => update(recipe(base,colors[active.id][active.channel].lightness))); byId('bases').append(button);
+    }
+    for(const percent of [-20,-10,-5,0,5,10,20,40]) {
+      const button = document.createElement('button'); button.type = 'button'; button.dataset.percent = String(percent); button.textContent = percentLabel(percent/100);
+      button.addEventListener('click',() => changeLightness(percent)); byId('quick').append(button);
+    }
+    function render() {
+      const terminal = byId('terminal');
+      for(const [id,name] of definitions) {
+        const row = byId('targets').querySelector(`.target[data-part="${id}"]`); row.classList.toggle('active',id === active.id);
+        for(const channel of ['foreground','background']) {
+          const hex = effectiveColor(id,channel,colors,theme); terminal.style.setProperty(`--${id}-${channel === 'foreground' ? 'fg' : 'bg'}`,hex);
+          const button = row.querySelector(`[data-channel="${channel}"]`); const item = colors[id][channel];
+          button.title = `${name} ${channel === 'foreground' ? '前景' : '背景'}：${baseNames[item.base]} ${percentLabel(item.lightness)} → ${hex}`;
+          button.setAttribute('aria-label',button.title); button.setAttribute('aria-pressed',String(id === active.id && channel === active.channel));
+          button.querySelector('.chip').style.setProperty('--sample',hex); button.lastElementChild.textContent = shortLabel(item);
+        }
+      }
+      const item = colors[active.id][active.channel]; const hex = effectiveColor(active.id,active.channel,colors,theme);
+      byId('editing').textContent = `${definitions.find(([id]) => id === active.id)[1]} · ${active.channel === 'foreground' ? '前景' : '背景'}`;
+      for(const button of byId('bases').children) {
+        const baseHex = baseColor(button.dataset.base,theme); button.querySelector('.base-sample').style.setProperty('--sample',baseHex);
+        button.querySelector('.hex').textContent = baseHex; button.setAttribute('aria-pressed',String(button.dataset.base === item.base));
+      }
+      const inherited = item.base === 'inherit'; byId('inherit').setAttribute('aria-pressed',String(inherited));
+      byId('lightness').disabled = inherited; byId('percent').disabled = inherited; byId('reset-adjustment').disabled = inherited;
+      const percent = Number((item.lightness*100).toFixed(4)); byId('lightness').value = String(percent); byId('percent').value = String(percent);
+      for(const button of byId('quick').children) { button.disabled = inherited; button.setAttribute('aria-pressed',String(Number(button.dataset.percent) === percent)); }
+      byId('selected').textContent = inherited ? `继承所在区域 → 当前 ${hex}` : `${baseNames[item.base]} ${baseColor(item.base,theme)} → ${percentLabel(item.lightness)} → ${hex}`;
+      const result = byId('result'); result.style.setProperty('--result-bg',effectiveColor(active.id,'background',colors,theme)); result.style.setProperty('--result-fg',effectiveColor(active.id,'foreground',colors,theme));
+      result.textContent = `生成色 ${hex} · 中文 Aa 123`;
+      byId('theme').value = theme; byId('output').value = JSON.stringify(exportData(),null,2);
+      byId('theme-source').textContent = theme === terminalTheme
+        ? 'Ghostty / Adwaita Dark · 默认背景 #1d1d20；前景 #ffffff（省略的默认项已核对）。18 个基础色来自终端配置，不与生成色混为一谈。'
+        : '模拟主题仅供检查配方效果；切换主题不会修改基础色引用和亮度参数。';
+    }
+    function update(item) { colors[active.id][active.channel] = item; save(); render(); byId('message').textContent = ''; }
+    function changeLightness(percent) {
+      if(!Number.isFinite(percent) || percent < -100 || percent > 100) { byId('message').textContent = '亮度必须在 -100% 到 +100% 之间。'; return; }
+      const item = colors[active.id][active.channel]; if(item.base === 'inherit') return;
+      update(recipe(item.base,Math.round(percent*10000)/1000000));
+    }
+    byId('lightness').addEventListener('input',event => changeLightness(Number(event.target.value)));
+    byId('percent').addEventListener('change',event => changeLightness(event.target.value.trim() === '' ? Number.NaN : Number(event.target.value)));
+    byId('inherit').addEventListener('click',() => update(recipe('inherit')));
+    byId('reset-adjustment').addEventListener('click',() => changeLightness(0));
+    byId('theme').addEventListener('change',event => { theme = event.target.value; save(); render(); });
+    byId('use-terminal').addEventListener('click',() => { theme = terminalTheme; save(); render(); });
+    byId('reset').addEventListener('click',() => { colors = defaults(); save(); render(); byId('message').textContent = '已恢复默认配方。'; });
+    byId('copy').addEventListener('click',async () => {
+      try { const data = JSON.parse(byId('output').value); validate(data); await navigator.clipboard.writeText(JSON.stringify(data,null,2)); byId('message').textContent = '配方已复制，可直接发给我。'; }
+      catch { byId('output').focus(); byId('output').select(); byId('message').textContent = '未能复制：请检查配方，或手动复制已选中的内容。'; }
+    });
+    function download(text,filename) {
+      const url = URL.createObjectURL(new Blob([text],{type:'application/json'})); const link = document.createElement('a'); link.href = url; link.download = filename; link.click(); setTimeout(() => URL.revokeObjectURL(url),1000);
+    }
+    byId('download').addEventListener('click',() => download(JSON.stringify(exportData(),null,2),'sparrow-tui-color-recipe.json'));
+    byId('legacy').addEventListener('click',() => { if(legacy !== null) download(legacy,'sparrow-tui-colors-v1-backup.json'); });
+    byId('import').addEventListener('click',() => {
+      try { const data = JSON.parse(byId('output').value); const next = validate(data); colors = next; theme = data.terminalPreviewTheme; save(); render(); byId('message').textContent = '配方已导入。'; }
+      catch(error) { byId('message').textContent = `导入失败：${error.message}`; }
+    });
+    const thinkingLive = byId('thinking-live'); const thinkingCompleted = byId('thinking-completed');
+    let thinkingStartedAt = performance.now(); let thinkingElapsed = null; let thinkingTimer = null;
+    function renderThinking() {
+      byId('thinking-live-label').textContent = thinkingElapsed === null
+        ? `${spinnerFrame(performance.now()-thinkingStartedAt)} Thinking`
+        : thoughtLabel(thinkingLive.open,thinkingElapsed);
+      byId('thinking-completed-label').textContent = thoughtLabel(thinkingCompleted.open,Number(byId('thought-duration').value));
+      byId('finish-thinking').disabled = thinkingElapsed !== null;
+    }
+    function stopThinkingAnimation() { if(thinkingTimer !== null) { clearInterval(thinkingTimer); thinkingTimer = null; } }
+    function startThinkingAnimation() {
+      stopThinkingAnimation(); renderThinking();
+      if(thinkingElapsed === null && !document.hidden) thinkingTimer = setInterval(renderThinking,80);
+    }
+    thinkingLive.addEventListener('toggle',renderThinking); thinkingCompleted.addEventListener('toggle',renderThinking);
+    byId('thought-duration').addEventListener('change',renderThinking);
+    byId('finish-thinking').addEventListener('click',() => { thinkingElapsed = performance.now()-thinkingStartedAt; stopThinkingAnimation(); renderThinking(); });
+    byId('restart-thinking').addEventListener('click',() => { thinkingStartedAt = performance.now(); thinkingElapsed = null; startThinkingAnimation(); });
+    document.addEventListener('visibilitychange',() => { if(document.hidden) stopThinkingAnimation(); else startThinkingAnimation(); });
+    window.addEventListener('pagehide',stopThinkingAnimation); window.addEventListener('pageshow',startThinkingAnimation);
+    render(); startThinkingAnimation();
+  </script>
+</body>
+</html>

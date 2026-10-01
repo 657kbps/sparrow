@@ -1,0 +1,85 @@
+# RPC v3
+
+传输：`POST http://127.0.0.1:<port>/rpc`，JSON-RPC 2.0，`Content-Type: application/json`，`Authorization: Bearer <token>`。core CLI 默认 port 为 `0`，让 OS 分配可用端口。
+
+**core 是配置、模型、会话和工作目录的唯一所有者。** TUI 只发送用户操作，不读取模型配置、解析密钥或提供会话存储路径。v3 移除欢迎字段、扩展工具展示和会话/模型操作，与旧客户端不兼容；两个配置文件及会话文件仍是版本 1。请同时更新 core 和 TUI。
+
+TUI 启动 `node --import <repo>/node_modules/tsx/dist/loader.mjs <repo>/core/main.ts --port 0`，设置 `SPARROW_RPC_TOKEN` 和 `SPARROW_MANAGED=1`，保持 stdin 管道打开。core 继承启动时的工作目录；配置从该进程的用户 home 下读取，不从工作项目中读取。
+
+core stdout 第一行是唯一的握手消息，常规日志写入文件：
+
+```json
+{"type":"ready","protocolVersion":3,"port":12345,"token":"<local secret>","logFile":"/home/user/.local/state/sparrow/logs/core-<runId>-<pid>.jsonl"}
+```
+
+token 只用于本地进程认证，不要转发端口、公开握手或将 token 写入日志。独立运行 `pnpm run core` 也会生成 token；可以指定 `SPARROW_RPC_TOKEN`，但不应把 token 写入版本控制。握手中的 `logFile` 用于故障定位，不是配置文件位置。
+
+## 方法
+
+除 `session.list` 返回 `SessionSummary[]` 外，成功的方法返回 `AgentState`。
+
+| 方法 | params | 行为 |
+| --- | --- | --- |
+| `agent.initialize` | `{protocolVersion:3, resume?:boolean}` | 初始化一次。core 读取并迁移配置、解析模型和凭据、规范化工作目录并创建/恢复会话。resume 默认为 false。 |
+| `agent.state` | `{}` | 获取完整展示状态，不含配置密钥或 provider 内部消息。 |
+| `agent.prompt` | `{text:string}` | 提交非空文本，立即返回 busy 状态；生成在后台继续。 |
+| `agent.cancel` | `{}` | 取消模型/工具并等本轮保存结束，返回最终状态。 |
+| `session.new` | `{}` | 空闲时创建新会话，继承当前模型/thinking 选择，不删除旧文件。 |
+| `session.list` | `{}` | 当前目录的历史会话，按更新时间倒序；损坏快照跳过并记日志，不改写文件或 latest 指针。 |
+| `session.resume` | `{id:UUID}` | 空闲时恢复指定快照及其模型/thinking 选择，失败保留当前会话。 |
+| `model.cycle` | `{}` | 循环选择下一个配置模型，立即更新展示，只在下一条 prompt 生效。 |
+| `thinking.cycle` | `{}` | 循环选择当前模型支持的 thinking 名称，生效时机与模型选择相同。 |
+
+初始化参数采用严格校验，传入旧版 `config`、`models`、`cwd` 或 `sessionDir` 会被拒绝。TUI 默认发送 `resume:false`；仅 `--resume` 发送 true。配置读取期间也属于初始化中，拒绝重复初始化、prompt 和新会话；关闭会等待正在加载配置/创建会话的操作并完成取消。
+
+恢复会话优先使用会话记录中的 provider、model、thinking 名称，但端点和密钥始终来自 core 当前读取的 models 配置。如果对应模型或 thinking 名称已删除，需要恢复配置或不带 `--resume` 启动。首版不做配置热更新，`/new` 不重新读取文件。
+
+## 状态
+
+```typescript
+interface AgentState {
+  sessionId: string;
+  cwd: string; // core 规范化后的工作目录；TUI 可将 home 前缀缩写为 ~
+  ui: {thinkingMaxLines: number; toolMaxLines: number};
+  revision: number; // 当前 session 内单调递增，新会话从 0 开始
+  busy: boolean;
+  items: {kind: 'user' | 'assistant' | 'thinking' | 'toolCall' | 'toolResult' | 'notice'; text: string}[];
+  modelName: string;
+  thinkingLevel: string; // 展示名称，thinking 映射由 core 处理
+  contextWindow: number;
+  contextTokens: number; // 最近模型使用量 + 之后消息的估算，不是累计计费量
+  contextEstimated: boolean;
+  error: string | null;
+}
+```
+
+TUI 只根据这个快照渲染对话、目录、状态栏和内容限高，不再维护应用/模型配置类型及默认值。输入编辑、键盘映射、终端尺寸、折行、滚动和光标定位仍属于 UI 交互。
+
+stream 中的正文/思考/工具参数显示为当前 partial；完成后由完整消息替换，不追加重复文本。显示限高不改变 LLM 上下文或存储消息。`maxTokens` 即使等于 `contextWindow` 也能接受正常 prompt，pi-ai 会按剩余空间调整实际输出上限。
+
+工具调用与对应结果在展示层合并为一个 `toolCall`，不改变存储/provider 消息。工具项增加可选 `toolName`、`command`、`output`、`status: pending|running|success|error`、`startedAt`、`finishedAt`（Unix 毫秒）。孤立结果仍可显示为 `toolResult`；思考和正文分别是 thinking/assistant。thinking 项复用 `status: running|success` 和时间字段表示思考块生命周期，文本生成尚未结束时也可结束思考计时；旧会话缺失计时元数据时显示 `0.0s`。压缩过程中附加 `notice` 项，不把摘要作为普通 assistant 回复展示。
+
+```typescript
+interface SessionSummary {
+  id: string;
+  title: string; // 第一条用户消息，旧版空快照为 New session
+  updatedAt: number; // 文件修改时间，Unix 毫秒
+}
+```
+
+选择变化允许发生在生成期间，但 core 为每条 prompt 固定模型连接，包括该条消息的所有工具续轮及压缩请求。新选择不取消或重新发送当前请求。选择在有用户消息的会话后续保存/退出时写入，不改写配置默认值。新会话首次发送前不写快照或 latest 指针，列表不包含尚未保存的新会话。没有 reasoning 的模型只循环到解析为 off 的名称；自定义 mapping 只使用配置名称。
+
+TUI 按 `(sessionId, revision)` 判定轮询变化。用户操作响应始终单独确认，不把后台状态轮询误当作 prompt 确认，也不因恢复会话 revision 相同而漏掉更新。
+
+## 错误
+
+- HTTP 401：bearer token 缺失或错误。
+- HTTP 413：请求体超过上限。
+- JSON-RPC 标准错误：解析错误、无效请求、未知方法等。
+- `-32602`：RPC 参数校验失败或协议版本不支持。
+- `-32000`：当前操作失败，例如未初始化、正在生成、配置文件损坏、模型不存在、密钥缺失或会话读取失败。
+- prompt 被接受后的模型/工具循环错误通过 `AgentState.error` 报告；`busy` 最终变为 false。
+
+不要在网络失败时自动重发 prompt：请求可能已被 core 接受。先获取 `agent.state` 确认，再决定是否重试。取消不会回滚文件变化。
+
+首版的完整快照和轮询适合短会话；后续增量事件应保留本状态入口，以便重连恢复。两端日志格式与路径见 [日志](logging.md)。

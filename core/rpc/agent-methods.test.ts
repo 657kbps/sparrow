@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict';
+import { mkdir, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import type { TestContext } from 'node:test';
+import { describe, it } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
+import { AgentService } from '../agent/service';
+import type { AgentState } from '../protocol/state';
+import { PROTOCOL_VERSION } from '../protocol/state';
+import { createAgent, initializationLoader } from '../runtime/agent-factory';
+import {
+  exampleConfig,
+  exampleDeepseekConfig,
+  temporaryDirectory,
+  testDeepseekModels,
+  testModels,
+  writeSettings,
+} from '../testing/support';
+import { registerAgentRPC } from './agent-methods';
+import { createRPCServer } from './server';
+
+function completion(delta: unknown, finishReason: string | null = null) {
+  return {
+    id: 'mock-response',
+    object: 'chat.completion.chunk',
+    created: 1,
+    model: 'mock-coder',
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  };
+}
+function sse(chunks: unknown[]): string {
+  return `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('')}data: [DONE]\n\n`;
+}
+async function startCore(t: TestContext, home: string, cwd: string) {
+  const rpc = createRPCServer({ authToken: 'test-rpc-token' });
+  const service = new AgentService(createAgent, initializationLoader(home, cwd));
+  registerAgentRPC(rpc, service);
+  t.after(async () => {
+    await service.close();
+    await rpc.close();
+  });
+  const server = await rpc.start();
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const endpoint = `http://127.0.0.1:${address.port}/rpc`;
+  let id = 0;
+  return {
+    endpoint,
+    async call<T = AgentState>(method: string, params: unknown = {}): Promise<T> {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-rpc-token' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }),
+      });
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as { result?: T; error?: { message: string } };
+      if (body.error) throw new Error(body.error.message);
+      assert.ok(body.result);
+      return body.result;
+    },
+  };
+}
+async function waitForState(
+  call: (method: string) => Promise<AgentState>,
+  predicate: (state: AgentState) => boolean,
+) {
+  for (let attempt = 0; attempt < 300; attempt++) {
+    const state = await call('agent.state');
+    if (predicate(state)) return state;
+    await setTimeout(10);
+  }
+  throw new Error('Timed out waiting for agent state');
+}
+
+describe('agent HTTP RPC integration', { timeout: 10_000 }, () => {
+  for (const [thinkingName, expectedLevel] of [
+    ['Deep', 'high'],
+    ['Extreme', 'max'],
+  ] as const) {
+    it(`clamps a 384k output window and applies DeepSeek compatibility with thinking name ${thinkingName}`, async (t) => {
+      const root = await temporaryDirectory(t);
+      const cwd = path.join(root, 'project');
+      await mkdir(cwd);
+      const upstream = createRPCServer();
+      t.after(() => upstream.close());
+      const requests: {
+        messages: { role: string; content?: string; reasoning_content?: string }[];
+        tools: { function: { name: string } }[];
+        reasoning_effort: string;
+        max_tokens: number;
+        max_completion_tokens?: number;
+        store?: boolean;
+        thinking: { type: string };
+      }[] = [];
+      upstream.app.post('/v1/chat/completions', async (c) => {
+        const body = await c.req.json();
+        requests.push(body);
+        assert.equal(c.req.header('Authorization'), 'Bearer test-key');
+        return c.body(
+          sse(
+            requests.length === 1
+              ? [
+                  completion({ role: 'assistant', reasoning_content: 'Inspecting the project.' }),
+                  completion({
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'bash-1',
+                        type: 'function',
+                        function: {
+                          name: 'bash',
+                          arguments: JSON.stringify({
+                            command: "printf 'hello from bash' > generated.txt; cat generated.txt",
+                          }),
+                        },
+                      },
+                    ],
+                  }),
+                  completion({}, 'tool_calls'),
+                ]
+              : [
+                  completion({ role: 'assistant', content: 'Created ' }),
+                  completion({ content: 'generated.txt and checked its contents.' }),
+                  completion({}, 'stop'),
+                  {
+                    ...completion({}),
+                    choices: [],
+                    usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+                  },
+                ],
+          ),
+          200,
+          { 'Content-Type': 'text/event-stream' },
+        );
+      });
+      const http = await upstream.start();
+      const address = http.address();
+      assert.ok(address && typeof address !== 'string');
+      const models = testDeepseekModels();
+      const provider = models.providers.custom;
+      assert.ok(provider?.models[0]);
+      provider.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+      const config = {
+        ...exampleDeepseekConfig,
+        thinkingLevel: thinkingName,
+        ui: { thinkingMaxLines: 2, toolMaxLines: 3 },
+      };
+      await writeSettings(root, config, models);
+      const parameters = { protocolVersion: PROTOCOL_VERSION, resume: true };
+      const core = await startCore(t, root, cwd);
+      const initial = await core.call('agent.initialize', parameters);
+      assert.equal(initial.busy, false);
+      assert.equal(initial.cwd, cwd);
+      assert.deepEqual(initial.ui, config.ui);
+      const unauthorized = await fetch(core.endpoint, { method: 'POST', body: '{}' });
+      assert.equal(unauthorized.status, 401);
+      await assert.rejects(core.call('agent.initialize', parameters), /already initialized/);
+      await core.call('agent.prompt', { text: 'Create a file and verify it' });
+      const final = await waitForState(core.call, (state) => !state.busy);
+      assert.equal(final.error, null);
+      assert.equal(final.thinkingLevel, thinkingName);
+      assert.equal(await readFile(path.join(cwd, 'generated.txt'), 'utf8'), 'hello from bash');
+      assert.deepEqual(
+        final.items.map((item) => item.kind),
+        ['user', 'thinking', 'toolCall', 'assistant'],
+      );
+      assert.match(final.items.at(-1)?.text ?? '', /Created generated.txt/);
+      assert.equal(requests[0]?.tools[0]?.function.name, 'bash');
+      assert.equal(requests[0]?.reasoning_effort, expectedLevel);
+      assert.equal(requests[0]?.thinking.type, 'enabled');
+      for (const request of requests) {
+        assert.ok(request.max_tokens > 0 && request.max_tokens < 384000);
+        assert.equal(request.max_completion_tokens, undefined);
+        assert.equal(request.store, undefined);
+        assert.equal(request.messages[0]?.role, 'system');
+      }
+      assert.ok(
+        requests[1]?.messages
+          .filter((message) => message.role === 'assistant')
+          .every((message) => typeof message.reasoning_content === 'string'),
+      );
+      assert.ok(
+        requests[1]?.messages.some(
+          (message) => message.role === 'tool' && message.content?.includes('hello from bash'),
+        ),
+      );
+      assert.doesNotMatch(JSON.stringify(final), /test-key|test-rpc-token/);
+      const resumedCore = await startCore(t, root, cwd);
+      const resumed = await resumedCore.call('agent.initialize', parameters);
+      assert.equal(resumed.sessionId, final.sessionId);
+      assert.deepEqual(resumed.items, final.items);
+      const next = await resumedCore.call('session.new');
+      assert.notEqual(next.sessionId, final.sessionId);
+      assert.deepEqual(next.items, []);
+    });
+  }
+  it('validates protocol/configuration and cancels a running bash process', async (t) => {
+    const root = await temporaryDirectory(t);
+    const core = await startCore(t, root, root);
+    await assert.rejects(core.call('agent.prompt', { text: 'before init' }), /Initialize/);
+    await assert.rejects(
+      core.call('agent.initialize', { protocolVersion: PROTOCOL_VERSION + 1 }),
+      /Invalid input/,
+    );
+    const upstream = createRPCServer();
+    t.after(() => upstream.close());
+    upstream.app.post('/v1/chat/completions', (c) =>
+      c.body(
+        sse([
+          completion({
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: 'slow',
+                type: 'function',
+                function: { name: 'bash', arguments: '{"command":"sleep 30 & wait"}' },
+              },
+            ],
+          }),
+          completion({}, 'tool_calls'),
+        ]),
+        200,
+        { 'Content-Type': 'text/event-stream' },
+      ),
+    );
+    const http = await upstream.start();
+    const address = http.address();
+    assert.ok(address && typeof address !== 'string');
+    const models = testModels();
+    assert.ok(models.providers.openai);
+    models.providers.openai.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+    await writeSettings(root, exampleConfig, models);
+    await assert.rejects(
+      core.call('agent.initialize', { protocolVersion: PROTOCOL_VERSION, config: exampleConfig }),
+      /Unrecognized key/,
+    );
+    await core.call('agent.initialize', { protocolVersion: PROTOCOL_VERSION, resume: false });
+    await core.call('agent.prompt', { text: 'slow command' });
+    await waitForState(core.call, (state) => state.items.some((item) => item.kind === 'toolCall'));
+    await assert.rejects(core.call('session.new'), /active operation/);
+    const cancelled = await core.call('agent.cancel');
+    assert.equal(cancelled.busy, false);
+    assert.match(JSON.stringify(cancelled.items), /cancelled/);
+  });
+});

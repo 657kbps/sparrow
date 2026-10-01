@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
 import { describe, it } from 'node:test';
-import type { RPCServer } from './rpc-server';
-import { createRPCServer } from './rpc-server';
+import type { Log } from '../logging/logger';
+import type { RPCServer } from './server';
+import { createRPCServer } from './server';
 
-const createTestServer = (t: TestContext) => {
-  const rpc = createRPCServer({ port: 0 });
+const createTestServer = (t: TestContext, logger?: Log) => {
+  const rpc = createRPCServer({ port: 0, ...(logger === undefined ? {} : { logger }) });
   t.after(() => rpc.close());
   return rpc;
 };
@@ -201,47 +202,53 @@ describe('RPC server lifecycle', { timeout: 5000 }, () => {
   });
 
   it('closes silently when the reason is null or omitted', async (t) => {
-    const rpc = createTestServer(t);
-    const log = t.mock.method(console, 'log', () => {});
+    const logger = t.mock.fn((_level: string, _message: string, _fields?: unknown) => {});
+    const rpc = createTestServer(t, logger);
     const { http } = await startTestServer(rpc);
 
     await rpc.close(null);
     await rpc.close();
 
     assert.equal(http.listening, false);
-    assert.equal(log.mock.callCount(), 0);
+    assert.equal(logger.mock.callCount(), 0);
   });
 
   it('logs the first close reason once during concurrent shutdown', async (t) => {
-    const rpc = createTestServer(t);
+    const logger = t.mock.fn((_level: string, _message: string, _fields?: unknown) => {});
+    const rpc = createTestServer(t, logger);
     await startTestServer(rpc);
-    const log = t.mock.method(console, 'log', () => {});
 
     const closing = rpc.close('SIGINT');
     assert.equal(rpc.close('SIGTERM'), closing);
     assert.deepEqual(
-      log.mock.calls.map((call) => call.arguments),
-      [['\nReceived SIGINT, shutting down RPC server...']],
+      logger.mock.calls.map((call) => call.arguments),
+      [['info', 'RPC server shutdown started', { reason: 'SIGINT' }]],
     );
 
     await closing;
     assert.deepEqual(
-      log.mock.calls.map((call) => call.arguments),
-      [['\nReceived SIGINT, shutting down RPC server...'], ['Shut down.']],
+      logger.mock.calls.map((call) => call.arguments),
+      [
+        ['info', 'RPC server shutdown started', { reason: 'SIGINT' }],
+        ['info', 'RPC server shutdown completed'],
+      ],
     );
   });
 
   it('accepts a close reason even if never started', async (t) => {
-    const rpc = createTestServer(t);
+    const logger = t.mock.fn((_level: string, _message: string, _fields?: unknown) => {});
+    const rpc = createTestServer(t, logger);
     rpc.addMethod('echo', () => 'hello');
-    const log = t.mock.method(console, 'log', () => {});
 
     await rpc.close('server error');
 
     assert.equal(rpc.server.hasMethod('echo'), true);
     assert.deepEqual(
-      log.mock.calls.map((call) => call.arguments),
-      [['\nReceived server error, shutting down RPC server...'], ['Shut down.']],
+      logger.mock.calls.map((call) => call.arguments),
+      [
+        ['info', 'RPC server shutdown started', { reason: 'server error' }],
+        ['info', 'RPC server shutdown completed'],
+      ],
     );
   });
 

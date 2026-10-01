@@ -1,5 +1,5 @@
 import { parseArgs } from 'node:util';
-import type { RPCServerOptions } from './rpc-server';
+import type { RPCServerOptions } from '../rpc/server';
 
 const parsePort = (value: string | undefined): number | undefined => {
   if (value === undefined) {
