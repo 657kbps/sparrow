@@ -3,7 +3,11 @@ use super::{
     render_test::{app, screen},
 };
 use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    style::{Color, Modifier},
+};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -118,6 +122,26 @@ fn sent_messages_show_reported_context_without_a_marker_and_new_sessions_reset_t
             .contains("0.0%/272K")
     );
     assert!(!screen(&terminal).lines().nth(21).unwrap().contains('~'));
+}
+
+#[test]
+fn status_labels_keep_their_dimmed_recipes_instead_of_the_panel_foreground() {
+    use super::theme::{Role, Theme};
+    let mut app = app();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let row: String = (0..buffer.area.width)
+        .map(|x| buffer[(x, 21)].symbol())
+        .collect();
+    let context = row.find("0.0%/272K").unwrap() as u16;
+    let model = row.find("Core Model").unwrap() as u16;
+    let context_style = Theme::style(Role::Context);
+    assert_ne!(context_style.fg, Some(Color::Reset));
+    assert_eq!(Some(buffer[(context, 21)].fg), context_style.fg);
+    assert_eq!(Some(buffer[(model, 21)].fg), Theme::style(Role::Model).fg);
 }
 
 #[test]

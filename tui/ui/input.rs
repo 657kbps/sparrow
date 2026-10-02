@@ -7,7 +7,7 @@ use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Margin, Position, Rect},
     style::Modifier,
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, Padding, Paragraph, Wrap},
 };
 use ratatui_textarea::{TextArea, WrapMode};
@@ -101,7 +101,13 @@ fn configure_editor(area: &mut TextArea<'_>) {
 
 pub(super) fn editor_rows(editor: &TextArea<'_>, width: u16) -> usize {
     let width = width.saturating_sub(HORIZONTAL_PADDING * 2).max(1);
-    Paragraph::new(editor.lines().join("\n"))
+    // Keep trailing empty lines: converting through a string drops the new cursor row.
+    let lines: Vec<Line<'_>> = editor
+        .lines()
+        .iter()
+        .map(|line| Line::raw(line.as_str()))
+        .collect();
+    Paragraph::new(Text::from(lines))
         .wrap(Wrap { trim: false })
         .line_count(width)
 }
@@ -155,10 +161,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(context_label(app)).style(Theme::panel()),
         area,
     );
+    // No paragraph style here: it would repaint the whole row and erase the left label's
+    // foreground. The enclosing panel block already paints the row background.
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(right, Theme::style(Role::Model))))
-            .alignment(Alignment::Right)
-            .style(Theme::panel()),
+            .alignment(Alignment::Right),
         area,
     );
 }
