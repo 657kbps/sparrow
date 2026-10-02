@@ -107,6 +107,10 @@
       "foreground": { "base": "terminal.foreground", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     },
+    "markdownCodeFence": {
+      "foreground": { "base": "ansi.8", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
     "code": {
       "foreground": { "base": "ansi.15", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }

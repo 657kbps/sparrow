@@ -37,6 +37,63 @@ pub(super) fn screen(terminal: &Terminal<TestBackend>) -> String {
         .join("\n")
 }
 #[test]
+fn long_markdown_list_items_render_markers_on_the_first_body_row() {
+    let mut app = app();
+    app.state.items = vec![item(
+        "assistant",
+        "- abcdefghijklmnopqrstuvwxyz\n- 这是很长很长很长的中文列表项",
+    )];
+    let mut terminal = Terminal::new(TestBackend::new(20, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = screen(&terminal);
+    let markers = text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("- "))
+        .collect::<Vec<_>>();
+    assert_eq!(markers.len(), 2, "{text}");
+    assert!(markers[0].trim_start().starts_with("- abc"));
+    assert!(markers[1].trim_start().starts_with("- 这是"));
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("    opqrstuvwxyz")),
+        "{text}"
+    );
+}
+
+#[test]
+fn chinese_punctuation_strong_text_stays_bold_through_wrapping_and_terminal_rendering() {
+    let mut app = app();
+    app.state.items = vec![item(
+        "assistant",
+        "这张图片是**哆啦A梦（Doraemon）**的卡通形象。",
+    )];
+    for width in [30, 80] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let text = screen(&terminal);
+        assert!(!text.contains("**"), "{text}");
+        assert!(!text.contains('\x02'));
+        let mut bold = String::new();
+        for y in app.message_area.y..app.message_area.bottom() {
+            for x in app.message_area.x..app.message_area.right() {
+                let cell = &terminal.backend().buffer()[(x, y)];
+                if cell.modifier.contains(Modifier::BOLD) && cell.symbol() != " " {
+                    bold.push_str(cell.symbol());
+                }
+                if cell.symbol() == "的" {
+                    assert!(!cell.modifier.contains(Modifier::BOLD));
+                }
+            }
+        }
+        assert_eq!(bold, "哆啦A梦（Doraemon）", "width={width}: {text}");
+    }
+}
+
+#[test]
 fn compaction_notice_uses_its_recipe_without_recoloring_errors_or_changing_text() {
     let mut app = app();
     let mut compacting = item("notice", "Compacting context...");
@@ -89,6 +146,105 @@ fn reference_layout_has_status_inside_input_path_below_and_no_hints_or_welcome()
     }
 }
 #[test]
+fn newlines_grow_the_editor_immediately_without_hiding_previous_text() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    for key in [
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+    ] {
+        let mut app = app();
+        let (commands, _) = tokio::sync::mpsc::channel(8);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        app.editor.insert_str("first line");
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let original_height = app.message_area.height;
+        assert!(
+            screen(&terminal)
+                .lines()
+                .nth(19)
+                .unwrap()
+                .contains("first line")
+        );
+
+        for count in 1..=3 {
+            app.handle(Event::Key(key), &commands);
+            terminal
+                .draw(|frame| render::render(frame, &mut app))
+                .unwrap();
+            assert_eq!(app.message_area.height, original_height - count);
+            assert!(
+                screen(&terminal)
+                    .lines()
+                    .nth(usize::from(19 - count))
+                    .unwrap()
+                    .contains("first line")
+            );
+            terminal.backend_mut().assert_cursor_position((2, 19));
+        }
+
+        app.handle(
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            &commands,
+        );
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.message_area.height, original_height - 3);
+        assert!(
+            screen(&terminal)
+                .lines()
+                .nth(16)
+                .unwrap()
+                .contains("first line")
+        );
+        assert_eq!(terminal.backend().buffer()[(2, 19)].symbol(), "x");
+        terminal.backend_mut().assert_cursor_position((3, 19));
+
+        for _ in 0..4 {
+            app.handle(
+                Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+                &commands,
+            );
+            terminal
+                .draw(|frame| render::render(frame, &mut app))
+                .unwrap();
+            assert!(screen(&terminal).contains("first line"));
+        }
+        assert_eq!(app.message_area.height, original_height);
+        assert_eq!(app.editor.lines(), &["first line"]);
+        terminal.backend_mut().assert_cursor_position((12, 19));
+    }
+}
+
+#[test]
+fn newline_after_wrapped_input_preserves_all_rows() {
+    let mut app = app();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    app.editor.insert_str("X".repeat(80));
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let original_height = app.message_area.height;
+
+    app.editor.insert_newline();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(app.message_area.height, original_height - 1);
+    for x in 2..78 {
+        assert_eq!(terminal.backend().buffer()[(x, 17)].symbol(), "X");
+    }
+    for x in 2..6 {
+        assert_eq!(terminal.backend().buffer()[(x, 18)].symbol(), "X");
+    }
+    terminal.backend_mut().assert_cursor_position((2, 19));
+}
+
+#[test]
 fn hardware_cursor_handles_empty_input_wide_glyph_wrapping_and_resize() {
     use ratatui_textarea::CursorMove;
     let mut app = app();
@@ -140,7 +296,7 @@ fn thinking_click_toggles_full_content_and_survives_streaming_but_resets_for_new
             .lines()
             .next()
             .unwrap()
-            .contains("+ Thought · 0.0s")
+            .contains("+ Thought · 0.1s")
     );
     assert!(!screen(&terminal).contains("PRIVATE_THOUGHT"));
     app.handle(click(0), &tx);
@@ -230,7 +386,7 @@ fn markdown_updates_in_place_and_tool_thinking_content_is_capped() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("+ Thought · 0.0s"));
+    assert!(screen(&terminal).contains("+ Thought · 0.1s"));
     assert!(!screen(&terminal).contains("Thought content"));
     assert!(screen(&terminal).contains("let value = 1;"));
     app.state.items[1].text.push_str("\n```\n\n**Done**");

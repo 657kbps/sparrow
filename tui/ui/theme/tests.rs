@@ -75,6 +75,7 @@ fn compiled_recipes_match_the_approved_export() {
         (Role::MarkdownTableHeader, "markdownTableHeader"),
         (Role::MarkdownTableBorder, "markdownTableBorder"),
         (Role::MarkdownRule, "markdownRule"),
+        (Role::MarkdownCodeFence, "markdownCodeFence"),
         (Role::Code, "code"),
         (Role::Keyword, "keyword"),
         (Role::Function, "function"),

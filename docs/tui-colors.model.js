@@ -30,6 +30,7 @@
     ['markdownTableHeader', 'Markdown · 表头'],
     ['markdownTableBorder', 'Markdown · 表格边线'],
     ['markdownRule', 'Markdown · 分隔线'],
+    ['markdownCodeFence', 'Markdown · 代码围栏'],
     ['code', '代码默认'],
     ['keyword', '代码 · 关键字'],
     ['function', '代码 · 函数'],
@@ -51,6 +52,7 @@
     markdownTableHeader: 'assistant',
     markdownTableBorder: 'assistant',
     markdownRule: 'assistant',
+    markdownCodeFence: 'assistant',
     toolSuccess: 'tool',
     toolFailure: 'tool',
     toolName: 'toolSuccess',
@@ -80,6 +82,7 @@
     'markdownTableHeader',
     'markdownTableBorder',
     'markdownRule',
+    'markdownCodeFence',
   ]);
   const ansiNames = [
     '黑',
@@ -146,6 +149,7 @@
       ['markdownLink', 6],
       ['markdownQuote', 7],
       ['markdownTableHeader', 3],
+      ['markdownCodeFence', 8],
       ['code', 15],
       ['keyword', 3],
       ['function', 12],

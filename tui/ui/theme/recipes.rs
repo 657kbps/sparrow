@@ -26,6 +26,7 @@ pub enum Role {
     MarkdownTableHeader,
     MarkdownTableBorder,
     MarkdownRule,
+    MarkdownCodeFence,
     Code,
     Keyword,
     Function,
@@ -67,7 +68,8 @@ impl Role {
             | Self::MarkdownQuote
             | Self::MarkdownTableHeader
             | Self::MarkdownTableBorder
-            | Self::MarkdownRule => Self::Assistant,
+            | Self::MarkdownRule
+            | Self::MarkdownCodeFence => Self::Assistant,
             Self::Keyword
             | Self::Function
             | Self::String
@@ -96,6 +98,7 @@ impl Role {
                 Self::MarkdownQuote => (Ansi(7), 0.0),
                 Self::MarkdownTableHeader => (Ansi(3), 0.0),
                 Self::MarkdownRule => (Foreground, 0.0),
+                Self::MarkdownCodeFence => (Ansi(8), 0.0),
                 Self::Code => (Ansi(15), 0.0),
                 Self::Keyword => (Ansi(3), 0.0),
                 Self::Function => (Ansi(12), 0.0),

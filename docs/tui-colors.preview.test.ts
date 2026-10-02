@@ -135,7 +135,7 @@ test('theme switching recalculates without rewriting recipe values', () => {
 test('validates a complete recipe and returns independent normalized objects', () => {
   const source = document();
   const validated = api.validate(source);
-  assert.equal(Object.keys(validated).length, 33);
+  assert.equal(Object.keys(validated).length, 34);
   assert.equal(JSON.stringify(validated), JSON.stringify(source.colors));
   assert.notEqual(validated, source.colors);
   assert.notEqual(validated.input, source.colors.input);
@@ -174,7 +174,7 @@ test('adds new preview fields to older recipes without changing existing choices
   for (const [id, value] of Object.entries(source.colors)) {
     assert.equal(JSON.stringify(normalized[id]), JSON.stringify(value));
   }
-  assert.equal(Object.keys(normalized).length, 33);
+  assert.equal(Object.keys(normalized).length, 34);
   assert.equal(JSON.stringify(source), before);
   for (const id of addedIds) {
     assert.deepEqual(normalized[id], api.defaults()[id]);
@@ -235,6 +235,7 @@ test('Markdown and compaction recipes inherit their own regions and remain indep
     ['markdownLink', 'ansi.6'],
     ['markdownQuote', 'ansi.7'],
     ['markdownTableHeader', 'ansi.3'],
+    ['markdownCodeFence', 'ansi.8'],
   ] as const) {
     assert.equal(
       api.effectiveColor(id, 'foreground', colors, api.terminalTheme),

@@ -98,13 +98,13 @@
           <div class="message tool tool-success">
             <div class="tool-name">bash ✓</div><div>pnpm run test:core</div><div>90 tests passed</div>
           </div>
-          <div class="message assistant"><strong>已补充校验。</strong><br />代码默认颜色与正文一致：<pre class="code">```typescript
+          <div class="message assistant"><strong>已补充校验。</strong><br />代码围栏使用独立的亮黑，比代码正文更暗：<pre class="code"><span class="code-fence">```typescript</span>
 <span class="keyword">const</span> retries = <span class="number">3</span>;
 <span class="keyword">function</span> <span class="function">readConfig</span>(file: <span class="type">string</span>) {
   <span class="comment">// 不覆盖用户配置</span>
   <span class="keyword">return</span> <span class="function">parse</span>(file, <span class="string">"utf8"</span>);
 }
-```</pre></div>
+<span class="code-fence">```</span></pre></div>
           <div class="message tool tool-failure">
             <div class="tool-error">bash ×</div><div>cargo test</div><div>error: test failed</div>
           </div>
@@ -186,13 +186,13 @@ error: test failed, to rerun pass `--bin sparrow`</pre>
 缺失配置    通过       无需修改
 损坏文件    待覆盖     增加测试
 旧版迁移    通过       保留备份</pre>
-              <pre class="code">```typescript
+              <pre class="code"><span class="code-fence">```typescript</span>
 <span class="keyword">const</span> retries: <span class="type">number</span> = <span class="number">3</span>;
 <span class="keyword">function</span> <span class="function">readConfig</span>(file: <span class="type">string</span>) {
   <span class="comment">// 不覆盖用户配置</span>
   <span class="keyword">return</span> <span class="function">parse</span>(file, <span class="string">"utf8"</span>);
 }
-```</pre>
+<span class="code-fence">```</span></pre>
               <p>参考：<span class="markdown-link">https://example.com/configuration/loading-order</span></p>
               <div class="markdown-rule">────────────────────────</div>
               <p>这是一段用于检查窄屏自动换行的较长中文说明，中英文混排 configuration、路径 core/config/schema.ts 和数字 123456 应保持可读，不撑开预览区域。</p>

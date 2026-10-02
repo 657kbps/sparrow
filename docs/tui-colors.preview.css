@@ -413,6 +413,10 @@ button:disabled {
   color: var(--markdownRule-fg);
   background: var(--markdownRule-bg);
 }
+.code-fence {
+  color: var(--markdownCodeFence-fg);
+  background: var(--markdownCodeFence-bg);
+}
 .markdown-heading,
 .markdown-table-header {
   font-weight: bold;

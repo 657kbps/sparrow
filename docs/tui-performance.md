@@ -23,6 +23,18 @@ Ratatui 没有公开换行后的文本行接口，因此换行逻辑复用其 `W
 
 测试将缓存绘制与 Ratatui `Paragraph` 的缓冲区结果比较，覆盖空白、长单词、中文、组合字符、emoji、样式和对齐。升级 Ratatui 时需运行这些兼容性测试。
 
+## 中文加粗兼容
+
+助手回复和展开的思考正文仍由 `tui-markdown` 解析、渲染。对于 `是**哆啦A梦（Doraemon）**的` 这类中文文字紧接加粗标记、标记内侧又是标点的写法，`markdown_emphasis.rs` 在渲染前补充边界处理，避免直接显示 `**`。原始消息不改写，渲染结果不含辅助字符。
+
+只有发现这类边界时才额外解析一次，利用 `pulldown-cmark` 的源位置确认标记处于正文，排除代码块、行内代码、链接目标和公式；转义的星号、空白边界和普通英文仍遵守原有 Markdown 规则。解析扩展与 `tui-markdown` 当前版本一致，升级依赖时需要同步检查。滚动和定时刷新继续复用已有缓存，不重复执行兼容处理。
+
+## 代码块高亮与语言别名
+
+`tui-markdown` 0.3.10 内置的是 syntect 默认语法集（75 种），缺少 TypeScript、TOML、Dockerfile、Kotlin、Swift、Vue 等常见语言，也没有注入自定义语法集的公开接口。仓库因此 vendored 了一份 `vendor/tui-markdown`（MIT OR Apache-2.0），只新增 `Options::syntax_set`；`markdown.rs` 传入 `two-face` 打包的 bat 语法集（约 200 种），语法 token 仍映射到已确认的基础色/亮度配方。补丁内容和重新同步步骤见 `vendor/tui-markdown/PATCHES.md`，升级 `tui-markdown` 时需要重放并同步解析扩展。
+
+仍有个别围栏标记没有对应语法（如 `shell`、`console`，语法集注册的扩展名是 `sh` / `bash`）。`markdown.rs` 在渲染前把它们改写成别名交给解析器，围栏仍显示作者写的原始标记；改写复用与 `tui-markdown` 一致的 `pulldown-cmark` 扩展配置和源位置，不进入代码内容，消息里没有出现别名标记时跳过这次解析。
+
 ## 范围与限制
 
 这是缓存布局加可见行绘制，不是历史消息分页加载：原始消息和未限制展示行数的正文布局仍保存在内存中。
