@@ -141,7 +141,7 @@ mod tests {
             "sessionId": id, "revision": revision, "cwd": "/test", "busy": false,
             "items": [], "ui": {"thinkingMaxLines": 6, "toolMaxLines": 8},
             "modelName": "Test", "thinkingLevel": "off", "contextWindow": 100,
-            "contextTokens": 0, "contextEstimated": true, "error": null,
+            "contextTokens": 0, "error": null,
         }))
         .unwrap()
     }

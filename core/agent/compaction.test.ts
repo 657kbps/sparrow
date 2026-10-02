@@ -42,6 +42,7 @@ it('compacts projected context, preserves the complete transcript and resumes th
     contexts.push(structuredClone(context));
     if (context.systemPrompt?.startsWith('Summarize')) {
       assert.equal(request.cacheRetention, 'none');
+      assert.equal(agent.state().contextTokens, 5020);
       return responseStream(
         assistant([
           {
@@ -51,6 +52,7 @@ it('compacts projected context, preserves the complete transcript and resumes th
         ]),
       );
     }
+    if (normal === 1) assert.equal(agent.state().contextTokens, 5020);
     const response = assistant([{ type: 'text', text: 'done' }]);
     response.usage.input = ++normal === 1 ? 5000 : 100;
     response.usage.totalTokens = response.usage.input + 20;

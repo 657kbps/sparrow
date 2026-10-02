@@ -73,7 +73,6 @@ fn messages_and_wrapped_input_have_two_columns_of_horizontal_padding() {
 fn unsent_drafts_show_zero_context_without_an_estimate_marker() {
     let mut app = app();
     app.editor.insert_str("unsent draft");
-    app.state.context_estimated = true;
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     for tokens in [0, 544, 27200] {
         app.state.context_tokens = tokens;
@@ -93,26 +92,21 @@ fn unsent_drafts_show_zero_context_without_an_estimate_marker() {
 }
 
 #[test]
-fn sent_messages_keep_estimated_or_actual_context_and_new_sessions_reset_the_display() {
+fn sent_messages_show_reported_context_without_a_marker_and_new_sessions_reset_the_display() {
     let mut app = app();
     app.state.items = vec![serde_json::from_value(json!({"kind":"user","text":"sent"})).unwrap()];
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    for (estimated, expected) in [(true, "~10.0%/272K"), (false, "10.0%/272K")] {
-        app.state.context_estimated = estimated;
+    for (tokens, expected) in [(0, "0.0%/272K"), (27200, "10.0%/272K")] {
+        app.state.context_tokens = tokens;
         terminal
             .draw(|frame| render::render(frame, &mut app))
             .unwrap();
-        assert!(
-            screen(&terminal)
-                .lines()
-                .nth(21)
-                .unwrap()
-                .contains(expected)
-        );
+        let status = screen(&terminal).lines().nth(21).unwrap().to_owned();
+        assert!(status.contains(expected));
+        assert!(!status.contains('~'));
     }
     app.state.items.clear();
     app.state.session_id = "fresh".into();
-    app.state.context_estimated = true;
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();

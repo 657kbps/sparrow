@@ -30,6 +30,7 @@ describe('agent loop', { timeout: 5000 }, () => {
                 message.content.some((part) => part.type === 'toolCall' && part.id === id),
             ),
           );
+          assert.equal(agent.state().contextTokens, 120);
           executed.push(id);
           return {
             role: 'toolResult',
@@ -48,6 +49,7 @@ describe('agent loop', { timeout: 5000 }, () => {
         tools,
         stream: (_connection, context) => {
           contexts.push(structuredClone(context));
+          assert.equal(agent.state().contextTokens, contexts.length === 1 ? 0 : 120);
           return responseStream(
             contexts.length === 1
               ? assistant(

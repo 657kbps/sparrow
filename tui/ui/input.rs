@@ -128,21 +128,13 @@ fn draw_edge(frame: &mut Frame, area: Rect) {
 fn context_label(app: &App) -> Line<'static> {
     let state = &app.state;
     let sent = state.items.iter().any(|item| item.kind == ItemKind::User);
-    let marker = if sent && state.context_estimated {
-        "~"
-    } else {
-        ""
-    };
     let percentage = if sent {
         state.context_tokens as f64 / state.context_window.max(1) as f64 * 100.0
     } else {
         0.0
     };
     Line::styled(
-        format!(
-            "{marker}{percentage:.1}%/{}",
-            token_count(state.context_window)
-        ),
+        format!("{percentage:.1}%/{}", token_count(state.context_window)),
         Theme::style(Role::Context),
     )
 }

@@ -19,7 +19,6 @@ fn state() -> AgentState {
         thinking_level: "off".into(),
         context_window: 272_000,
         context_tokens: 0,
-        context_estimated: true,
         error: None,
     }
 }

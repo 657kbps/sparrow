@@ -22,7 +22,6 @@ pub struct AgentState {
     pub thinking_level: String,
     pub context_window: u64,
     pub context_tokens: u64,
-    pub context_estimated: bool,
     pub error: Option<String>,
 }
 

@@ -34,6 +34,5 @@ export interface AgentState {
   thinkingLevel: string;
   contextWindow: number;
   contextTokens: number;
-  contextEstimated: boolean;
   error: string | null;
 }

@@ -1,6 +1,9 @@
 import type { Context, Message } from '@earendil-works/pi-ai';
 import { normalizeContext } from '@earendil-works/pi-ai';
-import { estimateContextTokens } from '@earendil-works/pi-ai/utils/estimate';
+import {
+  calculateContextTokens,
+  estimateContextTokens,
+} from '@earendil-works/pi-ai/utils/estimate';
 import type { Session } from '../sessions/schema';
 
 /** Keep the raw transcript intact; only model input uses the compacted projection. */
@@ -19,6 +22,22 @@ export function projectedMessages(session: Session): Message[] {
     },
     ...messages,
   ];
+}
+
+/** Only completed API usage updates the display; newer messages and compaction do not. */
+export function reportedContextTokens(messages: Message[]): number {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (
+      message?.role !== 'assistant' ||
+      message.stopReason === 'error' ||
+      message.stopReason === 'aborted'
+    )
+      continue;
+    const tokens = calculateContextTokens(message.usage);
+    if (tokens > 0) return tokens;
+  }
+  return 0;
 }
 
 export function contextEstimate(context: Context) {

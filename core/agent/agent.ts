@@ -14,7 +14,7 @@ import { recoverSession } from '../sessions/recovery';
 import type { Session, SessionRepository } from '../sessions/schema';
 import { createDefaultTools } from '../tools/defaults';
 import type { ToolRegistry } from '../tools/registry';
-import { contextEstimate, projectedMessages } from './context';
+import { projectedMessages, reportedContextTokens } from './context';
 import { conversationItems } from './presentation';
 import { systemPrompt } from './prompts';
 import type { RunOptions } from './run';
@@ -93,9 +93,6 @@ export class Agent {
   state(): AgentState {
     const messages =
       this.partial === null ? this.session.messages : [...this.session.messages, this.partial];
-    const context = this.context();
-    if (this.partial) context.messages = [...context.messages, this.partial];
-    const estimate = contextEstimate(context);
     const items = conversationItems(messages, this.runningTools, this.partial);
     if (this.compacting) items.push({ kind: 'notice', text: 'Compacting context...' });
     return {
@@ -108,9 +105,7 @@ export class Agent {
       modelName: this.connection.model.name,
       thinkingLevel: this.config.thinkingLevel,
       contextWindow: this.connection.model.contextWindow,
-      contextTokens: estimate.tokens,
-      contextEstimated:
-        this.partial !== null || estimate.lastUsageIndex === null || estimate.trailingTokens > 0,
+      contextTokens: reportedContextTokens(this.session.messages),
       error: this.error,
     };
   }

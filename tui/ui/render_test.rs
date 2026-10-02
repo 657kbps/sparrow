@@ -12,7 +12,7 @@ pub(super) fn app() -> App {
         serde_json::from_value::<AgentState>(json!({
             "sessionId":"test", "cwd":"/core/project", "ui":{"thinkingMaxLines":3,"toolMaxLines":4},
             "revision":0,"busy":false,"items":[],"modelName":"Core Model","thinkingLevel":"high",
-            "contextWindow":272000,"contextTokens":27200,"contextEstimated":false,"error":null
+            "contextWindow":272000,"contextTokens":27200,"error":null
         }))
         .unwrap(),
     )

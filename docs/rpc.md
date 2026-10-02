@@ -47,11 +47,12 @@ interface AgentState {
   modelName: string;
   thinkingLevel: string; // 展示名称，thinking 映射由 core 处理
   contextWindow: number;
-  contextTokens: number; // 最近模型使用量 + 之后消息的估算，不是累计计费量
-  contextEstimated: boolean;
+  contextTokens: number; // 最近一次完成的模型回复所报告的用量，不是累计计费量；首次统计前为 0
   error: string | null;
 }
 ```
+
+上下文百分比只使用模型 API 返回的完整用量统计，不做本地估算，也不显示 `~`。发送新消息、流式回复、工具结果和上下文压缩期间保留上次统计值；错误、取消或未报告用量的回复不覆盖它。恢复会话时使用历史中最近一次有效统计，新会话从 0 开始。自动压缩和请求前容量检查仍使用内部估算。
 
 TUI 只根据这个快照渲染对话、目录、状态栏和内容限高，不再维护应用/模型配置类型及默认值。输入编辑、键盘映射、终端尺寸、折行、滚动和光标定位仍属于 UI 交互。
 

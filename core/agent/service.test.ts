@@ -25,7 +25,6 @@ class StubAgent implements ActiveAgent {
       thinkingLevel: 'off',
       contextWindow: 1000,
       contextTokens: 0,
-      contextEstimated: true,
       error: null,
     };
   }
