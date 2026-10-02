@@ -5,6 +5,8 @@
   "main": "index.js",
   "scripts": {
     "biome:check": "biome check",
+    "cargo:fmt": "cargo fmt",
+    "cargo:fmt:check": "cargo fmt --check",
     "test:core": "node --import tsx --test \"core/**/*.test.ts\"",
     "core": "tsx core/main.ts",
     "tui": "cargo run --bin sparrow --",
