@@ -27,6 +27,25 @@ it('serializes tool intent and bounded results without including redacted thinki
   assert.doesNotMatch(transcript, /hidden reasoning/);
 });
 
+it('summarizes image attachments as placeholders without leaking base64', () => {
+  const data = Buffer.from('private image pixels').toString('base64');
+  const transcript = serializeTranscript([
+    {
+      role: 'toolResult',
+      toolCallId: 'read-image',
+      toolName: 'read',
+      isError: false,
+      timestamp: 1,
+      content: [
+        { type: 'text', text: 'Read image file [image/png]' },
+        { type: 'image', data, mimeType: 'image/png' },
+      ],
+    },
+  ]);
+  assert.match(transcript, /Read image file \[image\/png\]\n\[Image\]/);
+  assert.ok(!transcript.includes(data));
+});
+
 it('builds summary context without mutating messages and rejects incomplete or empty summaries', async () => {
   const messages = [{ role: 'user' as const, content: 'quoted task', timestamp: 1 }];
   const context = summaryContext('Policy', 'Previous work', messages);

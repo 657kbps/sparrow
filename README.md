@@ -4,7 +4,7 @@
 
 ## 从源码启动
 
-需要 Node.js ≥ 22.19、项目指定的 pnpm 12.8.1、Rust stable，以及 bash。目前支持 Linux/macOS；bash 的进程组清理依赖 Unix。
+需要 Node.js ≥ 22.19、项目指定的 pnpm 12.8.1、Rust stable，以及 bash。目前支持 Linux/macOS；bash 工具使用 pi-agent 源码的本地移植，不依赖 pi-agent 包。
 
 ```bash
 pnpm install
@@ -40,7 +40,7 @@ pnpm run package
 
 ## 配置
 
-- `~/.config/sparrow/config.json`：默认 provider、模型、thinking level，以及 agent/bash/UI 限制。
+- `~/.config/sparrow/config.json`：默认 provider、模型、thinking level，以及 agent/UI 限制。
 - `~/.config/sparrow/models.json`：OpenAI-compatible 接口和模型信息。
 - 两个文件均有 `"version": 1`，缺失时自动创建；无版本文件按 v0 迁移，保留未知字段并备份。未来版本会被拒绝，不会覆盖原文件。
 - 配置由 **core 读取、迁移和校验**，密钥也只在 core 中解析。TUI 不读取配置文件，仅通过 RPC 请求目录、界面限制、对话和状态。
@@ -89,7 +89,7 @@ pnpm run package
 
 `compat` 可放在 provider 或单个模型中，模型字段优先覆盖 provider 默认值。当前支持 `supportsStore`、`supportsDeveloperRole`、`supportsReasoningEffort`、`supportsUsageInStreaming`、`requiresReasoningContentOnAssistantMessages`、`maxTokensField`、`thinkingFormat`（`openai/deepseek/qwen/qwen-chat-template`）。未知兼容字段会明确报错，不静默忽略。不要仅因为接口声称 OpenAI-compatible 就开启兼容选项。
 
-完整示例见 [DeepSeek-compatible 配置](docs/models.deepseek.example.json)。该示例使用英文自定义名称 `Deep` / `Extreme`；使用它时，程序配置应设置 `defaultProvider: "custom"`、`defaultModel: "deepseek-flash"`、`thinkingLevel: "Deep"`，并调整端点和 API key 环境变量。`input: ["text", "image"]` 会作为模型能力保留，但首版 TUI 仍只提交文本，不提供图片附件输入。
+完整示例见 [DeepSeek-compatible 配置](docs/models.deepseek.example.json)。该示例使用英文自定义名称 `Deep` / `Extreme`；使用它时，程序配置应设置 `defaultProvider: "custom"`、`defaultModel: "deepseek-flash"`、`thinkingLevel: "Deep"`，并调整端点和 API key 环境变量。`input: ["text", "image"]` 声明模型的图片能力；`read` 可将本地图片作为附件交给模型。新建的 GPT-4.1 模板已声明图片能力；已有配置不会自动改写，未声明 `input` 时仍按纯文本模型处理。TUI 仍只提交文本，不提供直接上传或图片预览。
 
 ## 操作
 
@@ -117,9 +117,11 @@ pnpm run package
 
 执行 `sparrow --resume` 可以恢复最近会话；运行中使用 Ctrl+R 浏览当前目录的历史会话并恢复指定会话。列表名称来自第一条用户消息，旧版空快照显示 `New session`。右侧显示 `Just now`、分钟/小时前、`Yesterday` 或 `yyyy/mm/dd`；目录在 home 下时显示 `~` 前缀。恢复时使用该会话保存的模型/thinking 名称。如果旧会话损坏，或其中的模型/thinking 名称已从配置删除，不带 `--resume` 正常启动即可新建会话。`--new` 仍作为兼容选项保留，与 `--resume` 不能同时使用。请勿同时打开多个 Sparrow 实例修改同一个会话，首版没有跨进程锁。
 
-**bash 直接以当前用户身份运行，没有确认或沙箱。** 它可以读写文件、联网和执行任意程序。只在可信项目中使用；建议在容器或受限用户下运行。命令输出上限和命令超时只限制资源，不构成安全边界。Agent 不设置轮数上限，由模型完成回复或用户取消结束；`agent.requestTimeoutMs` 只限制首次响应等待，不限制后续思考或流式总时长。
+core 默认提供 `bash`、`write`、`edit`、`read`：bash 在本地移植 pi-agent 的执行与输出处理源码，默认无超时，返回末尾最多 2000 行或 50KiB，截断时保存完整临时日志；write 创建或覆盖文件；edit 对原始文件进行批量、唯一且不重叠的替换；read 支持文本分页和图片附件，图片自动转换/缩放。旧版 `config.bash` 限制不再生效，工具超时仅使用秒单位的 `timeout`。参数及差异见 [core 工具说明](docs/tools.md)。
 
-退出或取消会终止 bash 进程组。中断的工具调用不会在恢复时自动重跑，而是补充失败结果；已经发生的文件修改不会回滚。会话文件权限为 `0600`，仍可能包含代码、命令输出、项目指令和敏感信息。文字选择必须实际拖动才触发；单击不高亮、不冻结画面，也不复制。输入面板只允许选择编辑区和状态栏内容，上下及左右填充、底部半高条不高亮、不复制，也不能作为拖选起点；跨区域拖选时自动跳过这些填充。拖选冻结当前画面，松开时复制可见文本，并在右上角显示 `Copied`，1 秒后自动消失；终端必须允许 OSC 52 剪贴板写入，程序无法确认终端是否接受了复制请求。
+**工具直接以当前用户身份运行，没有确认或沙箱。** bash 可以读写文件、联网和执行任意程序，read/write/edit 也不限制文件必须位于项目内。只在可信项目中使用；建议在容器或受限用户下运行。命令输出上限和命令超时只限制资源，不构成安全边界。Agent 不设置轮数上限，由模型完成回复或用户取消结束；`agent.requestTimeoutMs` 只限制首次响应等待，不限制后续思考或流式总时长。
+
+退出或取消通过移植的进程处理代码终止正在执行的 bash 进程树；正常完成后不会由 core 强制杀死后台后代。bash 临时日志遵循上游权限和进程 umask，可能包含敏感内容；它们不保证 `0600`，分享或使用共享系统前应检查权限。中断的工具调用不会在恢复时自动重跑，而是补充失败结果；已经发生的文件修改不会回滚。会话文件权限为 `0600`，仍可能包含代码、命令输出、项目指令和敏感信息。文字选择必须实际拖动才触发；单击不高亮、不冻结画面，也不复制。输入面板只允许选择编辑区和状态栏内容，上下及左右填充、底部半高条不高亮、不复制，也不能作为拖选起点；跨区域拖选时自动跳过这些填充。拖选冻结当前画面，松开时复制可见文本，并在右上角显示 `Copied`，1 秒后自动消失；终端必须允许 OSC 52 剪贴板写入，程序无法确认终端是否接受了复制请求。
 
 模型和思维强度可在生成期间切换，但整个正在执行的请求及后续工具轮次仍使用原选择；下一次发送消息才采用新选择。Ctrl+N 使用当前选择建立新会话，不改写配置文件；新建或恢复前会先保存旧会话中的当前选择，保存失败不切换会话。恢复/新建会话需要先结束或取消当前生成。
 

@@ -11,10 +11,6 @@
     "reserveTokens": 16384,
     "keepRecentTokens": 20000
   },
-  "bash": {
-    "timeoutMs": 60000,
-    "maxOutputBytes": 32768
-  },
   "ui": {
     "thinkingMaxLines": 6,
     "toolMaxLines": 8

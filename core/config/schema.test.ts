@@ -22,9 +22,7 @@ describe('configuration contract', () => {
   });
   it('rejects future versions, invalid limits, duplicate models and non-HTTP endpoints', () => {
     assert.throws(() => configSchema.parse({ ...exampleConfig, version: 2 }));
-    assert.throws(() =>
-      configSchema.parse({ ...exampleConfig, bash: { timeoutMs: 0, maxOutputBytes: 1 } }),
-    );
+    assert.throws(() => configSchema.parse({ ...exampleConfig, agent: { requestTimeoutMs: 0 } }));
     const models = structuredClone(exampleModels);
     const provider = models.providers.openai;
     assert.ok(provider);
@@ -34,6 +32,15 @@ describe('configuration contract', () => {
     assert.ok(provider.models[0]);
     provider.models.push(provider.models[0]);
     assert.throws(() => modelsSchema.parse(models));
+  });
+  it('omits bash limits from defaults and ignores the removed legacy configuration', () => {
+    assert.equal('bash' in exampleConfig, false);
+    assert.equal('bash' in configSchema.parse({}), false);
+    const parsed = configSchema.parse({
+      ...exampleConfig,
+      bash: { timeoutMs: 1, maxOutputBytes: 1 },
+    });
+    assert.deepEqual(parsed, exampleConfig);
   });
   it('resolves environment references and rejects missing keys without exposing credentials', () => {
     // biome-ignore lint/suspicious/noTemplateCurlyInString: Literal environment-reference syntax.

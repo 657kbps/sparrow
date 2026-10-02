@@ -292,6 +292,6 @@ describe('agent HTTP RPC integration', { timeout: 10_000 }, () => {
     await assert.rejects(core.call('session.new'), /active operation/);
     const cancelled = await core.call('agent.cancel');
     assert.equal(cancelled.busy, false);
-    assert.match(JSON.stringify(cancelled.items), /cancelled/);
+    assert.match(JSON.stringify(cancelled.items), /Command aborted/);
   });
 });

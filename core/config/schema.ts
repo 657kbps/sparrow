@@ -20,12 +20,6 @@ export const configSchema = z.object({
       keepRecentTokens: z.int().nonnegative().default(20000),
     })
     .prefault({}),
-  bash: z
-    .object({
-      timeoutMs: positiveInteger.max(600_000).default(60_000),
-      maxOutputBytes: positiveInteger.max(1_048_576).default(32_768),
-    })
-    .prefault({}),
   ui: z
     .object({
       thinkingMaxLines: positiveInteger.max(100).default(6),

@@ -12,6 +12,7 @@ export const defaultModels: ModelsConfig = {
           id: 'gpt-4.1',
           name: 'GPT-4.1',
           reasoning: false,
+          input: ['text', 'image'],
           contextWindow: 1_047_576,
           maxTokens: 8192,
         },

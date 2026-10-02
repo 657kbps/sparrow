@@ -1,12 +1,14 @@
-import type { Config } from '../config/schema';
 import { bashDeclaration, executeBash } from './bash';
+import { editDeclaration, executeEdit } from './edit';
+import { executeRead, readDeclaration } from './read';
 import { ToolRegistry } from './registry';
+import { executeWrite, writeDeclaration } from './write';
 
-export function createDefaultTools(config: Config): ToolRegistry {
+export function createDefaultTools(): ToolRegistry {
   return new ToolRegistry([
-    {
-      declaration: bashDeclaration,
-      execute: (id, args, context) => executeBash(id, args, { ...context, limits: config.bash }),
-    },
+    { declaration: bashDeclaration, execute: executeBash },
+    { declaration: writeDeclaration, execute: executeWrite },
+    { declaration: editDeclaration, execute: executeEdit },
+    { declaration: readDeclaration, execute: executeRead },
   ]);
 }

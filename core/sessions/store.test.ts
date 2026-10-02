@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { imageBytes } from '../testing/images';
 import { assistant, temporaryDirectory } from '../testing/support';
 import type { Session } from './schema';
 import { SessionStore } from './store';
@@ -96,6 +97,51 @@ describe('session persistence', () => {
     current.messages.push(message);
     await store.save(current);
     assert.deepEqual(await store.load(), current);
+  });
+  it('persists and restores tool image attachments without losing provider metadata', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    const current = session(process.cwd());
+    current.messages.push(
+      assistant(
+        [{ type: 'toolCall', id: 'read-image', name: 'read', arguments: { path: 'image.png' } }],
+        'toolUse',
+      ),
+      {
+        role: 'toolResult',
+        toolCallId: 'read-image',
+        toolName: 'read',
+        isError: false,
+        timestamp: 2,
+        content: [
+          { type: 'text', text: 'Read image file [image/png]' },
+          Object.assign(
+            {
+              type: 'image' as const,
+              data: imageBytes().toString('base64'),
+              mimeType: 'image/png',
+            },
+            { providerMetadata: { preserve: true } },
+          ),
+        ],
+      },
+    );
+    await store.save(current);
+    assert.deepEqual(await new SessionStore(root, process.cwd()).load(), current);
+    const [project] = await readdir(root);
+    assert.ok(project);
+    const file = path.join(root, project, `${current.id}.json`);
+    const saved = JSON.parse(await readFile(file, 'utf8'));
+    for (const invalid of [
+      { type: 'image', data: '', mimeType: 'image/png' },
+      { type: 'image', data: 12, mimeType: 'image/png' },
+      { type: 'image', data: 'YWJj', mimeType: 'image/svg+xml' },
+    ]) {
+      const changed = structuredClone(saved);
+      changed.messages.at(-1).content[1] = invalid;
+      await writeFile(file, JSON.stringify(changed));
+      await assert.rejects(store.load(), /Cannot read saved session/);
+    }
   });
   it('rejects mismatched session identity and directory without overwriting data', async (t) => {
     const root = await temporaryDirectory(t);

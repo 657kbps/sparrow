@@ -61,7 +61,7 @@ export class Agent {
           });
     this.connection = resolveModel(this.config, options.models);
     this.stream = options.stream ?? streamModel;
-    this.tools = options.tools ?? createDefaultTools(this.config);
+    this.tools = options.tools ?? createDefaultTools();
     this.session = previous ?? {
       version: 1,
       id: randomUUID(),

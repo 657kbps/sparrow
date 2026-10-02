@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { moveToTrash } from '../core/storage/files';
+import { embeddedPhoton, imageLibraryLicenses } from './photon';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -29,6 +30,8 @@ export async function bundleCore(outfile: string): Promise<void> {
     target: 'node22',
     format: 'cjs',
     minify: true,
+    plugins: [embeddedPhoton()],
+    banner: { js: await imageLibraryLicenses() },
   });
 }
 

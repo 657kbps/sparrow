@@ -135,6 +135,7 @@ async function executeTools(options: RunOptions, calls: ToolCall[]): Promise<voi
       const result = await options.tools.execute(call.name, call.id, call.arguments, {
         cwd: options.session.cwd,
         signal: options.signal,
+        model: options.connection.model,
       });
       options.session.messages.push(result);
       options.changed();

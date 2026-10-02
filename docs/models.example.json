@@ -10,6 +10,7 @@
           "id": "gpt-4.1",
           "name": "GPT-4.1",
           "reasoning": false,
+          "input": ["text", "image"],
           "contextWindow": 1047576,
           "maxTokens": 8192
         }

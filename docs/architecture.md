@@ -9,7 +9,7 @@ core/
   agent/               模型/工具循环、指令加载、上下文投影/压缩、单会话服务
   config/              应用配置 schema、模板、文件读取和迁移
   models/              模型配置 schema、连接/凭据解析、pi-ai 适配
-  tools/               通用注册表、bash 执行器、默认工具组装
+  tools/               通用注册表、bash/write/edit/read 执行器、默认工具组装
   sessions/            会话 schema/存储接口、按提交顺序保存快照、中断修复
   storage/             私有文件原子发布、失败临时文件移入回收站
   rpc/                 Hono/JSON-RPC 传输、参数校验和错误映射
@@ -33,7 +33,7 @@ tui/
 - `AgentService` 管理初始化、新会话、取消与关闭，通过 `InitializationLoader` 加载 core 自己的设置，再通过 `AgentFactory` 创建 agent；RPC 只接受协议版本和恢复选项。配置加载也受初始化/关闭并发保护。
 - core 的 `config/` 负责应用设置及配置文件读写、模板和迁移；模型元数据、thinking 映射、凭据解析和 provider 差异归 `models/`。`catalog.ts` 与 `thinking.ts` 提供无凭据的查询和选择策略，`credentials.ts` 只解析密钥，`resolver.ts` 负责组装 provider 连接；配置校验不依赖连接组装。
 - TUI 不读取配置、不解析模型或凭据、不决定工作目录/会话存储路径。目录、UI 限制、对话、会话列表和模型选择状态全部由 core 通过 RPC 返回；本地只保存输入草稿、滚动位置等交互状态。
-- `tools/registry.ts` 不依赖 bash。`tools/defaults.ts` 负责组装默认工具；扩展工具不必修改注册表或 agent 循环。
+- `tools/registry.ts` 不依赖具体工具。`tools/defaults.ts` 负责组装 bash、write、edit、read；扩展工具不必修改注册表或 agent 循环。bash 在 `tools/bash/` 中本地移植 pi-coding-agent 0.99.2 的执行、输出累积、截断、shell 选择及进程等待源码，`tools/bash.ts` 适配参数校验、调用身份和结果格式；不依赖 pi-coding-agent 包及其 SDK，也不创建 pi 会话。write/edit/read 参考 0.87.1 源码进行本地移植。read 的图片解码/缩放使用独立的 Photon WASM 库，尺寸解析使用 image-size；`tools/truncate.ts` 共享文本头部与 bash 尾部截断。工具上下文接收本次 prompt 固定的模型信息。移植代码的许可保留在 `core/tools/PI-LICENSE`，打包后的 core 也保留许可声明。工具行为与参数见 [core 工具说明](tools.md)。
 - `sessions/schema.ts` 定义快照和存储接口，`store.ts` 负责落盘、当前目录快照列表和按 ID 读取，`recovery.ts` 修复中断消息并同步调整压缩/省略索引。通用的文件发布和回收站处理归 `storage/files.ts`，供配置、会话和打包共用。
 - `protocol/` 不依赖 pi-ai、配置读取、工具执行或 UI。provider 消息到展示内容的转换位于 `agent/presentation.ts`。
 - Rust 各目录通过 `mod.rs` 暴露必要入口，内部实现保持私有；UI/worker 的内部消息位于 `ui/commands.rs`，不混入 JSON-RPC DTO。
@@ -78,7 +78,7 @@ core 是配置文件的唯一所有者。两个文件各自带版本，当前为
 
 迁移入口位于 `core/config/storage.ts::migrate`。应用设置校验位于 `core/config/schema.ts`，模型配置校验位于 `core/models/schema.ts`。以后新增 v2 时在此添加一步 v1→v2，再逐步执行；不要把迁移混在渲染或模型请求中。配置里的未知设置不被执行。首版只支持完整环境变量引用，不执行配置命令。
 
-模型的 `thinkingLevelMap` 是 `自定义名称 → 标准 level`，值不能为 null；它不是 pi-ai 的 `Model.thinkingLevelMap`（标准 level 到 provider 原生 effort），因此不会直接转发到模型适配器。对已声明的 xhigh/max 标准值单独建立同名能力标记，避免 pi-ai 默认把它们降为 high；普通 level 和 off 的 provider 参数仍由适配器处理。模型级 `compat` 逐字段覆盖 provider 默认值，经过 core 校验后交给 pi-ai 使用。模型的 input 能力可包含 text/image，但首版输入仍是纯文本。
+模型的 `thinkingLevelMap` 是 `自定义名称 → 标准 level`，值不能为 null；它不是 pi-ai 的 `Model.thinkingLevelMap`（标准 level 到 provider 原生 effort），因此不会直接转发到模型适配器。对已声明的 xhigh/max 标准值单独建立同名能力标记，避免 pi-ai 默认把它们降为 high；普通 level 和 off 的 provider 参数仍由适配器处理。模型级 `compat` 逐字段覆盖 provider 默认值，经过 core 校验后交给 pi-ai 使用。模型的 input 能力可包含 text/image。用户在 TUI 中仍只提交文本，但 read 可把本地图片作为工具附件交给支持 image 的模型。
 
 ## 持久化和故障恢复
 
@@ -87,7 +87,7 @@ core 是配置文件的唯一所有者。两个文件各自带版本，当前为
 - 临时文件 + rename 保存快照，避免正常进程中断造成半个 JSON；此机制不是断电安全事务。失败的临时文件移入唯一回收站目录，跨文件系统时使用 `mv`；不在 live 目录遗留临时文件，不覆盖已有回收站内容。
 - 同一个 `SessionStore` 在提交时复制快照，并串行保存快照及 latest 指针；并发调用不会读取之后才修改的 live 消息，也不会让旧提交覆盖新提交。一次保存失败不阻断后续保存。
 - 读取时核对快照 UUID 与指针/文件名、工作目录；保存时拒绝写入其他目录的会话。
-- 持久化校验使用 Zod 4 的 `z.looseObject()`，保留 provider 元数据和推理签名，不使用已弃用的 `.passthrough()`。
+- 持久化校验使用 Zod 4 的 `z.looseObject()`，保留 provider 元数据和推理签名，不使用已弃用的 `.passthrough()`。工具结果支持 text/image；图片附件保存在原始会话中，摘要只保留 `[Image]` 提示，RPC 展示只包含文字说明，不传输 base64。
 - 先保存模型的工具意图，再执行命令；每个工具结果也立即保存。
 - 恢复时按每条 assistant 消息及紧随其后的结果匹配调用，允许不同轮次复用调用 ID。为缺失结果补失败结果，并提示可能已有副作用；绝不自动重新执行。插入结果后同步维护压缩与省略响应的原始消息索引。
 - 新会话不删除旧文件。`latest.json` 原子指向最近保存的会话。
@@ -113,8 +113,12 @@ core 是配置文件的唯一所有者。两个文件各自带版本，当前为
 
 TUI 启动 core 时传入随机 bearer token，core 监听 loopback/随机端口，并通过一行 JSON 握手告知端口。所有 `/rpc` 请求验证 token，有 4MiB 请求体上限。TUI 的本地 HTTP 客户端不走系统代理。
 
-TUI 持有 core stdin 管道，关闭管道或 TUI 崩溃产生 EOF 后，core 取消 agent、终止 bash 进程组并关闭 HTTP 服务。正常退出先恢复终端，再等 core 关闭；异常情况下有关闭期限和子进程兜底。SIGINT/SIGTERM 走同一个关闭入口。
+TUI 持有 core stdin 管道，关闭管道或 TUI 崩溃产生 EOF 后，core 取消 agent、通过移植的执行器终止正在执行的 bash 进程树并关闭 HTTP 服务。正常退出先恢复终端，再等 core 关闭；异常情况下有关闭期限和子进程兜底。SIGINT/SIGTERM 走同一个关闭入口。
 
-bash 使用非交互 shell、固定工作目录，无启动配置加载，包括禁用非交互 `BASH_ENV` 脚本；子命令可用 `cd`，但不会改变下次调用的工作目录。合并保留 stdout/stderr 的前 N 字节，持续排空余下输出以防阻塞，截断不产生半个 UTF-8 字符。超时采用配置与工具请求中的较小值。shell 退出时立即清理进程组，而不是等所有输出管道关闭，避免后台子进程把成功命令拖到超时。取消不能撤销已发生的副作用，也不是阻止恶意程序逃离进程组的沙箱。
+bash 的声明、执行、shell 选择、超时、取消和输出处理沿用移植的 pi 源码。`timeout` 使用秒，省略时无默认超时；不再支持 Sparrow 的 `config.bash` 和 `timeoutMs` 参数。模型可见输出保留末尾最多 2000 行或 50KiB，截断时返回完整临时日志路径；结构化输出采用 pi 的独立 1MiB 限制并保留在会话记录中。core 不提供 pi 的实时工具更新和终端渲染，也不伪造 pi 会话环境。
 
-跨进程锁、增量协议和更多 provider 属于后续扩展，不在首版隐藏实现。单文件发布打包使用 Node SEA，将 core 和 Node 运行时嵌入 release TUI；运行时解到用户缓存目录，保留现有双进程 RPC 架构。命令和平台限制见 README。
+shell 继承当前进程环境，移除继承的 pi 会话元数据，但不追加 pi 的工具目录，也不读取 pi 配置；`BASH_ENV` 按 pi 的行为生效。取消或超时由移植的执行器清理执行中的进程树；正常退出不再由 core 强制杀死后台后代，输出收尾使用 pi 的管道空闲等待策略。完整日志的命名和权限同样遵循上游实现及进程 umask，不再承诺 `0600`。
+
+write 和 edit 使用共享的按文件写入队列，避免同进程内对同一文件的读写竞争；已有符号链接按实际路径归入同一队列。edit 的批量替换全部针对原始内容匹配，校验完成后才写入，并保留 BOM 和换行风格。取消不能撤销已发生的副作用，工具没有沙箱；队列不保护其他进程或 bash 的文件修改。
+
+跨进程锁、增量协议和更多 provider 属于后续扩展，不在首版隐藏实现。单文件发布打包使用 Node SEA，将 core 和 Node 运行时嵌入 release TUI，无需 pi SDK 的模块路径兼容处理。Photon 的 WASM 在构建时内嵌到 core；图片库许可也随 bundle 保留，无需部署额外的 WASM 文件。运行时解到用户缓存目录，保留现有双进程 RPC 架构。命令和平台限制见 README。

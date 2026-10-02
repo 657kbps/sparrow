@@ -4,6 +4,11 @@ import type { SessionSummary } from '../protocol/state';
 
 // Preserve provider metadata (including reasoning signatures) in persisted messages.
 const text = z.looseObject({ type: z.literal('text'), text: z.string() });
+const image = z.looseObject({
+  type: z.literal('image'),
+  data: z.string().min(1),
+  mimeType: z.enum(['image/png', 'image/jpeg', 'image/gif', 'image/webp']),
+});
 const toolCall = z.looseObject({
   type: z.literal('toolCall'),
   id: z.string(),
@@ -45,7 +50,7 @@ const messageShape = z.discriminatedUnion('role', [
     role: z.literal('toolResult'),
     toolCallId: z.string(),
     toolName: z.string(),
-    content: z.array(text),
+    content: z.array(z.union([text, image])),
     isError: z.boolean(),
     timestamp: z.number(),
   }),

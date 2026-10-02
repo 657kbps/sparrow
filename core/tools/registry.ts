@@ -1,9 +1,10 @@
-import type { Tool, ToolResultMessage } from '@earendil-works/pi-ai';
+import type { Api, Model, Tool, ToolResultMessage } from '@earendil-works/pi-ai';
 import { log } from '../logging/logger';
 
 export interface ToolContext {
   cwd: string;
   signal: AbortSignal;
+  model?: Model<Api>;
 }
 
 export interface AgentTool {
