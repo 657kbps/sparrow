@@ -113,14 +113,78 @@ fn copied_notice_is_top_right_expires_after_one_second_and_preserves_the_editor(
             .ends_with(" Copied ")
     );
     terminal.backend_mut().assert_cursor_position((7, 19));
-    assert!(app.copy_notice_visible(now + Duration::from_millis(999)));
-    assert!(!app.copy_notice_visible(now + Duration::from_secs(1)));
+    assert_eq!(app.notice(now + Duration::from_millis(999)), Some("Copied"));
+    assert_eq!(app.notice(now + Duration::from_secs(1)), None);
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     assert!(!screen(&terminal).contains("Copied"));
     assert_eq!(app.editor.lines().join("\n"), "draft");
 }
+#[test]
+fn unsupported_image_notice_reuses_copied_style_without_changing_draft_or_transcript() {
+    use std::time::{Duration, Instant};
+    let mut app = app();
+    app.editor.insert_str("draft");
+    app.state.items =
+        vec![serde_json::from_value(json!({"kind":"assistant","text":"Keep message"})).unwrap()];
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    app.copied(Instant::now());
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let copied_style = terminal.backend().buffer()[(79, 0)].style();
+    app.clipboard_paste_pending = true;
+    let before = Instant::now();
+    app.finish_clipboard_paste(Ok(super::paste::Paste::UnsupportedImage));
+    let after = Instant::now();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(
+        screen(&terminal)
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(" Unsupported image format ")
+    );
+    for x in 54..80 {
+        assert_eq!(terminal.backend().buffer()[(x, 0)].style(), copied_style);
+    }
+    terminal.backend_mut().assert_cursor_position((7, 19));
+    assert_eq!(app.editor.lines().join("\n"), "draft");
+    assert_eq!(app.state.items.len(), 1);
+    assert!(app.diagnostics.is_empty());
+    assert!(!app.clipboard_paste_pending);
+    assert_eq!(
+        app.notice(before + Duration::from_millis(999)),
+        Some("Unsupported image format")
+    );
+    assert_eq!(app.notice(after + Duration::from_secs(1)), None);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(!screen(&terminal).contains("Unsupported image format"));
+    assert!(screen(&terminal).contains("Keep message"));
+}
+
+#[test]
+fn notices_replace_each_other_and_remain_safe_in_narrow_terminals() {
+    let mut app = app();
+    let now = std::time::Instant::now();
+    app.show_notice("Unsupported image format", now);
+    app.copied(now);
+    assert_eq!(app.notice(now), Some("Copied"));
+    app.show_notice("Unsupported image format", now);
+    for width in [1, 4, 10, 26] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).lines().next().unwrap().starts_with(" "));
+    }
+}
+
 #[test]
 fn expanded_thinking_body_collapses_even_when_the_header_is_scrolled_out() {
     let mut app = app();

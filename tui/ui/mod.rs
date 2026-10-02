@@ -23,6 +23,7 @@ mod mouse;
 mod overlays;
 #[cfg(test)]
 mod panel_test;
+mod paste;
 mod render;
 #[cfg(test)]
 mod render_test;
@@ -38,4 +39,5 @@ mod transcript;
 
 pub(crate) use app::{App, Screen};
 pub(crate) use commands::{Action, Command, Update};
+pub(crate) use paste::{CLIPBOARD_HELPER_ARG, run_clipboard_helper};
 pub(crate) use terminal::run;

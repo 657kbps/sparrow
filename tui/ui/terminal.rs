@@ -74,7 +74,13 @@ pub(crate) async fn run(
     log(Level::Info, "Terminal initialized", json!({}));
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let mut paste_task = None;
+    let mut paste_session = None;
     loop {
+        if app.clipboard_paste_pending && paste_task.is_none() {
+            paste_session = Some(app.state.session_id.clone());
+            paste_task = Some(Box::pin(super::paste::read()));
+        }
         if let Some(text) = app.clipboard.take() {
             match super::clipboard::copy(&text) {
                 Ok(()) => app.copied(std::time::Instant::now()),
@@ -91,6 +97,19 @@ pub(crate) async fn run(
             update = updates.recv() => match update {
                 Some(update) => app.update(update),
                 None => anyhow::bail!("Core worker disconnected"),
+            },
+            result = async {
+                match paste_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                paste_task = None;
+                if paste_session.take().as_ref() == Some(&app.state.session_id) {
+                    app.finish_clipboard_paste(result);
+                } else {
+                    app.clipboard_paste_pending = false;
+                }
             },
             _ = tick.tick() => {},
         }

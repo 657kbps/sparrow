@@ -24,6 +24,11 @@ pub(super) struct Diagnostic {
     pub item: ConversationItem,
 }
 
+struct Notice {
+    text: &'static str,
+    until: std::time::Instant,
+}
+
 pub struct App {
     pub state: AgentState,
     pub editor: TextArea<'static>,
@@ -37,7 +42,8 @@ pub struct App {
     pub(super) cache: TranscriptCache,
     pub selection: super::selection::Selection,
     pub clipboard: Option<String>,
-    copied_until: Option<std::time::Instant>,
+    pub(super) clipboard_paste_pending: bool,
+    notice: Option<Notice>,
 }
 
 impl App {
@@ -56,7 +62,8 @@ impl App {
             cache: TranscriptCache::default(),
             selection: super::selection::Selection::default(),
             clipboard: None,
-            copied_until: None,
+            clipboard_paste_pending: false,
+            notice: None,
         };
         if let Some(error) = initial_error {
             app.record_error(error);
@@ -152,14 +159,25 @@ impl App {
     }
 
     pub fn copied(&mut self, now: std::time::Instant) {
-        self.copied_until = Some(now + std::time::Duration::from_secs(1));
+        self.show_notice("Copied", now);
     }
 
-    pub fn copy_notice_visible(&mut self, now: std::time::Instant) -> bool {
-        if self.copied_until.is_some_and(|until| now >= until) {
-            self.copied_until = None;
+    pub(super) fn show_notice(&mut self, text: &'static str, now: std::time::Instant) {
+        self.notice = Some(Notice {
+            text,
+            until: now + std::time::Duration::from_secs(1),
+        });
+    }
+
+    pub(super) fn notice(&mut self, now: std::time::Instant) -> Option<&'static str> {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| now >= notice.until)
+        {
+            self.notice = None;
         }
-        self.copied_until.is_some()
+        self.notice.as_ref().map(|notice| notice.text)
     }
 
     pub(super) fn record_error(&mut self, error: String) {
@@ -183,11 +201,33 @@ impl App {
     }
 
     pub(super) fn input_pending(&self) -> bool {
-        self.pending_prompt || self.pending_reset
+        self.pending_prompt || self.pending_reset || self.clipboard_paste_pending
     }
 
     pub fn busy(&self) -> bool {
         self.state.busy || self.input_pending()
+    }
+
+    pub(super) fn request_clipboard_paste(&mut self) {
+        if matches!(self.screen, Screen::Conversation) && !self.input_pending() {
+            self.clipboard_paste_pending = true;
+        }
+    }
+
+    pub(super) fn finish_clipboard_paste(&mut self, result: anyhow::Result<super::paste::Paste>) {
+        self.clipboard_paste_pending = false;
+        if !matches!(self.screen, Screen::Conversation) || self.input_pending() {
+            return;
+        }
+        match result {
+            Ok(super::paste::Paste::Text(text)) => {
+                self.editor.insert_str(text.replace('\r', ""));
+            }
+            Ok(super::paste::Paste::UnsupportedImage) => {
+                self.show_notice("Unsupported image format", std::time::Instant::now());
+            }
+            Err(error) => self.record_error(format!("Cannot paste clipboard: {error:#}")),
+        }
     }
 
     pub fn handle(&mut self, event: Event, commands: &mpsc::Sender<Command>) -> bool {

@@ -1,0 +1,590 @@
+use anyhow::{Context, Result, bail};
+use clipboard_rs::{Clipboard, ClipboardContext};
+use rand::{
+    SeedableRng,
+    distr::{Alphanumeric, SampleString},
+    rngs::StdRng,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{ExitCode, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{io::AsyncReadExt, process::Command};
+
+pub(crate) const CLIPBOARD_HELPER_ARG: &str = "--internal-read-clipboard";
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const HELPER_RESPONSE_PREFIX: &str = "sparrow-clipboard:";
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) enum Paste {
+    Text(String),
+    UnsupportedImage,
+}
+
+/// Run before logging/core/terminal initialization. Frame the JSON response because
+/// the native clipboard library can also print diagnostics to stdout.
+pub(crate) fn run_clipboard_helper() -> ExitCode {
+    let result = read_clipboard().map_err(|error| format!("{error:#}"));
+    let written = (|| -> Result<()> {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(HELPER_RESPONSE_PREFIX.as_bytes())?;
+        serde_json::to_writer(&mut stdout, &result)?;
+        writeln!(stdout)?;
+        Ok(())
+    })();
+    match written {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Cannot return clipboard contents: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A separate process can be killed even when a native clipboard call never returns.
+/// Dropping this future (including on TUI exit) kills the child, not just its waiter.
+pub(super) async fn read() -> Result<Paste> {
+    let executable = std::env::current_exe().context("Cannot locate clipboard helper")?;
+    let mut command = Command::new(executable);
+    command.arg(CLIPBOARD_HELPER_ARG);
+    read_command(command, READ_TIMEOUT).await
+}
+
+async fn read_command(mut command: Command, limit: Duration) -> Result<Paste> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Cannot start clipboard helper")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("Missing clipboard helper stdout")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .context("Missing clipboard helper stderr")?;
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    // Drain both pipes while waiting, so large clipboard data or diagnostics cannot
+    // deadlock the helper. Keep ownership of child to kill AND reap it on timeout.
+    let result = tokio::time::timeout(limit, async {
+        let (status, _, _) = tokio::try_join!(
+            child.wait(),
+            stdout.read_to_end(&mut output),
+            stderr.read_to_end(&mut errors),
+        )?;
+        Ok::<_, std::io::Error>(status)
+    })
+    .await;
+    let status = match result {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            child.kill().await.context("Cannot stop clipboard helper")?;
+            return Err(error).context("Cannot read clipboard helper response");
+        }
+        Err(_) => {
+            child
+                .kill()
+                .await
+                .context("Cannot stop timed-out clipboard helper")?;
+            bail!(
+                "Clipboard read timed out after {:.1} seconds",
+                limit.as_secs_f64()
+            );
+        }
+    };
+    if !status.success() {
+        bail!(
+            "Clipboard helper exited with {status}: {}",
+            String::from_utf8_lossy(&errors).trim()
+        );
+    }
+    let response = output
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(HELPER_RESPONSE_PREFIX.as_bytes()))
+        .context("Missing clipboard helper response")?;
+    let result: std::result::Result<Paste, String> =
+        serde_json::from_slice(response).context("Invalid clipboard helper response")?;
+    result.map_err(anyhow::Error::msg)
+}
+
+/// Request encoded clipboard buffers, never decoded pixels: the saved file is
+/// byte-for-byte identical to the offered image, including metadata/animation.
+fn read_clipboard() -> Result<Paste> {
+    let clipboard = ClipboardContext::new()
+        .map_err(anyhow::Error::from_boxed)
+        .context("Cannot open the system clipboard")?;
+    let formats = clipboard
+        .available_formats()
+        .map_err(anyhow::Error::from_boxed)
+        .context("Cannot list clipboard formats")?;
+    contents(
+        &formats,
+        |format| {
+            clipboard
+                .get_buffer(format)
+                .map_err(anyhow::Error::from_boxed)
+        },
+        || clipboard.get_text().map_err(anyhow::Error::from_boxed),
+        Path::new("/tmp"),
+    )
+}
+
+fn format_extension(format: &str) -> Option<&'static str> {
+    // Linux uses MIME types; macOS advertises pasteboard UTIs.
+    match format {
+        "image/png" | "public.png" => Some("png"),
+        "image/jpeg" | "image/jpg" | "public.jpeg" => Some("jpg"),
+        "image/gif" | "com.compuserve.gif" => Some("gif"),
+        "image/webp" | "org.webmproject.webp" => Some("webp"),
+        "image/bmp" | "image/x-bmp" | "image/x-ms-bmp" | "com.microsoft.bmp" => Some("bmp"),
+        _ => None,
+    }
+}
+
+fn is_image_format(format: &str) -> bool {
+    format.starts_with("image/")
+        || format_extension(format).is_some()
+        || matches!(
+            format,
+            "public.image"
+                | "public.tiff"
+                | "public.heic"
+                | "public.heics"
+                | "public.heif"
+                | "public.heifs"
+                | "public.avif"
+                | "public.jpeg-2000"
+                | "public.svg-image"
+                | "public.camera-raw-image"
+                | "public.xbitmap-image"
+                | "com.apple.icns"
+                | "com.apple.pict"
+                | "com.microsoft.ico"
+                | "com.truevision.tga-image"
+                | "com.ilm.openexr-image"
+                | "com.adobe.photoshop-image"
+        )
+}
+
+fn contents(
+    formats: &[String],
+    buffer: impl FnOnce(&str) -> Result<Vec<u8>>,
+    text: impl FnOnce() -> Result<String>,
+    directory: &Path,
+) -> Result<Paste> {
+    if let Some(format) = formats
+        .iter()
+        .find(|format| format_extension(format).is_some())
+    {
+        let bytes = buffer(format).context("Cannot read clipboard image")?;
+        // Determine the extension from the actual bytes, not a possibly wrong MIME label.
+        let extension = infer::get(&bytes).and_then(|kind| format_extension(kind.mime_type()));
+        return match extension {
+            Some(extension) => Ok(Paste::Text(
+                save_image(&bytes, extension, directory)?
+                    .to_string_lossy()
+                    .into_owned(),
+            )),
+            None => Ok(Paste::UnsupportedImage),
+        };
+    }
+    if formats.iter().any(|format| is_image_format(format)) {
+        return Ok(Paste::UnsupportedImage);
+    }
+    text()
+        .map(Paste::Text)
+        .context("Cannot read clipboard text")
+}
+
+fn save_image(bytes: &[u8], extension: &str, directory: &Path) -> Result<PathBuf> {
+    let seed = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+    let mut random = StdRng::seed_from_u64(seed);
+    loop {
+        let name = format!(
+            "image-{}.{extension}",
+            Alphanumeric.sample_string(&mut random, 64)
+        );
+        let path = directory.join(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                let written = file.write_all(bytes);
+                drop(file);
+                if written.is_err()
+                    && let Some(home) = dirs::home_dir()
+                {
+                    let trash = home.join(".local/share/Trash/files");
+                    if std::fs::create_dir_all(&trash).is_ok() {
+                        let destination = trash.join(format!(
+                            "sparrow-image-{}.{extension}",
+                            uuid::Uuid::new_v4()
+                        ));
+                        if std::fs::rename(&path, &destination).is_err() {
+                            // /tmp and home can be on different filesystems.
+                            let _ = std::process::Command::new("mv")
+                                .arg("-n")
+                                .arg(&path)
+                                .arg(&destination)
+                                .output();
+                        }
+                    }
+                }
+                written.with_context(|| {
+                    format!("Cannot save clipboard image to {}", path.display())
+                })?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("Cannot create clipboard image file"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TestDirectory;
+
+    fn text(result: Result<Paste>) -> String {
+        match result.unwrap() {
+            Paste::Text(text) => text,
+            Paste::UnsupportedImage => panic!("unexpected unsupported format"),
+        }
+    }
+
+    #[test]
+    fn supported_images_keep_original_bytes_and_format_with_random_names() {
+        let directory = TestDirectory::new();
+        // Representative encoded headers plus an opaque payload: no decoder or
+        // encoder should touch any byte (including metadata and animation data).
+        for (format, extension, header) in [
+            ("image/png", "png", b"\x89PNG\r\n\x1a\n".as_slice()),
+            ("image/jpeg", "jpg", b"\xff\xd8\xff\xdb".as_slice()),
+            ("image/gif", "gif", b"GIF89a".as_slice()),
+            ("image/webp", "webp", b"RIFF\x24\x00\x00\x00WEBP".as_slice()),
+            ("image/bmp", "bmp", b"BM".as_slice()),
+        ] {
+            let bytes = [header, b"original metadata and image payload"].concat();
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let path = PathBuf::from(text(contents(
+                    &[format.into()],
+                    |requested| {
+                        assert_eq!(requested, format);
+                        Ok(bytes.clone())
+                    },
+                    || panic!("image takes priority"),
+                    &directory.0,
+                )));
+                assert_eq!(path.parent(), Some(directory.0.as_path()));
+                assert_eq!(path.extension().unwrap(), extension);
+                let name = path
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .strip_prefix("image-")
+                    .unwrap();
+                assert_eq!(name.len(), 64);
+                assert!(name.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+                }
+                paths.push(path);
+            }
+            assert_ne!(paths[0], paths[1]);
+        }
+    }
+
+    #[test]
+    fn unsupported_images_never_fall_back_to_text_or_create_files() {
+        let directory = TestDirectory::new();
+        for format in [
+            "image/tiff",
+            "image/svg+xml",
+            "image/avif",
+            "public.tiff",
+            "public.heic",
+            "public.jpeg-2000",
+            "com.microsoft.ico",
+        ] {
+            assert!(matches!(
+                contents(
+                    &[format.into(), "text/plain".into()],
+                    |_| panic!("do not fetch unsupported formats"),
+                    || panic!("do not paste alternate text"),
+                    &directory.0
+                )
+                .unwrap(),
+                Paste::UnsupportedImage
+            ));
+        }
+        for bytes in [
+            b"".as_slice(),
+            b"not an image",
+            b"II\x2a\x00\x08\x00\x00\x00",
+        ] {
+            assert!(matches!(
+                contents(
+                    &["image/png".into()],
+                    |_| Ok(bytes.to_vec()),
+                    || panic!("do not paste alternate text"),
+                    &directory.0
+                )
+                .unwrap(),
+                Paste::UnsupportedImage
+            ));
+        }
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn macos_uti_formats_and_mislabeled_buffers_keep_actual_encoding() {
+        let directory = TestDirectory::new();
+        for format in ["public.jpeg", "image/png"] {
+            let bytes = b"\xff\xd8\xff\xdboriginal JPEG bytes";
+            let path = text(contents(
+                &[format.into()],
+                |_| Ok(bytes.to_vec()),
+                || panic!("image takes priority"),
+                &directory.0,
+            ));
+            assert_eq!(Path::new(&path).extension().unwrap(), "jpg");
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn text_fallback_and_clipboard_or_write_failures() {
+        let directory = TestDirectory::new();
+        assert_eq!(
+            text(contents(
+                &["text/plain".into()],
+                |_| panic!("not an image"),
+                || Ok("hello\nworld".into()),
+                &directory.0
+            )),
+            "hello\nworld"
+        );
+        assert!(
+            contents(
+                &[],
+                |_| panic!("not an image"),
+                || Err(anyhow::anyhow!("empty")),
+                &directory.0
+            )
+            .is_err()
+        );
+        assert!(
+            contents(
+                &["image/png".into()],
+                |_| Err(anyhow::anyhow!("clipboard unavailable")),
+                || panic!("do not hide image failures"),
+                &directory.0
+            )
+            .is_err()
+        );
+        assert!(save_image(b"data", "png", &directory.0.join("missing")).is_err());
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    mod process {
+        use super::*;
+
+        fn response_command(response: &str) -> Command {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                "printf 'native clipboard diagnostic\\n'; printf '%s\\n' \"$1\"; printf 'another diagnostic\\n'",
+                "clipboard-test",
+                &format!("{HELPER_RESPONSE_PREFIX}{response}"),
+            ]);
+            command
+        }
+
+        fn blocked_command(pid_file: &Path) -> Command {
+            let mut command = Command::new("sh");
+            command
+                .args([
+                    "-c",
+                    "printf '%s' \"$$\" > \"$1\"; exec sleep 30",
+                    "clipboard-test",
+                ])
+                .arg(pid_file);
+            command
+        }
+
+        async fn wait_for_pid(path: &Path) -> i32 {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(contents) = std::fs::read_to_string(path)
+                        && let Ok(pid) = contents.parse()
+                    {
+                        return pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("helper did not start")
+        }
+
+        async fn assert_process_stopped(pid: i32) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    // Signal 0 checks existence without sending a signal.
+                    if unsafe { libc::kill(pid, 0) } == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("clipboard helper is still alive or has not been reaped");
+        }
+
+        #[tokio::test]
+        async fn helper_responses_preserve_text_paths_unsupported_images_and_errors() {
+            for value in ["hello\r\nworld", "/tmp/image-test.png", ""] {
+                let response =
+                    serde_json::to_string(&Ok::<_, String>(Paste::Text(value.into()))).unwrap();
+                assert_eq!(
+                    text(read_command(response_command(&response), Duration::from_secs(2)).await),
+                    value
+                );
+            }
+            let response =
+                serde_json::to_string(&Ok::<_, String>(Paste::UnsupportedImage)).unwrap();
+            assert!(matches!(
+                read_command(response_command(&response), Duration::from_secs(2))
+                    .await
+                    .unwrap(),
+                Paste::UnsupportedImage
+            ));
+            let response =
+                serde_json::to_string(&Err::<Paste, _>("clipboard unavailable")).unwrap();
+            let error = read_command(response_command(&response), Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "clipboard unavailable");
+        }
+
+        #[tokio::test]
+        async fn helper_failures_are_reported_and_large_pipes_do_not_deadlock() {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                "i=0; while [ \"$i\" -lt 10000 ]; do printf 'diagnostic output\\n' >&2; i=$((i+1)); done; printf '%s\\n' 'sparrow-clipboard:{\"Ok\":{\"Text\":\"done\"}}'",
+            ]);
+            assert_eq!(
+                text(read_command(command, Duration::from_secs(5)).await),
+                "done"
+            );
+            // Send a large response in chunks rather than exceeding the OS argument limit.
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                "printf '%s' 'sparrow-clipboard:{\"Ok\":{\"Text\":\"'; i=0; while [ \"$i\" -lt 2000 ]; do printf '%s' \"$1\"; i=$((i+1)); done; printf '%s\\n' '\"}}'",
+                "clipboard-test",
+                &"x".repeat(100),
+            ]);
+            assert_eq!(
+                text(read_command(command, Duration::from_secs(5)).await).len(),
+                200_000
+            );
+            let error = read_command(response_command("not JSON"), Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Invalid clipboard helper response")
+            );
+            let mut command = Command::new("sh");
+            command.args(["-c", "printf 'diagnostic without a response\\n'"]);
+            let error = read_command(command, Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Missing clipboard helper response")
+            );
+            let mut command = Command::new("sh");
+            command.args(["-c", "printf 'helper failed' >&2; exit 7"]);
+            let error = read_command(command, Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("helper failed"));
+            let directory = TestDirectory::new();
+            let error = read_command(
+                Command::new(directory.0.join("missing-helper")),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("Cannot start clipboard helper"));
+        }
+
+        #[tokio::test]
+        async fn timeout_kills_and_reaps_a_stalled_helper() {
+            let directory = TestDirectory::new();
+            let pid_file = directory.0.join("pid");
+            let error = read_command(blocked_command(&pid_file), Duration::from_millis(500))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Clipboard read timed out"));
+            assert_process_stopped(wait_for_pid(&pid_file).await).await;
+            let mut app = crate::ui::render_test::app();
+            app.editor.insert_str("keep draft");
+            app.request_clipboard_paste();
+            app.finish_clipboard_paste(Err(error));
+            assert!(!app.input_pending());
+            assert_eq!(app.editor.lines().join("\n"), "keep draft");
+            assert!(
+                app.diagnostics
+                    .last()
+                    .unwrap()
+                    .item
+                    .text
+                    .contains("timed out")
+            );
+        }
+
+        #[tokio::test]
+        async fn dropping_the_read_future_kills_and_reaps_the_helper_on_exit() {
+            let directory = TestDirectory::new();
+            let pid_file = directory.0.join("pid");
+            let mut read = Box::pin(read_command(
+                blocked_command(&pid_file),
+                Duration::from_secs(30),
+            ));
+            let pid = tokio::select! {
+                pid = wait_for_pid(&pid_file) => pid,
+                result = &mut read => panic!("stalled helper completed unexpectedly: {result:?}"),
+            };
+            drop(read);
+            assert_process_stopped(pid).await;
+        }
+    }
+}

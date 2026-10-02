@@ -23,6 +23,7 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
 fn shortcut(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> Option<bool> {
     match code {
         KeyCode::Char('d') => return Some(true),
+        KeyCode::Char('v') => app.request_clipboard_paste(),
         KeyCode::Char('h') => {
             app.screen = if matches!(app.screen, Screen::Help { .. }) {
                 Screen::Conversation

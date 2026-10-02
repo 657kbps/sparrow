@@ -12,6 +12,12 @@ use std::process::ExitCode;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from(ui::CLIPBOARD_HELPER_ARG)])
+    {
+        return ui::run_clipboard_helper();
+    }
     if let Err(error) = logging::initialize() {
         eprintln!("Cannot initialize Sparrow logging: {error:#}");
         return ExitCode::FAILURE;

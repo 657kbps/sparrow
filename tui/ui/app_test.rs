@@ -166,6 +166,60 @@ fn session_replacement_blocks_edits_until_acknowledged_and_preserves_failed_draf
 }
 
 #[test]
+fn clipboard_paste_inserts_paths_and_text_without_submitting_or_losing_failed_drafts() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    app.editor.insert_str("read ");
+    app.handle(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &tx);
+    assert!(app.clipboard_paste_pending);
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(rx.try_recv().is_err());
+    let path = format!("/tmp/image-{}.png", "a".repeat(64));
+    app.finish_clipboard_paste(Ok(super::paste::Paste::Text(path.clone())));
+    assert!(!app.clipboard_paste_pending);
+    assert_eq!(app.editor.lines().join("\n"), format!("read {path}"));
+    app.handle(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &tx);
+    app.finish_clipboard_paste(Err(anyhow::anyhow!("clipboard unavailable")));
+    assert_eq!(app.editor.lines().join("\n"), format!("read {path}"));
+    assert!(
+        app.diagnostics
+            .last()
+            .unwrap()
+            .item
+            .text
+            .contains("clipboard unavailable")
+    );
+    app.handle(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &tx);
+    app.finish_clipboard_paste(Ok(super::paste::Paste::Text("\r\nnext line".into())));
+    assert_eq!(
+        app.editor.lines().join("\n"),
+        format!("read {path}\nnext line")
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn clipboard_paste_is_ignored_on_overlays_and_while_waiting_for_acknowledgement() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    app.screen = Screen::Help { scroll: 0 };
+    app.handle(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &tx);
+    assert!(!app.clipboard_paste_pending);
+    app.screen = Screen::Conversation;
+    app.pending_prompt = true;
+    app.handle(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &tx);
+    assert!(!app.clipboard_paste_pending);
+    app.pending_prompt = false;
+    app.state.busy = true;
+    app.handle(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &tx);
+    assert!(app.clipboard_paste_pending);
+    app.screen = Screen::Help { scroll: 0 };
+    app.finish_clipboard_paste(Ok(super::paste::Paste::Text("ignored".into())));
+    assert_eq!(app.editor.lines().join("\n"), "");
+    assert!(!app.clipboard_paste_pending);
+}
+
+#[test]
 fn connection_recovery_keeps_diagnostics_and_drafts_without_duplicating_errors() {
     let mut app = App::new(state());
     app.editor.insert_str("draft");

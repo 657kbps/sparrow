@@ -27,7 +27,7 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
         if frozen.area == frame.area() {
             *frame.buffer_mut() = frozen.clone();
             app.selection.highlight(frame.buffer_mut());
-            draw_copy_notice(frame, app);
+            draw_notice(frame, app);
             return None;
         }
         app.selection.clear();
@@ -36,7 +36,7 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
     let (cursor, selectable) = render_content(frame, app);
     app.selection.capture(frame.buffer_mut(), selectable);
     app.selection.highlight(frame.buffer_mut());
-    draw_copy_notice(frame, app);
+    draw_notice(frame, app);
     cursor
 }
 
@@ -62,14 +62,14 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     (layout.draw(frame, app), layout.selectable())
 }
 
-fn draw_copy_notice(frame: &mut Frame, app: &mut App) {
-    if !app.copy_notice_visible(std::time::Instant::now()) {
+fn draw_notice(frame: &mut Frame, app: &mut App) {
+    let Some(text) = app.notice(std::time::Instant::now()) else {
         return;
-    }
+    };
     let area = frame.area();
-    let width = area.width.min(8);
+    let width = usize::from(area.width).min(unicode_width::UnicodeWidthStr::width(text) + 2) as u16;
     frame.render_widget(
-        Paragraph::new(" Copied ").style(Theme::panel()),
+        Paragraph::new(format!(" {text} ")).style(Theme::panel()),
         Rect::new(
             area.right().saturating_sub(width),
             area.y,
