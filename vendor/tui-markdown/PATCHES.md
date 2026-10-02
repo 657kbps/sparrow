@@ -1,0 +1,32 @@
+# 本地补丁
+
+本目录是 `tui-markdown` 0.3.10 的 vendored 副本（上游：<https://github.com/joshka/tui-markdown>，
+MIT OR Apache-2.0，许可证文本见同目录 `LICENSE-MIT` 与 `LICENSE-APACHE`），
+根 `Cargo.toml` 通过 `[patch.crates-io]` 引用。上游把语法集写死为 syntect 自带的 75 种语法，
+没有注入入口，所以这里只加了一个最小选项：`Options::syntax_set`。
+
+## `Options::syntax_set`
+
+- `src/options.rs`：新增 `syntax_set: Option<&'static SyntaxSet>` 字段、
+  `Options::syntax_set` 与 `Options::selected_syntax_set`。
+- `src/renderer/mod.rs`：把选项里的语法集传给 `TextWriter`。
+- `src/renderer/code.rs`：查找语法（`set_code_highlighter`）和高亮（`push_highlighted_text`）
+  都改用配置的语法集，未配置时回退到 syntect 内置集合。
+
+sparrow 传入的是启动时构建一次、进程内共享的语法集，所以这里取 `&'static SyntaxSet`；
+如果需要支持调用方自己构造的临时语法集，可改成借用或持有所有权的形式。
+
+## 重新同步上游
+
+升级 `tui-markdown` 时，用发布包覆盖本目录后在补丁处重新应用上面的改动：
+
+```bash
+version=0.3.10
+curl -L "https://static.crates.io/crates/tui-markdown/tui-markdown-$version.crate" | tar -xz
+cp -r "tui-markdown-$version/src" vendor/tui-markdown/
+cp "tui-markdown-$version/README.md" "tui-markdown-$version/CHANGELOG.md" vendor/tui-markdown/
+sed '1,10d' "tui-markdown-$version/Cargo.toml" > vendor/tui-markdown/Cargo.toml
+```
+
+发布包的 `Cargo.toml` 带有 cargo 自动生成的头部注释，上面用 `sed` 去掉前 10 行；
+许可证文本需要从上游仓库单独下载。改完后同步根 `Cargo.toml` 的版本号并运行 `cargo test`。
