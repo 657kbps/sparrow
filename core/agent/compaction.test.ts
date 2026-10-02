@@ -139,46 +139,80 @@ it('retries one provider overflow after compaction and omits only the failed res
       ?.messages.some((message) => message.role === 'assistant' && message.stopReason === 'error'),
   );
 });
-it('cancels an active summary without installing a partial projection', {
+it('preserves the previous summary and retries after cancelling a partial summary, including on resume', {
   timeout: 5000,
-}, async () => {
+}, async (t) => {
   const settings = setup();
   const store = new MemoryStore();
+  const contexts: Context[] = [];
+  let summaries = 0;
   let summarizing = false;
-  const agent = await Agent.create(
-    agentOptions({
-      ...settings,
-      store,
-      stream: (_connection, context, request) => {
-        if (context.systemPrompt?.startsWith('Summarize')) {
-          summarizing = true;
-          const stream = new AssistantMessageEventStream();
-          request.signal?.addEventListener(
-            'abort',
-            () =>
-              stream.push({ type: 'error', reason: 'aborted', error: assistant([], 'aborted') }),
-            { once: true },
-          );
-          return stream;
-        }
-        const response = assistant([{ type: 'text', text: 'done' }]);
-        response.usage.totalTokens = 5000;
-        return responseStream(response);
-      },
-    }),
-  );
-  agent.prompt('First');
-  await waitIdle(agent);
-  agent.prompt('Second');
+  const options = agentOptions({
+    ...settings,
+    store,
+    stream: (_connection, context, request) => {
+      contexts.push(structuredClone(context));
+      if (context.systemPrompt?.startsWith('Summarize')) {
+        if (++summaries !== 2)
+          return responseStream(assistant([{ type: 'text', text: 'Complete summary' }]));
+        summarizing = true;
+        const stream = new AssistantMessageEventStream();
+        const partial = assistant([
+          { type: 'thinking', thinking: 'Unfinished summary reasoning' },
+          { type: 'text', text: 'Unfinished summary' },
+        ]);
+        stream.push({ type: 'start', partial });
+        request.signal?.addEventListener(
+          'abort',
+          () =>
+            stream.push({
+              type: 'error',
+              reason: 'aborted',
+              error: { ...partial, stopReason: 'aborted' },
+            }),
+          { once: true },
+        );
+        return stream;
+      }
+      const response = assistant([{ type: 'text', text: 'done' }]);
+      response.usage.totalTokens = 5000;
+      return responseStream(response);
+    },
+  });
+  const agent = await Agent.create(options);
+  t.after(() => agent.cancel());
+  for (const prompt of ['First', 'Second']) {
+    agent.prompt(prompt);
+    await waitIdle(agent);
+  }
+  const previous = structuredClone(store.session?.compaction);
+  assert.ok(previous);
+  agent.prompt('Third');
   while (!summarizing) await setImmediate();
   assert.deepEqual(
     agent.state().items.find((item) => item.text === 'Compacting context...'),
     { kind: 'notice', text: 'Compacting context...', status: 'compacting' },
   );
   await agent.cancel();
-  assert.equal(store.session?.compaction, undefined);
-  assert.equal(store.session?.messages.length, 3);
+  assert.deepEqual(store.session?.compaction, previous);
+  assert.equal(store.session?.messages.length, 5);
   assert.match(agent.state().error ?? '', /Compaction cancelled/);
+  assert.ok(!agent.state().items.some((item) => item.kind === 'notice'));
+  assert.doesNotMatch(JSON.stringify(store.session), /Unfinished summary/);
+  const interruptedHistory = structuredClone(store.session?.messages);
+
+  const resumed = await Agent.create({ ...options, resume: true });
+  t.after(() => resumed.cancel());
+  for (const current of [agent, resumed]) {
+    current.prompt('Continue');
+    await waitIdle(current);
+    assert.equal(current.state().error, null);
+    assert.deepEqual(store.session?.messages.slice(0, 5), interruptedHistory);
+    assert.equal(store.session?.compaction?.firstKeptIndex, 5);
+    assert.equal(store.session?.compaction?.summary, 'Complete summary');
+    assert.match(JSON.stringify(contexts.at(-1)?.messages), /Previous conversation summary/);
+    assert.doesNotMatch(JSON.stringify(contexts), /Unfinished summary/);
+  }
 });
 it('carries the previous summary forward and summarizes only the next raw span', async () => {
   const settings = setup();

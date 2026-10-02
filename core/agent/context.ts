@@ -6,13 +6,21 @@ import {
 } from '@earendil-works/pi-ai/utils/estimate';
 import type { Session } from '../sessions/schema';
 
-/** Keep the raw transcript intact; only model input uses the compacted projection. */
+/** Keep the raw transcript intact; only model input excludes failed turns and compacted history. */
 export function projectedMessages(session: Session): Message[] {
   const compact = session.compaction;
   const omitted = new Set(session.omittedResponses ?? []);
-  const messages = session.messages.filter(
-    (_message, index) => !omitted.has(index) && index >= (compact?.firstKeptIndex ?? 0),
-  );
+  let excludeResponse = false;
+  const messages = session.messages.filter((message, index) => {
+    // Providers drop failed assistant messages; their adjacent results must go with them.
+    // Track occurrences, not call IDs, which may be reused in later turns.
+    if (message.role !== 'toolResult') {
+      excludeResponse =
+        message.role === 'assistant' &&
+        (omitted.has(index) || message.stopReason === 'error' || message.stopReason === 'aborted');
+    }
+    return !excludeResponse && index >= (compact?.firstKeptIndex ?? 0);
+  });
   if (!compact) return messages;
   return [
     {

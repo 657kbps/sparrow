@@ -3,7 +3,7 @@ import { it } from 'node:test';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
 import { agentOptions, waitIdle } from '../testing/agent';
-import { assistant, exampleConfig, MemoryStore } from '../testing/support';
+import { assistant, exampleConfig, MemoryStore, responseStream } from '../testing/support';
 import { Agent } from './agent';
 
 it('publishes streamed partials and cancels an active model request', async () => {
@@ -37,6 +37,81 @@ it('publishes streamed partials and cancels an active model request', async () =
   assert.equal(agent.state().busy, false);
   assert.match(agent.state().error ?? '', /cancelled/);
 });
+it('continues and resumes after cancelling before the first model request', async () => {
+  const store = new MemoryStore();
+  let calls = 0;
+  const options = agentOptions({
+    store,
+    stream: (_connection, context) => {
+      calls++;
+      assert.deepEqual(
+        context.messages.map((message) => message.role),
+        ['user', 'user'],
+      );
+      return responseStream(assistant([{ type: 'text', text: 'Complete reply' }]));
+    },
+  });
+  const agent = await Agent.create(options);
+  agent.prompt('Interrupted before request');
+  await agent.cancel();
+  assert.equal(calls, 0);
+  assert.match(agent.state().error ?? '', /cancelled/i);
+  assert.equal(store.session?.messages.length, 1);
+  const resumed = await Agent.create({ ...options, resume: true });
+  for (const current of [agent, resumed]) {
+    current.prompt('Continue');
+    await waitIdle(current);
+    assert.equal(current.state().error, null);
+    assert.equal(current.state().busy, false);
+  }
+  assert.equal(calls, 2);
+});
+
+it('continues and resumes when a stream throws after publishing partial thinking and text', {
+  timeout: 5000,
+}, async () => {
+  const store = new MemoryStore();
+  const partial = assistant([
+    { type: 'thinking', thinking: 'Partial reasoning', thinkingSignature: 'partial-signature' },
+    { type: 'text', text: 'Partial reply' },
+  ]);
+  let fail = true;
+  const options = agentOptions({
+    store,
+    stream: (_connection, context) => {
+      if (!fail) {
+        assert.deepEqual(
+          context.messages.map((message) => message.role),
+          ['user', 'user'],
+        );
+        assert.doesNotMatch(JSON.stringify(context), /Partial|partial-signature/);
+        return responseStream(assistant([{ type: 'text', text: 'Complete reply' }]));
+      }
+      const stream = new AssistantMessageEventStream();
+      stream[Symbol.asyncIterator] = async function* () {
+        yield { type: 'start', partial };
+        throw new Error('Stream connection lost');
+      };
+      return stream;
+    },
+  });
+  const agent = await Agent.create(options);
+  agent.prompt('Interrupted request');
+  await waitIdle(agent);
+  assert.match(agent.state().error ?? '', /Stream connection lost/);
+  assert.equal(store.session?.messages.length, 1);
+  assert.ok(
+    !agent.state().items.some((item) => item.kind === 'thinking' || item.kind === 'assistant'),
+  );
+  fail = false;
+  const resumed = await Agent.create({ ...options, resume: true });
+  for (const current of [agent, resumed]) {
+    current.prompt('Continue');
+    await waitIdle(current);
+    assert.equal(current.state().error, null);
+  }
+});
+
 it('times out while waiting for the initial model response', async () => {
   const store = new MemoryStore();
   const config = { ...exampleConfig, agent: { ...exampleConfig.agent, requestTimeoutMs: 10 } };
