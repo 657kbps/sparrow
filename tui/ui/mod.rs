@@ -14,6 +14,7 @@ mod interaction_test;
 mod keyboard;
 mod markdown;
 mod message;
+mod message_layout;
 mod message_view;
 mod mouse;
 mod overlays;

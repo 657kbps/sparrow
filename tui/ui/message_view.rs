@@ -1,6 +1,7 @@
 use super::{
     HORIZONTAL_PADDING,
     message::MessageBlock,
+    message_layout::MessageRow,
     theme::{Role, Theme},
     thinking,
 };
@@ -53,7 +54,7 @@ impl MessageView {
             .then(|| self.rect(offset, offset + 1, HORIZONTAL_PADDING, HORIZONTAL_PADDING))
     }
 
-    pub fn draw(&self, frame: &mut Frame, block: &mut MessageBlock) -> Option<Rect> {
+    pub fn draw(&self, frame: &mut Frame, block: &MessageBlock) -> Option<Rect> {
         frame.render_widget(
             Block::default().style(block.style()),
             self.rect(self.from, self.to, 0, 0),
@@ -111,7 +112,7 @@ impl MessageView {
         }
     }
 
-    fn draw_body(&self, frame: &mut Frame, block: &mut MessageBlock, start: usize) {
+    fn draw_body(&self, frame: &mut Frame, block: &MessageBlock, start: usize) {
         let from = self.from.max(start);
         let to = self.to.min(start + block.rows);
         if from >= to {
@@ -124,12 +125,15 @@ impl MessageView {
             } else {
                 0
             };
-        block.widget = std::mem::replace(&mut block.widget, Paragraph::new(""))
-            .scroll(((from - start).min(u16::MAX as usize) as u16, 0));
-        frame.render_widget(
-            &block.widget,
-            self.rect(from, to, inset, HORIZONTAL_PADDING),
-        );
+        for offset in from..to {
+            frame.render_widget(
+                MessageRow {
+                    line: block.line(offset - start),
+                    style: block.style(),
+                },
+                self.rect(offset, offset + 1, inset, HORIZONTAL_PADDING),
+            );
+        }
     }
 }
 

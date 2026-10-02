@@ -15,6 +15,8 @@ use ratatui::{
 
 #[cfg(test)]
 pub(super) fn render(frame: &mut Frame, app: &mut App) {
+    // Render tests mutate state directly instead of delivering Update::State.
+    app.cache.invalidate();
     if let Some(cursor) = render_frame(frame, app) {
         frame.set_cursor_position(cursor);
     }

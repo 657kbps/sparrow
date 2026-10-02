@@ -1,0 +1,203 @@
+use super::*;
+use crate::ui::{
+    commands::Update,
+    render,
+    render_test::{app, screen},
+};
+use ratatui::{Terminal, backend::TestBackend};
+use serde_json::json;
+
+fn item(kind: &str, text: &str) -> ConversationItem {
+    serde_json::from_value(json!({"kind": kind, "text": text})).unwrap()
+}
+
+#[test]
+fn binary_search_matches_linear_visibility_and_ignores_large_offscreen_histories() {
+    let mut state = app().state;
+    state.items = (0..10_000).map(|_| item("user", "short")).collect();
+    let mut cache = TranscriptCache::default();
+    let mut scroll = 0;
+    cache.update_at(&state, Rect::new(0, 0, 80, 18), &mut scroll, 0);
+    for start in [0, 1, 4, 999, cache.total - 18, cache.total, cache.total + 1] {
+        for height in [0, 1, 18, 100] {
+            let expected = cache
+                .ends
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &bottom)| {
+                    let top = if index == 0 { 0 } else { cache.ends[index - 1] };
+                    (height > 0 && bottom > start && top < start + height).then_some(index)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                cache.visible_range(start, height).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+    assert!(cache.visible_range(cache.total - 18, 18).len() <= 6);
+}
+
+#[test]
+fn idle_scroll_and_clock_ticks_reuse_cached_body_and_height_index() {
+    let mut state = app().state;
+    state.items = vec![
+        item("user", "history\n".repeat(100).as_str()),
+        serde_json::from_value(json!({"kind":"toolCall", "text":"", "toolName":"bash",
+            "output":"output\n".repeat(10_000), "status":"running", "startedAt":1000}))
+        .unwrap(),
+        serde_json::from_value(
+            json!({"kind":"thinking", "text":"private", "status":"running", "startedAt":1000}),
+        )
+        .unwrap(),
+    ];
+    let mut cache = TranscriptCache::default();
+    let mut scroll = 0;
+    let area = Rect::new(0, 0, 80, 18);
+    cache.update_at(&state, area, &mut scroll, 1000);
+    let history = cache.blocks[0].body.lines.as_ptr();
+    let output = cache.blocks[1].body.lines.as_ptr();
+    let ends = cache.ends.clone();
+    let thinking = cache.blocks[2].heading.clone();
+    scroll = 10;
+    cache.update_at(&state, area, &mut scroll, 3500);
+    assert_eq!(cache.blocks[0].body.lines.as_ptr(), history);
+    assert_eq!(cache.blocks[1].body.lines.as_ptr(), output);
+    assert_eq!(cache.blocks[1].second, Some(2));
+    assert_eq!(
+        cache.blocks[1].body.lines.len(),
+        usize::from(state.ui.tool_max_lines)
+    );
+    assert_ne!(cache.blocks[2].heading, thinking);
+    assert_eq!(cache.ends, ends);
+    assert!(!cache.dirty);
+}
+
+#[test]
+fn height_index_updates_for_changed_prefix_truncation_resize_limits_and_sessions() {
+    let mut state = app().state;
+    state.items = vec![
+        item("user", "first"),
+        item("user", "second"),
+        item("toolResult", "one\ntwo\nthree"),
+    ];
+    let mut cache = TranscriptCache::default();
+    let mut scroll = 0;
+    let area = Rect::new(0, 0, 80, 18);
+    cache.update_at(&state, area, &mut scroll, 0);
+    let tail = cache.blocks[1].body.lines.as_ptr();
+    let old_end = cache.ends[0];
+    state.items[0].text.push_str("\nnew row");
+    cache.invalidate();
+    cache.update_at(&state, area, &mut scroll, 0);
+    assert_eq!(cache.ends[0], old_end + 1);
+    assert_eq!(cache.blocks[1].body.lines.as_ptr(), tail);
+    assert_eq!(
+        cache.total,
+        cache.blocks.iter().map(MessageBlock::height).sum::<usize>()
+    );
+
+    state.ui.tool_max_lines = 1;
+    cache.update_at(&state, area, &mut scroll, 0);
+    assert_eq!(cache.blocks[2].rows, 1);
+    cache.update_at(&state, Rect::new(0, 0, 6, 4), &mut scroll, 0);
+    assert_eq!(cache.width, 2);
+    assert_eq!(
+        cache.total,
+        cache.blocks.iter().map(MessageBlock::height).sum::<usize>()
+    );
+
+    state.items.truncate(1);
+    cache.invalidate();
+    cache.update_at(&state, area, &mut scroll, 0);
+    assert_eq!(cache.ends.len(), 1);
+    assert_eq!(cache.total, cache.blocks[0].height());
+    state.items.clear();
+    cache.invalidate();
+    cache.update_at(&state, area, &mut scroll, 0);
+    assert_eq!(cache.total, 0);
+    assert!(cache.ends.is_empty());
+    state.session_id = "new-session".into();
+    state.items = vec![item("thinking", "hidden")];
+    cache.expanded.insert(0);
+    scroll = 100;
+    cache.update_at(&state, area, &mut scroll, 0);
+    assert_eq!(scroll, 0);
+    assert!(cache.expanded.is_empty());
+    assert_eq!(cache.blocks[0].body.total, 0);
+}
+
+#[test]
+fn runtime_footer_growth_updates_heights_without_rewrapping_output() {
+    let mut state = app().state;
+    state.ui.tool_max_lines = 100;
+    state.items = vec![
+        serde_json::from_value(json!({"kind":"toolCall", "text":"", "toolName":"bash",
+        "command":"x", "status":"running", "startedAt":0}))
+        .unwrap(),
+    ];
+    let mut cache = TranscriptCache::default();
+    let mut scroll = 0;
+    let area = Rect::new(0, 0, 10, 18); // Six body columns.
+    cache.update_at(&state, area, &mut scroll, 9000);
+    let output = cache.blocks[0].body.lines.as_ptr();
+    let old_total = cache.total;
+    cache.update_at(&state, area, &mut scroll, 100_000_000);
+    assert_eq!(cache.blocks[0].body.lines.as_ptr(), output);
+    assert!(cache.total > old_total);
+    assert_eq!(cache.ends[0], cache.blocks[0].height());
+}
+
+#[test]
+fn production_state_updates_invalidate_cached_messages() {
+    let mut app = app();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut state = app.state.clone();
+    state.items = vec![item("user", "BEFORE")];
+    app.update(Update::State(state.clone()));
+    terminal
+        .draw(|frame| {
+            render::render_frame(frame, &mut app);
+        })
+        .unwrap();
+    assert!(screen(&terminal).contains("BEFORE"));
+    state.items[0].text = "AFTER".into();
+    app.update(Update::State(state));
+    terminal
+        .draw(|frame| {
+            render::render_frame(frame, &mut app);
+        })
+        .unwrap();
+    assert!(screen(&terminal).contains("AFTER"));
+    assert!(!screen(&terminal).contains("BEFORE"));
+}
+
+#[test]
+fn a_single_logical_line_can_scroll_past_u16_max_visual_rows() {
+    let mut app = app();
+    app.state.items = vec![item("user", &format!("{}TAIL", "X".repeat(70_000 * 6)))];
+    let mut terminal = Terminal::new(TestBackend::new(10, 12)).unwrap();
+    terminal
+        .draw(|frame| {
+            render::render_frame(frame, &mut app);
+        })
+        .unwrap();
+    assert!(app.cache.blocks[0].body.total > usize::from(u16::MAX));
+    assert!(screen(&terminal).contains("TAIL"));
+    let body = app.cache.blocks[0].body.lines.as_ptr();
+    app.scroll_from_bottom = 100;
+    terminal
+        .draw(|frame| {
+            render::render_frame(frame, &mut app);
+        })
+        .unwrap();
+    assert!(!screen(&terminal).contains("TAIL"));
+    assert_eq!(app.cache.blocks[0].body.lines.as_ptr(), body);
+    app.scroll_from_bottom = 0;
+    terminal
+        .draw(|frame| {
+            render::render_frame(frame, &mut app);
+        })
+        .unwrap();
+    assert!(screen(&terminal).contains("TAIL"));
+}

@@ -120,6 +120,7 @@ impl App {
             self.selection.clear();
         }
         self.state = state;
+        self.cache.invalidate();
     }
 
     pub fn copied(&mut self, now: std::time::Instant) {
