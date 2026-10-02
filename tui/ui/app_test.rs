@@ -55,7 +55,7 @@ fn session_picker_selects_resumes_and_does_not_resume_while_busy() {
     let mut app = App::new(state());
     app.handle(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::ListSessions));
-    app.update(Update::Sessions(vec![
+    let entries = vec![
         SessionSummary {
             id: "test".into(),
             title: "First".into(),
@@ -66,12 +66,18 @@ fn session_picker_selects_resumes_and_does_not_resume_while_busy() {
             title: "Second".into(),
             updated_at: 2.0,
         },
-    ]));
+    ];
+    app.update(Update::Sessions(entries.clone()));
     app.handle(key(KeyCode::Down, KeyModifiers::NONE), &tx);
     app.state.busy = true;
     app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(rx.try_recv().is_err());
+    assert!(matches!(app.screen, Screen::Conversation));
     app.state.busy = false;
+    app.handle(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Command::ListSessions));
+    app.update(Update::Sessions(entries));
+    app.handle(key(KeyCode::Down, KeyModifiers::NONE), &tx);
     app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::ResumeSession(id) if id == "second"));
     app.update(Update::Applied(Action::Session, state()));
@@ -161,19 +167,24 @@ fn session_replacement_blocks_edits_until_acknowledged_and_preserves_failed_draf
 }
 
 #[test]
-fn connection_recovery_clears_only_polling_errors_not_command_diagnostics_or_drafts() {
+fn connection_recovery_keeps_diagnostics_and_drafts_without_duplicating_errors() {
     let mut app = App::new(state());
     app.editor.insert_str("draft");
     app.update(Update::Error(None, "connection unavailable".into()));
-    assert_eq!(app.notice(), Some("connection unavailable"));
+    app.update(Update::Error(None, "connection unavailable".into()));
+    assert_eq!(app.diagnostics.len(), 1);
+    assert_eq!(app.diagnostics[0].item.text, "connection unavailable");
     app.update(Update::State(state()));
-    assert!(app.notice().is_none());
+    assert_eq!(app.diagnostics.len(), 1);
+    app.update(Update::Error(None, "connection unavailable".into()));
+    assert_eq!(app.diagnostics.len(), 2);
     app.update(Update::Error(
         Some(Action::Prompt),
         "submission failed".into(),
     ));
     app.update(Update::State(state()));
-    assert_eq!(app.notice(), Some("submission failed"));
+    assert_eq!(app.diagnostics.len(), 3);
+    assert_eq!(app.diagnostics[2].item.text, "submission failed");
     assert_eq!(app.editor.lines().join("\n"), "draft");
 }
 

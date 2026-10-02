@@ -78,7 +78,7 @@ pub(crate) async fn run(
         if let Some(text) = app.clipboard.take() {
             match super::clipboard::copy(&text) {
                 Ok(()) => app.copied(std::time::Instant::now()),
-                Err(error) => app.notice = Some(format!("Cannot copy selection: {error}")),
+                Err(error) => app.record_error(format!("Cannot copy selection: {error}")),
             }
         }
         std::io::stdout().sync_update(|_| draw_frame(&mut terminal, app))??;

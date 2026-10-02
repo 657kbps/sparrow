@@ -124,7 +124,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>) {
     if text.trim() == "/new" {
         app.request_session(commands, Command::NewSession);
     } else if app.busy() {
-        app.notice = Some("Generation is running. Wait or press Esc to cancel.".into());
+        app.record_error("Generation is running. Wait or press Esc to cancel.".into());
     } else if !text.trim().is_empty() && app.send(commands, Command::Prompt(text)) {
         app.pending_prompt = true;
         app.scroll_from_bottom = 0;

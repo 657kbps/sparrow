@@ -1,4 +1,6 @@
-use super::{HORIZONTAL_PADDING, message::MessageBlock, message_view::MessageView};
+use super::{
+    HORIZONTAL_PADDING, app::Diagnostic, message::MessageBlock, message_view::MessageView,
+};
 use crate::protocol::{AgentState, ConversationItem, ItemKind};
 use ratatui::{
     Frame,
@@ -33,11 +35,29 @@ impl TranscriptCache {
         self.dirty = true;
     }
 
-    pub fn update(&mut self, state: &AgentState, area: Rect, scroll: &mut usize) {
-        self.update_at(state, area, scroll, super::display::now_ms());
+    pub fn update_with_diagnostics(
+        &mut self,
+        state: &AgentState,
+        diagnostics: &[Diagnostic],
+        area: Rect,
+        scroll: &mut usize,
+    ) {
+        self.update_content(state, diagnostics, area, scroll, super::display::now_ms());
     }
 
+    #[cfg(test)]
     fn update_at(&mut self, state: &AgentState, area: Rect, scroll: &mut usize, now: u64) {
+        self.update_content(state, &[], area, scroll, now);
+    }
+
+    fn update_content(
+        &mut self,
+        state: &AgentState,
+        diagnostics: &[Diagnostic],
+        area: Rect,
+        scroll: &mut usize,
+        now: u64,
+    ) {
         let same = self.session == state.session_id;
         if !same {
             self.blocks.clear();
@@ -50,13 +70,13 @@ impl TranscriptCache {
         let limits = (state.ui.thinking_max_lines, state.ui.tool_max_lines);
         let mut first_changed = self.blocks.len();
         if self.dirty || !same || self.width != width || self.limits != Some(limits) {
+            let items = display_items(&state.items, diagnostics);
             self.expanded.retain(|index| {
-                state
-                    .items
+                items
                     .get(*index)
                     .is_some_and(|item| item.kind == ItemKind::Thinking)
             });
-            first_changed = self.update_blocks(state, width, limits, now);
+            first_changed = self.update_blocks(state, &items, width, limits, now);
             self.dirty = false;
         }
         for &index in &self.active {
@@ -88,13 +108,14 @@ impl TranscriptCache {
     fn update_blocks(
         &mut self,
         state: &AgentState,
+        items: &[&ConversationItem],
         width: u16,
         limits: (u16, u16),
         now: u64,
     ) -> usize {
-        let mut first_changed = self.blocks.len().min(state.items.len());
+        let mut first_changed = self.blocks.len().min(items.len());
         self.active.clear();
-        for (index, item) in state.items.iter().enumerate() {
+        for (index, &item) in items.iter().enumerate() {
             if item.status.as_deref() == Some("running")
                 && matches!(
                     item.kind,
@@ -120,7 +141,7 @@ impl TranscriptCache {
                 }
             }
         }
-        self.blocks.truncate(state.items.len());
+        self.blocks.truncate(items.len());
         first_changed
     }
 
@@ -172,6 +193,23 @@ impl TranscriptCache {
             }
         }
     }
+}
+
+/// Merge diagnostics for rendering only, without mutating the core snapshot.
+fn display_items<'a>(
+    items: &'a [ConversationItem],
+    diagnostics: &'a [Diagnostic],
+) -> Vec<&'a ConversationItem> {
+    let mut display = Vec::with_capacity(items.len() + diagnostics.len());
+    let mut start = 0;
+    for diagnostic in diagnostics {
+        let end = diagnostic.after.min(items.len());
+        display.extend(&items[start..end]);
+        display.push(&diagnostic.item);
+        start = end;
+    }
+    display.extend(&items[start..]);
+    display
 }
 
 fn second(item: &ConversationItem, now: u64) -> Option<u64> {

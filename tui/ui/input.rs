@@ -126,13 +126,6 @@ fn draw_edge(frame: &mut Frame, area: Rect) {
 }
 
 fn context_label(app: &App) -> Line<'static> {
-    if let Some(notice) = app.notice() {
-        return Line::styled(markdown::sanitize(notice), Theme::error());
-    }
-    if let Some(error) = &app.state.error {
-        return Line::styled(markdown::sanitize(error), Theme::error());
-    }
-
     let state = &app.state;
     let sent = state.items.iter().any(|item| item.kind == ItemKind::User);
     let marker = if sent && state.context_estimated {

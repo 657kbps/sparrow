@@ -5,6 +5,8 @@ mod app;
 mod app_test;
 mod clipboard;
 mod commands;
+#[cfg(test)]
+mod diagnostic_test;
 mod display;
 #[cfg(test)]
 mod half_padding_test;

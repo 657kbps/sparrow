@@ -1,5 +1,5 @@
 use super::{Action, Command, Update, input::editor, render::TranscriptCache};
-use crate::protocol::{AgentState, SessionSummary};
+use crate::protocol::{AgentState, ConversationItem, ItemKind, SessionSummary};
 use crossterm::event::{Event, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui_textarea::TextArea;
@@ -17,11 +17,18 @@ pub enum Screen {
     },
 }
 
+/// TUI-only diagnostics, anchored after the items visible when the error occurred.
+/// These never enter AgentState or any RPC request.
+pub(super) struct Diagnostic {
+    pub after: usize,
+    pub item: ConversationItem,
+}
+
 pub struct App {
     pub state: AgentState,
     pub editor: TextArea<'static>,
     pub scroll_from_bottom: usize,
-    pub notice: Option<String>,
+    pub(super) diagnostics: Vec<Diagnostic>,
     connection_error: Option<String>,
     pub pending_prompt: bool,
     pending_reset: bool,
@@ -35,11 +42,12 @@ pub struct App {
 
 impl App {
     pub fn new(state: AgentState) -> Self {
-        Self {
+        let initial_error = state.error.clone();
+        let mut app = Self {
             state,
             editor: editor(),
             scroll_from_bottom: 0,
-            notice: None,
+            diagnostics: Vec::new(),
             connection_error: None,
             pending_prompt: false,
             pending_reset: false,
@@ -49,7 +57,11 @@ impl App {
             selection: super::selection::Selection::default(),
             clipboard: None,
             copied_until: None,
+        };
+        if let Some(error) = initial_error {
+            app.record_error(error);
         }
+        app
     }
 
     pub fn update(&mut self, update: Update) {
@@ -79,7 +91,6 @@ impl App {
             _ => {}
         }
         self.set_state(state);
-        self.notice = None;
         self.connection_error = None;
     }
 
@@ -95,7 +106,6 @@ impl App {
                 selected,
                 loading: false,
             };
-            self.notice = None;
         }
     }
 
@@ -109,18 +119,36 @@ impl App {
             *loading = false;
         }
         if action.is_none() {
-            self.connection_error = Some(error);
-        } else {
-            self.notice = Some(error);
+            if self.connection_error.as_ref() == Some(&error) {
+                return;
+            }
+            self.connection_error = Some(error.clone());
         }
+        self.record_error(error);
     }
 
     fn set_state(&mut self, state: AgentState) {
-        if state.session_id != self.state.session_id {
+        let new_session = state.session_id != self.state.session_id;
+        let new_error = state
+            .error
+            .clone()
+            .filter(|error| new_session || self.state.error.as_ref() != Some(error));
+        if new_session {
             self.selection.clear();
+            self.diagnostics.clear();
+            self.connection_error = None;
+        } else {
+            // A streamed/temporary item can disappear in a later snapshot.
+            // Keep existing diagnostics in order, before any future items.
+            for diagnostic in &mut self.diagnostics {
+                diagnostic.after = diagnostic.after.min(state.items.len());
+            }
         }
         self.state = state;
         self.cache.invalidate();
+        if let Some(error) = new_error {
+            self.record_error(error);
+        }
     }
 
     pub fn copied(&mut self, now: std::time::Instant) {
@@ -134,8 +162,24 @@ impl App {
         self.copied_until.is_some()
     }
 
-    pub fn notice(&self) -> Option<&str> {
-        self.notice.as_deref().or(self.connection_error.as_deref())
+    pub(super) fn record_error(&mut self, error: String) {
+        self.diagnostics.push(Diagnostic {
+            after: self.state.items.len(),
+            item: ConversationItem {
+                kind: ItemKind::Notice,
+                text: error,
+                tool_name: None,
+                command: None,
+                output: None,
+                status: None,
+                started_at: None,
+                finished_at: None,
+            },
+        });
+        self.cache.invalidate();
+        self.selection.clear();
+        self.scroll_from_bottom = 0;
+        self.screen = Screen::Conversation;
     }
 
     pub(super) fn input_pending(&self) -> bool {
@@ -167,7 +211,7 @@ impl App {
 
     pub(super) fn request_session(&mut self, commands: &mpsc::Sender<Command>, command: Command) {
         if self.busy() {
-            self.notice = Some("Wait for the current operation or cancel generation first.".into());
+            self.record_error("Wait for the current operation or cancel generation first.".into());
         } else if self.send(commands, command) {
             self.pending_reset = true;
         }
@@ -177,7 +221,7 @@ impl App {
         match commands.try_send(command) {
             Ok(()) => true,
             Err(error) => {
-                self.notice = Some(format!("Cannot send command: {error}"));
+                self.record_error(format!("Cannot send command: {error}"));
                 false
             }
         }

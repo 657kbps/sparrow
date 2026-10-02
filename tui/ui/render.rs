@@ -51,8 +51,12 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
 
     let layout = InputLayout::new(area, editor_rows(&app.editor, area.width));
     app.message_area = layout.transcript;
-    app.cache
-        .update(&app.state, layout.transcript, &mut app.scroll_from_bottom);
+    app.cache.update_with_diagnostics(
+        &app.state,
+        &app.diagnostics,
+        layout.transcript,
+        &mut app.scroll_from_bottom,
+    );
     app.cache
         .draw(frame, layout.transcript, app.scroll_from_bottom);
     (layout.draw(frame, app), layout.selectable())
