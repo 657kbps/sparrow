@@ -1,5 +1,9 @@
 # 项目指令与自动上下文压缩
 
+## 系统提示词
+
+内置系统提示词统一放在 `core/agent/prompts.ts`：`systemPrompt` 用于正常编码请求，`SUMMARY_SYSTEM` 用于上下文压缩。修改提示词内容时编辑此文件；AGENTS 文件仍单独读取并在首次请求中附加。
+
 ## AGENTS 指令
 
 core 为新会话读取 `~/.config/sparrow/AGENTS.md` 和当前项目根目录的 `AGENTS.md`，按此顺序加入首次模型请求的 system prompt。文件缺失会跳过，读取错误会明确报告。不搜索父目录或子目录，也不读取项目级配置。

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { TestContext } from 'node:test';
 import { describe, it } from 'node:test';
@@ -194,6 +194,57 @@ describe('agent HTTP RPC integration', { timeout: 10_000 }, () => {
       assert.deepEqual(next.items, []);
     });
   }
+  it('loads real global and project AGENTS into the first model request through initialization', async (t) => {
+    const home = await temporaryDirectory(t);
+    const cwd = path.join(home, 'project');
+    await mkdir(cwd);
+    const upstream = createRPCServer();
+    t.after(() => upstream.close());
+    const requests: { messages: { role: string; content: string }[] }[] = [];
+    upstream.app.post('/v1/chat/completions', async (c) => {
+      requests.push(await c.req.json());
+      return c.body(
+        sse([
+          completion({ role: 'assistant', content: 'Instructions received.' }),
+          completion({}, 'stop'),
+        ]),
+        200,
+        { 'Content-Type': 'text/event-stream' },
+      );
+    });
+    const http = await upstream.start();
+    const address = http.address();
+    assert.ok(address && typeof address !== 'string');
+    const models = testModels();
+    assert.ok(models.providers.openai);
+    models.providers.openai.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+    await writeSettings(home, exampleConfig, models);
+    await writeFile(path.join(home, '.config/sparrow/AGENTS.md'), 'Unique global AGENTS policy');
+    await writeFile(path.join(cwd, 'AGENTS.md'), 'Unique project AGENTS policy');
+
+    const core = await startCore(t, home, cwd);
+    await core.call('agent.initialize', { protocolVersion: PROTOCOL_VERSION, resume: false });
+    await core.call('agent.prompt', { text: 'Check the loaded instructions' });
+    const first = await waitForState(core.call, (state) => !state.busy);
+    assert.equal(first.error, null);
+    assert.equal(requests.length, 1);
+    const system = requests[0]?.messages.find((message) => message.role === 'system');
+    assert.ok(system);
+    assert.ok(
+      system.content.includes(`Instructions from ${path.join(home, '.config/sparrow/AGENTS.md')}:`),
+    );
+    assert.ok(system.content.includes(`Instructions from ${path.join(cwd, 'AGENTS.md')}:`));
+    assert.match(system.content, /Unique global AGENTS policy[\s\S]*Unique project AGENTS policy/);
+
+    await core.call('agent.prompt', { text: 'Continue' });
+    const second = await waitForState(core.call, (state) => !state.busy);
+    assert.equal(second.error, null);
+    assert.equal(requests.length, 2);
+    const nextSystem = requests[1]?.messages.find((message) => message.role === 'system');
+    assert.ok(nextSystem);
+    assert.doesNotMatch(nextSystem.content, /Unique (global|project) AGENTS policy/);
+  });
+
   it('validates protocol/configuration and cancels a running bash process', async (t) => {
     const root = await temporaryDirectory(t);
     const core = await startCore(t, root, root);

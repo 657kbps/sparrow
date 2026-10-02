@@ -19,8 +19,3 @@ export async function loadInstructions(home: string, cwd: string): Promise<strin
   }
   return sections.join('\n\n');
 }
-
-export function systemPrompt(cwd: string, instructions: string): string {
-  const base = `You are Sparrow, a coding assistant. Work in ${cwd}. Use bash to inspect and modify code and run checks. Keep changes focused and readable. Never claim checks passed unless you ran them. Commands run without a sandbox; avoid destructive operations and never delete files with rm, move them to trash instead.`;
-  return instructions ? `${base}\n\n${instructions}` : base;
-}

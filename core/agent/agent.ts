@@ -15,8 +15,8 @@ import type { Session, SessionRepository } from '../sessions/schema';
 import { createDefaultTools } from '../tools/defaults';
 import type { ToolRegistry } from '../tools/registry';
 import { contextEstimate, projectedMessages } from './context';
-import { systemPrompt } from './instructions';
 import { conversationItems } from './presentation';
+import { systemPrompt } from './prompts';
 import type { RunOptions } from './run';
 import { runAgent } from './run';
 

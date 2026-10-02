@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { resolveModel } from '../models/resolver';
 import { assistant, exampleConfig, responseStream, testModels } from '../testing/support';
+import { SUMMARY_SYSTEM } from './prompts';
 import { serializeTranscript, summarize, summaryContext } from './summary';
 
 it('serializes tool intent and bounded results without including redacted thinking', () => {
@@ -29,6 +30,7 @@ it('serializes tool intent and bounded results without including redacted thinki
 it('builds summary context without mutating messages and rejects incomplete or empty summaries', async () => {
   const messages = [{ role: 'user' as const, content: 'quoted task', timestamp: 1 }];
   const context = summaryContext('Policy', 'Previous work', messages);
+  assert.equal(context.systemPrompt, SUMMARY_SYSTEM);
   assert.match(JSON.stringify(context), /Policy.*Previous work.*quoted task/);
   assert.deepEqual(messages, [{ role: 'user', content: 'quoted task', timestamp: 1 }]);
   const connection = resolveModel(exampleConfig, testModels());
