@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { assistant, temporaryDirectory } from '../testing/support';
-import { recoverInterruptedTools } from './recovery';
 import type { Session } from './schema';
 import { SessionStore } from './store';
 
@@ -122,32 +121,39 @@ describe('session persistence', () => {
       current.id,
     );
   });
-  it('fills missing tool results in place, preserves existing results and is idempotent', () => {
-    const messages: Session['messages'] = [
-      assistant(
-        [
-          { type: 'toolCall', id: 'first', name: 'bash', arguments: { command: 'echo first' } },
-          { type: 'toolCall', id: 'second', name: 'bash', arguments: { command: 'echo second' } },
-        ],
-        'toolUse',
-      ),
-      {
-        role: 'toolResult',
-        toolCallId: 'first',
-        toolName: 'bash',
-        isError: false,
-        content: [{ type: 'text', text: 'first' }],
-        timestamp: 1,
-      },
-      { role: 'user', content: 'continue', timestamp: 2 },
-    ];
-    recoverInterruptedTools(messages);
-    assert.equal(messages.length, 4);
-    assert.equal(messages[2]?.role, 'toolResult');
-    assert.match(JSON.stringify(messages[2]), /interrupted/);
-    recoverInterruptedTools(messages);
-    assert.equal(messages.length, 4);
+  it('captures a submitted snapshot before the caller can mutate the live session', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    const current = session(process.cwd());
+    const expected = structuredClone(current);
+    const saving = store.save(current);
+    current.messages.push({ role: 'user', content: 'not submitted yet', timestamp: 2 });
+    current.model = 'next-model';
+    await saving;
+    assert.deepEqual(await store.load(), expected);
   });
+
+  it('serializes concurrent saves and leaves the latest pointer at the last submitted snapshot', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    const sessions = Array.from({ length: 16 }, () => session(process.cwd()));
+    await Promise.all(sessions.map((snapshot) => store.save(snapshot)));
+    assert.deepEqual(await store.load(), sessions.at(-1));
+    assert.equal((await store.list()).length, sessions.length);
+  });
+
+  it('allows later saves after an earlier filesystem failure', async (t) => {
+    const root = await temporaryDirectory(t);
+    const directory = path.join(root, 'sessions');
+    await writeFile(directory, 'blocking file');
+    const store = new SessionStore(directory, process.cwd());
+    const current = session(process.cwd());
+    await assert.rejects(store.save(current));
+    await rename(directory, path.join(root, 'original-file'));
+    await store.save(current);
+    assert.deepEqual(await store.load(), current);
+  });
+
   it('rejects unsafe session IDs and invalid message shapes', async (t) => {
     const root = await temporaryDirectory(t);
     const store = new SessionStore(root, process.cwd());

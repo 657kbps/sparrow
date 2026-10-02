@@ -10,6 +10,7 @@ fn component(value: &str) -> Option<u8> {
     let maximum = (1u32 << (value.len() * 4)) - 1;
     Some((f64::from(number) * 255.0 / f64::from(maximum)).round() as u8)
 }
+
 fn rgb(value: &str) -> Option<Rgb> {
     if let Some(hex) = value.strip_prefix('#') {
         if hex.len() != 6 || !hex.is_ascii() {
@@ -31,12 +32,14 @@ fn rgb(value: &str) -> Option<Rgb> {
         component(parts[2])?,
     ])
 }
+
 struct Responses<'a> {
     palette: &'a mut Palette,
     count: usize,
     received: std::collections::HashSet<String>,
     pending: String,
 }
+
 impl vte::Perform for Responses<'_> {
     fn print(&mut self, character: char) {
         self.pending.push(character);
@@ -89,6 +92,7 @@ impl vte::Perform for Responses<'_> {
         }
     }
 }
+
 /// Query before EventStream owns the terminal input. Never query or change user config files.
 #[cfg(unix)]
 pub fn detect(palette: &mut Palette) -> io::Result<String> {
@@ -129,13 +133,16 @@ pub fn detect(palette: &mut Palette) -> io::Result<String> {
     }
     Ok(responses.pending)
 }
+
 #[cfg(not(unix))]
 pub fn detect(_palette: &mut Palette) -> io::Result<String> {
     Ok(String::new())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn parses_fragmented_queries_and_keeps_typed_text() {
         let mut palette = Palette::default();

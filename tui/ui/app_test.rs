@@ -137,6 +137,47 @@ fn submits_once_preserves_failed_drafts_and_clears_acknowledged_input() {
     assert_eq!(app.editor.lines().join("\n"), "");
 }
 #[test]
+fn session_replacement_blocks_edits_until_acknowledged_and_preserves_failed_drafts() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    app.editor.insert_str("original draft");
+    app.handle(key(KeyCode::Char('n'), KeyModifiers::CONTROL), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Command::NewSession));
+    for event in [
+        Event::Paste("new text".into()),
+        key(KeyCode::Char('x'), KeyModifiers::NONE),
+        key(KeyCode::Enter, KeyModifiers::ALT),
+        key(KeyCode::Char('j'), KeyModifiers::CONTROL),
+    ] {
+        app.handle(event, &tx);
+    }
+    assert_eq!(app.editor.lines().join("\n"), "original draft");
+    app.update(Update::Error(
+        Some(Action::Session),
+        "cannot replace".into(),
+    ));
+    app.handle(Event::Paste(" kept".into()), &tx);
+    assert_eq!(app.editor.lines().join("\n"), "original draft kept");
+}
+
+#[test]
+fn connection_recovery_clears_only_polling_errors_not_command_diagnostics_or_drafts() {
+    let mut app = App::new(state());
+    app.editor.insert_str("draft");
+    app.update(Update::Error(None, "connection unavailable".into()));
+    assert_eq!(app.notice(), Some("connection unavailable"));
+    app.update(Update::State(state()));
+    assert!(app.notice().is_none());
+    app.update(Update::Error(
+        Some(Action::Prompt),
+        "submission failed".into(),
+    ));
+    app.update(Update::State(state()));
+    assert_eq!(app.notice(), Some("submission failed"));
+    assert_eq!(app.editor.lines().join("\n"), "draft");
+}
+
+#[test]
 fn handles_newlines_scroll_cancel_and_exit() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = App::new(state());

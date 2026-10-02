@@ -1,0 +1,203 @@
+use super::{
+    App, HORIZONTAL_PADDING, display, markdown,
+    theme::{Role, Theme},
+};
+use crate::protocol::ItemKind;
+use ratatui::{
+    Frame,
+    layout::{Alignment, Constraint, Layout, Margin, Position, Rect},
+    style::Modifier,
+    text::{Line, Span},
+    widgets::{Block, Padding, Paragraph, Wrap},
+};
+use ratatui_textarea::{TextArea, WrapMode};
+
+pub(super) struct InputLayout {
+    pub transcript: Rect,
+    panel: Rect,
+    editor: Rect,
+    status: Rect,
+    edge: Rect,
+    directory: Rect,
+}
+
+impl InputLayout {
+    pub fn new(area: Rect, rows: usize) -> Self {
+        let padding = u16::from(area.height >= 6);
+        let input_height = editor_height(area.height, rows).saturating_add(1 + padding * 3);
+        let top_height = area.height.saturating_sub(input_height.saturating_add(1));
+        let panel = Rect::new(
+            area.x,
+            area.y.saturating_add(top_height),
+            area.width,
+            area.height.saturating_sub(top_height.saturating_add(1)),
+        );
+        let parts = Layout::vertical([
+            Constraint::Length(padding),
+            Constraint::Min(1),
+            Constraint::Length(padding),
+            Constraint::Length(1),
+            Constraint::Length(padding),
+        ])
+        .split(panel);
+        Self {
+            transcript: Rect::new(area.x, area.y, area.width, top_height),
+            panel,
+            editor: parts[1],
+            status: parts[3].inner(Margin::new(HORIZONTAL_PADDING, 0)),
+            edge: parts[4],
+            directory: Rect::new(
+                area.x.saturating_add(area.width.min(1)),
+                area.bottom().saturating_sub(1),
+                area.width.saturating_sub(1),
+                area.height.min(1),
+            ),
+        }
+    }
+
+    pub fn selectable(&self) -> Vec<Rect> {
+        vec![
+            self.transcript,
+            self.editor.inner(Margin::new(HORIZONTAL_PADDING, 0)),
+            self.status,
+            self.directory,
+        ]
+    }
+
+    pub fn draw(&self, frame: &mut Frame, app: &mut App) -> Option<Position> {
+        frame.render_widget(Block::default().style(Theme::panel()), self.panel);
+        configure_editor(&mut app.editor);
+        frame.render_widget(&app.editor, self.editor);
+        let cursor = cursor_position(frame, self.editor);
+        draw_edge(frame, self.edge);
+        draw_status(frame, app, self.status);
+        let path = display::home_path(&app.state.cwd, dirs::home_dir().as_deref());
+        frame.render_widget(
+            Paragraph::new(markdown::sanitize(&path)).style(Theme::style(Role::Path)),
+            self.directory,
+        );
+        cursor
+    }
+}
+
+pub(super) fn editor() -> TextArea<'static> {
+    let mut area = TextArea::default();
+    area.set_wrap_mode(WrapMode::Glyph);
+    configure_editor(&mut area);
+    area
+}
+
+fn configure_editor(area: &mut TextArea<'_>) {
+    area.set_style(Theme::panel());
+    area.set_cursor_style(Theme::panel().add_modifier(Modifier::REVERSED));
+    area.set_cursor_line_style(Theme::panel());
+    area.set_placeholder_style(Theme::muted());
+    area.set_block(
+        Block::default()
+            .style(Theme::panel())
+            .padding(Padding::horizontal(HORIZONTAL_PADDING)),
+    );
+}
+
+pub(super) fn editor_rows(editor: &TextArea<'_>, width: u16) -> usize {
+    let width = width.saturating_sub(HORIZONTAL_PADDING * 2).max(1);
+    Paragraph::new(editor.lines().join("\n"))
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+}
+
+pub(super) fn editor_height(terminal_height: u16, rows: usize) -> u16 {
+    rows.min(usize::from(terminal_height.saturating_sub(8).clamp(1, 12)))
+        .max(1) as u16
+}
+
+fn draw_edge(frame: &mut Frame, area: Rect) {
+    let style = ratatui::style::Style::default()
+        .fg(Theme::panel()
+            .bg
+            .expect("input background must be resolved"))
+        .bg(Theme::text()
+            .bg
+            .expect("surface background must be defined"));
+    frame.render_widget(
+        Paragraph::new("▀".repeat(usize::from(area.width))).style(style),
+        area,
+    );
+}
+
+fn context_label(app: &App) -> Line<'static> {
+    if let Some(notice) = app.notice() {
+        return Line::styled(markdown::sanitize(notice), Theme::error());
+    }
+    if let Some(error) = &app.state.error {
+        return Line::styled(markdown::sanitize(error), Theme::error());
+    }
+
+    let state = &app.state;
+    let sent = state.items.iter().any(|item| item.kind == ItemKind::User);
+    let marker = if sent && state.context_estimated {
+        "~"
+    } else {
+        ""
+    };
+    let percentage = if sent {
+        state.context_tokens as f64 / state.context_window.max(1) as f64 * 100.0
+    } else {
+        0.0
+    };
+    Line::styled(
+        format!(
+            "{marker}{percentage:.1}%/{}",
+            token_count(state.context_window)
+        ),
+        Theme::style(Role::Context),
+    )
+}
+
+fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+    let state = &app.state;
+    let thinking = if state.thinking_level == "off" {
+        String::new()
+    } else {
+        format!(" · {}", state.thinking_level)
+    };
+    let right = format!(
+        "{}{}",
+        markdown::sanitize(&state.model_name),
+        markdown::sanitize(&thinking)
+    );
+    frame.render_widget(
+        Paragraph::new(context_label(app)).style(Theme::panel()),
+        area,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(right, Theme::style(Role::Model))))
+            .alignment(Alignment::Right)
+            .style(Theme::panel()),
+        area,
+    );
+}
+
+fn cursor_position(frame: &mut Frame, area: Rect) -> Option<Position> {
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            if frame.buffer_mut()[(x, y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+            {
+                return Some(Position::new(x, y));
+            }
+        }
+    }
+    None
+}
+
+fn token_count(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1000 {
+        format!("{:.0}K", tokens as f64 / 1000.0)
+    } else {
+        tokens.to_string()
+    }
+}

@@ -20,6 +20,7 @@ export function projectedMessages(session: Session): Message[] {
     ...messages,
   ];
 }
+
 export function contextEstimate(context: Context) {
   return estimateContextTokens(normalizeContext(context));
 }

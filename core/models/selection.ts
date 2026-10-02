@@ -1,14 +1,12 @@
 import type { Config } from '../config/schema';
-import { resolveThinkingLevel } from './resolver';
+import { configuredModel } from './catalog';
 import type { ModelsConfig } from './schema';
 import { thinkingLevelSchema } from './schema';
+import { resolveThinkingLevel } from './thinking';
 
 /** Selection policy belongs to core; clients only request the next option. */
 export function thinkingNames(config: Config, models: ModelsConfig): string[] {
-  const entry = models.providers[config.defaultProvider]?.models.find(
-    (model) => model.id === config.defaultModel,
-  );
-  if (!entry) throw new Error('Configured model was not found');
+  const { model: entry } = configuredModel(config, models);
   const names =
     entry.thinkingLevelMap === undefined
       ? [...thinkingLevelSchema.options]
@@ -17,6 +15,7 @@ export function thinkingNames(config: Config, models: ModelsConfig): string[] {
     ? names
     : names.filter((name) => resolveThinkingLevel(name, entry.thinkingLevelMap) === 'off');
 }
+
 export function nextThinking(config: Config, models: ModelsConfig): Config {
   const names = thinkingNames(config, models);
   if (names.length === 0) throw new Error('Model has no selectable thinking level');
@@ -26,6 +25,7 @@ export function nextThinking(config: Config, models: ModelsConfig): Config {
       names[(names.indexOf(config.thinkingLevel) + 1) % names.length] ?? config.thinkingLevel,
   };
 }
+
 export function nextModel(config: Config, models: ModelsConfig): Config {
   const entries = Object.entries(models.providers).flatMap(([provider, value]) =>
     value.models.map((model) => ({ provider, model: model.id })),

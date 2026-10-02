@@ -27,6 +27,7 @@ pub(crate) struct CoreProcess {
     pub(super) client: RpcClient,
     diagnostics: Arc<Mutex<VecDeque<String>>>,
 }
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Ready {

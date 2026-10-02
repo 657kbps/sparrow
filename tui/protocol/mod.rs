@@ -25,6 +25,7 @@ pub struct AgentState {
     pub context_estimated: bool,
     pub error: Option<String>,
 }
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct ConversationItem {
     pub kind: ItemKind,
@@ -42,6 +43,7 @@ pub struct ConversationItem {
     #[serde(default, rename = "finishedAt")]
     pub finished_at: Option<u64>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
@@ -49,6 +51,7 @@ pub struct SessionSummary {
     pub title: String,
     pub updated_at: f64,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ItemKind {

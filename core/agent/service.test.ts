@@ -83,7 +83,9 @@ describe('single-session application service', () => {
     await app.cancel();
     assert.deepEqual(await app.listSessions(), []);
     next = new StubAgent('fresh');
+    const cancellations = old.cancellations;
     await app.newSession();
+    assert.equal(old.cancellations, cancellations + 1, 'flush the old session before replacing it');
     assert.equal(calls[1]?.config.defaultModel, 'next');
     next = new StubAgent('restored');
     assert.equal((await app.resumeSession('requested')).sessionId, 'restored');
@@ -214,6 +216,24 @@ describe('single-session application service', () => {
     await closing;
     assert.equal(next.cancellations, 1);
   });
+  it('keeps the current session when flushing it fails before replacement', async () => {
+    const agent = new StubAgent('original');
+    let calls = 0;
+    const app = service(async () => {
+      calls++;
+      return agent;
+    });
+    await app.initialize(false);
+    agent.cancel = async () => {
+      throw new Error('snapshot write failed');
+    };
+    await assert.rejects(app.newSession(), /snapshot write failed/);
+    assert.equal(app.state().sessionId, 'original');
+    assert.equal(calls, 1);
+    agent.cancel = async () => {};
+    await app.close();
+  });
+
   it('finishes shutdown even if a pending factory fails', async () => {
     const pending = Promise.withResolvers<ActiveAgent>();
     const app = service(() => pending.promise);

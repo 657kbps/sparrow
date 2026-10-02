@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { PROTOCOL_VERSION } from '../core/protocol/state';
 import { temporaryDirectory } from '../core/testing/support';
-import { assertMatchingVersions, bundleCore } from './package';
+import { assertMatchingVersions, bundleCore, publishBinary } from './package';
 
 test('requires identical Node and TUI versions', async () => {
   assert.doesNotThrow(() => assertMatchingVersions('0.1.0', '0.1.0'));
@@ -17,6 +17,19 @@ test('requires identical Node and TUI versions', async () => {
   const tuiVersion = cargo.match(/^version = "([^"]+)"$/m)?.[1];
   assert.equal(manifest.version, '0.1.0');
   assert.equal(tuiVersion, manifest.version);
+});
+
+test('publishes executables atomically and preserves the previous release on failure', async (t) => {
+  const root = await temporaryDirectory(t);
+  const source = path.join(root, 'compiled');
+  const dist = path.join(root, 'dist');
+  await writeFile(source, 'new binary');
+  const output = await publishBinary(source, dist);
+  assert.equal(await readFile(output, 'utf8'), 'new binary');
+  assert.equal((await stat(output)).mode & 0o777, 0o755);
+  await assert.rejects(publishBinary(path.join(root, 'missing'), dist));
+  assert.equal(await readFile(output, 'utf8'), 'new binary');
+  assert.deepEqual(await readdir(dist), ['sparrow']);
 });
 
 test('bundled core initializes outside the checkout and stops on parent EOF', {

@@ -8,11 +8,13 @@ mod commands;
 mod display;
 #[cfg(test)]
 mod half_padding_test;
+mod input;
 #[cfg(test)]
 mod interaction_test;
 mod keyboard;
 mod markdown;
 mod message;
+mod message_view;
 mod mouse;
 mod overlays;
 #[cfg(test)]

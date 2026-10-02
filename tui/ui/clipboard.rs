@@ -1,5 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::io::{self, Write};
+
 /// OSC 52 works locally and over SSH without a desktop clipboard process.
 pub fn copy(text: &str) -> io::Result<()> {
     if text.len() > 1_048_576 {

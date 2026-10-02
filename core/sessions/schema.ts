@@ -50,6 +50,7 @@ const messageShape = z.discriminatedUnion('role', [
     timestamp: z.number(),
   }),
 ]);
+
 export const sessionSchema = z.object({
   version: z.literal(1),
   id: z.uuid(),
@@ -71,7 +72,9 @@ export const sessionSchema = z.object({
     })
     .optional(),
 });
+
 export type Session = z.infer<typeof sessionSchema>;
+
 export function validateProjection(session: Session): void {
   const cut = session.compaction?.firstKeptIndex;
   if (
@@ -86,6 +89,7 @@ export function validateProjection(session: Session): void {
   )
     throw new Error('Invalid omitted response index');
 }
+
 export interface SessionRepository {
   load(id?: string): Promise<Session | null>;
   list(): Promise<SessionSummary[]>;

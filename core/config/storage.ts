@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { log } from '../logging/logger';
+import { configuredModel } from '../models/catalog';
 import { defaultModels } from '../models/defaults';
-import { resolveThinkingLevel } from '../models/resolver';
 import type { ModelsConfig } from '../models/schema';
 import { modelsSchema } from '../models/schema';
+import { validateThinkingLevel } from '../models/thinking';
+import { isMissingFile, writeAtomic } from '../storage/files';
 import type { Config } from './schema';
 import { configSchema } from './schema';
 
@@ -47,7 +49,7 @@ async function readDocument<T>(
   try {
     raw = await readFile(file, 'utf8');
   } catch (error) {
-    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    if (!isMissingFile(error)) throw error;
     try {
       await writeFile(file, `${JSON.stringify(defaults, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
       log('info', 'Configuration template created', { file });
@@ -76,12 +78,7 @@ async function saveMigration<T>(document: Document<T>): Promise<void> {
     mode: 0o600,
     flag: 'wx',
   });
-  const temporary = `${document.file}.${randomUUID()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(document.value, null, 2)}\n`, {
-    mode: 0o600,
-    flag: 'wx',
-  });
-  await rename(temporary, document.file);
+  await writeAtomic(document.file, `${JSON.stringify(document.value, null, 2)}\n`);
   log('info', 'Configuration migrated', { file: document.file, version: 1 });
 }
 
@@ -99,14 +96,9 @@ export async function loadSettings(home: string = os.homedir()): Promise<Setting
     modelsSchema,
     defaultModels,
   );
-  const provider = Object.hasOwn(models.parsed.providers, config.parsed.defaultProvider)
-    ? models.parsed.providers[config.parsed.defaultProvider]
-    : undefined;
-  const model = provider?.models.find((entry) => entry.id === config.parsed.defaultModel);
-  if (!model) throw new Error('Configured provider/model was not found in models.json');
-  const level = resolveThinkingLevel(config.parsed.thinkingLevel, model.thinkingLevelMap);
-  if (!model.reasoning && level !== 'off')
-    throw new Error('thinkingLevel must resolve to off for a model without reasoning support');
+  const { model } = configuredModel(config.parsed, models.parsed);
+  validateThinkingLevel(config.parsed.thinkingLevel, model);
+
   // Validate both files and their relationship before changing either migrated document.
   await saveMigration(config);
   await saveMigration(models);

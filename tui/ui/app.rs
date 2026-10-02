@@ -1,12 +1,8 @@
-use super::{Action, Command, HORIZONTAL_PADDING, Update, render::TranscriptCache, theme::Theme};
+use super::{Action, Command, Update, input::editor, render::TranscriptCache};
 use crate::protocol::{AgentState, SessionSummary};
 use crossterm::event::{Event, KeyEventKind};
-use ratatui::{
-    layout::Rect,
-    style::{Modifier, Style},
-    widgets::{Block, Padding},
-};
-use ratatui_textarea::{TextArea, WrapMode};
+use ratatui::layout::Rect;
+use ratatui_textarea::TextArea;
 use tokio::sync::mpsc;
 
 pub enum Screen {
@@ -20,11 +16,13 @@ pub enum Screen {
         loading: bool,
     },
 }
+
 pub struct App {
     pub state: AgentState,
     pub editor: TextArea<'static>,
     pub scroll_from_bottom: usize,
     pub notice: Option<String>,
+    connection_error: Option<String>,
     pub pending_prompt: bool,
     pending_reset: bool,
     pub screen: Screen,
@@ -34,6 +32,7 @@ pub struct App {
     pub clipboard: Option<String>,
     copied_until: Option<std::time::Instant>,
 }
+
 impl App {
     pub fn new(state: AgentState) -> Self {
         Self {
@@ -41,6 +40,7 @@ impl App {
             editor: editor(),
             scroll_from_bottom: 0,
             notice: None,
+            connection_error: None,
             pending_prompt: false,
             pending_reset: false,
             screen: Screen::Conversation,
@@ -51,69 +51,100 @@ impl App {
             copied_until: None,
         }
     }
+
     pub fn update(&mut self, update: Update) {
         match update {
-            Update::State(state) => self.set_state(state),
-            Update::Applied(action, state) => {
-                if action == Action::Prompt {
-                    self.pending_prompt = false;
-                    self.editor = editor();
-                }
-                if action == Action::Session {
-                    self.pending_reset = false;
-                    self.editor = editor();
-                    self.scroll_from_bottom = 0;
-                    self.screen = Screen::Conversation;
-                }
+            Update::State(state) => {
+                self.connection_error = None;
                 self.set_state(state);
-                self.notice = None;
             }
-            Update::Sessions(entries) => {
-                if matches!(self.screen, Screen::Sessions { .. }) {
-                    let selected = entries
-                        .iter()
-                        .position(|entry| entry.id == self.state.session_id)
-                        .unwrap_or(0);
-                    self.screen = Screen::Sessions {
-                        entries,
-                        selected,
-                        loading: false,
-                    };
-                    self.notice = None;
-                }
-            }
-            Update::Error(action, error) => {
-                if action == Some(Action::Prompt) {
-                    self.pending_prompt = false;
-                }
-                if action == Some(Action::Session) {
-                    self.pending_reset = false;
-                }
-                if let Screen::Sessions { loading, .. } = &mut self.screen {
-                    *loading = false;
-                }
-                self.notice = Some(error);
-            }
+            Update::Applied(action, state) => self.apply_action(action, state),
+            Update::Sessions(entries) => self.show_sessions(entries),
+            Update::Error(action, error) => self.operation_failed(action, error),
         }
     }
+
+    fn apply_action(&mut self, action: Action, state: AgentState) {
+        match action {
+            Action::Prompt => {
+                self.pending_prompt = false;
+                self.editor = editor();
+            }
+            Action::Session => {
+                self.pending_reset = false;
+                self.editor = editor();
+                self.scroll_from_bottom = 0;
+                self.screen = Screen::Conversation;
+            }
+            _ => {}
+        }
+        self.set_state(state);
+        self.notice = None;
+        self.connection_error = None;
+    }
+
+    fn show_sessions(&mut self, entries: Vec<SessionSummary>) {
+        self.connection_error = None;
+        if matches!(self.screen, Screen::Sessions { .. }) {
+            let selected = entries
+                .iter()
+                .position(|entry| entry.id == self.state.session_id)
+                .unwrap_or(0);
+            self.screen = Screen::Sessions {
+                entries,
+                selected,
+                loading: false,
+            };
+            self.notice = None;
+        }
+    }
+
+    fn operation_failed(&mut self, action: Option<Action>, error: String) {
+        match action {
+            Some(Action::Prompt) => self.pending_prompt = false,
+            Some(Action::Session) => self.pending_reset = false,
+            _ => {}
+        }
+        if let Screen::Sessions { loading, .. } = &mut self.screen {
+            *loading = false;
+        }
+        if action.is_none() {
+            self.connection_error = Some(error);
+        } else {
+            self.notice = Some(error);
+        }
+    }
+
     fn set_state(&mut self, state: AgentState) {
         if state.session_id != self.state.session_id {
             self.selection.clear();
         }
         self.state = state;
     }
+
     pub fn copied(&mut self, now: std::time::Instant) {
         self.copied_until = Some(now + std::time::Duration::from_secs(1));
     }
+
     pub fn copy_notice_visible(&mut self, now: std::time::Instant) -> bool {
         if self.copied_until.is_some_and(|until| now >= until) {
             self.copied_until = None;
         }
         self.copied_until.is_some()
     }
-    pub fn busy(&self) -> bool {
-        self.state.busy || self.pending_prompt || self.pending_reset
+
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref().or(self.connection_error.as_deref())
     }
+
+    pub(super) fn input_pending(&self) -> bool {
+        self.pending_prompt || self.pending_reset
+    }
+
+    pub fn busy(&self) -> bool {
+        self.state.busy || self.input_pending()
+    }
+
     pub fn handle(&mut self, event: Event, commands: &mpsc::Sender<Command>) -> bool {
         if matches!(event, Event::Key(_) | Event::Paste(_) | Event::Resize(_, _)) {
             self.selection.clear();
@@ -121,7 +152,7 @@ impl App {
         match event {
             Event::Mouse(mouse) => super::mouse::handle(self, mouse),
             Event::Paste(text)
-                if matches!(self.screen, Screen::Conversation) && !self.pending_prompt =>
+                if matches!(self.screen, Screen::Conversation) && !self.input_pending() =>
             {
                 self.editor.insert_str(text.replace('\r', ""));
             }
@@ -132,6 +163,7 @@ impl App {
         }
         false
     }
+
     pub(super) fn request_session(&mut self, commands: &mpsc::Sender<Command>, command: Command) {
         if self.busy() {
             self.notice = Some("Wait for the current operation or cancel generation first.".into());
@@ -139,6 +171,7 @@ impl App {
             self.pending_reset = true;
         }
     }
+
     pub(super) fn send(&mut self, commands: &mpsc::Sender<Command>, command: Command) -> bool {
         match commands.try_send(command) {
             Ok(()) => true,
@@ -148,17 +181,4 @@ impl App {
             }
         }
     }
-}
-fn editor() -> TextArea<'static> {
-    let mut area = TextArea::default();
-    area.set_wrap_mode(WrapMode::Glyph);
-    area.set_style(Theme::panel());
-    area.set_block(
-        Block::default()
-            .padding(Padding::horizontal(HORIZONTAL_PADDING))
-            .style(Theme::panel()),
-    );
-    area.set_cursor_line_style(Style::default());
-    area.set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
-    area
 }

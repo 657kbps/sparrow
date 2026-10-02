@@ -38,28 +38,32 @@ impl RpcClient {
     ) -> Result<T> {
         self.next_id += 1;
         let started = Instant::now();
-        let result = async {
-            let response: Value = self
-            .client
-            .post(&self.endpoint)
-            .bearer_auth(&self.token)
-            .json(
-                &json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}),
-            )
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-            Self::decode(response, self.next_id)
-        }
-        .await;
+        let result = self.request(method, params, self.next_id).await;
         log(
             Level::Debug,
             "RPC request completed",
             json!({"method": method, "durationMs": started.elapsed().as_millis(), "success": result.is_ok()}),
         );
         result
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+        id: u64,
+    ) -> Result<T> {
+        let response: Value = self
+            .client
+            .post(&self.endpoint)
+            .bearer_auth(&self.token)
+            .json(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Self::decode(response, id)
     }
 
     fn decode<T: DeserializeOwned>(response: Value, id: u64) -> Result<T> {

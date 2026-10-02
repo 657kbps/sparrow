@@ -12,6 +12,7 @@ export interface AgentInitialization {
   resume: boolean;
   sessionId?: string;
 }
+
 export interface ActiveAgent {
   state(): AgentState;
   prompt(text: string): void;
@@ -21,6 +22,7 @@ export interface ActiveAgent {
   cycleThinking(): void;
   listSessions(): Promise<SessionSummary[]>;
 }
+
 export type AgentFactory = (options: AgentInitialization) => Promise<ActiveAgent>;
 export type InitializationLoader = (resume: boolean) => Promise<AgentInitialization>;
 
@@ -64,20 +66,37 @@ export class AgentService {
     return agent.state();
   }
 
-  async newSession(): Promise<AgentState> {
-    if (this.pending !== null || this.current().state().busy)
+  newSession(): Promise<AgentState> {
+    return this.replaceSession();
+  }
+
+  resumeSession(id: string): Promise<AgentState> {
+    return this.replaceSession(id);
+  }
+
+  private async replaceSession(id?: string): Promise<AgentState> {
+    this.ensureOpen();
+    if (this.pending !== null || this.current().state().busy) {
       throw new Error('Wait for the active operation to finish');
+    }
+
     const options = this.initialization;
     if (options === null) throw new Error('Initialize the agent first');
-    const config = this.current().configuration();
-    const next = await this.replace(async () => ({
-      config,
-      models: options.models,
-      cwd: options.cwd,
-      sessionDir: options.sessionDir,
-      ...(options.home === undefined ? {} : { home: options.home }),
-      resume: false,
-    }));
+    const previous = this.current();
+    const config = id === undefined ? previous.configuration() : options.config;
+    const next = await this.replace(async () => {
+      // Persist the old session's live selection before either kind of replacement.
+      await previous.cancel();
+      return {
+        config,
+        models: options.models,
+        cwd: options.cwd,
+        sessionDir: options.sessionDir,
+        ...(options.home === undefined ? {} : { home: options.home }),
+        resume: id !== undefined,
+        ...(id === undefined ? {} : { sessionId: id }),
+      };
+    });
     return next.state();
   }
 
@@ -86,29 +105,20 @@ export class AgentService {
     this.current().cycleModel();
     return this.state();
   }
+
   cycleThinking(): AgentState {
     this.ensureSelectionAvailable();
     this.current().cycleThinking();
     return this.state();
   }
+
   listSessions(): Promise<SessionSummary[]> {
     return this.current().listSessions();
   }
-  async resumeSession(id: string): Promise<AgentState> {
-    if (this.pending !== null || this.current().state().busy)
-      throw new Error('Wait for the active operation to finish');
-    const options = this.initialization;
-    if (options === null) throw new Error('Initialize the agent first');
-    const previous = this.current();
-    const next = await this.replace(async () => {
-      await previous.cancel();
-      return { ...options, resume: true, sessionId: id };
-    });
-    return next.state();
-  }
+
   private ensureSelectionAvailable(): void {
-    if (this.pending !== null) throw new Error('Wait for session initialization to finish');
     this.ensureOpen();
+    if (this.pending !== null) throw new Error('Wait for session initialization to finish');
   }
 
   close(): Promise<void> {

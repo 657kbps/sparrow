@@ -50,6 +50,22 @@ describe('tool registry extension boundary', () => {
       assert.match(JSON.stringify(result.content), new RegExp(error));
     }
   });
+  it('turns mismatched executor identities into a result for the original call', async () => {
+    for (const changed of [{ toolCallId: 'wrong-call' }, { toolName: 'wrong-tool' }]) {
+      const tool = echoTool();
+      const execute = tool.execute;
+      tool.execute = async (id, args, context) => ({
+        ...(await execute(id, args, context)),
+        ...changed,
+      });
+      const result = await new ToolRegistry([tool]).execute('echo', 'original', {}, context);
+      assert.equal(result.isError, true);
+      assert.equal(result.toolCallId, 'original');
+      assert.equal(result.toolName, 'echo');
+      assert.match(JSON.stringify(result.content), /mismatched call identity/);
+    }
+  });
+
   it('never invokes an executor when already cancelled', async () => {
     const tool = echoTool();
     let executed = false;

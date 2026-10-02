@@ -34,21 +34,25 @@ const sensitiveKeys = new Set([
   'params',
   'payload',
 ]);
+
 function isSensitiveKey(key: string): boolean {
   const normalized = key.replace(/[_-]/g, '').toLowerCase();
   return sensitiveKeys.has(normalized) || /(?:apikey|token|password|secret)$/.test(normalized);
 }
+
 let active: FileLogger | null = null;
 
 export function registerSecret(value: string): void {
   if (value) secrets.add(value);
 }
+
 export function redactText(text: string): string {
   for (const secret of [...secrets].sort((left, right) => right.length - left.length)) {
     text = text.split(secret).join('[REDACTED]');
   }
   return text.toWellFormed();
 }
+
 function sanitize(value: unknown, depth = 0): unknown {
   if (depth > 8) return '[depth limit]';
   if (typeof value === 'string') return redactText(value).slice(0, 4096).toWellFormed();
@@ -164,6 +168,7 @@ export function initializeLogging(): string {
 
 /** Shared application entry point. Unit tests do not create global log files. */
 export const log: Log = (level, message, fields) => active?.log(level, message, fields);
+
 export function closeLogging(): void {
   active?.close();
   active = null;

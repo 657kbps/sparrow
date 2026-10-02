@@ -3,6 +3,7 @@ use crate::protocol::ConversationItem;
 // One border column followed by two blank columns before the body.
 pub(super) const BODY_INSET: u16 = 3;
 const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
 pub fn duration(milliseconds: u64) -> String {
     if milliseconds >= 3_600_000 {
         format!("{}h", milliseconds / 3_600_000)
@@ -12,6 +13,7 @@ pub fn duration(milliseconds: u64) -> String {
         format!("{:.1}s", milliseconds as f64 / 1000.0)
     }
 }
+
 pub fn heading(item: &ConversationItem, expanded: bool, now: u64) -> String {
     let start = item.started_at.unwrap_or(now);
     if item.status.as_deref() == Some("running") {
@@ -27,9 +29,11 @@ pub fn heading(item: &ConversationItem, expanded: bool, now: u64) -> String {
         )
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn spinner_uses_all_ten_frames_every_eighty_milliseconds() {
         let item: ConversationItem = serde_json::from_value(
@@ -43,6 +47,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn time_boundaries() {
         for (time, text) in [

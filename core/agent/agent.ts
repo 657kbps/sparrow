@@ -10,13 +10,14 @@ import { resolveModel } from '../models/resolver';
 import type { ModelsConfig } from '../models/schema';
 import { nextModel, nextThinking } from '../models/selection';
 import type { AgentState } from '../protocol/state';
-import { recoverInterruptedTools } from '../sessions/recovery';
+import { recoverSession } from '../sessions/recovery';
 import type { Session, SessionRepository } from '../sessions/schema';
 import { createDefaultTools } from '../tools/defaults';
 import type { ToolRegistry } from '../tools/registry';
 import { contextEstimate, projectedMessages } from './context';
 import { systemPrompt } from './instructions';
 import { conversationItems } from './presentation';
+import type { RunOptions } from './run';
 import { runAgent } from './run';
 
 export interface AgentOptions {
@@ -76,7 +77,7 @@ export class Agent {
       this.session.messages.length === 0 ? (options.instructions ?? '') : '';
     this.session.instructionsSent ??= this.session.messages.length > 0;
     this.session.thinkingLevel = this.config.thinkingLevel;
-    recoverInterruptedTools(this.session.messages);
+    recoverSession(this.session);
   }
 
   static async create(options: AgentOptions): Promise<Agent> {
@@ -124,7 +125,13 @@ export class Agent {
     this.revision++;
     const signal = this.controller.signal;
     // Capture connection and settings for all requests, summaries and tools in this turn.
-    this.task = runAgent({
+    this.task = runAgent(this.runOptions(signal))
+      .catch((error: unknown) => this.recordFailure(error, signal))
+      .finally(() => this.finishRun());
+  }
+
+  private runOptions(signal: AbortSignal): RunOptions {
+    return {
       session: this.session,
       store: this.options.store,
       config: this.config,
@@ -147,39 +154,45 @@ export class Agent {
           this.revision++;
         }
       },
-    })
-      .catch((error: unknown) => {
-        this.error = redactText(error instanceof Error ? error.message : String(error));
-        log(
-          signal.aborted ? 'info' : 'error',
-          signal.aborted ? 'Agent generation cancelled' : 'Agent generation failed',
-          { sessionId: this.session.id, error },
-        );
-      })
-      .finally(() => {
-        this.partial = null;
-        this.controller = null;
-        this.task = null;
-        this.revision++;
-        log('info', 'Agent generation completed', {
-          sessionId: this.session.id,
-          failed: this.error !== null,
-        });
-      });
+    };
+  }
+
+  private recordFailure(error: unknown, signal: AbortSignal): void {
+    this.error = redactText(error instanceof Error ? error.message : String(error));
+    log(
+      signal.aborted ? 'info' : 'error',
+      signal.aborted ? 'Agent generation cancelled' : 'Agent generation failed',
+      { sessionId: this.session.id, error },
+    );
+  }
+
+  private finishRun(): void {
+    this.partial = null;
+    this.controller = null;
+    this.task = null;
+    this.revision++;
+    log('info', 'Agent generation completed', {
+      sessionId: this.session.id,
+      failed: this.error !== null,
+    });
   }
 
   configuration(): Config {
     return structuredClone(this.config);
   }
+
   listSessions() {
     return this.options.store.list();
   }
+
   cycleModel(): void {
     this.select(nextModel(this.config, this.options.models));
   }
+
   cycleThinking(): void {
     this.select(nextThinking(this.config, this.options.models));
   }
+
   private select(config: Config): void {
     const connection = resolveModel(config, this.options.models);
     this.config = config;
@@ -195,12 +208,14 @@ export class Agent {
       thinkingLevel: config.thinkingLevel,
     });
   }
+
   async cancel(): Promise<void> {
     this.controller?.abort();
     await this.task;
     if (this.session.messages.some((message) => message.role === 'user'))
       await this.options.store.save(this.session);
   }
+
   private context(): Context {
     return {
       systemPrompt: systemPrompt(

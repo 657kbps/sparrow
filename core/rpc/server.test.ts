@@ -26,6 +26,20 @@ const startTestServer = async (rpc: RPCServer) => {
 };
 
 describe('RPC requests', () => {
+  it('authenticates before reading or applying the request body limit', async (t) => {
+    const rpc = createRPCServer({ authToken: 'private-rpc-token' });
+    t.after(() => rpc.close());
+    const body = 'x'.repeat(4 * 1024 * 1024 + 1);
+    const unauthorized = await rpc.app.request('/rpc', { method: 'POST', body });
+    assert.equal(unauthorized.status, 401);
+    const oversized = await rpc.app.request('/rpc', {
+      method: 'POST',
+      body,
+      headers: { Authorization: 'Bearer private-rpc-token' },
+    });
+    assert.equal(oversized.status, 413);
+  });
+
   it('returns method results', async (t) => {
     const rpc = createTestServer(t);
     rpc.addMethod('echo', (params) => params);

@@ -151,7 +151,8 @@ async fn cycles_models_lists_titles_and_resumes_the_selected_snapshot_through_rp
         .await
         .unwrap();
     assert_eq!(resumed.session_id, initial.session_id);
-    assert_eq!(resumed.model_name, initial.model_name);
+    // Replacing the session flushes its live selection, rather than silently losing it.
+    assert_eq!(resumed.model_name, selected.model_name);
     assert_eq!(resumed.items[0].text, "First message");
     assert!(
         core.client

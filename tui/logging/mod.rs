@@ -1,3 +1,6 @@
+mod redaction;
+
+use redaction::{redact_text, sanitize};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -18,6 +21,7 @@ struct State {
     secrets: Vec<String>,
     failure: Option<String>,
 }
+
 struct FileLogger {
     file: PathBuf,
     directory: PathBuf,
@@ -25,6 +29,7 @@ struct FileLogger {
     level: LevelFilter,
     state: Mutex<State>,
 }
+
 impl FileLogger {
     fn new(directory: &Path, run_id: String, level: LevelFilter) -> Result<Self> {
         let mut builder = fs::DirBuilder::new();
@@ -60,10 +65,7 @@ impl FileLogger {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let mut message = message.to_owned();
-        for secret in &state.secrets {
-            message = message.replace(secret, "[REDACTED]");
-        }
+        let message = redact_text(message, &state.secrets);
         let record = json!({
             "version": 1, "timestampMs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
             "level": level.as_str().to_lowercase(), "component": "tui", "pid": std::process::id(),
@@ -79,10 +81,12 @@ impl FileLogger {
         }
     }
 }
+
 impl Log for FileLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.target() == "sparrow" && metadata.level() <= self.level
     }
+
     fn log(&self, record: &Record<'_>) {
         if !self.enabled(record.metadata()) {
             return;
@@ -95,75 +99,9 @@ impl Log for FileLogger {
             );
         }
     }
+
     fn flush(&self) {
         // Unbuffered writes are already visible on disk; this is not a power-loss guarantee.
-    }
-}
-
-fn sanitize(value: Value, secrets: &[String], depth: usize) -> Value {
-    if depth > 8 {
-        return json!("[depth limit]");
-    }
-    match value {
-        Value::String(mut text) => {
-            for secret in secrets {
-                text = text.replace(secret, "[REDACTED]");
-            }
-            Value::String(text.chars().take(4096).collect())
-        }
-        Value::Array(values) => Value::Array(
-            values
-                .into_iter()
-                .take(64)
-                .map(|v| sanitize(v, secrets, depth + 1))
-                .collect(),
-        ),
-        Value::Object(values) => Value::Object(
-            values
-                .into_iter()
-                .take(64)
-                .map(|(key, value)| {
-                    let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
-                    let sensitive = [
-                        "apikey",
-                        "token",
-                        "authorization",
-                        "password",
-                        "secret",
-                        "credentials",
-                        "cookie",
-                        "setcookie",
-                        "config",
-                        "models",
-                        "headers",
-                        "prompt",
-                        "command",
-                        "output",
-                        "content",
-                        "arguments",
-                        "body",
-                        "messages",
-                        "items",
-                        "state",
-                        "params",
-                        "payload",
-                    ]
-                    .contains(&normalized.as_str())
-                        || ["apikey", "token", "password", "secret"]
-                            .iter()
-                            .any(|suffix| normalized.ends_with(suffix));
-                    (
-                        key,
-                        if sensitive {
-                            json!("[REDACTED]")
-                        } else {
-                            sanitize(value, secrets, depth + 1)
-                        },
-                    )
-                })
-                .collect(),
-        ),
-        value => value,
     }
 }
 
@@ -205,6 +143,7 @@ pub(crate) fn initialize() -> Result<PathBuf> {
 pub(crate) fn log(level: Level, message: &str, fields: Value) {
     log::log!(target: "sparrow", level, "{}", json!({ "message": message, "fields": fields }));
 }
+
 pub(crate) fn register_secret(secret: &str) {
     if let Some(logger) = LOGGER.get()
         && let Ok(mut state) = logger.state.lock()
@@ -217,11 +156,13 @@ pub(crate) fn register_secret(secret: &str) {
             .sort_by_key(|value| std::cmp::Reverse(value.len()));
     }
 }
+
 pub(crate) fn context() -> Option<(PathBuf, String)> {
     LOGGER
         .get()
         .map(|logger| (logger.directory.clone(), logger.run_id.clone()))
 }
+
 pub(crate) fn finish() -> Result<()> {
     if let Some(logger) = LOGGER.get() {
         let state = logger

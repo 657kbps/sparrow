@@ -33,4 +33,5 @@ export const configSchema = z.object({
     })
     .prefault({}),
 });
+
 export type Config = z.infer<typeof configSchema>;

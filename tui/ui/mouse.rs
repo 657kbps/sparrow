@@ -1,5 +1,6 @@
 use super::{App, Screen};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
 pub fn handle(app: &mut App, mouse: MouseEvent) {
     let position = (mouse.column, mouse.row).into();
     match mouse.kind {

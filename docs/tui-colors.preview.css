@@ -1,0 +1,373 @@
+:root {
+  color-scheme: dark;
+  font:
+    14px / 1.5 system-ui,
+    sans-serif;
+  background: #101217;
+  color: #e5e7eb;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+header,
+main,
+footer {
+  max-width: 1600px;
+  margin: auto;
+  padding: 20px;
+}
+h1 {
+  margin: 0;
+  font-size: 24px;
+}
+h2 {
+  margin: 0 0 10px;
+  font-size: 17px;
+}
+p {
+  margin: 8px 0;
+}
+.muted {
+  color: #a5acb8;
+}
+button,
+select,
+input,
+textarea {
+  font: inherit;
+}
+button,
+select,
+input[type="number"] {
+  border: 1px solid #414856;
+  border-radius: 5px;
+  padding: 6px 10px;
+  background: #20252e;
+  color: #e5e7eb;
+}
+button {
+  cursor: pointer;
+}
+button:hover {
+  outline: 1px solid #a5acb8;
+}
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid #8ab4ff;
+}
+button[aria-pressed="true"] {
+  outline: 2px solid #8ab4ff;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.layout {
+  display: grid;
+  grid-template-columns: 285px minmax(330px, 1fr) minmax(350px, 460px);
+  gap: 20px;
+  align-items: start;
+}
+.section {
+  padding: 14px;
+  border: 1px solid #353c48;
+  border-radius: 8px;
+  background: #171b22;
+}
+.targets {
+  display: grid;
+  gap: 6px;
+}
+.target {
+  display: grid;
+  grid-template-columns: 1fr 60px 60px;
+  align-items: center;
+  gap: 5px;
+  padding: 4px;
+}
+.target.active {
+  background: #293343;
+  border-radius: 4px;
+}
+.target-label {
+  padding: 3px;
+}
+.color-button {
+  padding: 4px;
+  font-size: 11px;
+}
+.chip {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  vertical-align: middle;
+  border: 1px solid #77808e;
+  background: var(--sample);
+}
+.toolbar,
+.actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.terminal {
+  font:
+    13px / 1.55 ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    "Liberation Mono",
+    monospace;
+  background: var(--surface-bg);
+  color: var(--surface-fg);
+  min-height: 670px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #414856;
+}
+.messages {
+  flex: 1;
+}
+.message {
+  padding: 0 1ch;
+  margin-bottom: 1.55em;
+}
+.user,
+.tool {
+  padding-top: 1.55em;
+  padding-bottom: 1.55em;
+}
+.user {
+  color: var(--user-fg);
+  background: var(--user-bg);
+}
+.assistant {
+  color: var(--assistant-fg);
+  background: var(--assistant-bg);
+}
+.thinking {
+  color: var(--thinking-fg);
+  background: var(--thinking-bg);
+  font-style: italic;
+}
+.thinking summary {
+  cursor: pointer;
+  list-style: none;
+}
+.thinking summary::-webkit-details-marker {
+  display: none;
+}
+.thinking pre {
+  margin: 0;
+  font: inherit;
+  white-space: pre-wrap;
+}
+.thinking-block {
+  display: grid;
+  grid-template-columns: 1ch minmax(0, 1fr);
+  margin-top: 0.3em;
+}
+.thinking-border {
+  border-left: 1px solid var(--thinkingBorder-fg);
+  background: var(--thinkingBorder-bg);
+}
+.thinking summary:focus-visible {
+  outline: 1px solid currentColor;
+}
+.tool {
+  color: var(--tool-fg);
+  background: var(--tool-bg);
+}
+.tool-success {
+  color: var(--toolSuccess-fg);
+  background: var(--toolSuccess-bg);
+}
+.tool-failure {
+  color: var(--toolFailure-fg);
+  background: var(--toolFailure-bg);
+}
+.tool-name {
+  color: var(--toolName-fg);
+  background: var(--toolName-bg);
+}
+.tool-error {
+  color: var(--toolError-fg);
+  background: var(--toolError-bg);
+}
+.notice {
+  color: var(--notice-fg);
+  background: var(--notice-bg);
+}
+.input {
+  padding: 0 1ch;
+  color: var(--input-fg);
+  background: var(--input-bg);
+}
+.draft {
+  min-height: 1.55em;
+}
+.cursor {
+  display: inline-block;
+  width: 1ch;
+  background: var(--input-fg);
+  color: var(--input-bg);
+}
+.status {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 1.55em;
+}
+.context {
+  color: var(--context-fg);
+  background: var(--context-bg);
+}
+.model {
+  color: var(--model-fg);
+  background: var(--model-bg);
+}
+.path {
+  color: var(--path-fg);
+  background: var(--path-bg);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.code {
+  font: inherit;
+  white-space: pre-wrap;
+  margin: 0;
+  color: var(--code-fg);
+  background: var(--code-bg);
+}
+.keyword {
+  color: var(--keyword-fg);
+  background: var(--keyword-bg);
+}
+.function {
+  color: var(--function-fg);
+  background: var(--function-bg);
+}
+.string {
+  color: var(--string-fg);
+  background: var(--string-bg);
+}
+.number {
+  color: var(--number-fg);
+  background: var(--number-bg);
+}
+.type {
+  color: var(--type-fg);
+  background: var(--type-bg);
+}
+.comment {
+  color: var(--comment-fg);
+  background: var(--comment-bg);
+  font-style: italic;
+}
+.base-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.base-button {
+  display: grid;
+  grid-template-columns: 30px 1fr;
+  gap: 8px;
+  align-items: center;
+  text-align: left;
+  padding: 6px;
+}
+.base-sample {
+  width: 30px;
+  height: 30px;
+  border: 1px solid #77808e;
+  background: var(--sample);
+}
+.base-info {
+  font-size: 12px;
+}
+.hex {
+  display: block;
+  font: 11px monospace;
+  color: #b2bbc9;
+}
+.adjust {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 14px 0;
+}
+#lightness {
+  flex: 1;
+  min-width: 0;
+  accent-color: #8ab4ff;
+}
+#percent {
+  width: 88px;
+}
+.quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 12px 0;
+}
+.quick button {
+  padding: 4px 7px;
+}
+.result {
+  padding: 12px;
+  border-radius: 5px;
+  background: var(--result-bg);
+  color: var(--result-fg);
+  border: 1px solid #77808e;
+}
+#selected {
+  font: 12px / 1.6 monospace;
+  overflow-wrap: anywhere;
+  margin: 10px 0;
+}
+#output {
+  width: 100%;
+  min-height: 220px;
+  background: #101217;
+  color: #e5e7eb;
+  border: 1px solid #414856;
+  border-radius: 5px;
+  padding: 10px;
+  font: 12px / 1.5 monospace;
+}
+#message,
+#draft-note {
+  min-height: 1.5em;
+  color: #b6d3ff;
+}
+@media (max-width: 1200px) {
+  .layout {
+    grid-template-columns: 285px minmax(300px, 1fr);
+  }
+  .picker {
+    grid-column: 1 / -1;
+  }
+}
+@media (max-width: 700px) {
+  .layout {
+    grid-template-columns: 1fr;
+  }
+  .picker {
+    grid-column: auto;
+  }
+  header,
+  main,
+  footer {
+    padding: 12px;
+  }
+  .terminal {
+    min-height: 0;
+  }
+}

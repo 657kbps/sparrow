@@ -23,7 +23,7 @@ pub(crate) async fn run() -> Result<()> {
     };
     let (commands, command_rx) = mpsc::channel(8);
     let (updates_tx, mut updates) = mpsc::channel(8);
-    let worker = tokio::spawn(run_worker(core, command_rx, updates_tx, initial.revision));
+    let worker = tokio::spawn(run_worker(core, command_rx, updates_tx));
     let mut app = App::new(initial);
     let result = ui::run(&mut app, &commands, &mut updates).await;
     // Terminal is restored before shutdown; closed updates unblock a backed-up worker.

@@ -5,6 +5,7 @@ export interface ToolContext {
   cwd: string;
   signal: AbortSignal;
 }
+
 export interface AgentTool {
   declaration: Tool;
   execute(id: string, args: unknown, context: ToolContext): Promise<ToolResultMessage>;
@@ -39,6 +40,9 @@ export class ToolRegistry {
       const started = Date.now();
       log('info', 'Tool execution started', { tool: name, toolCallId: id });
       const result = await tool.execute(id, args, context);
+      if (result.role !== 'toolResult' || result.toolCallId !== id || result.toolName !== name) {
+        throw new Error('Tool executor returned a mismatched call identity');
+      }
       log(result.isError ? 'warn' : 'info', 'Tool execution completed', {
         tool: name,
         toolCallId: id,

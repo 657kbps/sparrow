@@ -13,13 +13,12 @@ type Document = {
 };
 
 const html = readFileSync(new URL('./tui-colors.preview.html', import.meta.url), 'utf8');
-const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
-assert.ok(script);
-const marker = '// Browser editor.';
-assert.ok(script.includes(marker));
-const api = runInNewContext(
-  `${script.split(marker)[0]}\n({ adjustLightness, effectiveColor, validate, defaults, baseColor, themes, terminalTheme, algorithm, bases, formatThinkingDuration, thoughtLabel, spinnerFrame });`,
-) as {
+const scripts = ['tui-colors.themes.js', 'tui-colors.model.js'];
+const source = scripts
+  .map((file) => readFileSync(new URL(file, import.meta.url), 'utf8'))
+  .join('\n');
+// Pure calculation runs without document, localStorage or a browser runtime.
+const api = runInNewContext(`${source}\nglobalThis.SparrowColorRecipes;`) as {
   adjustLightness(hex: string, amount: number): string;
   formatThinkingDuration(elapsedMs: number): string;
   thoughtLabel(expanded: boolean, elapsedMs: number): string;
@@ -53,6 +52,18 @@ function channel(colors: Colors, id: string) {
   assert.ok(entry);
   return entry;
 }
+
+test('loads local assets in dependency order without requiring a server or module loader', () => {
+  const references = [...html.matchAll(/<script src="([^"]+)"><\/script>/g)].map(
+    (match) => match[1],
+  );
+  assert.deepEqual(references, [...scripts, 'tui-colors.preview.js', 'tui-colors.thinking.js']);
+  for (const file of references) {
+    assert.ok(file);
+    assert.doesNotThrow(() => readFileSync(new URL(file, import.meta.url), 'utf8'));
+  }
+  assert.match(html, /href="tui-colors.preview.css"/);
+});
 
 test('keeps all 18 basic colors unchanged at zero adjustment', () => {
   assert.equal(api.bases.length, 18);

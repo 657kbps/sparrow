@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
-import { StringDecoder } from 'node:string_decoder';
 import type { Tool, ToolResultMessage } from '@earendil-works/pi-ai';
 import { Type } from '@earendil-works/pi-ai';
 import { z } from 'zod';
 import type { Config } from '../config/schema';
 import { log } from '../logging/logger';
+import { BoundedOutput } from './output';
 
 export const bashDeclaration: Tool = {
   name: 'bash',
@@ -31,7 +31,18 @@ export type ToolExecutor = (
   execution: ToolExecution,
 ) => Promise<ToolResultMessage>;
 
-/** Kill the entire process group, including grandchildren holding output pipes open. */
+function result(id: string, text: string, isError: boolean): ToolResultMessage {
+  return {
+    role: 'toolResult',
+    toolCallId: id,
+    toolName: 'bash',
+    content: [{ type: 'text', text }],
+    isError,
+    timestamp: Date.now(),
+  };
+}
+
+/** Kill descendants even when they hold pipes open after the shell has already exited. */
 function killGroup(pid: number | undefined): void {
   if (pid === undefined) return;
   try {
@@ -41,59 +52,51 @@ function killGroup(pid: number | undefined): void {
   }
 }
 
-export const executeBash: ToolExecutor = async (id, args, { cwd, signal, limits }) => {
-  const result = (text: string, isError: boolean): ToolResultMessage => ({
-    role: 'toolResult',
-    toolCallId: id,
-    toolName: 'bash',
-    content: [{ type: 'text', text }],
-    isError,
-    timestamp: Date.now(),
-  });
-  const parsed = argumentsSchema.safeParse(args);
-  if (!parsed.success) return result(`Invalid bash arguments: ${parsed.error.message}`, true);
-  if (signal.aborted) return result('Command cancelled before execution.', true);
+function runCommand(
+  id: string,
+  args: z.infer<typeof argumentsSchema>,
+  { cwd, signal, limits }: ToolExecution,
+): Promise<ToolResultMessage> {
   return new Promise((resolve) => {
-    const child = spawn('bash', ['--noprofile', '--norc', '-c', parsed.data.command], {
+    const child = spawn('bash', ['--noprofile', '--norc', '-c', args.command], {
       cwd,
+      // --norc does not disable non-interactive BASH_ENV startup scripts.
+      env: { ...process.env, BASH_ENV: '' },
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    let bytes = 0;
-    let truncated = false;
-    let output = '';
+    const output = new BoundedOutput(limits.maxOutputBytes);
     let failure: string | null = null;
-    const stdoutDecoder = new StringDecoder('utf8');
-    const stderrDecoder = new StringDecoder('utf8');
-    const collect = (decoder: StringDecoder, chunk: Buffer) => {
-      const remaining = Math.max(0, limits.maxOutputBytes - bytes);
-      const kept = chunk.subarray(0, remaining);
-      bytes += kept.length;
-      output += decoder.write(kept);
-      if (kept.length < chunk.length) truncated = true;
-    };
     const stop = (reason: string) => {
+      if (failure !== null) return;
+      failure = reason;
       log(reason === 'Command cancelled.' ? 'info' : 'warn', 'Bash command terminated', {
         toolCallId: id,
         pid: child.pid,
         reason,
       });
-      failure = reason;
       killGroup(child.pid);
     };
     const cancel = () => stop('Command cancelled.');
     const timer = setTimeout(
       () => stop('Command timed out.'),
-      Math.min(parsed.data.timeoutMs ?? limits.timeoutMs, limits.timeoutMs),
+      Math.min(args.timeoutMs ?? limits.timeoutMs, limits.timeoutMs),
     );
+
     signal.addEventListener('abort', cancel, { once: true });
-    child.stdout.on('data', (chunk: Buffer) => collect(stdoutDecoder, chunk));
-    child.stderr.on('data', (chunk: Buffer) => collect(stderrDecoder, chunk));
+    child.stdout.on('data', (chunk: Buffer) => output.collect('stdout', chunk));
+    child.stderr.on('data', (chunk: Buffer) => output.collect('stderr', chunk));
     child.on('error', (error) => {
       failure = error.message;
       log('error', 'Cannot start bash command', { toolCallId: id, error });
     });
-    child.on('close', (code, exitSignal) => {
+    child.once('exit', () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+      // Waiting until "close" deadlocks on background descendants with inherited pipes.
+      killGroup(child.pid);
+    });
+    child.once('close', (code, exitSignal) => {
       clearTimeout(timer);
       signal.removeEventListener('abort', cancel);
       log(failure !== null || code !== 0 ? 'warn' : 'info', 'Bash command exited', {
@@ -101,19 +104,19 @@ export const executeBash: ToolExecutor = async (id, args, { cwd, signal, limits 
         pid: child.pid,
         exitCode: code,
         signal: exitSignal,
-        outputBytes: bytes,
-        truncated,
+        ...output.metadata(),
         reason: failure,
       });
-      // Do not leave background descendants behind after the shell exits.
-      killGroup(child.pid);
-      // Discard an incomplete UTF-8 character cut by the byte limit.
-      if (!truncated) output += stdoutDecoder.end() + stderrDecoder.end();
-      if (truncated) output += `\n[Output truncated at ${limits.maxOutputBytes} bytes]`;
-      output += `\n[${failure ?? (exitSignal ? `Signal: ${exitSignal}` : `Exit code: ${code}`)}]`;
-      resolve(result(output, failure !== null || code !== 0));
+      const status = failure ?? (exitSignal ? `Signal: ${exitSignal}` : `Exit code: ${code}`);
+      resolve(result(id, `${output.finish()}\n[${status}]`, failure !== null || code !== 0));
     });
-    // Cover an abort between the first check and listener registration.
     if (signal.aborted) cancel();
   });
+}
+
+export const executeBash: ToolExecutor = async (id, args, execution) => {
+  const parsed = argumentsSchema.safeParse(args);
+  if (!parsed.success) return result(id, `Invalid bash arguments: ${parsed.error.message}`, true);
+  if (execution.signal.aborted) return result(id, 'Command cancelled before execution.', true);
+  return runCommand(id, parsed.data, execution);
 };

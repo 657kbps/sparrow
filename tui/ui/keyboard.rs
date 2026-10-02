@@ -19,6 +19,7 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
     }
     false
 }
+
 fn shortcut(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> Option<bool> {
     match code {
         KeyCode::Char('d') => return Some(true),
@@ -51,6 +52,7 @@ fn shortcut(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> O
     }
     Some(false)
 }
+
 fn overlay(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> bool {
     match &mut app.screen {
         Screen::Help { scroll } => match code {
@@ -85,6 +87,7 @@ fn overlay(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> bo
     }
     true
 }
+
 fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
@@ -99,22 +102,23 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
                 .modifiers
                 .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
         {
-            if !app.pending_prompt {
+            if !app.input_pending() {
                 app.editor.insert_newline();
             }
         }
         KeyCode::Char('j') if ctrl => {
-            if !app.pending_prompt {
+            if !app.input_pending() {
                 app.editor.insert_newline();
             }
         }
         KeyCode::Enter => submit(app, commands),
-        _ if !app.pending_prompt => {
+        _ if !app.input_pending() => {
             app.editor.input(key);
         }
         _ => {}
     }
 }
+
 fn submit(app: &mut App, commands: &mpsc::Sender<Command>) {
     let text = app.editor.lines().join("\n");
     if text.trim() == "/new" {

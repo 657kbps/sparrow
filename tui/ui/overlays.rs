@@ -9,7 +9,9 @@ use ratatui::{
     text::{Line, Text},
     widgets::Paragraph,
 };
+
 const HELP: &str = "Sparrow Help\n\nEnter sends a message.\nShift+Enter / Ctrl+J inserts a newline.\nShift+Tab changes thinking for the next message.\nCtrl+P changes the model for the next message.\nCtrl+N / /new creates a fresh session.\nCtrl+R lists sessions in the current directory.\nEsc / Ctrl+C cancels the current request.\nCtrl+D exits.\nCtrl+H opens this help. Esc returns to the conversation.\n\nUse the mouse wheel or PageUp / PageDown to scroll. Home / End jumps.\nClick Thinking / Thought to expand or collapse.\nClick expanded thought content to collapse it.\nDrag to select any visible text; release to copy to the clipboard.\nThe terminal must allow OSC 52 clipboard writes.\nThe editor draft is preserved while overlays are open.";
+
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
     match &mut app.screen {

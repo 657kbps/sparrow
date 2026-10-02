@@ -5,6 +5,22 @@ import { agentOptions, waitIdle } from '../testing/agent';
 import { assistant, responseStream } from '../testing/support';
 import { ToolRegistry } from '../tools/registry';
 import { Agent } from './agent';
+import { completedToolCalls } from './run';
+
+it('only releases complete tool calls from successful model responses', () => {
+  const call = {
+    type: 'toolCall' as const,
+    id: 'one',
+    name: 'bash',
+    arguments: { command: 'pwd' },
+  };
+  assert.deepEqual(completedToolCalls(assistant([call], 'toolUse')), [call]);
+  assert.deepEqual(completedToolCalls(assistant([{ type: 'text', text: 'done' }])), []);
+  for (const reason of ['error', 'aborted', 'length'] as const) {
+    assert.throws(() => completedToolCalls(assistant([call], reason)));
+  }
+  assert.throws(() => completedToolCalls(assistant([], 'length')), /output token limit/);
+});
 
 it('continues tools beyond the former turn limit until the model finishes', async () => {
   let calls = 0;

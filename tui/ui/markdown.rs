@@ -25,32 +25,41 @@ fn terminal_style(mut style: Style) -> Style {
 
 #[derive(Clone)]
 struct TerminalStyles;
+
 impl StyleSheet for TerminalStyles {
     fn heading(&self, _level: u8) -> Style {
         Theme::text().add_modifier(Modifier::BOLD)
     }
+
     fn heading_marker(&self, _level: u8) -> &str {
         ""
     }
+
     fn code(&self) -> Style {
         Theme::syntax(0).remove_modifier(Modifier::DIM | Modifier::ITALIC)
     }
+
     fn code_block_fence(&self) -> &str {
         "```"
     }
+
     fn link(&self) -> Style {
         Theme::accent().add_modifier(Modifier::UNDERLINED)
     }
+
     fn blockquote(&self) -> Style {
         Theme::muted()
     }
+
     fn table_header(&self) -> Style {
         Theme::text().add_modifier(Modifier::BOLD)
     }
+
     fn table_border(&self) -> Style {
         Theme::muted()
     }
 }
+
 /// Reparse only a changed message. pulldown-cmark accepts incomplete fences and emphasis.
 /// Raw controls are stripped before Markdown parsing; images remain inert text (no fetch).
 pub(super) fn render(source: &str, width: u16) -> Text<'static> {
@@ -83,15 +92,18 @@ pub(super) fn render(source: &str, width: u16) -> Text<'static> {
             .collect::<Vec<_>>(),
     )
 }
+
 pub(super) fn sanitize(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
         .collect::<String>()
         .replace('\t', "    ")
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn code_uses_text_color_backtick_fences_and_terminal_palette_highlights() {
         let inline = render("Text `plain_value`", 80);
@@ -139,6 +151,7 @@ mod tests {
                 .contains("let value")
         );
     }
+
     #[test]
     fn streams_unclosed_markdown_and_preserves_unicode_styles() {
         for text in [

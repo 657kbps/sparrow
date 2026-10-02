@@ -9,7 +9,8 @@
     "core": "tsx core/main.ts",
     "tui": "cargo run --bin sparrow --",
     "package": "tsx scripts/package.ts",
-    "test:package": "node --import tsx --test \"scripts/**/*.test.ts\""
+    "test:package": "node --import tsx --test \"scripts/**/*.test.ts\"",
+    "test:preview": "node --import tsx --test \"docs/**/*.test.ts\""
   },
   "keywords": [
     "coding-agent",

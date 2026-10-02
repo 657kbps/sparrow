@@ -1,6 +1,6 @@
 # 配色预览与微调配方
 
-打开 `tui-colors.preview.html`，选择各区域的前景 / 背景、基础色和亮度调整，复制或下载配方。页面可直接从本地打开，不需要服务或网络。预览不会直接修改 Sparrow TUI；当前实际 TUI 已应用用户确认的 `tui-colors.approved.json`，后续在预览里的草稿仍独立保存。
+打开 `tui-colors.preview.html`，选择各区域的前景 / 背景、基础色和亮度调整，复制或下载配方。页面及同目录的 `tui-colors.*.js`、`tui-colors.preview.css` 需要一并保留；使用普通脚本加载，仍可直接从本地打开，不需要服务或网络。预览不会直接修改 Sparrow TUI；当前实际 TUI 已应用用户确认的 `tui-colors.approved.json`，后续在预览里的草稿仍独立保存。
 
 ## 基础色与继承
 
@@ -89,10 +89,12 @@ L = 0.299 × R + 0.587 × G + 0.114 × B
 
 ## 草稿与验证
 
+预览按职责分为静态页面/样式、`tui-colors.themes.js` 调色板快照、`tui-colors.model.js` 纯计算和校验、`tui-colors.preview.js` 浏览器编辑器、`tui-colors.thinking.js` 思考演示。纯计算测试不需要 DOM，也不再从 HTML 内联代码截取函数。
+
 新版草稿使用独立的浏览器存储键 `sparrow-tui-color-recipes-v2`，不会修改旧版 `sparrow-tui-custom-colors-v1`。发现旧版草稿时提供备份下载；不将任意 RGB 或 256 色选择悄悄近似转换成基础色配方。浏览器拒绝本地存储或剪贴板访问时，仍可手动复制或下载。
 
 计算与格式校验测试：
 
 ```bash
-node --import tsx --test docs/tui-colors.preview.test.ts
+pnpm run test:preview
 ```

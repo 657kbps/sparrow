@@ -10,6 +10,7 @@ struct Snapshot {
     buffer: Buffer,
     selectable: Vec<Rect>,
 }
+
 impl Snapshot {
     fn allows(&self, position: Position) -> bool {
         self.buffer.area.contains(position)
@@ -25,6 +26,7 @@ pub struct Selection {
     end: Option<Position>,
     dragging: bool,
 }
+
 impl Selection {
     pub fn capture(&mut self, buffer: &Buffer, selectable: Vec<Rect>) {
         self.screen = Some(Snapshot {
@@ -32,12 +34,14 @@ impl Selection {
             selectable,
         });
     }
+
     pub fn clear(&mut self) {
         self.anchor = None;
         self.end = None;
         self.frozen = None;
         self.dragging = false;
     }
+
     pub fn start(&mut self, position: Position) {
         self.clear();
         if self
@@ -50,6 +54,7 @@ impl Selection {
             self.frozen = self.screen.clone();
         }
     }
+
     pub fn drag(&mut self, position: Position) {
         if self
             .anchor
@@ -63,6 +68,7 @@ impl Selection {
             self.dragging = true;
         }
     }
+
     pub fn finish(&mut self, position: Position) -> Option<String> {
         self.anchor?;
         if self.dragging {
@@ -75,6 +81,7 @@ impl Selection {
         self.clear();
         None
     }
+
     pub fn frozen(&self) -> Option<&Buffer> {
         if self.dragging {
             self.frozen.as_ref().map(|screen| &screen.buffer)
@@ -82,9 +89,11 @@ impl Selection {
             None
         }
     }
+
     pub fn is_dragging(&self) -> bool {
         self.dragging
     }
+
     fn bounds(&self) -> Option<(Position, Position)> {
         let (start, end) = (self.anchor?, self.end?);
         if start == end {
@@ -96,6 +105,7 @@ impl Selection {
             (end, start)
         })
     }
+
     pub fn highlight(&self, buffer: &mut Buffer) {
         let Some((start, end)) = self.bounds() else {
             return;
@@ -115,6 +125,7 @@ impl Selection {
             }
         }
     }
+
     fn text(&self) -> String {
         let Some(screen) = self.frozen.as_ref().or(self.screen.as_ref()) else {
             return String::new();
@@ -147,9 +158,11 @@ impl Selection {
         lines.join("\n")
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn copies_visible_lines_in_both_directions_and_preserves_wide_symbols() {
         let mut buffer = Buffer::empty(ratatui::layout::Rect::new(0, 0, 8, 2));

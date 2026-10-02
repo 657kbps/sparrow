@@ -28,6 +28,7 @@ export const exampleDeepseekModels = modelsSchema.parse(
     await readFile(new URL('../../docs/models.deepseek.example.json', import.meta.url), 'utf8'),
   ),
 );
+
 export function testDeepseekModels() {
   const models = structuredClone(exampleDeepseekModels);
   const provider = models.providers.custom;
@@ -35,6 +36,7 @@ export function testDeepseekModels() {
   provider.apiKey = 'test-key';
   return models;
 }
+
 export function testModels() {
   const models = structuredClone(exampleModels);
   const provider = models.providers.openai;
@@ -42,6 +44,7 @@ export function testModels() {
   provider.apiKey = 'test-key';
   return models;
 }
+
 export async function temporaryDirectory(t: TestContext): Promise<string> {
   // Use the home filesystem so cleanup can atomically move the directory to trash.
   const directory = await mkdtemp(path.join(os.homedir(), '.sparrow-test-'));
@@ -52,6 +55,7 @@ export async function temporaryDirectory(t: TestContext): Promise<string> {
   });
   return directory;
 }
+
 export async function writeSettings(
   home: string,
   config: Config = exampleConfig,
@@ -66,18 +70,22 @@ export async function writeSettings(
 export class MemoryStore implements SessionRepository {
   session: Session | null = null;
   readonly snapshots: Session[] = [];
+
   async load(id?: string) {
     if (id !== undefined && this.session?.id !== id) throw new Error('Session not found');
     return structuredClone(this.session);
   }
+
   async list() {
     return [];
   }
+
   async save(session: Session) {
     this.session = structuredClone(session);
     this.snapshots.push(structuredClone(session));
   }
 }
+
 export function assistant(
   content: AssistantMessage['content'],
   stopReason: AssistantMessage['stopReason'] = 'stop',
@@ -100,6 +108,7 @@ export function assistant(
     },
   };
 }
+
 export function responseStream(message: AssistantMessage): AssistantMessageEventStream {
   const stream = new AssistantMessageEventStream();
   stream.push({ type: 'start', partial: message });

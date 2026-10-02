@@ -96,7 +96,6 @@ export const createRPCServer = ({
     }
   };
 
-  app.use('/rpc', bodyLimit({ maxSize: 4 * 1024 * 1024 }));
   if (authToken !== undefined) {
     app.use('/rpc', async (c, next) => {
       const expected = Buffer.from(`Bearer ${authToken}`);
@@ -104,9 +103,11 @@ export const createRPCServer = ({
       if (expected.length !== received.length || !timingSafeEqual(expected, received)) {
         return c.json({ error: 'Unauthorized' }, 401);
       }
-      await next();
+      return next();
     });
   }
+
+  app.use('/rpc', bodyLimit({ maxSize: 4 * 1024 * 1024 }));
 
   app.post('/rpc', async (c) => {
     // Let the RPC library handle parsing, validation and protocol errors.

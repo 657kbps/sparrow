@@ -1,6 +1,7 @@
 use ratatui::style::Color;
 
 pub type Rgb = [u8; 3];
+
 #[derive(Clone)]
 pub struct Palette {
     pub foreground: Rgb,
@@ -9,6 +10,7 @@ pub struct Palette {
     pub truecolor: bool,
     pub limit: usize,
 }
+
 impl Default for Palette {
     fn default() -> Self {
         let mut colors = vec![
@@ -48,6 +50,7 @@ impl Default for Palette {
         }
     }
 }
+
 impl Palette {
     pub fn environment() -> Self {
         let mut palette = Self::default();
@@ -63,6 +66,7 @@ impl Palette {
         };
         palette
     }
+
     pub fn output(&self, rgb: Rgb) -> Color {
         if self.truecolor {
             return Color::Rgb(rgb[0], rgb[1], rgb[2]);
@@ -79,6 +83,7 @@ impl Palette {
         Color::Indexed(nearest as u8)
     }
 }
+
 fn distance(left: Rgb, right: Rgb) -> f64 {
     [0.299, 0.587, 0.114]
         .into_iter()
@@ -86,6 +91,7 @@ fn distance(left: Rgb, right: Rgb) -> f64 {
         .map(|(index, weight)| (f64::from(left[index]) - f64::from(right[index])).powi(2) * weight)
         .sum()
 }
+
 pub fn adjust(rgb: Rgb, amount: f64) -> Rgb {
     if amount == 0.0 {
         return rgb;

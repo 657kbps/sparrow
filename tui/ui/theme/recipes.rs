@@ -23,6 +23,7 @@ pub enum Role {
     Type,
     Comment,
 }
+
 #[derive(Clone, Copy)]
 pub enum Base {
     Foreground,
@@ -30,11 +31,13 @@ pub enum Base {
     Ansi(u8),
     Inherit,
 }
+
 #[derive(Clone, Copy)]
 pub struct Recipe {
     pub base: Base,
     pub lightness: f64,
 }
+
 impl Role {
     pub fn parent(self) -> Self {
         match self {
@@ -53,6 +56,7 @@ impl Role {
             _ => Self::Surface,
         }
     }
+
     pub fn recipe(self, foreground: bool) -> Recipe {
         use Base::*;
         let (base, lightness) = if foreground {

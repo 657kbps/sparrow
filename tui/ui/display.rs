@@ -1,12 +1,14 @@
 use chrono::{DateTime, Local, TimeZone};
 use std::path::Path;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
+
 pub fn home_path(cwd: &str, home: Option<&Path>) -> String {
     if let Some(home) = home
         && let Ok(relative) = Path::new(cwd).strip_prefix(home)
@@ -18,9 +20,11 @@ pub fn home_path(cwd: &str, home: Option<&Path>) -> String {
     }
     cwd.into()
 }
+
 fn plural(number: i64, unit: &str) -> String {
     format!("{number} {unit}{} ago", if number == 1 { "" } else { "s" })
 }
+
 pub fn session_date(updated: f64, now: DateTime<Local>) -> String {
     if !updated.is_finite() {
         return "Unknown date".into();
@@ -43,6 +47,7 @@ pub fn session_date(updated: f64, now: DateTime<Local>) -> String {
     }
     date.format("%Y/%m/%d").to_string()
 }
+
 pub fn list_row(title: &str, date: &str, width: u16) -> String {
     let width = usize::from(width);
     let date_width = UnicodeWidthStr::width(date);
@@ -55,6 +60,7 @@ pub fn list_row(title: &str, date: &str, width: u16) -> String {
         " ".repeat(width.saturating_sub(UnicodeWidthStr::width(title.as_str()) + date_width))
     )
 }
+
 fn truncate(text: &str, width: usize) -> String {
     let mut result = String::new();
     let mut length = 0;
@@ -68,9 +74,11 @@ fn truncate(text: &str, width: usize) -> String {
     }
     result
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn home_prefix_uses_path_components() {
         assert_eq!(
@@ -83,6 +91,7 @@ mod tests {
         );
         assert_eq!(home_path("/home/test", Some(Path::new("/home/test"))), "~");
     }
+
     #[test]
     fn dates_and_plural_forms() {
         let now = Local

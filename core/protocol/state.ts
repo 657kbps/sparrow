@@ -16,11 +16,13 @@ export interface ConversationItem {
   startedAt?: number;
   finishedAt?: number;
 }
+
 export interface SessionSummary {
   id: string;
   title: string;
   updatedAt: number;
 }
+
 export interface AgentState {
   sessionId: string;
   cwd: string;

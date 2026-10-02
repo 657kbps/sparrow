@@ -2,6 +2,7 @@ use std::{fs, path::PathBuf};
 
 /// Keep test data on the home filesystem so cleanup can move it to trash atomically.
 pub struct TestDirectory(pub PathBuf);
+
 impl TestDirectory {
     pub fn new() -> Self {
         let home = dirs::home_dir().expect("home directory");
@@ -10,6 +11,7 @@ impl TestDirectory {
         Self(path)
     }
 }
+
 impl Drop for TestDirectory {
     fn drop(&mut self) {
         let trash = dirs::home_dir().unwrap().join(".local/share/Trash/files");

@@ -7,6 +7,7 @@ export async function waitIdle(agent: Agent): Promise<void> {
   for (let attempt = 0; attempt < 500 && agent.state().busy; attempt++) await setTimeout(2);
   assert.equal(agent.state().busy, false, 'agent did not finish');
 }
+
 export function agentOptions(overrides: Partial<AgentOptions> = {}): AgentOptions {
   return {
     config: structuredClone(exampleConfig),
