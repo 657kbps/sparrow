@@ -10,7 +10,7 @@ pub fn duration(milliseconds: u64) -> String {
     } else if milliseconds >= 60_000 {
         format!("{}m", milliseconds / 60_000)
     } else {
-        format!("{:.1}s", milliseconds as f64 / 1000.0)
+        format!("{:.1}s", milliseconds.max(100) as f64 / 1000.0)
     }
 }
 
@@ -51,7 +51,15 @@ mod tests {
     #[test]
     fn time_boundaries() {
         for (time, text) in [
-            (0, "0.0s"),
+            (0, "0.1s"),
+            (1, "0.1s"),
+            (49, "0.1s"),
+            (50, "0.1s"),
+            (99, "0.1s"),
+            (100, "0.1s"),
+            (149, "0.1s"),
+            (150, "0.1s"),
+            (200, "0.2s"),
             (1000, "1.0s"),
             (59900, "59.9s"),
             (60000, "1m"),
