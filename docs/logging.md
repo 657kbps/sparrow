@@ -17,13 +17,12 @@ log(Level::Info, "Terminal initialized", json!({}));
 两个实现都输出 JSONL，一行一个 JSON 对象，记录格式版本当前为 1：
 
 ```json
-{"version":1,"timestampMs":1780000000000,"level":"info","component":"core","pid":12345,"runId":"<uuid>","message":"Model request started","fields":{"sessionId":"<uuid>","model":"example"}}
+{"version":1,"timestampMs":1780000000000,"level":"info","component":"core","pid":12345,"message":"Model request started","fields":{"sessionId":"<uuid>","model":"example"}}
 ```
 
 - `timestampMs`：Unix 毫秒时间戳。
 - `level`：debug / info / warn / error，默认 info。
-- `component`：core 或 tui；`pid` 为对应进程 ID。
-- `runId`：一次启动的关联 ID。TUI 生成并传给受管 core，两端一致。
+- `component`：core 或 tui；`pid` 为对应进程 ID。记录不含 `runId`，一次启动的关联 ID 只体现在文件名中（见下文）。
 - `message`：事件描述；`fields`：结构化元数据，不覆盖顶层字段。
 
 Node stdout 只输出一次连接握手，不输出常规日志。两端 stderr 只保留 CLI 帮助、错误提示及日志无法初始化/写入时的用户诊断；TUI 在恢复终端后才显示正常错误提示。它们不是额外的日志后端。
@@ -40,7 +39,7 @@ Node stdout 只输出一次连接握手，不输出常规日志。两端 stderr 
 
 如果设置了绝对路径的 `XDG_STATE_HOME`，默认改为 `$XDG_STATE_HOME/sparrow/logs/`。可以使用 `SPARROW_LOG_DIR` 指定绝对路径，或使用 `SPARROW_LOG_LEVEL=debug` 查看 RPC 时长等调试事件；两端使用相同设置。
 
-每次启动创建独立文件，不覆盖历史日志。两端分文件，避免跨进程同时写同一文件的交错问题；通过文件名和记录中的 `runId` 查找同一次运行。core 握手也提供其日志文件路径，TUI 会将此路径记入自己的日志。
+每次启动创建独立文件，不覆盖历史日志。两端分文件，避免跨进程同时写同一文件的交错问题；通过文件名中的 `runId` 查找同一次运行。core 握手也提供其日志文件路径，TUI 会将此路径记入自己的日志。
 
 新建日志目录权限为 `0700`、文件为 `0600`（Unix），不修改用户指定的已有目录权限。日志不放在工作项目中，不应提交到版本控制。当前不自动清理或压缩历史日志，需要用户自行管理磁盘空间。
 

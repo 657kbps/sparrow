@@ -105,7 +105,7 @@ export class FileLogger {
     this.logger = pino(
       {
         level,
-        base: { version: 1, component: 'core', pid: process.pid, runId },
+        base: { version: 1, component: 'core', pid: process.pid },
         messageKey: 'message',
         timestamp: () => `,"timestampMs":${Date.now()}`,
         formatters: { level: (label) => ({ level: label }) },

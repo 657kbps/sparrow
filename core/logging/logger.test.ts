@@ -22,7 +22,6 @@ describe('structured file logger', () => {
       version: 1,
       component: 'core',
       pid: process.pid,
-      runId: 'test-run',
       level: 'info',
       timestampMs: records[0].timestampMs,
       message: 'started',

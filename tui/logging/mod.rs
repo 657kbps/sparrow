@@ -69,7 +69,7 @@ impl FileLogger {
         let record = json!({
             "version": 1, "timestampMs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
             "level": level.as_str().to_lowercase(), "component": "tui", "pid": std::process::id(),
-            "runId": self.run_id, "message": message, "fields": sanitize(fields, &state.secrets, 0),
+            "message": message, "fields": sanitize(fields, &state.secrets, 0),
         });
         let result = (|| -> std::io::Result<()> {
             let mut line = serde_json::to_vec(&record)?;
@@ -237,7 +237,10 @@ mod tests {
         assert_eq!(record["version"], 1);
         assert_eq!(record["component"], "tui");
         assert_eq!(record["level"], "error");
-        assert_eq!(record["runId"], "test-run");
+        assert!(
+            record.get("runId").is_none(),
+            "runId lives in the file name only"
+        );
         assert!(record["timestampMs"].is_u64());
         assert!(record["pid"].is_u64());
         assert_eq!(record["fields"]["nested"]["token"], "[REDACTED]");
