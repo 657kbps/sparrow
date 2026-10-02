@@ -22,6 +22,15 @@ fn approved_recipe_matches_preview_and_nearest_palette_fallback() {
     );
     assert_eq!(color(Role::Tool, false, &palette), Color::Rgb(9, 36, 68));
     assert_eq!(color(Role::Thinking, true, &palette), Color::Indexed(7));
+    assert_eq!(color(Role::Compaction, true, &palette), Color::Indexed(7));
+    assert_eq!(
+        color(Role::MarkdownHeading, true, &palette),
+        Color::Indexed(12)
+    );
+    assert_eq!(
+        color(Role::MarkdownInlineCode, true, &palette),
+        Color::Indexed(2)
+    );
     assert_eq!(color(Role::Keyword, true, &palette), Color::Indexed(3));
     assert_eq!(color(Role::Number, true, &palette), Color::Indexed(13));
     palette.truecolor = false;
@@ -45,6 +54,7 @@ fn compiled_recipes_match_the_approved_export() {
         (Role::Assistant, "assistant"),
         (Role::Thinking, "thinking"),
         (Role::ThinkingBorder, "thinkingBorder"),
+        (Role::Compaction, "compaction"),
         (Role::Tool, "tool"),
         (Role::ToolSuccess, "toolSuccess"),
         (Role::ToolFailure, "toolFailure"),
@@ -55,6 +65,16 @@ fn compiled_recipes_match_the_approved_export() {
         (Role::Model, "model"),
         (Role::Path, "path"),
         (Role::Notice, "notice"),
+        (Role::MarkdownHeading, "markdownHeading"),
+        (Role::MarkdownStrong, "markdownStrong"),
+        (Role::MarkdownEmphasis, "markdownEmphasis"),
+        (Role::MarkdownListMarker, "markdownListMarker"),
+        (Role::MarkdownInlineCode, "markdownInlineCode"),
+        (Role::MarkdownLink, "markdownLink"),
+        (Role::MarkdownQuote, "markdownQuote"),
+        (Role::MarkdownTableHeader, "markdownTableHeader"),
+        (Role::MarkdownTableBorder, "markdownTableBorder"),
+        (Role::MarkdownRule, "markdownRule"),
         (Role::Code, "code"),
         (Role::Keyword, "keyword"),
         (Role::Function, "function"),
@@ -88,6 +108,21 @@ fn compiled_recipes_match_the_approved_export() {
         }
     }
 }
+#[test]
+fn markdown_overlays_preserve_inherited_channels() {
+    assert_eq!(Theme::overlay(Role::MarkdownStrong), Style::default());
+    assert_eq!(Theme::overlay(Role::MarkdownEmphasis), Style::default());
+    assert_eq!(Theme::overlay(Role::MarkdownTableBorder), Style::default());
+    assert_eq!(
+        Theme::overlay(Role::MarkdownHeading),
+        Style::default().fg(Color::Indexed(12))
+    );
+    assert_eq!(
+        Theme::overlay(Role::MarkdownRule),
+        Style::default().fg(Color::Reset)
+    );
+}
+
 #[test]
 fn lightness_handles_black_and_boundaries() {
     assert_eq!(palette::adjust([0; 3], 0.1), [25; 3]);

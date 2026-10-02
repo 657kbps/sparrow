@@ -58,7 +58,7 @@ TUI 只根据这个快照渲染对话、目录、状态栏和内容限高，不�
 
 stream 中的正文/思考/工具参数显示为当前 partial；完成后由完整消息替换，不追加重复文本。显示限高不改变 LLM 上下文或存储消息。`maxTokens` 即使等于 `contextWindow` 也能接受正常 prompt，pi-ai 会按剩余空间调整实际输出上限。
 
-工具调用与对应结果在展示层合并为一个 `toolCall`，不改变存储/provider 消息。工具项增加可选 `toolName`、`command`、`output`、`status: pending|running|success|error`、`startedAt`、`finishedAt`（Unix 毫秒）。孤立结果仍可显示为 `toolResult`；思考和正文分别是 thinking/assistant。thinking 项复用 `status: running|success` 和时间字段表示思考块生命周期，文本生成尚未结束时也可结束思考计时；旧会话缺失计时元数据时显示 `0.0s`。压缩过程中附加 `notice` 项，不把摘要作为普通 assistant 回复展示。
+工具调用与对应结果在展示层合并为一个 `toolCall`，不改变存储/provider 消息。工具项增加可选 `toolName`、`command`、`output`、`status: pending|running|success|error`、`startedAt`、`finishedAt`（Unix 毫秒）。孤立结果仍可显示为 `toolResult`；思考和正文分别是 thinking/assistant。thinking 项复用 `status: running|success` 和时间字段表示思考块生命周期，文本生成尚未结束时也可结束思考计时；旧会话缺失计时元数据时显示 `0.0s`。压缩过程中附加 `notice` 项，带 `status: compacting`，供 TUI 使用独立的压缩状态配色；文本仍为 `Compacting context...`。不把摘要作为普通 assistant 回复展示。
 
 ```typescript
 interface SessionSummary {

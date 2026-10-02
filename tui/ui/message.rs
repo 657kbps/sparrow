@@ -1,4 +1,9 @@
-use super::{markdown, message_layout::MessageLayout, theme::Theme, thinking};
+use super::{
+    markdown,
+    message_layout::MessageLayout,
+    theme::{Role, Theme},
+    thinking,
+};
 use crate::protocol::{ConversationItem, ItemKind, UiOptions};
 use ratatui::text::{Line, Text};
 
@@ -101,8 +106,11 @@ fn item_style(item: &ConversationItem) -> ratatui::style::Style {
         ItemKind::User => Theme::user(),
         ItemKind::Thinking => Theme::thinking(),
         ItemKind::ToolCall | ItemKind::ToolResult => Theme::tool(item.status.as_deref()),
+        ItemKind::Notice if item.status.as_deref() == Some("compacting") => {
+            Theme::style(Role::Compaction)
+        }
         ItemKind::Notice => Theme::error(),
-        _ => Theme::text(),
+        _ => Theme::style(Role::Assistant),
     }
 }
 

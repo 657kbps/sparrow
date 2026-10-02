@@ -37,6 +37,38 @@ pub(super) fn screen(terminal: &Terminal<TestBackend>) -> String {
         .join("\n")
 }
 #[test]
+fn compaction_notice_uses_its_recipe_without_recoloring_errors_or_changing_text() {
+    let mut app = app();
+    let mut compacting = item("notice", "Compacting context...");
+    compacting.status = Some("compacting".into());
+    app.state.items = vec![
+        compacting,
+        item("notice", "Compacting context..."),
+        item("notice", "Request failed"),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = screen(&terminal);
+    let rows = text
+        .lines()
+        .enumerate()
+        .filter_map(|(y, line)| {
+            (line.contains("Compacting context...") || line.contains("Request failed")).then_some(y)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    for (y, foreground) in rows.into_iter().zip([7, 1, 1]) {
+        assert_eq!(
+            terminal.backend().buffer()[(2, y as u16)].fg,
+            Color::Indexed(foreground)
+        );
+    }
+    assert!(!text.contains("Compacted"));
+}
+
+#[test]
 fn reference_layout_has_status_inside_input_path_below_and_no_hints_or_welcome() {
     let mut app = app();
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();

@@ -29,7 +29,9 @@
   function startAnimation() {
     stopAnimation();
     render();
-    if (elapsed === null && !document.hidden) timer = setInterval(render, 80);
+    if (elapsed === null && !document.hidden && byId('terminal').dataset.scene === 'overview') {
+      timer = setInterval(render, 80);
+    }
   }
 
   function finish() {
@@ -49,6 +51,7 @@
   byId('thought-duration').addEventListener('change', render);
   byId('finish-thinking').addEventListener('click', finish);
   byId('restart-thinking').addEventListener('click', restart);
+  document.addEventListener('sparrow:scenechange', startAnimation);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) stopAnimation();
     else startAnimation();

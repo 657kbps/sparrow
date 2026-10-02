@@ -22,6 +22,7 @@ const api = runInNewContext(`${source}\nglobalThis.SparrowColorRecipes;`) as {
   adjustLightness(hex: string, amount: number): string;
   formatThinkingDuration(elapsedMs: number): string;
   thoughtLabel(expanded: boolean, elapsedMs: number): string;
+  compactedLabel(elapsedMs: number): string;
   spinnerFrame(elapsedMs: number): string;
   effectiveColor(
     id: string,
@@ -57,7 +58,13 @@ test('loads local assets in dependency order without requiring a server or modul
   const references = [...html.matchAll(/<script src="([^"]+)"><\/script>/g)].map(
     (match) => match[1],
   );
-  assert.deepEqual(references, [...scripts, 'tui-colors.preview.js', 'tui-colors.thinking.js']);
+  assert.deepEqual(references, [
+    ...scripts,
+    'tui-colors.preview.js',
+    'tui-colors.scenes.js',
+    'tui-colors.thinking.js',
+    'tui-colors.compaction.js',
+  ]);
   for (const file of references) {
     assert.ok(file);
     assert.doesNotThrow(() => readFileSync(new URL(file, import.meta.url), 'utf8'));
@@ -110,7 +117,7 @@ test('inheritance resolves through the actual parent region', () => {
   assert.equal(api.effectiveColor('context', 'background', colors, api.terminalTheme), '#333338');
   assert.equal(api.effectiveColor('code', 'background', colors, api.terminalTheme), '#1d1d20');
   assert.equal(api.effectiveColor('keyword', 'background', colors, api.terminalTheme), '#1d1d20');
-  assert.equal(api.effectiveColor('toolName', 'background', colors, api.terminalTheme), '#2b2b30');
+  assert.equal(api.effectiveColor('toolName', 'background', colors, api.terminalTheme), '#0d3a25');
   channel(colors, 'input').background = { base: 'ansi.4', lightness: 0 };
   assert.equal(api.effectiveColor('model', 'background', colors, api.terminalTheme), '#1e78e4');
   channel(colors, 'surface').background = { base: 'inherit', lightness: 0 };
@@ -128,7 +135,7 @@ test('theme switching recalculates without rewriting recipe values', () => {
 test('validates a complete recipe and returns independent normalized objects', () => {
   const source = document();
   const validated = api.validate(source);
-  assert.equal(Object.keys(validated).length, 22);
+  assert.equal(Object.keys(validated).length, 33);
   assert.equal(JSON.stringify(validated), JSON.stringify(source.colors));
   assert.notEqual(validated, source.colors);
   assert.notEqual(validated.input, source.colors.input);
@@ -153,16 +160,26 @@ test('rejects wrong versions, algorithms, themes and incomplete recipes', () => 
 
 test('adds new preview fields to older recipes without changing existing choices', () => {
   const source = document();
-  for (const id of ['toolSuccess', 'toolFailure', 'thinkingBorder']) delete source.colors[id];
+  const addedIds = [
+    'toolSuccess',
+    'toolFailure',
+    'thinkingBorder',
+    'compaction',
+    ...Object.keys(source.colors).filter((id) => id.startsWith('markdown')),
+  ];
+  for (const id of addedIds) delete source.colors[id];
   channel(source.colors, 'tool').background = { base: 'ansi.8', lightness: -0.2 };
   const before = JSON.stringify(source);
   const normalized = api.validate(source);
   for (const [id, value] of Object.entries(source.colors)) {
     assert.equal(JSON.stringify(normalized[id]), JSON.stringify(value));
   }
-  assert.equal(Object.keys(normalized).length, 22);
+  assert.equal(Object.keys(normalized).length, 33);
   assert.equal(JSON.stringify(source), before);
-  assert.throws(() => api.validate({ ...source, colors: { ...source.colors, toolSuccess: null } }));
+  for (const id of addedIds) {
+    assert.deepEqual(normalized[id], api.defaults()[id]);
+    assert.throws(() => api.validate({ ...source, colors: { ...source.colors, [id]: null } }));
+  }
 });
 
 test('success and failure tool content have independent backgrounds and title inheritance', () => {
@@ -200,6 +217,68 @@ test('formats thinking time at second, minute and hour boundaries', () => {
   assert.throws(() => api.formatThinkingDuration(Number.POSITIVE_INFINITY));
   assert.equal(api.thoughtLabel(false, 1000), '+ Thought · 1.0s');
   assert.equal(api.thoughtLabel(true, 120000), '- Thought · 2m');
+});
+
+test('Markdown and compaction recipes inherit their own regions and remain independent', () => {
+  const colors = api.defaults();
+  channel(colors, 'assistant').background = { base: 'ansi.0', lightness: 0 };
+  for (const id of Object.keys(colors).filter((id) => id.startsWith('markdown'))) {
+    assert.equal(
+      api.effectiveColor(id, 'background', colors, api.terminalTheme),
+      api.baseColor('ansi.0', api.terminalTheme),
+    );
+  }
+  for (const [id, base] of [
+    ['markdownHeading', 'ansi.12'],
+    ['markdownListMarker', 'ansi.5'],
+    ['markdownInlineCode', 'ansi.2'],
+    ['markdownLink', 'ansi.6'],
+    ['markdownQuote', 'ansi.7'],
+    ['markdownTableHeader', 'ansi.3'],
+  ] as const) {
+    assert.equal(
+      api.effectiveColor(id, 'foreground', colors, api.terminalTheme),
+      api.baseColor(base, api.terminalTheme),
+    );
+  }
+  channel(colors, 'markdownHeading').foreground = { base: 'ansi.3', lightness: 0 };
+  channel(colors, 'markdownHeading').background = { base: 'ansi.2', lightness: 0 };
+  assert.notEqual(
+    api.effectiveColor('markdownHeading', 'foreground', colors, api.terminalTheme),
+    api.effectiveColor('markdownLink', 'foreground', colors, api.terminalTheme),
+  );
+  const notice = api.effectiveColor('notice', 'foreground', colors, api.terminalTheme);
+  assert.equal(
+    api.effectiveColor('compaction', 'foreground', colors, api.terminalTheme),
+    api.effectiveColor('thinking', 'foreground', colors, api.terminalTheme),
+  );
+  channel(colors, 'compaction').foreground = { base: 'ansi.6', lightness: 0 };
+  assert.equal(api.effectiveColor('notice', 'foreground', colors, api.terminalTheme), notice);
+  assert.notEqual(
+    api.effectiveColor('compaction', 'foreground', colors, api.terminalTheme),
+    api.effectiveColor('thinking', 'foreground', colors, api.terminalTheme),
+  );
+  const approved = JSON.parse(
+    readFileSync(new URL('./tui-colors.approved.json', import.meta.url), 'utf8'),
+  ) as Document;
+  const normalized = api.validate(approved);
+  for (const [id, value] of Object.entries(approved.colors)) {
+    assert.equal(JSON.stringify(normalized[id]), JSON.stringify(value));
+  }
+});
+
+test('preview defaults match every channel of the approved recipe', () => {
+  const approved = JSON.parse(
+    readFileSync(new URL('./tui-colors.approved.json', import.meta.url), 'utf8'),
+  ) as Document;
+  assert.equal(JSON.stringify(api.defaults()), JSON.stringify(approved.colors));
+});
+
+test('compacted labels share thinking duration formatting without expand markers', () => {
+  for (const elapsed of [0, 1000, 12500, 59900, 60000, 3600000]) {
+    assert.equal(api.compactedLabel(elapsed), `Compacted · ${api.formatThinkingDuration(elapsed)}`);
+  }
+  assert.throws(() => api.compactedLabel(Number.NaN));
 });
 
 test('cycles through the exact requested thinking spinner frames', () => {

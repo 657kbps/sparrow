@@ -12,7 +12,7 @@ export interface ConversationItem {
   toolName?: string;
   command?: string;
   output?: string;
-  status?: 'pending' | 'running' | 'success' | 'error';
+  status?: 'pending' | 'running' | 'success' | 'error' | 'compacting';
   startedAt?: number;
   finishedAt?: number;
 }

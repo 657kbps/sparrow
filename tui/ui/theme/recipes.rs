@@ -5,6 +5,7 @@ pub enum Role {
     Assistant,
     Thinking,
     ThinkingBorder,
+    Compaction,
     Tool,
     ToolSuccess,
     ToolFailure,
@@ -15,6 +16,16 @@ pub enum Role {
     Model,
     Path,
     Notice,
+    MarkdownHeading,
+    MarkdownStrong,
+    MarkdownEmphasis,
+    MarkdownListMarker,
+    MarkdownInlineCode,
+    MarkdownLink,
+    MarkdownQuote,
+    MarkdownTableHeader,
+    MarkdownTableBorder,
+    MarkdownRule,
     Code,
     Keyword,
     Function,
@@ -41,12 +52,22 @@ pub struct Recipe {
 impl Role {
     pub fn parent(self) -> Self {
         match self {
-            Self::ThinkingBorder => Self::Thinking,
+            Self::ThinkingBorder | Self::Compaction => Self::Thinking,
             Self::ToolSuccess | Self::ToolFailure => Self::Tool,
             Self::ToolName => Self::ToolSuccess,
             Self::ToolError => Self::ToolFailure,
             Self::Context | Self::Model => Self::Input,
-            Self::Code => Self::Assistant,
+            Self::Code
+            | Self::MarkdownHeading
+            | Self::MarkdownStrong
+            | Self::MarkdownEmphasis
+            | Self::MarkdownListMarker
+            | Self::MarkdownInlineCode
+            | Self::MarkdownLink
+            | Self::MarkdownQuote
+            | Self::MarkdownTableHeader
+            | Self::MarkdownTableBorder
+            | Self::MarkdownRule => Self::Assistant,
             Self::Keyword
             | Self::Function
             | Self::String
@@ -62,12 +83,19 @@ impl Role {
         let (base, lightness) = if foreground {
             match self {
                 Self::Surface => (Foreground, 0.0),
-                Self::Thinking => (Ansi(7), 0.0),
+                Self::Thinking | Self::Compaction => (Ansi(7), 0.0),
                 Self::ToolName => (Ansi(2), 0.0),
                 Self::ToolError => (Ansi(9), 0.0),
                 Self::Context | Self::Model => (Foreground, -0.3),
                 Self::Path => (Foreground, -0.5),
                 Self::Notice => (Ansi(1), 0.0),
+                Self::MarkdownHeading => (Ansi(12), 0.0),
+                Self::MarkdownListMarker => (Ansi(5), 0.0),
+                Self::MarkdownInlineCode => (Ansi(2), 0.0),
+                Self::MarkdownLink => (Ansi(6), 0.0),
+                Self::MarkdownQuote => (Ansi(7), 0.0),
+                Self::MarkdownTableHeader => (Ansi(3), 0.0),
+                Self::MarkdownRule => (Foreground, 0.0),
                 Self::Code => (Ansi(15), 0.0),
                 Self::Keyword => (Ansi(3), 0.0),
                 Self::Function => (Ansi(12), 0.0),

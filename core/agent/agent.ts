@@ -94,7 +94,9 @@ export class Agent {
     const messages =
       this.partial === null ? this.session.messages : [...this.session.messages, this.partial];
     const items = conversationItems(messages, this.runningTools, this.partial);
-    if (this.compacting) items.push({ kind: 'notice', text: 'Compacting context...' });
+    if (this.compacting) {
+      items.push({ kind: 'notice', text: 'Compacting context...', status: 'compacting' });
+    }
     return {
       sessionId: this.session.id,
       cwd: this.session.cwd,

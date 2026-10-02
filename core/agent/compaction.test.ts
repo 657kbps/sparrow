@@ -171,7 +171,10 @@ it('cancels an active summary without installing a partial projection', {
   await waitIdle(agent);
   agent.prompt('Second');
   while (!summarizing) await setImmediate();
-  assert.ok(agent.state().items.some((item) => item.text === 'Compacting context...'));
+  assert.deepEqual(
+    agent.state().items.find((item) => item.text === 'Compacting context...'),
+    { kind: 'notice', text: 'Compacting context...', status: 'compacting' },
+  );
   await agent.cancel();
   assert.equal(store.session?.compaction, undefined);
   assert.equal(store.session?.messages.length, 3);

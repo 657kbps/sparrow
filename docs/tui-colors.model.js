@@ -9,6 +9,7 @@
     ['assistant', 'LLM 正文'],
     ['thinking', '思考'],
     ['thinkingBorder', '思考 · 左边框'],
+    ['compaction', '上下文压缩 · 状态'],
     ['tool', '工具内容 · 基础'],
     ['toolSuccess', '工具内容 · 成功'],
     ['toolFailure', '工具内容 · 失败'],
@@ -19,6 +20,16 @@
     ['model', '模型状态'],
     ['path', '目录'],
     ['notice', '错误提示'],
+    ['markdownHeading', 'Markdown · 标题'],
+    ['markdownStrong', 'Markdown · 粗体'],
+    ['markdownEmphasis', 'Markdown · 斜体'],
+    ['markdownListMarker', 'Markdown · 列表标记'],
+    ['markdownInlineCode', 'Markdown · 行内代码'],
+    ['markdownLink', 'Markdown · 链接'],
+    ['markdownQuote', 'Markdown · 引用'],
+    ['markdownTableHeader', 'Markdown · 表头'],
+    ['markdownTableBorder', 'Markdown · 表格边线'],
+    ['markdownRule', 'Markdown · 分隔线'],
     ['code', '代码默认'],
     ['keyword', '代码 · 关键字'],
     ['function', '代码 · 函数'],
@@ -29,6 +40,17 @@
   ];
   const parents = {
     thinkingBorder: 'thinking',
+    compaction: 'thinking',
+    markdownHeading: 'assistant',
+    markdownStrong: 'assistant',
+    markdownEmphasis: 'assistant',
+    markdownListMarker: 'assistant',
+    markdownInlineCode: 'assistant',
+    markdownLink: 'assistant',
+    markdownQuote: 'assistant',
+    markdownTableHeader: 'assistant',
+    markdownTableBorder: 'assistant',
+    markdownRule: 'assistant',
     toolSuccess: 'tool',
     toolFailure: 'tool',
     toolName: 'toolSuccess',
@@ -43,7 +65,22 @@
     type: 'code',
     comment: 'code',
   };
-  const addedParts = new Set(['thinkingBorder', 'toolSuccess', 'toolFailure']);
+  const addedParts = new Set([
+    'thinkingBorder',
+    'toolSuccess',
+    'toolFailure',
+    'compaction',
+    'markdownHeading',
+    'markdownStrong',
+    'markdownEmphasis',
+    'markdownListMarker',
+    'markdownInlineCode',
+    'markdownLink',
+    'markdownQuote',
+    'markdownTableHeader',
+    'markdownTableBorder',
+    'markdownRule',
+  ]);
   const ansiNames = [
     '黑',
     '红',
@@ -87,21 +124,35 @@
       foreground: recipe('terminal.foreground'),
       background: recipe('terminal.background'),
     };
-    for (const id of ['user', 'input']) colors[id].background = recipe('terminal.background', 0.1);
-    colors.tool.background = recipe('terminal.background', 0.066667);
-    colors.toolSuccess.background = recipe('terminal.background', 0.066667);
-    colors.toolFailure.background = recipe('terminal.background', 0.12);
-    colors.thinking.foreground = recipe('terminal.foreground', -0.35);
+    colors.user.background = recipe('terminal.background', 0.05);
+    colors.input.background = recipe('terminal.background', 0.1);
+    colors.tool.background = recipe('ansi.4', -0.7);
+    colors.toolSuccess.background = recipe('ansi.2', -0.7);
+    colors.toolFailure.background = recipe('ansi.1', -0.7);
+    for (const id of ['context', 'model']) {
+      colors[id].foreground = recipe('terminal.foreground', -0.3);
+    }
+    colors.path.foreground = recipe('terminal.foreground', -0.5);
+    colors.markdownRule.foreground = recipe('terminal.foreground');
     const foregrounds = [
-      ['toolName', 4],
-      ['toolError', 1],
+      ['thinking', 7],
+      ['compaction', 7],
+      ['toolName', 2],
+      ['toolError', 9],
       ['notice', 1],
-      ['keyword', 5],
-      ['function', 4],
+      ['markdownHeading', 12],
+      ['markdownListMarker', 5],
+      ['markdownInlineCode', 2],
+      ['markdownLink', 6],
+      ['markdownQuote', 7],
+      ['markdownTableHeader', 3],
+      ['code', 15],
+      ['keyword', 3],
+      ['function', 12],
       ['string', 2],
-      ['number', 3],
-      ['type', 6],
-      ['comment', 2],
+      ['number', 13],
+      ['type', 11],
+      ['comment', 8],
     ];
     for (const [id, index] of foregrounds) colors[id].foreground = recipe(`ansi.${index}`);
     return colors;
@@ -200,6 +251,10 @@
     return `${expanded ? '-' : '+'} Thought · ${formatThinkingDuration(elapsedMs)}`;
   }
 
+  function compactedLabel(elapsedMs) {
+    return `Compacted · ${formatThinkingDuration(elapsedMs)}`;
+  }
+
   globalThis.SparrowColorRecipes = {
     definitions,
     bases,
@@ -216,5 +271,6 @@
     spinnerFrame,
     formatThinkingDuration,
     thoughtLabel,
+    compactedLabel,
   };
 })();

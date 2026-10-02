@@ -23,6 +23,10 @@
       "foreground": { "base": "inherit", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     },
+    "compaction": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
     "tool": {
       "foreground": { "base": "inherit", "lightness": 0 },
       "background": { "base": "ansi.4", "lightness": -0.7 }
@@ -61,6 +65,46 @@
     },
     "notice": {
       "foreground": { "base": "ansi.1", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownHeading": {
+      "foreground": { "base": "ansi.12", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownStrong": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownEmphasis": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownListMarker": {
+      "foreground": { "base": "ansi.5", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownInlineCode": {
+      "foreground": { "base": "ansi.2", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownLink": {
+      "foreground": { "base": "ansi.6", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownQuote": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownTableHeader": {
+      "foreground": { "base": "ansi.3", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownTableBorder": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownRule": {
+      "foreground": { "base": "terminal.foreground", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     },
     "code": {

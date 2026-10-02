@@ -44,6 +44,18 @@ impl Theme {
             .bg(color(role, false, &palette))
     }
 
+    /// Inherited channels must not override the enclosing Markdown region.
+    pub fn overlay(role: Role) -> Style {
+        let mut style = Self::style(role);
+        if matches!(role.recipe(true).base, Base::Inherit) {
+            style.fg = None;
+        }
+        if matches!(role.recipe(false).base, Base::Inherit) {
+            style.bg = None;
+        }
+        style
+    }
+
     pub fn text() -> Style {
         Self::style(Role::Surface)
     }

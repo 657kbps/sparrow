@@ -197,6 +197,8 @@
     renderBases(item);
     renderAdjustment(item);
     renderSelection(item);
+    byId('terminal').style.setProperty('--terminal-blue', baseColor('ansi.4', theme));
+    byId('terminal').style.setProperty('--terminal-cyan', baseColor('ansi.6', theme));
     byId('theme').value = theme;
     byId('output').value = JSON.stringify(exportData(), null, 2);
     byId('theme-source').textContent =
@@ -261,7 +263,7 @@
       colors = defaults();
       save();
       render();
-      byId('message').textContent = '已恢复默认配方。';
+      byId('message').textContent = '已恢复已确认配方。';
     });
     byId('copy').addEventListener('click', copyRecipe);
     byId('download').addEventListener('click', () =>
