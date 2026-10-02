@@ -19,6 +19,7 @@ pub(super) struct InputLayout {
     status: Rect,
     edge: Rect,
     directory: Rect,
+    content_rows: usize,
 }
 
 impl InputLayout {
@@ -52,6 +53,7 @@ impl InputLayout {
                 area.width.saturating_sub(1),
                 area.height.min(1),
             ),
+            content_rows: rows,
         }
     }
 
@@ -67,7 +69,7 @@ impl InputLayout {
     pub fn draw(&self, frame: &mut Frame, app: &mut App) -> Option<Position> {
         frame.render_widget(Block::default().style(Theme::panel()), self.panel);
         configure_editor(&mut app.editor);
-        frame.render_widget(&app.editor, self.editor);
+        draw_editor(frame, &mut app.editor, self.editor, self.content_rows);
         let cursor = cursor_position(frame, self.editor);
         draw_edge(frame, self.edge);
         draw_status(frame, app, self.status);
@@ -115,6 +117,57 @@ pub(super) fn editor_rows(editor: &TextArea<'_>, width: u16) -> usize {
 pub(super) fn editor_height(terminal_height: u16, rows: usize) -> u16 {
     rows.min(usize::from(terminal_height.saturating_sub(8).clamp(1, 12)))
         .max(1) as u16
+}
+
+/// Draw the editor and pull its viewport back when it stayed scrolled past the last row.
+///
+/// `TextArea` moves its viewport only to follow the cursor, so deleting lines or growing the
+/// panel can leave the view scrolled past the end of the text, which draws blank rows below the
+/// last line. The first pass gives the viewport top: the cursor is always kept in view, so its
+/// drawn row is its screen row minus that top. The second pass redraws the editor with the
+/// viewport pulled back when the top row sits past the last content row.
+fn draw_editor(frame: &mut Frame, editor: &mut TextArea<'_>, area: Rect, rows: usize) {
+    frame.render_widget(&*editor, area);
+    let Some(mut overshoot) = scroll_overshoot(frame, editor, area, rows) else {
+        return;
+    };
+    // Shifting the text up leaves the cells the first pass wrote below the new line ends, so
+    // the second pass starts from a clean area. This also drops the old cursor highlight.
+    clear_area(frame, area);
+    while overshoot > 0 {
+        let step = i16::try_from(overshoot).unwrap_or(i16::MAX);
+        editor.scroll((-step, 0));
+        overshoot -= usize::from(step.unsigned_abs());
+    }
+    frame.render_widget(&*editor, area);
+}
+
+fn clear_area(frame: &mut Frame, area: Rect) {
+    let buffer = frame.buffer_mut();
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            buffer[(x, y)].reset();
+        }
+    }
+}
+
+/// Rows by which the editor viewport sits past the last content row.
+///
+/// The result is capped at how far the viewport can move up while keeping the cursor on the row
+/// where it was drawn: `rows` is counted with the wrapping used for the panel layout, which can
+/// differ from the wrapping inside `TextArea` for text with tabs or spaces.
+fn scroll_overshoot(
+    frame: &mut Frame,
+    editor: &TextArea<'_>,
+    area: Rect,
+    rows: usize,
+) -> Option<usize> {
+    let cursor = cursor_position(frame, area)?;
+    let drawn = usize::from(cursor.y.saturating_sub(area.y));
+    let top = editor.screen_cursor().row.saturating_sub(drawn);
+    let last_top = rows.saturating_sub(usize::from(area.height));
+    let limit = usize::from(area.height.saturating_sub(1)).saturating_sub(drawn);
+    Some(top.saturating_sub(last_top).min(limit)).filter(|overshoot| *overshoot > 0)
 }
 
 fn draw_edge(frame: &mut Frame, area: Rect) {

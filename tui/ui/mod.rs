@@ -9,6 +9,8 @@ mod commands;
 mod diagnostic_test;
 mod display;
 #[cfg(test)]
+mod editor_scroll_test;
+#[cfg(test)]
 mod half_padding_test;
 mod input;
 mod input_history;
