@@ -1,4 +1,6 @@
-use super::{Action, Command, Update, input::editor, render::TranscriptCache};
+use super::{
+    Action, Command, Update, input::editor, input_history::InputHistory, render::TranscriptCache,
+};
 use crate::protocol::{AgentState, ConversationItem, ItemKind, SessionSummary};
 use crossterm::event::{Event, KeyEventKind};
 use ratatui::layout::Rect;
@@ -32,6 +34,7 @@ struct Notice {
 pub struct App {
     pub state: AgentState,
     pub editor: TextArea<'static>,
+    pub(super) input_history: InputHistory,
     pub scroll_from_bottom: usize,
     pub(super) diagnostics: Vec<Diagnostic>,
     connection_error: Option<String>,
@@ -42,6 +45,7 @@ pub struct App {
     pub(super) cache: TranscriptCache,
     pub selection: super::selection::Selection,
     pub clipboard: Option<String>,
+    clipboard_copy_pending: bool,
     pub(super) clipboard_paste_pending: bool,
     notice: Option<Notice>,
 }
@@ -52,6 +56,7 @@ impl App {
         let mut app = Self {
             state,
             editor: editor(),
+            input_history: InputHistory::default(),
             scroll_from_bottom: 0,
             diagnostics: Vec::new(),
             connection_error: None,
@@ -62,6 +67,7 @@ impl App {
             cache: TranscriptCache::default(),
             selection: super::selection::Selection::default(),
             clipboard: None,
+            clipboard_copy_pending: false,
             clipboard_paste_pending: false,
             notice: None,
         };
@@ -88,10 +94,12 @@ impl App {
             Action::Prompt => {
                 self.pending_prompt = false;
                 self.editor = editor();
+                self.input_history.reset();
             }
             Action::Session => {
                 self.pending_reset = false;
                 self.editor = editor();
+                self.input_history.reset();
                 self.scroll_from_bottom = 0;
                 self.screen = Screen::Conversation;
             }
@@ -141,6 +149,7 @@ impl App {
             .clone()
             .filter(|error| new_session || self.state.error.as_ref() != Some(error));
         if new_session {
+            self.input_history.reset();
             self.selection.clear();
             self.diagnostics.clear();
             self.connection_error = None;
@@ -159,7 +168,33 @@ impl App {
     }
 
     pub fn copied(&mut self, now: std::time::Instant) {
+        if self.clipboard_copy_pending {
+            self.clipboard_copy_pending = false;
+            self.editor = editor();
+            self.input_history.reset();
+        }
         self.show_notice("Copied", now);
+    }
+
+    pub(super) fn request_input_copy(&mut self) {
+        if !matches!(self.screen, Screen::Conversation) || self.input_pending() {
+            return;
+        }
+        let text = self.editor.lines().join("\n");
+        if !text.is_empty() {
+            self.clipboard = Some(text);
+            self.clipboard_copy_pending = true;
+        }
+    }
+
+    pub(super) fn finish_clipboard_copy(&mut self, result: std::io::Result<()>) {
+        match result {
+            Ok(()) => self.copied(std::time::Instant::now()),
+            Err(error) => {
+                self.clipboard_copy_pending = false;
+                self.record_error(format!("Cannot copy to clipboard: {error}"));
+            }
+        }
     }
 
     pub(super) fn show_notice(&mut self, text: &'static str, now: std::time::Instant) {
@@ -201,7 +236,10 @@ impl App {
     }
 
     pub(super) fn input_pending(&self) -> bool {
-        self.pending_prompt || self.pending_reset || self.clipboard_paste_pending
+        self.pending_prompt
+            || self.pending_reset
+            || self.clipboard_paste_pending
+            || self.clipboard_copy_pending
     }
 
     pub fn busy(&self) -> bool {
@@ -221,6 +259,7 @@ impl App {
         }
         match result {
             Ok(super::paste::Paste::Text(text)) => {
+                self.input_history.reset();
                 self.editor.insert_str(text.replace('\r', ""));
             }
             Ok(super::paste::Paste::UnsupportedImage) => {
@@ -239,6 +278,7 @@ impl App {
             Event::Paste(text)
                 if matches!(self.screen, Screen::Conversation) && !self.input_pending() =>
             {
+                self.input_history.reset();
                 self.editor.insert_str(text.replace('\r', ""));
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {

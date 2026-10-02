@@ -1,5 +1,6 @@
 use super::{App, Command, Screen};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui_textarea::CursorMove;
 use tokio::sync::mpsc;
 
 pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> bool {
@@ -44,11 +45,7 @@ fn shortcut(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> O
                 };
             }
         }
-        KeyCode::Char('c') => {
-            if app.busy() {
-                app.send(commands, Command::Cancel);
-            }
-        }
+        KeyCode::Char('c') => app.request_input_copy(),
         _ => return None,
     }
     Some(false)
@@ -104,18 +101,37 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
                 .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
         {
             if !app.input_pending() {
+                app.input_history.reset();
                 app.editor.insert_newline();
             }
         }
         KeyCode::Char('j') if ctrl => {
             if !app.input_pending() {
+                app.input_history.reset();
                 app.editor.insert_newline();
             }
         }
         KeyCode::Enter => submit(app, commands),
-        _ if !app.input_pending() => {
-            app.editor.input(key);
+        KeyCode::Up if key.modifiers.is_empty() && !app.input_pending() => {
+            if app.editor.screen_cursor().row == 0 {
+                if app.editor.cursor().1 == 0 || app.input_history.browsing() {
+                    app.input_history
+                        .previous(&app.state.items, &mut app.editor);
+                } else {
+                    app.editor.move_cursor(CursorMove::Head);
+                }
+            } else {
+                app.editor.input(key);
+            }
         }
+        KeyCode::Down if key.modifiers.is_empty() && !app.input_pending() => {
+            let before = app.editor.cursor();
+            app.editor.input(key);
+            if app.editor.cursor() == before && app.input_history.browsing() {
+                app.input_history.next(&app.state.items, &mut app.editor);
+            }
+        }
+        _ if !app.input_pending() && app.editor.input(key) => app.input_history.reset(),
         _ => {}
     }
 }

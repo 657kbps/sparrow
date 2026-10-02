@@ -153,10 +153,14 @@ fn session_replacement_blocks_edits_until_acknowledged_and_preserves_failed_draf
         key(KeyCode::Char('x'), KeyModifiers::NONE),
         key(KeyCode::Enter, KeyModifiers::ALT),
         key(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        key(KeyCode::Up, KeyModifiers::NONE),
+        key(KeyCode::Down, KeyModifiers::NONE),
     ] {
         app.handle(event, &tx);
     }
     assert_eq!(app.editor.lines().join("\n"), "original draft");
+    assert!(app.clipboard.is_none());
     app.update(Update::Error(
         Some(Action::Session),
         "cannot replace".into(),
@@ -252,7 +256,7 @@ fn handles_newlines_scroll_cancel_and_exit() {
     app.handle(key(KeyCode::End, KeyModifiers::CONTROL), &tx);
     assert_eq!(app.scroll_from_bottom, 0);
     app.state.busy = true;
-    assert!(!app.handle(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+    assert!(!app.handle(key(KeyCode::Esc, KeyModifiers::NONE), &tx));
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     app.state.busy = false;
     assert!(!app.handle(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));

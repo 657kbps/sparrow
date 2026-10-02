@@ -82,10 +82,7 @@ pub(crate) async fn run(
             paste_task = Some(Box::pin(super::paste::read()));
         }
         if let Some(text) = app.clipboard.take() {
-            match super::clipboard::copy(&text) {
-                Ok(()) => app.copied(std::time::Instant::now()),
-                Err(error) => app.record_error(format!("Cannot copy selection: {error}")),
-            }
+            app.finish_clipboard_copy(super::clipboard::copy(&text));
         }
         std::io::stdout().sync_update(|_| draw_frame(&mut terminal, app))??;
         tokio::select! {

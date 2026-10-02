@@ -11,9 +11,12 @@ mod display;
 #[cfg(test)]
 mod half_padding_test;
 mod input;
+mod input_history;
 #[cfg(test)]
 mod interaction_test;
 mod keyboard;
+#[cfg(test)]
+mod keyboard_test;
 mod markdown;
 mod markdown_emphasis;
 mod message;
