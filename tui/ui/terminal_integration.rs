@@ -1,4 +1,7 @@
-use std::io::{self, Write};
+use std::{
+    borrow::Cow,
+    io::{self, Write},
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::{Command, event::Event, terminal::SetTitle};
@@ -7,6 +10,8 @@ use crate::protocol::{AgentState, ItemKind, PermissionRequest};
 
 // Leave room for titles, metadata, base64 expansion and tmux wrapping below 2 KiB.
 const MAX_BODY_BYTES: usize = 1024;
+// Ghostty 1.3.1 copies only 255 raw bytes, potentially splitting a UTF-8 character.
+const MAX_GHOSTTY_BODY_BYTES: usize = 255;
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +152,7 @@ impl vte::Perform for Preview {
 enum Protocol {
     Kitty,
     Osc9,
+    Ghostty,
     Osc777,
 }
 
@@ -154,11 +160,9 @@ impl Protocol {
     fn detect(program: &str, term: &str, kitty_window: bool) -> Self {
         if program == "kitty" || term == "xterm-kitty" || kitty_window {
             Self::Kitty
-        } else if program == "ghostty"
-            || term == "xterm-ghostty"
-            || term.contains("foot")
-            || term.contains("rxvt")
-        {
+        } else if program == "ghostty" || term == "xterm-ghostty" {
+            Self::Ghostty
+        } else if term.contains("foot") || term.contains("rxvt") {
             Self::Osc777
         } else {
             // iTerm2, WezTerm and other OSC 9 implementations; unsupported terminals ignore it.
@@ -177,9 +181,27 @@ impl Protocol {
             ),
             Self::Osc9 if body.is_empty() => format!("\x1b]9;{title}\x1b\\"),
             Self::Osc9 => format!("\x1b]9;{title}: {body}\x1b\\"),
-            Self::Osc777 => format!("\x1b]777;notify;{title};{body}\x1b\\"),
+            Self::Ghostty | Self::Osc777 => {
+                let body = if self == Self::Ghostty {
+                    limited_body(body, MAX_GHOSTTY_BODY_BYTES)
+                } else {
+                    Cow::Borrowed(body.as_str())
+                };
+                format!("\x1b]777;notify;{title};{body}\x1b\\")
+            }
         }
     }
+}
+
+fn limited_body(body: &str, max_bytes: usize) -> Cow<'_, str> {
+    if body.len() <= max_bytes {
+        return Cow::Borrowed(body);
+    }
+    let mut end = max_bytes - '…'.len_utf8();
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(format!("{}…", body[..end].trim_end()))
 }
 
 /// Send via the TTY, not a local desktop process, so SSH notifications originate
@@ -262,8 +284,8 @@ mod tests {
             ("kitty", "xterm-256color", false, Protocol::Kitty),
             ("", "xterm-kitty", false, Protocol::Kitty),
             ("tmux", "tmux-256color", true, Protocol::Kitty),
-            ("ghostty", "xterm-ghostty", false, Protocol::Osc777),
-            ("", "xterm-ghostty", false, Protocol::Osc777),
+            ("ghostty", "xterm-256color", false, Protocol::Ghostty),
+            ("", "xterm-ghostty", false, Protocol::Ghostty),
             ("", "foot", false, Protocol::Osc777),
             ("iTerm.app", "xterm-256color", false, Protocol::Osc9),
             ("WezTerm", "xterm-256color", false, Protocol::Osc9),
@@ -307,7 +329,12 @@ mod tests {
             let notification = Notification::error(&source);
             assert!(notification.body.len() <= MAX_BODY_BYTES);
             assert!(notification.body.ends_with('…'));
-            for protocol in [Protocol::Kitty, Protocol::Osc9, Protocol::Osc777] {
+            for protocol in [
+                Protocol::Kitty,
+                Protocol::Osc9,
+                Protocol::Ghostty,
+                Protocol::Osc777,
+            ] {
                 let sequence = protocol.notification(&notification);
                 for tmux in [false, true] {
                     let mut output = Vec::new();
@@ -361,7 +388,12 @@ mod tests {
         let notification = Notification::error(
             "detail;\x1b]0;Injected\x07\x1b[?1049l\u{009d}9;attack\u{009c} visible",
         );
-        for protocol in [Protocol::Kitty, Protocol::Osc9, Protocol::Osc777] {
+        for protocol in [
+            Protocol::Kitty,
+            Protocol::Osc9,
+            Protocol::Ghostty,
+            Protocol::Osc777,
+        ] {
             let mut capture = Capture::default();
             vte::Parser::new().advance(
                 &mut capture,
@@ -385,12 +417,85 @@ mod tests {
                     assert_eq!(capture.osc[0].len(), 2);
                     assert_eq!(capture.osc[0][0], "9");
                 }
-                Protocol::Osc777 => {
+                Protocol::Ghostty | Protocol::Osc777 => {
                     assert_eq!(capture.osc.len(), 1);
                     assert_eq!(capture.osc[0].len(), 4);
                     assert_eq!(capture.osc[0][2], "An error occurred");
                     assert_eq!(capture.osc[0][3], notification.body);
                 }
+            }
+        }
+    }
+
+    fn osc777_body(sequence: &str) -> &str {
+        sequence
+            .splitn(4, ';')
+            .nth(3)
+            .unwrap()
+            .strip_suffix("\x1b\\")
+            .unwrap()
+    }
+
+    #[test]
+    fn ghostty_keeps_long_chinese_markdown_valid_when_its_body_buffer_is_255_bytes() {
+        // The start of the reported reply: Ghostty's raw 255-byte cut splits a character.
+        let reply = r#"完成重命名。现在两个字段的职责和名称如下：
+
+| 字段 | 含义 |
+|---|---|
+| `defaultThinkingLevel`（string，默认 `"off"`） | 原名 `thinkingLevel`，默认模型（及当前会话）的 thinking 名称 |
+| `modelThinkingLevels`（record，`provider/model` → 名称） | 原本次新增的按模型默认值 |"#;
+        let notification = Notification::new("Complete", [reply]);
+        assert!(std::str::from_utf8(&notification.body.as_bytes()[..255]).is_err());
+        let protocol = Protocol::detect("ghostty", "xterm-ghostty", false);
+        let sequence = protocol.notification(&notification);
+        let body = osc777_body(&sequence);
+        assert!(body.len() <= 255);
+        assert!(body.starts_with("完成重命名。"));
+        assert!(body.ends_with('…'));
+        assert!(std::str::from_utf8(&body.as_bytes()[..body.len().min(255)]).is_ok());
+        // Other OSC 777 terminals keep the original, longer preview.
+        assert_eq!(
+            osc777_body(&Protocol::Osc777.notification(&notification)),
+            notification.body
+        );
+    }
+
+    #[test]
+    fn ghostty_body_limit_handles_exact_limits_and_multibyte_boundaries() {
+        let protocol = Protocol::detect("ghostty", "xterm-ghostty", false);
+        for source in [
+            String::new(),
+            "Done".into(),
+            "a".repeat(254),
+            "a".repeat(255),
+            "中".repeat(85),
+            format!("{}😀", "a".repeat(251)),
+        ] {
+            let notification = Notification::error(&source);
+            assert_eq!(osc777_body(&protocol.notification(&notification)), source);
+        }
+        for source in [
+            "a".repeat(256),
+            "中".repeat(86),
+            format!("{}中", "a".repeat(253)),
+            format!("{}😀", "a".repeat(252)),
+            format!("{} 世界", "a".repeat(251)),
+            "中文👩‍💻;".repeat(1000),
+        ] {
+            let notification = Notification::error(&source);
+            let sequence = protocol.notification(&notification);
+            let body = osc777_body(&sequence);
+            assert!(body.len() <= 255);
+            assert!(body.ends_with('…'));
+            let prefix = body.strip_suffix('…').unwrap();
+            assert!(!prefix.ends_with(' '));
+            assert!(notification.body.starts_with(prefix));
+            for tmux in [false, true] {
+                let mut output = Vec::new();
+                write_sequence(&mut output, &sequence, tmux).unwrap();
+                assert!(std::str::from_utf8(&output).is_ok());
+                assert!(output.len() < 2048);
             }
         }
     }
@@ -468,7 +573,12 @@ mod tests {
 
     #[test]
     fn all_notification_protocols_send_only_while_the_tab_is_unfocused() {
-        for protocol in [Protocol::Kitty, Protocol::Osc9, Protocol::Osc777] {
+        for protocol in [
+            Protocol::Kitty,
+            Protocol::Osc9,
+            Protocol::Ghostty,
+            Protocol::Osc777,
+        ] {
             let mut integration = Integration {
                 protocol,
                 tmux: false,

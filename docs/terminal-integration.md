@@ -28,7 +28,7 @@ TUI 启用终端焦点报告（DEC 模式 1004），通过 `FocusGained` / `Focu
 
 ## 内容与长度保护
 
-- 正文最多 **1024 个 UTF-8 字节**，不是 1024 个字符。超长内容在完整 Unicode 字符边界截断，并用 `…` 标记；省略号计入上限。标题、协议字段、kitty 的 Base64 编码及 tmux 透传包装后的总输出保持在 2048 字节以内。
+- 正文最多 **1024 个 UTF-8 字节**，不是 1024 个字符；Ghostty 为兼容其通知缓冲区，发送时进一步限制为 **255 个 UTF-8 字节**，避免终端截断中文或 emoji 后因编码无效而显示空白。超长内容在完整 Unicode 字符边界截断，并用 `…` 标记；省略号计入上限。标题、协议字段、kitty 的 Base64 编码及 tmux 透传包装后的总输出保持在 2048 字节以内。
 - 最多扫描原始内容的前 16 KiB，避免巨大回复、工具输入或不可见控制序列造成无界处理；扫描上限导致截断时也会显示 `…`。
 - 使用终端序列解析器移除 ANSI、OSC、DCS 指令，过滤控制字符及双向文字覆盖等不可见字符，防止正文注入新的终端指令或提前结束通知。
 - 换行和连续空白压缩为空格；半角分号 `;` 显示为全角 `；`，避免被 OSC 777 当作额外字段。仅调整通知预览，不改写会话、错误记录或执行命令。
@@ -41,7 +41,8 @@ TUI 启用终端焦点报告（DEC 模式 1004），通过 `FocusGained` / `Focu
 | 终端 | 协议 |
 | --- | --- |
 | kitty（`TERM_PROGRAM=kitty`、`TERM=xterm-kitty` 或存在 `KITTY_WINDOW_ID`） | OSC 99，带标题、正文和点击聚焦请求 |
-| Ghostty、foot、rxvt（根据 `TERM_PROGRAM` 或 `TERM` 识别） | OSC 777 |
+| Ghostty（`TERM_PROGRAM=ghostty` 或 `TERM=xterm-ghostty`） | OSC 777，正文最多 255 个 UTF-8 字节 |
+| foot、rxvt（根据 `TERM` 识别） | OSC 777 |
 | iTerm2、WezTerm 及未识别的终端 | OSC 9，合并为 `标题: 正文`；空正文时只发送标题，协议无法单独指定标题 |
 
 每次只发送一种通知协议，避免支持多个协议的终端重复弹出。协议识别使用启动环境，不修改用户的终端配置。不支持相应协议的终端通常忽略请求；程序不能保证所有终端都能弹通知或点击聚焦。还需要允许终端的通知权限，系统勿扰模式或终端自身的前台通知过滤可能阻止显示。Ghostty 需启用 `desktop-notifications`（默认开启）。
@@ -53,3 +54,4 @@ TUI 启用终端焦点报告（DEC 模式 1004），通过 `FocusGained` / `Focu
 - [kitty 桌面通知（OSC 99）](https://sw.kovidgoyal.net/kitty/desktop-notifications/)
 - [iTerm2 Escape Codes（OSC 9）](https://iterm2.com/documentation-escape-codes.html)
 - [Ghostty desktop-notifications](https://ghostty.org/docs/config/reference#desktop-notifications)
+- [Ghostty 1.3.1 通知缓冲区与字节截断实现](https://github.com/ghostty-org/ghostty/blob/v1.3.1/src/termio/stream_handler.zig#L1427-L1442)
