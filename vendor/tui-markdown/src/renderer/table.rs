@@ -17,7 +17,7 @@ use crate::StyleSheet;
 const HORIZONTAL_BORDER: char = '─';
 const VERTICAL_BORDER: &str = "│";
 const TOP_BORDER: BorderGlyphs = BorderGlyphs::new('┌', '┬', '┐');
-const HEADER_SEPARATOR: BorderGlyphs = BorderGlyphs::new('├', '┼', '┤');
+const SEPARATOR: BorderGlyphs = BorderGlyphs::new('├', '┼', '┤');
 const BOTTOM_BORDER: BorderGlyphs = BorderGlyphs::new('└', '┴', '┘');
 
 impl<'a, 'theme, I, S> TextWriter<'a, 'theme, I, S>
@@ -174,17 +174,21 @@ impl<'a> TableBuilder<'a> {
 
         let top_border = TOP_BORDER.render(&column_widths, border_style);
         let header = self.header.render(&column_widths, &self.alignments, styles);
-        let header_separator = HEADER_SEPARATOR.render(&column_widths, border_style);
-        let body = self
-            .rows
-            .iter()
-            .flat_map(|row| row.render(&column_widths, &self.alignments, styles));
+        let separator = SEPARATOR.render(&column_widths, border_style);
         let bottom_border = BOTTOM_BORDER.render(&column_widths, border_style);
 
         let mut lines = vec![top_border];
         lines.extend(header);
-        lines.push(header_separator);
-        lines.extend(body);
+        lines.push(separator);
+        // Give every body row its own rule, like the header separator; the last row ends at the
+        // bottom border instead of a duplicate rule. Wrapped cell lines stay inside one row.
+        let mut rows = self.rows.iter().peekable();
+        while let Some(row) = rows.next() {
+            lines.extend(row.render(&column_widths, &self.alignments, styles));
+            if rows.peek().is_some() {
+                lines.push(SEPARATOR.render(&column_widths, border_style));
+            }
+        }
         lines.push(bottom_border);
         lines
     }
@@ -504,6 +508,7 @@ mod tests {
                 │                   │ up front, so     │
                 │                   │ there's no       │
                 │                   │ deferred path.   │
+                ├───────────────────┼──────────────────┤
                 │ recommendedAction │ No such field on │
                 │ s non-empty       │ the engine       │
                 │                   │ response.        │
@@ -1126,6 +1131,7 @@ mod tests {
                 │ A   │ B │
                 ├─────┼───┤
                 │ one │   │
+                ├─────┼───┤
                 │ x   │ y │
                 └─────┴───┘"}
         );
@@ -1248,7 +1254,9 @@ mod tests {
                 │ Value     │
                 ├───────────┤
                 │ # heading │
+                ├───────────┤
                 │ > quote   │
+                ├───────────┤
                 │ - list    │
                 └───────────┘"}
         );
@@ -1373,6 +1381,7 @@ mod tests {
         │ Name │ Value │
         ├──────┼───────┤
         │ foo  │ bar   │
+        ├──────┼───────┤
         │ baz  │ qux   │
         └──────┴───────┘
         ");

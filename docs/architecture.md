@@ -42,7 +42,7 @@ tui/
 - Rust 各目录通过 `mod.rs` 暴露必要入口，内部实现保持私有；UI/worker 的内部消息位于 `ui/commands.rs`，不混入 JSON-RPC DTO。
 - TypeScript 测试与实现同目录，`test:core` 递归收集 `core/**/*.test.ts`；共享测试辅助代码不能被生产模块引用。无需为每个文件建立仅做转发的接口层。
 
-TUI 只负责输入交互和渲染，另保留必需的 RPC 通信、本地 core 启停及文件日志基础设施。core 负责配置、模型、工具、工作目录、会话及其余业务逻辑，不依赖终端。模型调用使用现有 `pi-ai`；HTTP 路由和 JSON-RPC 使用 Hono 与 `json-rpc-2.0`；配置参数使用 Zod 校验。TUI 编辑器使用 `ratatui-textarea`，Markdown 使用 vendored 的 `tui-markdown`（仅新增 `Options::syntax_set`）与 Syntect，语法集来自 `two-face`，语法 token 在绘制前映射到已确认的基础色/亮度配方，文字折行及行数统计复用 Ratatui Paragraph，不自建编辑器。
+TUI 只负责输入交互和渲染，另保留必需的 RPC 通信、本地 core 启停及文件日志基础设施。core 负责配置、模型、工具、工作目录、会话及其余业务逻辑，不依赖终端。模型调用使用现有 `pi-ai`；HTTP 路由和 JSON-RPC 使用 Hono 与 `json-rpc-2.0`；配置参数使用 Zod 校验。TUI 编辑器使用 `ratatui-textarea`，Markdown 使用 vendored 的 `tui-markdown`（新增 `Options::syntax_set`，并参考 pi-agent 为表格表体行间补上分隔线）与 Syntect，语法集来自 `two-face`，语法 token 在绘制前映射到已确认的基础色/亮度配方，文字折行及行数统计以 Ratatui Paragraph 的空白处理为基准，并在其上为中日韩文本增加字间断行机会与基本禁则，不自建编辑器。
 
 ## Agent 状态
 

@@ -3,7 +3,7 @@
 本目录是 `tui-markdown` 0.3.10 的 vendored 副本（上游：<https://github.com/joshka/tui-markdown>，
 MIT OR Apache-2.0，许可证文本见同目录 `LICENSE-MIT` 与 `LICENSE-APACHE`），
 根 `Cargo.toml` 通过 `[patch.crates-io]` 引用。上游把语法集写死为 syntect 自带的 75 种语法，
-没有注入入口，所以这里只加了一个最小选项：`Options::syntax_set`。
+没有注入入口，所以这里只做最小改动：`Options::syntax_set` 注入点和表格表体行间分隔线。
 
 ## `Options::syntax_set`
 
@@ -15,6 +15,15 @@ MIT OR Apache-2.0，许可证文本见同目录 `LICENSE-MIT` 与 `LICENSE-APACH
 
 sparrow 传入的是启动时构建一次、进程内共享的语法集，所以这里取 `&'static SyntaxSet`；
 如果需要支持调用方自己构造的临时语法集，可改成借用或持有所有权的形式。
+
+## 表格行分隔线
+
+- `src/renderer/table.rs`：`TableBuilder::render` 在表体每行之后插入一条与表头相同的分隔线
+  （`SEPARATOR`，原 `HEADER_SEPARATOR`），最后一行以底边框结束，不重复画线；同一逻辑行的
+  折行内容保持在同一行块内。
+- 参考 pi-agent（pi-tui）的 `renderTable`：它同样在除最后一行外的每条表体行后插入
+  `separatorLine`。sparrow 沿用本地 `StyleSheet::table_border` 给分隔线着色，与表头分隔线
+  和边框一致。
 
 ## 重新同步上游
 
