@@ -1,3 +1,5 @@
+packages:
+  - tui-preview
 allowBuilds:
   '@google/genai': true
   esbuild: true

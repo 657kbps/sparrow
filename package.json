@@ -12,7 +12,9 @@
     "tui": "cargo run --bin sparrow --",
     "package": "tsx scripts/package.ts",
     "test:package": "node --import tsx --test \"scripts/**/*.test.ts\"",
-    "test:preview": "node --import tsx --test \"docs/**/*.test.ts\""
+    "preview:dev": "pnpm --filter @sparrow/tui-preview preview:dev",
+    "preview:build": "pnpm --filter @sparrow/tui-preview preview:build",
+    "preview:serve": "pnpm --filter @sparrow/tui-preview preview:serve"
   },
   "keywords": [
     "coding-agent",

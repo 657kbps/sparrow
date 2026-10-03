@@ -1,5 +1,5 @@
 // Preview snapshots only. The terminal UI queries its own palette at startup.
-globalThis.SparrowColorThemes = {
+export const themes = {
   'ghostty-adwaita-dark': [
     '#1d1d20',
     '#ffffff',
