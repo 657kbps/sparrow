@@ -2,7 +2,11 @@
 //!
 //! Ratatui does not expose its word wrapper. The untrimmed wrapping rules below
 //! are adapted from ratatui-widgets 0.3.2 (src/reflow.rs), with parity tests against
-//! Paragraph. Reuse Ratatui's grapheme segmentation, cell widths and styles.
+//! Paragraph for the whitespace handling. On top of that, CJK text gets break
+//! opportunities between characters with basic kinsoku rules, so Chinese and
+//! Japanese fill each row like a CJK typesetter instead of moving a whole
+//! sentence to the next row. Latin words, identifiers and URLs stay whole.
+//! Reuse Ratatui's grapheme segmentation, cell widths and styles.
 //!
 //! The MIT License (MIT)
 //! Copyright (c) 2016-2022 Florian Dehau
@@ -121,70 +125,315 @@ impl Widget for MessageRow<'_> {
 
 /// Match Paragraph's Wrap { trim: false }, emitting each row without a full
 /// message-sized grapheme buffer. Pending storage is limited to one word/row.
+/// Between graphemes, CJK break opportunities end the pending word.
 fn wrap_line<'a>(
     line: &'a Line<'_>,
     style: Style,
     width: u16,
     mut emit: impl FnMut(&[StyledGrapheme<'a>]),
 ) {
-    let mut row = Vec::new();
-    let mut word = Vec::new();
-    let mut whitespace = VecDeque::new();
-    let (mut row_width, mut word_width, mut whitespace_width) = (0, 0, 0);
-    let mut non_whitespace_previous = false;
-    let mut emitted = false;
-
+    let mut wrapper = Wrapper::new(width);
+    let mut previous: Option<(char, bool)> = None;
     for grapheme in line.styled_graphemes(style) {
+        let whitespace = grapheme.is_whitespace();
+        if let Some((previous, false)) = previous
+            && !whitespace
+            && let Some(current) = grapheme.symbol.chars().next()
+            && allows_break(previous, current)
+        {
+            wrapper.break_at(&mut emit);
+        }
+        previous = grapheme.symbol.chars().next_back().map(|c| (c, whitespace));
+        wrapper.push(grapheme, &mut emit);
+    }
+    wrapper.finish(&mut emit);
+}
+
+/// One line being wrapped. The ratatui state machine is kept intact; only
+/// [`Wrapper::break_at`] adds CJK break opportunities.
+struct Wrapper<'a> {
+    width: u16,
+    row: Vec<StyledGrapheme<'a>>,
+    word: Vec<StyledGrapheme<'a>>,
+    whitespace: VecDeque<StyledGrapheme<'a>>,
+    row_width: u16,
+    word_width: u16,
+    whitespace_width: u16,
+    non_whitespace_previous: bool,
+    /// The pending word contains a CJK grapheme, so CJK rules may split it.
+    word_cjk: bool,
+    emitted: bool,
+}
+
+impl<'a> Wrapper<'a> {
+    fn new(width: u16) -> Self {
+        Self {
+            width,
+            row: Vec::new(),
+            word: Vec::new(),
+            whitespace: VecDeque::new(),
+            row_width: 0,
+            word_width: 0,
+            whitespace_width: 0,
+            non_whitespace_previous: false,
+            word_cjk: false,
+            emitted: false,
+        }
+    }
+
+    /// Append the finished pending word to the row (ratatui's `word_found` step).
+    fn commit(&mut self) {
+        self.row.extend(self.whitespace.drain(..));
+        self.row_width += self.whitespace_width;
+        self.row.append(&mut self.word);
+        self.row_width += self.word_width;
+        self.whitespace_width = 0;
+        self.word_width = 0;
+        self.word_cjk = false;
+    }
+
+    /// Emit the pending row, dropping whitespace that fitted in it (ratatui's
+    /// `line_full`/`word_overflow` step).
+    fn flush(&mut self, emit: &mut impl FnMut(&[StyledGrapheme<'a>])) {
+        let mut remaining = self.width.saturating_sub(self.row_width);
+        emit(&self.row);
+        self.emitted = true;
+        self.row.clear();
+        self.row_width = 0;
+        while let Some(space) = self.whitespace.front() {
+            let space_width = space.symbol.cell_width();
+            if space_width > remaining {
+                break;
+            }
+            self.whitespace_width -= space_width;
+            remaining -= space_width;
+            self.whitespace.pop_front();
+        }
+    }
+
+    fn push(&mut self, grapheme: StyledGrapheme<'a>, emit: &mut impl FnMut(&[StyledGrapheme<'a>])) {
         let is_whitespace = grapheme.is_whitespace();
         let symbol_width = grapheme.symbol.cell_width();
-        if symbol_width > width {
-            continue;
+        if symbol_width > self.width {
+            return;
         }
-        let word_found = non_whitespace_previous && is_whitespace;
-        let overflow = row.is_empty() && word_width + whitespace_width + symbol_width > width;
+        let word_found = self.non_whitespace_previous && is_whitespace;
+        let overflow = self.row.is_empty()
+            && self.word_width + self.whitespace_width + symbol_width > self.width;
         if word_found || overflow {
-            row.extend(whitespace.drain(..));
-            row_width += whitespace_width;
-            row.append(&mut word);
-            row_width += word_width;
-            whitespace_width = 0;
-            word_width = 0;
-        }
-        let line_full = row_width >= width;
-        let word_overflow = symbol_width > 0 && row_width + whitespace_width + word_width >= width;
-        if line_full || word_overflow {
-            let mut remaining = width.saturating_sub(row_width);
-            emit(&row);
-            emitted = true;
-            row.clear();
-            row_width = 0;
-            while let Some(space) = whitespace.front() {
-                let space_width = space.symbol.cell_width();
-                if space_width > remaining {
-                    break;
-                }
-                whitespace_width -= space_width;
-                remaining -= space_width;
-                whitespace.pop_front();
+            // A real whitespace flushes the word without checking it against
+            // the row; for CJK words that would let a wide glyph cross the
+            // edge, so end the row before committing them.
+            if word_found
+                && self.word_cjk
+                && !self.row.is_empty()
+                && self.row_width + self.whitespace_width + self.word_width > self.width
+            {
+                self.flush(emit);
             }
-            if is_whitespace && whitespace.is_empty() {
-                continue;
+            self.commit();
+        }
+        let line_full = self.row_width >= self.width;
+        let word_overflow = symbol_width > 0
+            && self.row_width + self.whitespace_width + self.word_width >= self.width;
+        if line_full || word_overflow {
+            self.flush(emit);
+            if is_whitespace && self.whitespace.is_empty() {
+                return;
+            }
+            // The row was flushed while a word was still growing. Mixed-width
+            // words can already exceed an empty row by now, so emit the word
+            // first instead of letting it overflow the row it is appended to.
+            if !self.word.is_empty()
+                && (self.word_cjk || grapheme_cjk(&grapheme))
+                && self.word_width + self.whitespace_width + symbol_width > self.width
+            {
+                self.commit();
+                self.flush(emit);
             }
         }
         if is_whitespace {
-            whitespace_width += symbol_width;
-            whitespace.push_back(grapheme);
+            self.whitespace_width += symbol_width;
+            self.whitespace.push_back(grapheme);
         } else {
-            word_width += symbol_width;
-            word.push(grapheme);
+            self.word_width += symbol_width;
+            self.word_cjk |= grapheme_cjk(&grapheme);
+            self.word.push(grapheme);
         }
-        non_whitespace_previous = !is_whitespace;
+        self.non_whitespace_previous = !is_whitespace;
     }
-    row.extend(whitespace);
-    row.append(&mut word);
-    if !row.is_empty() || !emitted {
-        emit(&row);
+
+    /// A CJK break opportunity ends the pending word. A real whitespace reaches
+    /// `commit` through `word_found`, which does not check the width of a
+    /// one-grapheme word; doing that here keeps wide CJK glyphs inside the row.
+    fn break_at(&mut self, emit: &mut impl FnMut(&[StyledGrapheme<'a>])) {
+        if self.word.is_empty() {
+            return;
+        }
+        if !self.row.is_empty()
+            && self.row_width + self.whitespace_width + self.word_width > self.width
+        {
+            self.flush(emit);
+        }
+        self.commit();
+        if self.row_width >= self.width {
+            self.flush(emit);
+        }
     }
+
+    fn finish(mut self, emit: &mut impl FnMut(&[StyledGrapheme<'a>])) {
+        // The tail word is appended without another fit check in ratatui. For a
+        // CJK word that would let the last wide glyph cross the row edge, so
+        // emit the row first and give the word its own row (it always fits one).
+        if self.word_cjk && self.row_width + self.whitespace_width + self.word_width > self.width {
+            if !self.row.is_empty() {
+                self.flush(emit);
+            }
+            self.commit();
+            if !self.row.is_empty() {
+                emit(&self.row);
+            }
+            return;
+        }
+        self.row.extend(self.whitespace);
+        self.row.append(&mut self.word);
+        if !self.row.is_empty() || !self.emitted {
+            emit(&self.row);
+        }
+    }
+}
+
+/// Whether a grapheme takes part in CJK line breaking (and may need the
+/// wide-glyph fit checks added on top of ratatui's whitespace handling).
+fn grapheme_cjk(grapheme: &StyledGrapheme<'_>) -> bool {
+    grapheme
+        .symbol
+        .chars()
+        .any(|character| break_class(character) != BreakClass::Glue)
+}
+
+/// Line-breaking class for CJK-aware wrapping. The sets follow the spirit of
+/// UAX #14, limited to the rules that matter for mixed CJK text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BreakClass {
+    /// Letters, digits, ASCII punctuation and everything else: adjacent glue
+    /// stays together so words, identifiers and URLs remain whole.
+    Glue,
+    /// Opening brackets and quotes: a line must not end with one of these.
+    Open,
+    /// Closing brackets and quotes: a line must not start with one of these.
+    /// Non-East-Asian forms attach to a following word character (UAX #14 LB30).
+    CloseBracket,
+    /// Closing punctuation and nonstarters: a line must not start with one of
+    /// these, but may end with one.
+    Close,
+    /// Ideographs, kana, Hangul and fullwidth forms: breakable on both sides.
+    Cjk,
+}
+
+fn break_class(character: char) -> BreakClass {
+    match character {
+        '（' | '【' | '《' | '「' | '『' | '〈' | '〔' | '〖' | '〘' | '〚' | '［' | '｛'
+        | '｟' | '｢' | '“' | '‘' | '«' | '‹' | '(' | '[' | '{' => BreakClass::Open,
+        '）' | '】' | '》' | '」' | '』' | '〉' | '〕' | '〗' | '〙' | '〛' | '］' | '｝'
+        | '｠' | '｣' | '”' | '’' | '»' | '›' | ')' | ']' | '}' => {
+            BreakClass::CloseBracket
+        }
+        '、' | '。' | '，' | '．' | '：' | '；' | '！' | '？' | '％' | '…' | '‥' | '·' | '・'
+        | '｡' | '､' | '･' | 'ー' | '々' | '〻' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' | 'ｰ' | 'ﾞ' | 'ﾟ'
+        | '—' | '–' | '～' | '〜' | '〰' => BreakClass::Close,
+        _ if is_small_kana(character) => BreakClass::Close,
+        _ if is_cjk_character(character) => BreakClass::Cjk,
+        _ => BreakClass::Glue,
+    }
+}
+
+/// Small kana and phonetic extensions attach to the character before them.
+fn is_small_kana(character: char) -> bool {
+    matches!(
+        character,
+        '\u{3041}' | '\u{3043}' | '\u{3045}' | '\u{3047}' | '\u{3049}' | '\u{3063}'
+            | '\u{3083}' | '\u{3085}' | '\u{3087}' | '\u{308E}' | '\u{3095}' | '\u{3096}'
+            | '\u{30A1}' | '\u{30A3}' | '\u{30A5}' | '\u{30A7}' | '\u{30A9}' | '\u{30C3}'
+            | '\u{30E3}' | '\u{30E5}' | '\u{30E7}' | '\u{30EE}' | '\u{30F5}' | '\u{30F6}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF67}'..='\u{FF6F}'
+    )
+}
+
+/// CJK scripts and symbols, including fullwidth and compatibility forms.
+fn is_cjk_character(character: char) -> bool {
+    matches!(
+        character,
+        '\u{2E80}'..='\u{2EFF}'   // CJK radicals supplement
+            | '\u{2F00}'..='\u{2FDF}'   // Kangxi radicals
+            | '\u{3000}'..='\u{303F}'   // CJK symbols and punctuation
+            | '\u{3040}'..='\u{309F}'   // Hiragana
+            | '\u{30A0}'..='\u{30FF}'   // Katakana
+            | '\u{3100}'..='\u{312F}'   // Bopomofo
+            | '\u{3130}'..='\u{318F}'   // Hangul compatibility jamo
+            | '\u{3190}'..='\u{319F}'   // Kanbun
+            | '\u{31A0}'..='\u{31BF}'   // Bopomofo extended
+            | '\u{31C0}'..='\u{31EF}'   // CJK strokes
+            | '\u{31F0}'..='\u{31FF}'   // Katakana phonetic extensions
+            | '\u{3200}'..='\u{32FF}'   // Enclosed CJK letters and months
+            | '\u{3300}'..='\u{33FF}'   // CJK compatibility
+            | '\u{3400}'..='\u{4DBF}'   // Unified ideographs extension A
+            | '\u{4E00}'..='\u{9FFF}'   // Unified ideographs
+            | '\u{A960}'..='\u{A97F}'   // Hangul jamo extended-A
+            | '\u{AC00}'..='\u{D7AF}'   // Hangul syllables
+            | '\u{D7B0}'..='\u{D7FF}'   // Hangul jamo extended-B
+            | '\u{F900}'..='\u{FAFF}'   // Compatibility ideographs
+            | '\u{FE10}'..='\u{FE1F}'   // Vertical forms
+            | '\u{FE30}'..='\u{FE4F}'   // CJK compatibility forms
+            | '\u{FF00}'..='\u{FFEF}'   // Halfwidth and fullwidth forms
+            | '\u{1B000}'..='\u{1B16F}' // Kana supplement and extended-A
+            | '\u{1F200}'..='\u{1F2FF}' // Enclosed ideographic supplement
+            | '\u{20000}'..='\u{2A6DF}' // Unified ideographs extension B
+            | '\u{2A700}'..='\u{2EBEF}' // Unified ideographs extensions C-F
+            | '\u{2F800}'..='\u{2FA1F}' // Compatibility ideographs supplement
+            | '\u{30000}'..='\u{3134F}' // Unified ideographs extensions G-H
+    )
+}
+
+/// Whether a line may break between two adjacent non-whitespace graphemes.
+/// ASCII-only pairs never break: new opportunities only appear next to CJK.
+fn allows_break(previous: char, next: char) -> bool {
+    let (previous_class, next_class) = (break_class(previous), break_class(next));
+    if previous_class == BreakClass::Glue && next_class == BreakClass::Glue {
+        return false;
+    }
+    // 行頭禁則: no line may start with closing punctuation or a nonstarter.
+    if matches!(next_class, BreakClass::CloseBracket | BreakClass::Close) {
+        return false;
+    }
+    // 行末禁則: no line may end with an opening bracket.
+    if previous_class == BreakClass::Open {
+        return false;
+    }
+    // UAX #14 LB30 binds non-East-Asian brackets to adjacent word characters.
+    // East Asian forms may break before an opening bracket or after a closing
+    // bracket; the kinsoku checks above still forbid breaks on the inside.
+    if previous_class == BreakClass::Glue
+        && next_class == BreakClass::Open
+        && !is_cjk_character(next)
+    {
+        return false;
+    }
+    if previous_class == BreakClass::CloseBracket
+        && next_class == BreakClass::Glue
+        && !is_cjk_character(previous)
+    {
+        return false;
+    }
+    // ASCII punctuation neither starts a line nor ends one (URLs, decimals).
+    if next.is_ascii_punctuation() {
+        return false;
+    }
+    if previous.is_ascii_punctuation() && !matches!(previous, ')' | ']' | '}') {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -230,7 +479,6 @@ mod tests {
                 "abc   def",
                 "   abc  def    ",
                 "a\u{a0}b c\u{200b}def",
-                "中文ＡＢ hello",
                 "cafe\u{301} 👩‍💻 🇨🇳 👍🏽",
                 "word ".repeat(100).as_str(),
                 "X".repeat(100).as_str(),
@@ -240,7 +488,7 @@ mod tests {
             let text = Text::from(vec![
                 Line::from(vec![
                     Span::styled("bold words ", Style::new().fg(Color::Red)),
-                    Span::raw("中文 tail"),
+                    Span::raw("👍 tail"),
                 ])
                 .alignment(Alignment::Center),
                 Line::from("right aligned text").alignment(Alignment::Right),
@@ -253,7 +501,7 @@ mod tests {
 
     #[test]
     fn mixed_whitespace_and_wide_glyphs_match_ratatui() {
-        let symbols = ["a", "b", " ", "  ", "中", "\u{a0}", "\u{200b}", "e\u{301}"];
+        let symbols = ["a", "b", " ", "  ", "👍", "\u{a0}", "\u{200b}", "e\u{301}"];
         let mut seed = 7_u64;
         for _ in 0..300 {
             let mut source = String::new();
@@ -263,6 +511,193 @@ mod tests {
             }
             for width in [1, 3, 7, 20] {
                 assert_parity(Text::from(source.clone()), width);
+            }
+        }
+    }
+
+    fn rows(source: &str, width: u16) -> Vec<String> {
+        MessageLayout::new(Text::from(source.to_owned()), width, None)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn cjk_text_breaks_between_characters_and_fills_the_row() {
+        assert_eq!(
+            rows("春眠不觉晓处处闻啼鸟", 11),
+            ["春眠不觉晓", "处处闻啼鸟"]
+        );
+        // The reported transcripts used to strand `的` and `4` on their own rows.
+        assert_eq!(
+            rows(
+                "既有问题： tui/ui/permission.rs:177 的 collapsible_if，与本次改动无关，未顺手修改",
+                35
+            ),
+            [
+                "既有问题： tui/ui/permission.rs:177",
+                "的 collapsible_if，与本次改动无关，",
+                "未顺手修改",
+            ]
+        );
+        assert_eq!(
+            rows(
+                "测试：更新了 4 处受影响的快照—wide_table_wraps_without_losing_content（验证插线）。 insta 快照已更新。",
+                20
+            ),
+            [
+                "测试：更新了 4 处受",
+                "影响的快照—",
+                "wide_table_wraps_wit",
+                "hout_losing_content",
+                "（验证插线）。 insta",
+                "快照已更新。",
+            ]
+        );
+    }
+
+    #[test]
+    fn cjk_wrapping_respects_kinsoku_rules() {
+        for (source, width) in [
+            ("一二三四五六七八九。", 4),
+            ("あいうえおかきくけこ「さしすせそ」", 5),
+            ("前面文字（括注）后面文字", 7),
+            ("中文，标点！符号？序列…结束。", 5),
+        ] {
+            let lines = MessageLayout::new(Text::from(source.to_owned()), width, None).lines;
+            for line in &lines[1..] {
+                let first = line.to_string().chars().next().unwrap();
+                assert!(
+                    !matches!(
+                        break_class(first),
+                        BreakClass::CloseBracket | BreakClass::Close
+                    ),
+                    "{source}: line starts with {first:?}: {line}"
+                );
+            }
+            for line in &lines {
+                let last = line.to_string().chars().next_back().unwrap();
+                assert_ne!(
+                    break_class(last),
+                    BreakClass::Open,
+                    "{source}: line ends with {last:?}: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn east_asian_brackets_break_from_adjacent_latin_words() {
+        assert_eq!(rows("（中）abcdefgh", 10), ["（中）", "abcdefgh"]);
+        assert_eq!(rows("abcd（中）", 6), ["abcd", "（中）"]);
+
+        for (open, close) in [
+            ('（', '）'),
+            ('【', '】'),
+            ('《', '》'),
+            ('「', '」'),
+            ('『', '』'),
+            ('〈', '〉'),
+            ('〔', '〕'),
+            ('〖', '〗'),
+            ('〘', '〙'),
+            ('〚', '〛'),
+            ('［', '］'),
+            ('｛', '｝'),
+            ('｟', '｠'),
+            ('｢', '｣'),
+        ] {
+            let bracketed = format!("{open}中{close}");
+            let source = format!("{bracketed}abcdefgh");
+            assert_eq!(rows(&source, 10), [bracketed.clone(), "abcdefgh".into()]);
+            let source = format!("abcd{bracketed}");
+            let width = Line::from(bracketed.clone()).width().max(4) as u16;
+            assert_eq!(rows(&source, width), ["abcd".into(), bracketed]);
+            assert_eq!(rows(&source, 20), [source.clone()]);
+            assert!(allows_break('d', open));
+            assert!(allows_break(close, 'a'));
+            assert!(!allows_break(open, '中'));
+            assert!(!allows_break('中', close));
+        }
+    }
+
+    #[test]
+    fn narrow_brackets_stay_attached_to_adjacent_latin_words() {
+        for (open, close) in [
+            ('(', ')'),
+            ('[', ']'),
+            ('{', '}'),
+            ('“', '”'),
+            ('‘', '’'),
+            ('«', '»'),
+            ('‹', '›'),
+        ] {
+            assert!(!allows_break('d', open));
+            assert!(!allows_break(close, 'a'));
+            assert!(!allows_break(open, '中'));
+            assert!(!allows_break('中', close));
+        }
+        for width in [1, 2, 3, 5, 10, 20, 80] {
+            assert_parity(Text::from("(foo) bar[baz] {qux}"), width);
+        }
+    }
+
+    #[test]
+    fn long_ascii_tokens_stay_whole_when_cjk_breaks_around_them() {
+        let token = "wide_table_wraps_without_losing_content";
+        let source = format!("验证折行 {token} 快照");
+        for width in [20, 41, 60, 80] {
+            let layout = MessageLayout::new(Text::from(source.clone()), width, None);
+            for line in &layout.lines {
+                assert!(
+                    line.width() <= usize::from(width),
+                    "width={width}: {line:?} exceeds the row"
+                );
+            }
+            if width >= token.len() as u16 {
+                assert!(
+                    layout
+                        .lines
+                        .iter()
+                        .any(|line| line.to_string().contains(token)),
+                    "width={width}: {token} was split"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_cjk_layouts_never_overflow_or_lose_non_whitespace() {
+        let symbols = [
+            "中", "文", "测", "试", "，", "。", "（", "）", "、", "「", "」", "—", "ー", "a", "b",
+            "1", "-", " ", "  ",
+        ];
+        let mut seed = 11_u64;
+        for width in [2, 3, 7, 13, 20, 35] {
+            for _ in 0..100 {
+                let mut source = String::new();
+                for _ in 0..30 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    source.push_str(symbols[(seed >> 32) as usize % symbols.len()]);
+                }
+                let layout = MessageLayout::new(Text::from(source.clone()), width, None);
+                for line in &layout.lines {
+                    assert!(
+                        line.width() <= usize::from(width),
+                        "width={width} source={source:?} row={line:?}"
+                    );
+                }
+                let expected: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+                let actual: String = layout
+                    .lines
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<String>()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                assert_eq!(actual, expected, "width={width} source={source:?}");
             }
         }
     }

@@ -597,6 +597,25 @@ mod tests {
     }
 
     #[test]
+    fn cjk_paragraphs_fill_rows_before_long_inline_code() {
+        let source = "测试：更新了 4 处受影响的快照—`wide_table_wraps_without_losing_content`（验证折行）。insta 快照已更新。";
+        let width = 40;
+        let layout = MessageLayout::new(render(source, width), width, None);
+        assert_eq!(
+            layout
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "测试：更新了 4 处受影响的快照—",
+                "wide_table_wraps_without_losing_content",
+                "（验证折行）。insta 快照已更新。",
+            ]
+        );
+    }
+
+    #[test]
     fn narrow_list_items_keep_wide_body_glyphs_instead_of_dropping_them() {
         for (source, width, body) in [
             ("- 中文", 3, "中文"),
