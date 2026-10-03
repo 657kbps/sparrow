@@ -5,8 +5,10 @@ import { describe, it } from 'node:test';
 import { defaultModels } from '../models/defaults';
 import {
   exampleConfig,
+  exampleDeepseekConfig,
   exampleModels,
   temporaryDirectory,
+  testDeepseekModels,
   writeSettings,
 } from '../testing/support';
 import { configSchema } from './schema';
@@ -33,11 +35,12 @@ describe('core-owned configuration files', () => {
     const original = JSON.stringify({
       defaultProvider: 'openai',
       futureSetting: 42,
-      ui: { toolMaxLines: 3 },
+      agent: { requestTimeoutMs: 7500 },
     });
     await writeFile(file, original);
     const settings = await loadSettings(home);
-    assert.deepEqual(settings.config.ui, { thinkingMaxLines: 6, toolMaxLines: 3 });
+    assert.equal(settings.config.agent.requestTimeoutMs, 7500);
+    assert.equal(settings.config.compaction.keepRecentTokens, 20000);
     const migrated = JSON.parse(await readFile(file, 'utf8'));
     assert.equal(migrated.version, 1);
     assert.equal(migrated.futureSetting, 42);
@@ -59,7 +62,7 @@ describe('core-owned configuration files', () => {
       '{"version":-1}',
       '{"version":"1"}',
       '[]',
-      '{"version":1,"ui":{"toolMaxLines":0}}',
+      '{"version":1,"agent":{"requestTimeoutMs":0}}',
       '{"apiKey":"never-log-this-key", broken}',
     ]) {
       await writeFile(file, raw);
@@ -82,7 +85,7 @@ describe('core-owned configuration files', () => {
     assert.equal(await readFile(file, 'utf8'), original);
     assert.ok(!(await readdir(directory)).some((name) => name.includes('backup-')));
   });
-  it('does not resolve credentials until model creation and refuses invalid reasoning choices', async (t) => {
+  it('does not resolve credentials until model creation and silently falls back to an available thinking level', async (t) => {
     const home = await temporaryDirectory(t);
     const models = structuredClone(exampleModels);
     assert.ok(models.providers.openai);
@@ -92,8 +95,65 @@ describe('core-owned configuration files', () => {
       (await loadSettings(home)).models.providers.openai?.apiKey,
       '$MISSING_CONFIG_TEST_KEY',
     );
-    await writeSettings(home, { ...exampleConfig, thinkingLevel: 'high' }, models);
-    await assert.rejects(loadSettings(home), /without reasoning/);
+
+    // A non-reasoning model only offers off.
+    const file = path.join(home, '.config/sparrow/config.json');
+    await writeSettings(home, { ...exampleConfig, defaultThinkingLevel: 'high' }, models);
+    const raw = await readFile(file, 'utf8');
+    assert.equal((await loadSettings(home)).config.defaultThinkingLevel, 'off');
+    assert.equal(
+      await readFile(file, 'utf8'),
+      raw,
+      'the fallback only affects the loaded settings',
+    );
+
+    // A custom map exposes only its own names; the first one is used.
+    await writeSettings(
+      home,
+      { ...exampleDeepseekConfig, defaultThinkingLevel: 'high' },
+      testDeepseekModels(),
+    );
+    assert.equal((await loadSettings(home)).config.defaultThinkingLevel, 'Deep');
+  });
+  it('applies per-model thinking defaults and silently falls back to an available name', async (t) => {
+    const home = await temporaryDirectory(t);
+    const models = testDeepseekModels();
+
+    // The default for the configured model overrides the global thinking name.
+    await writeSettings(
+      home,
+      {
+        ...exampleDeepseekConfig,
+        defaultThinkingLevel: 'Deep',
+        modelThinkingLevels: { 'custom/deepseek-flash': 'Extreme' },
+      },
+      models,
+    );
+    assert.equal((await loadSettings(home)).config.defaultThinkingLevel, 'Extreme');
+
+    // An unavailable default keeps the current name when the model still offers it.
+    await writeSettings(
+      home,
+      {
+        ...exampleDeepseekConfig,
+        defaultThinkingLevel: 'Extreme',
+        modelThinkingLevels: { 'custom/deepseek-flash': 'max' },
+      },
+      models,
+    );
+    assert.equal((await loadSettings(home)).config.defaultThinkingLevel, 'Extreme');
+
+    // Neither is available: the first name the model exposes is used.
+    await writeSettings(
+      home,
+      {
+        ...exampleDeepseekConfig,
+        defaultThinkingLevel: 'missing',
+        modelThinkingLevels: { 'custom/deepseek-flash': 'max' },
+      },
+      models,
+    );
+    assert.equal((await loadSettings(home)).config.defaultThinkingLevel, 'Deep');
   });
   it('loads an empty credential without blocking configuration or rewriting it', async (t) => {
     const home = await temporaryDirectory(t);

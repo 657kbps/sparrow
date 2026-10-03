@@ -73,7 +73,7 @@ pnpm run package
 }
 ```
 
-然后在 `config.json` 中设置 `defaultProvider: "local"`、对应的 `defaultModel` 和 `thinkingLevel: "off"`。模型必须支持工具调用；context window、输出上限和 reasoning 能力应填写服务实际支持的值。`maxTokens` 是模型最大输出能力，不是每次请求必须预留的空间；它可以与 `contextWindow` 相同。每次请求交给 pi-ai 按剩余 context 缩小输出上限，并保留其安全余量。
+然后在 `config.json` 中设置 `defaultProvider: "local"`、对应的 `defaultModel` 和 `defaultThinkingLevel: "off"`。模型必须支持工具调用；context window、输出上限和 reasoning 能力应填写服务实际支持的值。`maxTokens` 是模型最大输出能力，不是每次请求必须预留的空间；它可以与 `contextWindow` 相同。每次请求交给 pi-ai 按剩余 context 缩小输出上限，并保留其安全余量。
 
 ### 自定义 thinking 名称与模型兼容参数
 
@@ -86,11 +86,22 @@ pnpm run package
 }
 ```
 
-此时 `config.json` 的 `thinkingLevel` 填 `"深入"`，TUI 显示“深入”，实际模型请求使用 `high`。设置映射后只能选择其中的名称；没有映射时直接填写 `off/minimal/low/medium/high/xhigh/max`。值只允许这七种，不接受 `null`。**这与 Pi 的“标准 level → provider 原生 effort”映射方向不同**，不能直接复制包含 `null` 的 Pi 映射。
+此时 `config.json` 的 `defaultThinkingLevel` 填 `"深入"`，TUI 显示“深入”，实际模型请求使用 `high`。设置映射后只能选择其中的名称；没有映射时直接填写 `off/minimal/low/medium/high/xhigh/max`。值只允许这七种，不接受 `null`。**这与 Pi 的“标准 level → provider 原生 effort”映射方向不同**，不能直接复制包含 `null` 的 Pi 映射。
+
+`modelThinkingLevels` 可以为每个模型指定激活时的 thinking 名称，键为 `provider/model`：
+
+```json
+"modelThinkingLevels": {
+  "custom/deepseek-flash": "max",
+  "custom/mimo-v2.6-pro": "on"
+}
+```
+
+启动使用默认模型、切换模型（TUI 的模型循环）以及恢复会话时，都优先采用对应模型的默认名称；`defaultThinkingLevel` 是没有 `modelThinkingLevels` 条目或条目不可用时的全局默认。会话快照中仍然有效的名称优先于配置默认值，手动切换 thinking 也照常覆盖默认值。名称不被该模型接受时静默回退：先保留当前名称（如仍可用），否则用该模型可用的第一个名称（非推理模型回退到 `off`）。回退不影响启动，也不改写配置文件。
 
 `compat` 可放在 provider 或单个模型中，模型字段优先覆盖 provider 默认值。当前支持 `supportsStore`、`supportsDeveloperRole`、`supportsReasoningEffort`、`supportsUsageInStreaming`、`requiresReasoningContentOnAssistantMessages`、`maxTokensField`、`thinkingFormat`（`openai/deepseek/qwen/qwen-chat-template`）。未知兼容字段会明确报错，不静默忽略。不要仅因为接口声称 OpenAI-compatible 就开启兼容选项。
 
-完整示例见 [DeepSeek-compatible 配置](docs/models.deepseek.example.json)。该示例使用英文自定义名称 `Deep` / `Extreme`；使用它时，程序配置应设置 `defaultProvider: "custom"`、`defaultModel: "deepseek-flash"`、`thinkingLevel: "Deep"`，并调整端点和 API key 环境变量。`input: ["text", "image"]` 声明模型的图片能力；`read` 可将本地图片作为附件交给模型。新建的 GPT-4.1 模板已声明图片能力；已有配置不会自动改写，未声明 `input` 时仍按纯文本模型处理。TUI 仍只提交文本，不提供直接上传或图片预览。
+完整示例见 [DeepSeek-compatible 配置](docs/models.deepseek.example.json)。该示例使用英文自定义名称 `Deep` / `Extreme`；使用它时，程序配置应设置 `defaultProvider: "custom"`、`defaultModel: "deepseek-flash"`、`defaultThinkingLevel: "Deep"`，并调整端点和 API key 环境变量。`input: ["text", "image"]` 声明模型的图片能力；`read` 可将本地图片作为附件交给模型。新建的 GPT-4.1 模板已声明图片能力；已有配置不会自动改写，未声明 `input` 时仍按纯文本模型处理。TUI 仍只提交文本，不提供直接上传或图片预览。
 
 ## 操作
 

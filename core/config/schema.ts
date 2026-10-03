@@ -9,7 +9,9 @@ export const configSchema = z.object({
   permission: permissionSchema,
   defaultProvider: z.string().min(1).default('openai'),
   defaultModel: z.string().min(1).default('gpt-4.1'),
-  thinkingLevel: z.string().min(1).default('off'),
+  defaultThinkingLevel: z.string().min(1).default('off'),
+  /** Per-model default names, keyed by "provider/model". */
+  modelThinkingLevels: z.record(z.string().min(1), z.string().min(1)).default({}),
   agent: z
     .object({
       requestTimeoutMs: positiveInteger.max(600_000).default(120_000),
@@ -20,12 +22,6 @@ export const configSchema = z.object({
       enabled: z.boolean().default(true),
       reserveTokens: z.int().nonnegative().default(16384),
       keepRecentTokens: z.int().nonnegative().default(20000),
-    })
-    .prefault({}),
-  ui: z
-    .object({
-      thinkingMaxLines: positiveInteger.max(100).default(6),
-      toolMaxLines: positiveInteger.max(100).default(8),
     })
     .prefault({}),
 });

@@ -17,7 +17,6 @@ class StubAgent implements ActiveAgent {
     return {
       sessionId: this.id,
       cwd: process.cwd(),
-      ui: { thinkingMaxLines: 6, toolMaxLines: 8 },
       revision: 0,
       busy: this.busy,
       items: [],
@@ -86,10 +85,12 @@ describe('single-session application service', () => {
     await app.newSession();
     assert.equal(old.cancellations, cancellations + 1, 'flush the old session before replacing it');
     assert.equal(calls[1]?.config.defaultModel, 'next');
+    assert.equal(calls[1]?.inheritSelection, true);
     next = new StubAgent('restored');
     assert.equal((await app.resumeSession('requested')).sessionId, 'restored');
     assert.equal(calls[2]?.sessionId, 'requested');
     assert.equal(calls[2]?.resume, true);
+    assert.equal(calls[2]?.inheritSelection, undefined);
     await app.close();
   });
   it('requires initialization and forwards prompt/cancel without transport dependencies', async () => {
@@ -115,7 +116,7 @@ describe('single-session application service', () => {
     });
     assert.equal((await app.initialize(true)).sessionId, '1');
     assert.equal((await app.newSession()).sessionId, '2');
-    assert.deepEqual(calls, [options(), options(false)]);
+    assert.deepEqual(calls, [options(), { ...options(false), inheritSelection: true }]);
     await app.close();
   });
   it('rejects overlapping initialization and prompts while the factory is pending', async () => {

@@ -4,7 +4,11 @@ import { configuredModel } from './catalog';
 import { resolveApiKey } from './credentials';
 import type { ModelCompatibility, ModelsConfig } from './schema';
 import { compatSchema } from './schema';
-import { extendedThinkingCapabilities, validateThinkingLevel } from './thinking';
+import {
+  availableThinkingName,
+  extendedThinkingCapabilities,
+  validateThinkingLevel,
+} from './thinking';
 
 export interface ModelConnection {
   model: Model<'openai-completions'>;
@@ -47,7 +51,11 @@ function resolveCredential(reference: string | undefined): {
 /** Assemble the provider connection here; never expose it in RPC state or sessions. */
 export function resolveModel(config: Config, models: ModelsConfig): ModelConnection {
   const { provider, model } = configuredModel(config, models);
-  const thinkingLevel = validateThinkingLevel(config.thinkingLevel, model);
+  // The active name wins; the per-model default is applied when a selection is chosen.
+  const thinkingLevel = validateThinkingLevel(
+    availableThinkingName(config.defaultThinkingLevel, model) ?? config.defaultThinkingLevel,
+    model,
+  );
   const compat = mergeCompatibility(provider.compat, model.compat);
   const capabilities = extendedThinkingCapabilities(model.thinkingLevelMap);
 

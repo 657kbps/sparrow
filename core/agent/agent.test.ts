@@ -4,6 +4,7 @@ import type { Context } from '@earendil-works/pi-ai';
 import { agentOptions as options, waitIdle } from '../testing/agent';
 import {
   assistant,
+  exampleConfig,
   exampleDeepseekConfig,
   MemoryStore,
   responseStream,
@@ -110,13 +111,41 @@ describe('agent loop', { timeout: 5000 }, () => {
     assert.equal(response.thinkingLevel, 'high');
     const resumed = await Agent.create(
       options({
-        config: { ...exampleDeepseekConfig, thinkingLevel: 'Extreme' },
+        config: { ...exampleDeepseekConfig, defaultThinkingLevel: 'Extreme' },
         models: testDeepseekModels(),
         store,
         resume: true,
       }),
     );
     assert.equal(resumed.state().thinkingLevel, 'Deep');
+  });
+
+  it('normalizes an unavailable configured thinking level before the first request', async () => {
+    const agent = await Agent.create(
+      options({
+        config: { ...exampleConfig, defaultThinkingLevel: 'high' },
+        models: testModels(),
+      }),
+    );
+    assert.equal(agent.state().thinkingLevel, 'off');
+    assert.equal(agent.configuration().defaultThinkingLevel, 'off');
+  });
+
+  it('starts with the configured per-model default and still cycles away from it', async () => {
+    const agent = await Agent.create(
+      options({
+        config: {
+          ...exampleDeepseekConfig,
+          defaultThinkingLevel: 'Deep',
+          modelThinkingLevels: { 'custom/deepseek-flash': 'Extreme' },
+        },
+        models: testDeepseekModels(),
+      }),
+    );
+    assert.equal(agent.state().thinkingLevel, 'Extreme');
+
+    agent.cycleThinking();
+    assert.equal(agent.state().thinkingLevel, 'Deep');
   });
 
   it('resumes past selections that configuration no longer offers', async () => {

@@ -8,7 +8,7 @@ import { configuredModel } from '../models/catalog';
 import { defaultModels } from '../models/defaults';
 import type { ModelsConfig } from '../models/schema';
 import { modelsSchema } from '../models/schema';
-import { validateThinkingLevel } from '../models/thinking';
+import { configuredModelThinking, resolvedThinking } from '../models/selection';
 import { isMissingFile, writeAtomic } from '../storage/files';
 import type { Config } from './schema';
 import { configSchema } from './schema';
@@ -96,10 +96,23 @@ export async function loadSettings(home: string = os.homedir()): Promise<Setting
     modelsSchema,
     defaultModels,
   );
-  const { model } = configuredModel(config.parsed, models.parsed);
-  validateThinkingLevel(config.parsed.thinkingLevel, model);
-
   // Validate both files and their relationship before changing either migrated document.
+  configuredModel(config.parsed, models.parsed);
+  const requested =
+    configuredModelThinking(
+      config.parsed,
+      config.parsed.defaultProvider,
+      config.parsed.defaultModel,
+    ) ?? config.parsed.defaultThinkingLevel;
+  const resolved = resolvedThinking(config.parsed, models.parsed);
+  if (resolved.defaultThinkingLevel !== requested) {
+    log('warn', 'Configured thinking level is unavailable for the default model', {
+      configured: requested,
+      using: resolved.defaultThinkingLevel,
+    });
+  }
+  config.parsed = resolved;
+
   await saveMigration(config);
   await saveMigration(models);
   log('info', 'Configuration loaded', {

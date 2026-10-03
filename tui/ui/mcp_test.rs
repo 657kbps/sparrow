@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 fn state() -> AgentState {
     serde_json::from_value(json!({
         "sessionId": "test", "revision": 1, "cwd": "/test", "busy": false,
-        "items": [], "ui": {"thinkingMaxLines": 6, "toolMaxLines": 8},
+        "items": [],
         "modelName": "Test", "thinkingLevel": "off", "contextWindow": 100,
         "contextTokens": 0, "error": null,
         "mcpServers": [

@@ -158,7 +158,7 @@ mod tests {
     fn state(id: &str, revision: u64) -> AgentState {
         serde_json::from_value(json!({
             "sessionId": id, "revision": revision, "cwd": "/test", "busy": false,
-            "items": [], "ui": {"thinkingMaxLines": 6, "toolMaxLines": 8},
+            "items": [],
             "modelName": "Test", "thinkingLevel": "off", "contextWindow": 100,
             "contextTokens": 0, "error": null,
         }))

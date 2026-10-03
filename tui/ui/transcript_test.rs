@@ -65,7 +65,7 @@ fn idle_scroll_and_clock_ticks_reuse_cached_body_and_height_index() {
     assert_eq!(cache.blocks[0].body.lines.as_ptr(), history);
     assert_eq!(cache.blocks[1].body.lines.as_ptr(), output);
     assert!(cache.blocks[1].body.lines.is_empty());
-    assert_eq!(cache.blocks[1].rows, 0);
+    assert_eq!(cache.blocks[1].rows(), 0);
     assert_ne!(cache.blocks[1].heading, tool_heading);
     assert_ne!(cache.blocks[2].heading, thinking);
     assert_eq!(cache.ends, ends);
@@ -99,11 +99,10 @@ fn height_index_updates_for_changed_prefix_expansion_resize_and_sessions() {
     cache.expanded.insert(2);
     cache.invalidate();
     cache.update_at(&state, area, &mut scroll, 0);
-    assert_eq!(cache.blocks[2].rows, 3);
+    assert_eq!(cache.blocks[2].rows(), 3);
     let output = cache.blocks[2].body.lines.as_ptr();
-    state.ui.tool_max_lines = 1;
     cache.update_at(&state, area, &mut scroll, 0);
-    assert_eq!(cache.blocks[2].rows, 3);
+    assert_eq!(cache.blocks[2].rows(), 3);
     assert_eq!(cache.blocks[2].body.lines.as_ptr(), output);
     cache.update_at(&state, Rect::new(0, 0, 6, 4), &mut scroll, 0);
     assert_eq!(cache.width, 2);
@@ -129,13 +128,12 @@ fn height_index_updates_for_changed_prefix_expansion_resize_and_sessions() {
     cache.update_at(&state, area, &mut scroll, 0);
     assert_eq!(scroll, 0);
     assert!(cache.expanded.is_empty());
-    assert_eq!(cache.blocks[0].body.total, 0);
+    assert_eq!(cache.blocks[0].rows(), 0);
 }
 
 #[test]
 fn spinner_ticks_keep_single_line_headings_and_stable_heights_at_narrow_widths() {
     let mut state = app().state;
-    state.ui.tool_max_lines = 100;
     state.items = vec![
         serde_json::from_value(json!({"kind":"toolCall", "text":"", "toolName":"bash",
         "command":"x", "status":"running", "startedAt":0}))
@@ -196,7 +194,7 @@ fn a_single_logical_line_can_scroll_past_u16_max_visual_rows() {
             render::render_frame(frame, &mut app);
         })
         .unwrap();
-    assert!(app.cache.blocks[0].body.total > usize::from(u16::MAX));
+    assert!(app.cache.blocks[0].rows() > usize::from(u16::MAX));
     assert!(screen(&terminal).contains("TAIL"));
     let body = app.cache.blocks[0].body.lines.as_ptr();
     app.scroll_from_bottom = 100;

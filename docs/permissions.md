@@ -120,7 +120,7 @@ MCP 服务器配置、列表页及代理工具见 [MCP](mcp.md)。
 
 会话批准不写入配置，新建、切换、恢复会话或重启后失效。每次调用仍重新检查策略和符号链接目标，任何 deny 都不能被会话批准覆盖。等待确认期间目标变化会重新询问；已批准规则内的其他允许目标可复用规则批准，命中新 ask 规则时仍需确认。权限判断不是文件系统锁，仍可能与其他进程竞争。
 
-无 TUI 的 RPC 客户端应读取 `permissionRequest` 并调用 `permission.respond`，见 [RPC v4](rpc.md)。未提供确认时保持等待，不擅自放行；取消和 core 关闭会解除等待。
+无 TUI 的 RPC 客户端应读取 `permissionRequest` 并调用 `permission.respond`，见 [RPC v5](rpc.md)。未提供确认时保持等待，不擅自放行；取消和 core 关闭会解除等待。
 
 ### Bash 语法树分析
 

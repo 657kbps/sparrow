@@ -1,20 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-pub(crate) const PROTOCOL_VERSION: u32 = 4;
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UiOptions {
-    pub thinking_max_lines: u16,
-    pub tool_max_lines: u16,
-}
+pub(crate) const PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentState {
     pub session_id: String,
     pub cwd: String,
-    pub ui: UiOptions,
     pub revision: u64,
     pub busy: bool,
     pub items: Vec<ConversationItem>,

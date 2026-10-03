@@ -273,7 +273,6 @@ fn wrap_list_item(
     let rows = MessageLayout::new(
         Text::from(ratatui::text::Line::from(body).style(line.style)),
         body_width as u16,
-        None,
     );
     rows.lines
         .into_iter()
@@ -690,8 +689,7 @@ mod tests {
                 "{source}: {output}"
             );
             // Cached message layout must not rewrap the prefixed rows.
-            let layout = MessageLayout::new(output.clone(), 14, None);
-            assert_eq!(layout.total, output.lines.len(), "{source}");
+            let layout = MessageLayout::new(output.clone(), 14);
             assert_eq!(
                 layout
                     .lines
@@ -711,7 +709,7 @@ mod tests {
     fn cjk_paragraphs_fill_rows_before_long_inline_code() {
         let source = "测试：更新了 4 处受影响的快照—`wide_table_wraps_without_losing_content`（验证折行）。insta 快照已更新。";
         let width = 40;
-        let layout = MessageLayout::new(render(source, width), width, None);
+        let layout = MessageLayout::new(render(source, width), width);
         assert_eq!(
             layout
                 .lines

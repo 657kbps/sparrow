@@ -73,7 +73,7 @@ impl MessageView {
             self.draw_border(
                 frame,
                 content_start,
-                body_start + block.rows + block.body_padding,
+                body_start + block.rows() + block.body_padding,
             );
         }
         self.draw_body(frame, block, body_start);
@@ -109,7 +109,7 @@ impl MessageView {
 
     fn draw_body(&self, frame: &mut Frame, block: &MessageBlock, start: usize) {
         let from = self.from.max(start);
-        let to = self.to.min(start + block.rows);
+        let to = self.to.min(start + block.rows());
         if from >= to {
             return;
         }

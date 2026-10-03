@@ -142,8 +142,7 @@ describe('agent HTTP RPC integration', { timeout: 10_000 }, () => {
       provider.baseUrl = `http://127.0.0.1:${address.port}/v1`;
       const config = {
         ...exampleDeepseekConfig,
-        thinkingLevel: thinkingName,
-        ui: { thinkingMaxLines: 2, toolMaxLines: 3 },
+        defaultThinkingLevel: thinkingName,
       };
       await writeSettings(root, config, models);
       const parameters = { protocolVersion: PROTOCOL_VERSION, resume: true };
@@ -151,7 +150,6 @@ describe('agent HTTP RPC integration', { timeout: 10_000 }, () => {
       const initial = await core.call('agent.initialize', parameters);
       assert.equal(initial.busy, false);
       assert.equal(initial.cwd, cwd);
-      assert.deepEqual(initial.ui, config.ui);
       const unauthorized = await fetch(core.endpoint, { method: 'POST', body: '{}' });
       assert.equal(unauthorized.status, 401);
       await assert.rejects(core.call('agent.initialize', parameters), /already initialized/);
@@ -194,6 +192,72 @@ describe('agent HTTP RPC integration', { timeout: 10_000 }, () => {
       assert.deepEqual(next.items, []);
     });
   }
+  it('inherits manual thinking choices in new sessions without losing per-model defaults', async (t) => {
+    const home = await temporaryDirectory(t);
+    const upstream = createRPCServer();
+    t.after(() => upstream.close());
+    const requests: { reasoning_effort: string }[] = [];
+    upstream.app.post('/v1/chat/completions', async (c) => {
+      requests.push(await c.req.json());
+      return c.body(
+        sse([
+          completion({ role: 'assistant', content: 'Selection received.' }),
+          completion({}, 'stop'),
+        ]),
+        200,
+        { 'Content-Type': 'text/event-stream' },
+      );
+    });
+    const http = await upstream.start();
+    const address = http.address();
+    assert.ok(address && typeof address !== 'string');
+    const models = testDeepseekModels();
+    const provider = models.providers.custom;
+    assert.ok(provider?.models[0]);
+    provider.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+    provider.models.push({ ...provider.models[0], id: 'second', name: 'Second Model' });
+    const config = {
+      ...exampleDeepseekConfig,
+      modelThinkingLevels: {
+        'custom/deepseek-flash': 'Extreme',
+        'custom/second': 'Extreme',
+      },
+    };
+    await writeSettings(home, config, models);
+    const configFile = path.join(home, '.config/sparrow/config.json');
+    const originalConfig = await readFile(configFile, 'utf8');
+    const core = await startCore(t, home, home);
+    const initial = await core.call('agent.initialize', {
+      protocolVersion: PROTOCOL_VERSION,
+      resume: false,
+    });
+    assert.equal(initial.thinkingLevel, 'Extreme');
+    assert.equal((await core.call('thinking.cycle')).thinkingLevel, 'Deep');
+
+    let previous = initial;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const fresh = await core.call('session.new');
+      assert.notEqual(fresh.sessionId, previous.sessionId);
+      assert.equal(fresh.modelName, initial.modelName);
+      assert.equal(fresh.thinkingLevel, 'Deep');
+      assert.deepEqual(fresh.items, []);
+      previous = fresh;
+    }
+    await core.call('agent.prompt', { text: 'Check the inherited thinking choice' });
+    const completed = await waitForState(core.call, (state) => !state.busy);
+    assert.equal(completed.error, null);
+    assert.equal(requests[0]?.reasoning_effort, 'high');
+
+    assert.equal((await core.call('session.new')).thinkingLevel, 'Deep');
+    const switched = await core.call('model.cycle');
+    assert.equal(switched.modelName, 'Second Model');
+    assert.equal(switched.thinkingLevel, 'Extreme');
+    assert.equal((await core.call('session.new')).thinkingLevel, 'Extreme');
+    const resumed = await core.call('session.resume', { id: completed.sessionId });
+    assert.equal(resumed.thinkingLevel, 'Deep');
+    assert.equal(resumed.modelName, initial.modelName);
+    assert.equal(await readFile(configFile, 'utf8'), originalConfig);
+  });
   it('loads real global and project AGENTS into the first model request through initialization', async (t) => {
     const home = await temporaryDirectory(t);
     const cwd = path.join(home, 'project');

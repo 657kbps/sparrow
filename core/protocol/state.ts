@@ -1,11 +1,6 @@
 import type { PermissionRequest } from '../permissions/schema';
 
-export const PROTOCOL_VERSION = 4;
-
-export interface UiOptions {
-  thinkingMaxLines: number;
-  toolMaxLines: number;
-}
+export const PROTOCOL_VERSION = 5;
 
 /** Public state is deliberately provider-neutral and contains no credentials. */
 export interface ConversationItem {
@@ -36,7 +31,6 @@ export interface McpServerState {
 export interface AgentState {
   sessionId: string;
   cwd: string;
-  ui: UiOptions;
   revision: number;
   busy: boolean;
   items: ConversationItem[];

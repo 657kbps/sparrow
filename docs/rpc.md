@@ -1,15 +1,15 @@
-# RPC v4
+# RPC v5
 
 传输：`POST http://127.0.0.1:<port>/rpc`，JSON-RPC 2.0，`Content-Type: application/json`，`Authorization: Bearer <token>`。core CLI 默认 port 为 `0`，让 OS 分配可用端口。
 
-**core 是配置、模型、会话和工作目录的唯一所有者。** TUI 只发送用户操作，不读取模型配置、解析密钥或提供会话存储路径。v4 增加权限请求与确认操作，与旧客户端不兼容；config/models 及会话文件仍是版本 1。请同时更新 core 和 TUI。
+**core 是配置、模型、会话和工作目录的唯一所有者。** TUI 只发送用户操作，不读取模型配置、解析密钥或提供会话存储路径。v4 增加权限请求与确认操作，v5 从状态快照中移除 `ui.thinkingMaxLines` 和 `ui.toolMaxLines`，两者都与旧客户端不兼容；config/models 及会话文件仍是版本 1。请同时更新 core 和 TUI。
 
 TUI 启动 `node --import <repo>/node_modules/tsx/dist/loader.mjs <repo>/core/main.ts --port 0`，设置 `SPARROW_RPC_TOKEN` 和 `SPARROW_MANAGED=1`，保持 stdin 管道打开。core 继承启动时的工作目录；配置从该进程的用户 home 下读取，不从工作项目中读取。
 
 core stdout 第一行是唯一的握手消息，常规日志写入文件：
 
 ```json
-{"type":"ready","protocolVersion":4,"port":12345,"token":"<local secret>","logFile":"/home/user/.local/state/sparrow/logs/core-<runId>-<pid>.jsonl"}
+{"type":"ready","protocolVersion":5,"port":12345,"token":"<local secret>","logFile":"/home/user/.local/state/sparrow/logs/core-<runId>-<pid>.jsonl"}
 ```
 
 token 只用于本地进程认证，不要转发端口、公开握手或将 token 写入日志。独立运行 `pnpm run core` 也会生成 token；可以指定 `SPARROW_RPC_TOKEN`，但不应把 token 写入版本控制。握手中的 `logFile` 用于故障定位，不是配置文件位置。
@@ -20,7 +20,7 @@ token 只用于本地进程认证，不要转发端口、公开握手或将 toke
 
 | 方法 | params | 行为 |
 | --- | --- | --- |
-| `agent.initialize` | `{protocolVersion:4, resume?:boolean}` | 初始化一次。core 读取并迁移配置、解析模型和凭据、规范化工作目录并创建/恢复会话。resume 默认为 false。 |
+| `agent.initialize` | `{protocolVersion:5, resume?:boolean}` | 初始化一次。core 读取并迁移配置、解析模型和凭据、规范化工作目录并创建/恢复会话。resume 默认为 false。 |
 | `agent.state` | `{}` | 获取完整展示状态，不含配置密钥或 provider 内部消息。 |
 | `agent.prompt` | `{text:string}` | 提交非空文本，立即返回 busy 状态；生成在后台继续。 |
 | `agent.cancel` | `{}` | 取消模型/工具及等待中的权限确认，并等本轮保存结束，返回最终状态。 |
@@ -35,7 +35,7 @@ token 只用于本地进程认证，不要转发端口、公开握手或将 toke
 
 所有方法参数都采用严格校验，未知字段会被拒绝；无参数的方法也可省略 params，但显式提供时必须是空对象。初始化传入旧版 `config`、`models`、`cwd` 或 `sessionDir` 会被拒绝。TUI 默认发送 `resume:false`；仅 `--resume` 发送 true。配置读取期间也属于初始化中，拒绝重复初始化、prompt 和新会话；关闭会等待正在加载配置/创建会话的操作并完成取消。
 
-恢复会话优先使用会话记录中的 provider、model、thinking 名称，但端点和密钥始终来自 core 当前读取的 models 配置。已删除或改名的选择静默回退，不阻塞恢复：provider 或 model 不存在时改用当前配置的默认模型；仅 thinking 名称不存在时保留原模型，改用它当前支持的第一个 thinking 名称（无可用名称则退回当前配置）。回退结果会写回会话快照，避免下次恢复重复回退，并在日志中记录。凭据同样只在请求时解析：`provider.apiKey` 可省略，表示该 provider 无需密钥；缺失的环境变量、无效引用和空值都不阻塞初始化、恢复或切换，只在真正发起请求时通过 `AgentState.error` 报出。应用和模型配置不做热更新，`/new` 不重新读取这两个文件；MCP 配置在创建会话时重新读取，启用状态的会话覆盖不会继承。
+恢复会话优先使用会话记录中的 provider、model、thinking 名称，但端点和密钥始终来自 core 当前读取的 models 配置。已删除或改名的选择静默回退，不阻塞恢复：provider 或 model 不存在时改用当前配置的默认模型；仅 thinking 名称不存在时保留原模型，优先改用该模型的 `modelThinkingLevels`，未配置或不可用时用当前支持的第一个 thinking 名称（无可用名称则退回当前配置）。回退结果会写回会话快照，避免下次恢复重复回退，并在日志中记录。凭据同样只在请求时解析：`provider.apiKey` 可省略，表示该 provider 无需密钥；缺失的环境变量、无效引用和空值都不阻塞初始化、恢复或切换，只在真正发起请求时通过 `AgentState.error` 报出。应用和模型配置不做热更新，`/new` 不重新读取这两个文件；MCP 配置在创建会话时重新读取，启用状态的会话覆盖不会继承。
 
 ## 状态
 
@@ -43,7 +43,6 @@ token 只用于本地进程认证，不要转发端口、公开握手或将 toke
 interface AgentState {
   sessionId: string;
   cwd: string; // core 规范化后的工作目录；TUI 可将 home 前缀缩写为 ~
-  ui: {thinkingMaxLines: number; toolMaxLines: number};
   revision: number; // 当前 session 内单调递增，新会话从 0 开始
   busy: boolean;
   items: {kind: 'user' | 'assistant' | 'thinking' | 'toolCall' | 'toolResult' | 'notice'; text: string}[];
@@ -74,7 +73,7 @@ interface AgentState {
 
 上下文百分比只使用模型 API 返回的完整用量统计，不做本地估算，也不显示 `~`。发送新消息、流式回复、工具结果和上下文压缩期间保留上次统计值；错误、取消或未报告用量的回复不覆盖它。恢复会话时使用历史中最近一次有效统计，新会话从 0 开始。自动压缩和请求前容量检查仍使用内部估算。
 
-TUI 只根据这个快照渲染对话、目录和状态栏，不再维护应用/模型配置类型及默认值。为兼容既有配置，快照仍保留 `ui.thinkingMaxLines` 和 `ui.toolMaxLines`，当前 TUI 不再按这些字段限制展开内容的展示行数。输入编辑、键盘映射、终端尺寸、折行、滚动和光标定位仍属于 UI 交互。
+TUI 只根据这个快照渲染对话、目录和状态栏，不再维护应用/模型配置类型及默认值。v5 移除了 v4 时期为兼容保留的 `ui.thinkingMaxLines` 和 `ui.toolMaxLines`：展开内容不按固定行数截断，配置里遗留的 `ui` 字段会被忽略且不再校验。输入编辑、键盘映射、终端尺寸、折行、滚动和光标定位仍属于 UI 交互。
 
 stream 中的正文/思考/工具参数显示为当前 partial；完成后由完整消息替换，不追加重复文本。UI 展开或收起不改变 LLM 上下文或存储消息。`maxTokens` 即使等于 `contextWindow` 也能接受正常 prompt，pi-ai 会按剩余空间调整实际输出上限。
 

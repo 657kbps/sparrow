@@ -9,7 +9,6 @@ fn state(id: Option<&str>) -> AgentState {
     serde_json::from_value(json!({
         "sessionId": "test", "revision": 1, "cwd": "/test", "busy": true,
         "items": [{"kind": "user", "text": "conversation stays visible"}],
-        "ui": {"thinkingMaxLines": 6, "toolMaxLines": 8},
         "modelName": "ModelHidden", "thinkingLevel": "off", "contextWindow": 100,
         "contextTokens": 0, "error": null,
         "permissionRequest": id.map(|id| json!({

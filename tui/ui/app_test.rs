@@ -2,16 +2,12 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc;
 
 use super::{Action, App, Command, Screen, Update};
-use crate::protocol::{AgentState, UiOptions};
+use crate::protocol::AgentState;
 
 fn state() -> AgentState {
     AgentState {
         session_id: "test".into(),
         cwd: "/project".into(),
-        ui: UiOptions {
-            thinking_max_lines: 6,
-            tool_max_lines: 8,
-        },
         revision: 0,
         busy: false,
         items: vec![],

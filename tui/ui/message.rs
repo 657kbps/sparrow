@@ -11,7 +11,6 @@ pub(super) struct MessageBlock {
     pub item: ConversationItem,
     pub width: u16,
     pub body: MessageLayout,
-    pub rows: usize,
     pub padding: usize,
     pub body_padding: usize,
     pub expanded: bool,
@@ -19,8 +18,12 @@ pub(super) struct MessageBlock {
 }
 
 impl MessageBlock {
+    pub fn rows(&self) -> usize {
+        self.body.lines.len()
+    }
+
     pub fn height(&self) -> usize {
-        self.rows
+        self.rows()
             + self.padding * 2
             + self.body_padding * 2
             + usize::from(self.heading.is_some())
@@ -35,16 +38,11 @@ impl MessageBlock {
         let body = if heading.is_some() && !expanded {
             MessageLayout::default()
         } else {
-            MessageLayout::new(
-                message_content(item, body_width, expanded),
-                body_width,
-                None,
-            )
+            MessageLayout::new(message_content(item, body_width, expanded), body_width)
         };
         Self {
             item: item.clone(),
             width,
-            rows: body.total,
             body,
             padding: usize::from(item.kind == ItemKind::User),
             body_padding: usize::from(heading.is_some() && expanded),

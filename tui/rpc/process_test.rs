@@ -58,7 +58,7 @@ async fn requests_all_display_data_from_core_and_stops_on_parent_eof() {
     std::fs::create_dir_all(&configuration).unwrap();
     std::fs::write(
         configuration.join("config.json"),
-        r#"{"version":1,"ui":{"thinkingMaxLines":3,"toolMaxLines":4}}"#,
+        r#"{"version":1,"agent":{"requestTimeoutMs":30000}}"#,
     )
     .unwrap();
     assert!(!configuration.join("models.json").exists());
@@ -78,12 +78,9 @@ async fn requests_all_display_data_from_core_and_stops_on_parent_eof() {
             .to_str()
             .unwrap()
     );
-    assert_eq!(state.ui.thinking_max_lines, 3);
-    assert_eq!(state.ui.tool_max_lines, 4);
     assert!(configuration.join("models.json").is_file());
     let next: AgentState = core.client.call("session.new", json!({})).await.unwrap();
     assert_ne!(state.session_id, next.session_id);
-    assert_eq!(next.ui.tool_max_lines, 4);
     core.stop().await;
     assert!(core.child.try_wait().unwrap().unwrap().success());
     for entry in std::fs::read_dir(home.0.join("logs")).unwrap() {

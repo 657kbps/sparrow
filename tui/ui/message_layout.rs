@@ -42,21 +42,16 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub(super) struct MessageLayout {
     pub lines: Vec<Line<'static>>,
-    pub total: usize,
 }
 
 impl MessageLayout {
-    /// Count visual rows, optionally retaining only an initial subset.
-    pub fn new(text: Text<'static>, width: u16, cap: Option<usize>) -> Self {
+    /// Wrap text into the visual rows it occupies at the given width.
+    pub fn new(text: Text<'static>, width: u16) -> Self {
         let mut layout = Self::default();
         for line in &text.lines {
             let alignment = line.alignment.or(text.alignment).unwrap_or(Alignment::Left);
             let style = text.style.patch(line.style);
             wrap_line(line, text.style, width.max(1), |graphemes| {
-                layout.total += 1;
-                if cap.is_some_and(|cap| layout.lines.len() >= cap) {
-                    return;
-                }
                 let mut spans: Vec<Span<'static>> = Vec::new();
                 for grapheme in graphemes {
                     if let Some(last) = spans.last_mut()
@@ -72,11 +67,8 @@ impl MessageLayout {
                     .push(Line::from(spans).style(style).alignment(alignment));
             });
         }
-        if layout.total == 0 {
-            layout.total = 1;
-            if cap != Some(0) {
-                layout.lines.push(Line::default());
-            }
+        if layout.lines.is_empty() {
+            layout.lines.push(Line::default());
         }
         layout
     }
@@ -448,9 +440,9 @@ mod tests {
 
     fn assert_parity(text: Text<'static>, width: u16) {
         let reference = Paragraph::new(text.clone()).wrap(Wrap { trim: false });
-        let layout = MessageLayout::new(text, width, None);
-        assert_eq!(layout.total, reference.line_count(width).max(1));
-        let area = Rect::new(0, 0, width, layout.total as u16);
+        let layout = MessageLayout::new(text, width);
+        assert_eq!(layout.lines.len(), reference.line_count(width).max(1));
+        let area = Rect::new(0, 0, width, layout.lines.len() as u16);
         // Ratatui can write a wide glyph beyond the requested row in narrow
         // layouts; keep a margin to compare the same buffer writes safely.
         let buffer_area = Rect::new(0, 0, width + 4, area.height);
@@ -516,7 +508,7 @@ mod tests {
     }
 
     fn rows(source: &str, width: u16) -> Vec<String> {
-        MessageLayout::new(Text::from(source.to_owned()), width, None)
+        MessageLayout::new(Text::from(source.to_owned()), width)
             .lines
             .iter()
             .map(ToString::to_string)
@@ -565,7 +557,7 @@ mod tests {
             ("前面文字（括注）后面文字", 7),
             ("中文，标点！符号？序列…结束。", 5),
         ] {
-            let lines = MessageLayout::new(Text::from(source.to_owned()), width, None).lines;
+            let lines = MessageLayout::new(Text::from(source.to_owned()), width).lines;
             for line in &lines[1..] {
                 let first = line.to_string().chars().next().unwrap();
                 assert!(
@@ -648,7 +640,7 @@ mod tests {
         let token = "wide_table_wraps_without_losing_content";
         let source = format!("验证折行 {token} 快照");
         for width in [20, 41, 60, 80] {
-            let layout = MessageLayout::new(Text::from(source.clone()), width, None);
+            let layout = MessageLayout::new(Text::from(source.clone()), width);
             for line in &layout.lines {
                 assert!(
                     line.width() <= usize::from(width),
@@ -681,7 +673,7 @@ mod tests {
                     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                     source.push_str(symbols[(seed >> 32) as usize % symbols.len()]);
                 }
-                let layout = MessageLayout::new(Text::from(source.clone()), width, None);
+                let layout = MessageLayout::new(Text::from(source.clone()), width);
                 for line in &layout.lines {
                     assert!(
                         line.width() <= usize::from(width),
@@ -713,7 +705,7 @@ mod tests {
         let reference = Paragraph::new(text.clone())
             .wrap(Wrap { trim: false })
             .scroll((start as u16, 0));
-        let layout = MessageLayout::new(text, area.width, None);
+        let layout = MessageLayout::new(text, area.width);
         let mut expected = Buffer::empty(area);
         let mut actual = Buffer::empty(area);
         let before = Instant::now();
@@ -739,21 +731,5 @@ mod tests {
         let cached_time = before.elapsed();
         assert_eq!(actual, expected);
         eprintln!("50 draws at row 25000: Paragraph={paragraph_time:?}, cached={cached_time:?}");
-    }
-
-    #[test]
-    fn capped_layout_counts_but_does_not_store_hidden_rows() {
-        let text = Text::from("long output line\n".repeat(10_000));
-        let total = Paragraph::new(text.clone())
-            .wrap(Wrap { trim: false })
-            .line_count(8);
-        let layout = MessageLayout::new(text, 8, Some(4));
-        assert_eq!(layout.total, total);
-        assert_eq!(layout.lines.len(), 4);
-        assert!(
-            MessageLayout::new(Text::from("hidden"), 8, Some(0))
-                .lines
-                .is_empty()
-        );
     }
 }

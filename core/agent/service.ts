@@ -11,6 +11,7 @@ export interface AgentInitialization {
   sessionDir: string;
   home?: string;
   resume: boolean;
+  inheritSelection?: boolean;
   sessionId?: string;
 }
 
@@ -123,7 +124,7 @@ export class AgentService {
         sessionDir: options.sessionDir,
         ...(options.home === undefined ? {} : { home: options.home }),
         resume: id !== undefined,
-        ...(id === undefined ? {} : { sessionId: id }),
+        ...(id === undefined ? { inheritSelection: true } : { sessionId: id }),
       };
     });
     await previous.close?.();

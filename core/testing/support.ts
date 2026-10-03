@@ -23,7 +23,7 @@ export const exampleDeepseekConfig = configSchema.parse({
   ...exampleConfig,
   defaultProvider: 'custom',
   defaultModel: 'deepseek-flash',
-  thinkingLevel: 'Deep',
+  defaultThinkingLevel: 'Deep',
 });
 export const exampleDeepseekModels = modelsSchema.parse(
   JSON.parse(

@@ -33,12 +33,15 @@ describe('configuration contract', () => {
     provider.models.push(provider.models[0]);
     assert.throws(() => modelsSchema.parse(models));
   });
-  it('omits bash limits from defaults and ignores the removed legacy configuration', () => {
+  it('omits removed limits from defaults and ignores their legacy configuration', () => {
     assert.equal('bash' in exampleConfig, false);
     assert.equal('bash' in configSchema.parse({}), false);
+    assert.equal('ui' in exampleConfig, false);
+    assert.equal('ui' in configSchema.parse({}), false);
     const parsed = configSchema.parse({
       ...exampleConfig,
       bash: { timeoutMs: 1, maxOutputBytes: 1 },
+      ui: { thinkingMaxLines: 1, toolMaxLines: 1 },
     });
     assert.deepEqual(parsed, exampleConfig);
   });
@@ -70,9 +73,9 @@ describe('configuration contract', () => {
       () => resolveModel({ ...exampleConfig, defaultModel: 'missing' }, testModels()),
       /not found/,
     );
-    assert.throws(
-      () => resolveModel({ ...exampleConfig, thinkingLevel: 'high' }, testModels()),
-      /without reasoning/,
+    assert.equal(
+      resolveModel({ ...exampleConfig, defaultThinkingLevel: 'high' }, testModels()).thinkingLevel,
+      'off',
     );
   });
   it('supports custom thinking names, input metadata and model-level compatibility overrides', () => {
@@ -102,16 +105,36 @@ describe('configuration contract', () => {
     assert.equal(connection.model.compat?.requiresReasoningContentOnAssistantMessages, true);
     assert.equal(connection.model.compat?.thinkingFormat, 'deepseek');
     assert.equal(
-      resolveModel({ ...exampleDeepseekConfig, thinkingLevel: 'Extreme' }, models).thinkingLevel,
+      resolveModel({ ...exampleDeepseekConfig, defaultThinkingLevel: 'Extreme' }, models)
+        .thinkingLevel,
       'max',
     );
-    assert.throws(
-      () => resolveModel({ ...exampleDeepseekConfig, thinkingLevel: 'missing' }, models),
-      /Unknown thinking level/,
+    assert.equal(
+      resolveModel({ ...exampleDeepseekConfig, defaultThinkingLevel: 'missing' }, models)
+        .thinkingLevel,
+      'high',
+      'an unavailable display name falls back to the first configured name',
     );
-    assert.throws(
-      () => resolveModel({ ...exampleDeepseekConfig, thinkingLevel: 'high' }, models),
-      /Unknown thinking level/,
+    assert.equal(
+      resolveModel({ ...exampleDeepseekConfig, defaultThinkingLevel: 'high' }, models)
+        .thinkingLevel,
+      'high',
+      'a standard level is not a display name when a map is configured',
+    );
+  });
+  it('falls back instead of failing when configuration names an unavailable thinking level', () => {
+    assert.equal(
+      resolveModel({ ...exampleConfig, defaultThinkingLevel: 'bogus' }, testModels()).thinkingLevel,
+      'off',
+    );
+    const models = testDeepseekModels();
+    const model = models.providers.custom?.models[0];
+    assert.ok(model);
+    model.thinkingLevelMap = { Quick: 'low', Deepest: 'max' };
+    assert.equal(
+      resolveModel({ ...exampleDeepseekConfig, defaultThinkingLevel: 'Deep' }, models)
+        .thinkingLevel,
+      'low',
     );
   });
   it('rejects null, invalid thinking values, empty names and unsupported compat options', () => {
@@ -149,7 +172,7 @@ describe('configuration contract', () => {
     assert.ok(model);
     model.thinkingLevelMap = { Disabled: 'off' };
     assert.equal(
-      resolveModel({ ...exampleConfig, thinkingLevel: 'Disabled' }, models).thinkingLevel,
+      resolveModel({ ...exampleConfig, defaultThinkingLevel: 'Disabled' }, models).thinkingLevel,
       'off',
     );
   });

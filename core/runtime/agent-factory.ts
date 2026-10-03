@@ -32,6 +32,9 @@ export const createAgent: AgentFactory = async (options) => {
     cwd,
     instructions: await loadInstructions(options.home ?? os.homedir(), cwd),
     resume: options.resume,
+    ...(options.inheritSelection === undefined
+      ? {}
+      : { inheritSelection: options.inheritSelection }),
     ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
     store: new SessionStore(options.sessionDir, cwd),
   });

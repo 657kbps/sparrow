@@ -198,9 +198,8 @@ fn unfinished_tools_are_not_clickable_and_completed_tools_keep_expansion_until_a
 }
 
 #[test]
-fn expanded_results_are_plain_text_and_can_scroll_through_all_rows_despite_legacy_limits() {
+fn expanded_results_are_plain_text_and_can_scroll_through_all_rows() {
     let mut app = app();
-    app.state.ui.tool_max_lines = 1;
     let output = (0..100)
         .map(|index| format!("row-{index:03} **literal** `code`\n"))
         .collect::<String>();
@@ -218,7 +217,6 @@ fn expanded_results_are_plain_text_and_can_scroll_through_all_rows_despite_legac
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     assert!(screen(&terminal).contains("row-099 **literal** `code`"));
-    assert!(!screen(&terminal).contains("lines hidden"));
     let last_row = screen(&terminal)
         .lines()
         .position(|line| line.contains("row-099"))

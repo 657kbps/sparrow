@@ -1,5 +1,20 @@
 {
   "version": 1,
+  "defaultProvider": "openai",
+  "defaultModel": "gpt-4.1",
+  "defaultThinkingLevel": "off",
+  "modelThinkingLevels": {
+    "custom/deepseek-flash": "max",
+    "custom/mimo-v2.6-pro": "on"
+  },
+  "agent": {
+    "requestTimeoutMs": 120000
+  },
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000
+  },
   "permission": {
     "*": "ask",
     "read": {
@@ -62,20 +77,5 @@
       "filesystem": "ask",
       "filesystem:read_file": "allow"
     }
-  },
-  "defaultProvider": "openai",
-  "defaultModel": "gpt-4.1",
-  "thinkingLevel": "off",
-  "agent": {
-    "requestTimeoutMs": 120000
-  },
-  "compaction": {
-    "enabled": true,
-    "reserveTokens": 16384,
-    "keepRecentTokens": 20000
-  },
-  "ui": {
-    "thinkingMaxLines": 6,
-    "toolMaxLines": 8
   }
 }

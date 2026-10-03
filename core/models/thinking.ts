@@ -21,6 +21,31 @@ export function resolveThinkingLevel(
   return parsed.data;
 }
 
+/** Names a model currently accepts, in configuration order. */
+export function availableThinkingNames(
+  entry: Pick<ModelDefinition, 'reasoning' | 'thinkingLevelMap'>,
+): string[] {
+  const names =
+    entry.thinkingLevelMap === undefined
+      ? [...thinkingLevelSchema.options]
+      : Object.keys(entry.thinkingLevelMap);
+  return entry.reasoning
+    ? names
+    : names.filter((name) => resolveThinkingLevel(name, entry.thinkingLevelMap) === 'off');
+}
+
+/**
+ * Keep a configured display name when the model accepts it; otherwise take the first name it
+ * exposes. `undefined` means the model exposes no name at all.
+ */
+export function availableThinkingName(
+  name: string,
+  entry: Pick<ModelDefinition, 'reasoning' | 'thinkingLevelMap'>,
+): string | undefined {
+  const names = availableThinkingNames(entry);
+  return names.includes(name) ? name : names[0];
+}
+
 export function validateThinkingLevel(
   name: string,
   model: Pick<ModelDefinition, 'reasoning' | 'thinkingLevelMap'>,

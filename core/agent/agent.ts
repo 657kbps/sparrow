@@ -8,7 +8,7 @@ import { streamModel } from '../models/provider';
 import type { ModelConnection } from '../models/resolver';
 import { resolveModel } from '../models/resolver';
 import type { ModelsConfig } from '../models/schema';
-import { nextModel, nextThinking, resumedConfig } from '../models/selection';
+import { nextModel, nextThinking, resolvedThinking, resumedConfig } from '../models/selection';
 import { PermissionManager } from '../permissions/manager';
 import { isToolFullyDenied } from '../permissions/policy';
 import type { PermissionDecision } from '../permissions/schema';
@@ -29,6 +29,8 @@ export interface AgentOptions {
   cwd: string;
   store: SessionRepository;
   resume: boolean;
+  /** New sessions inherit the live selection instead of reapplying model defaults. */
+  inheritSelection?: boolean;
   sessionId?: string;
   instructions?: string;
   stream?: ModelStream;
@@ -55,16 +57,19 @@ export class Agent {
     private readonly options: AgentOptions,
     previous: Session | null,
   ) {
+    const current = options.inheritSelection
+      ? options.config
+      : resolvedThinking(options.config, options.models);
     this.config =
       previous === null
-        ? options.config
+        ? current
         : resumedConfig(
             {
               provider: previous.provider,
               model: previous.model,
               thinkingLevel: previous.thinkingLevel,
             },
-            options.config,
+            current,
             options.models,
           );
     this.connection = resolveModel(this.config, options.models);
@@ -82,7 +87,7 @@ export class Agent {
       cwd: options.cwd,
       provider: this.config.defaultProvider,
       model: this.config.defaultModel,
-      thinkingLevel: this.config.thinkingLevel,
+      thinkingLevel: this.config.defaultThinkingLevel,
       messages: [],
       instructions: options.instructions ?? '',
       instructionsSent: false,
@@ -94,7 +99,7 @@ export class Agent {
       previous !== null &&
       (this.config.defaultProvider !== previous.provider ||
         this.config.defaultModel !== previous.model ||
-        this.config.thinkingLevel !== previous.thinkingLevel)
+        this.config.defaultThinkingLevel !== previous.thinkingLevel)
     ) {
       log('warn', 'Resumed selection is no longer available; using an available selection', {
         sessionId: this.session.id,
@@ -106,14 +111,14 @@ export class Agent {
         using: {
           provider: this.config.defaultProvider,
           model: this.config.defaultModel,
-          thinkingLevel: this.config.thinkingLevel,
+          thinkingLevel: this.config.defaultThinkingLevel,
         },
       });
     }
     // Persist the selection actually in use, so a fallback does not repeat on the next resume.
     this.session.provider = this.config.defaultProvider;
     this.session.model = this.config.defaultModel;
-    this.session.thinkingLevel = this.config.thinkingLevel;
+    this.session.thinkingLevel = this.config.defaultThinkingLevel;
     recoverSession(this.session);
   }
 
@@ -137,12 +142,11 @@ export class Agent {
     return {
       sessionId: this.session.id,
       cwd: this.session.cwd,
-      ui: { ...this.config.ui },
       revision: this.revision,
       busy: this.task !== null,
       items,
       modelName: this.connection.model.name,
-      thinkingLevel: this.config.thinkingLevel,
+      thinkingLevel: this.config.defaultThinkingLevel,
       contextWindow: this.connection.model.contextWindow,
       contextTokens: reportedContextTokens(this.session.messages),
       error: this.error,
@@ -237,13 +241,13 @@ export class Agent {
     this.connection = connection;
     this.session.provider = config.defaultProvider;
     this.session.model = config.defaultModel;
-    this.session.thinkingLevel = config.thinkingLevel;
+    this.session.thinkingLevel = config.defaultThinkingLevel;
     this.revision++;
     log('info', 'Next request model selection changed', {
       sessionId: this.session.id,
       provider: config.defaultProvider,
       model: config.defaultModel,
-      thinkingLevel: config.thinkingLevel,
+      thinkingLevel: config.defaultThinkingLevel,
     });
   }
 
