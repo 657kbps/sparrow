@@ -1,11 +1,28 @@
 use super::{App, Command, Screen};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui_textarea::CursorMove;
 use tokio::sync::mpsc;
 
 pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> bool {
+    if app.state.permission_request.is_some() {
+        if key.kind == KeyEventKind::Repeat && app.permission.reason.is_none() {
+            return false;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c') => {
+                    app.send(commands, Command::Cancel);
+                    return false;
+                }
+                KeyCode::Char('d') => return true,
+                _ => {}
+            }
+        }
+        super::permission::handle(app, key, commands);
+        return false;
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL)
-        && let Some(exit) = shortcut(app, key.code, commands)
+        && let Some(exit) = shortcut(app, key, commands)
     {
         return exit;
     }
@@ -21,8 +38,8 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
     false
 }
 
-fn shortcut(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> Option<bool> {
-    match code {
+fn shortcut(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> Option<bool> {
+    match key.code {
         KeyCode::Char('d') => return Some(true),
         KeyCode::Char('v') => app.request_clipboard_paste(),
         KeyCode::Char('h') => {
@@ -32,6 +49,7 @@ fn shortcut(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> O
                 Screen::Help { scroll: 0 }
             }
         }
+        KeyCode::Char('`') if key.modifiers == KeyModifiers::CONTROL => super::mcp::toggle(app),
         KeyCode::Char('p') => {
             app.send(commands, Command::CycleModel);
         }
@@ -81,6 +99,7 @@ fn overlay(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> bo
             }
             _ => {}
         },
+        Screen::Mcp { .. } => super::mcp::handle(app, code, commands),
         Screen::Conversation => return false,
     }
     true

@@ -14,11 +14,11 @@ use ratatui_textarea::{TextArea, WrapMode};
 
 pub(super) struct InputLayout {
     pub transcript: Rect,
-    panel: Rect,
+    pub(super) panel: Rect,
     editor: Rect,
     status: Rect,
     edge: Rect,
-    directory: Rect,
+    pub(super) directory: Rect,
     content_rows: usize,
 }
 
@@ -73,12 +73,16 @@ impl InputLayout {
         let cursor = cursor_position(frame, self.editor);
         draw_edge(frame, self.edge);
         draw_status(frame, app, self.status);
+        self.draw_directory(frame, app);
+        cursor
+    }
+
+    pub(super) fn draw_directory(&self, frame: &mut Frame, app: &App) {
         let path = display::home_path(&app.state.cwd, dirs::home_dir().as_deref());
         frame.render_widget(
             Paragraph::new(markdown::sanitize(&path)).style(Theme::style(Role::Path)),
             self.directory,
         );
-        cursor
     }
 }
 
@@ -170,7 +174,7 @@ fn scroll_overshoot(
     Some(top.saturating_sub(last_top).min(limit)).filter(|overshoot| *overshoot > 0)
 }
 
-fn draw_edge(frame: &mut Frame, area: Rect) {
+pub(super) fn draw_edge(frame: &mut Frame, area: Rect) {
     let style = ratatui::style::Style::default()
         .fg(Theme::panel()
             .bg
@@ -223,7 +227,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn cursor_position(frame: &mut Frame, area: Rect) -> Option<Position> {
+pub(super) fn cursor_position(frame: &mut Frame, area: Rect) -> Option<Position> {
     for y in area.y..area.bottom() {
         for x in area.x..area.right() {
             if frame.buffer_mut()[(x, y)]

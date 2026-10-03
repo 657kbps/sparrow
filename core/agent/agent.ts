@@ -2,12 +2,16 @@ import { randomUUID } from 'node:crypto';
 import type { AssistantMessage, Context } from '@earendil-works/pi-ai';
 import type { Config } from '../config/schema';
 import { log, redactText } from '../logging/logger';
+import type { McpManagement } from '../mcp/management';
 import type { ModelStream } from '../models/provider';
 import { streamModel } from '../models/provider';
 import type { ModelConnection } from '../models/resolver';
 import { resolveModel } from '../models/resolver';
 import type { ModelsConfig } from '../models/schema';
 import { nextModel, nextThinking, resumedConfig } from '../models/selection';
+import { PermissionManager } from '../permissions/manager';
+import { isToolFullyDenied } from '../permissions/policy';
+import type { PermissionDecision } from '../permissions/schema';
 import type { AgentState } from '../protocol/state';
 import { recoverSession } from '../sessions/recovery';
 import type { Session, SessionRepository } from '../sessions/schema';
@@ -29,6 +33,7 @@ export interface AgentOptions {
   instructions?: string;
   stream?: ModelStream;
   tools?: ToolRegistry;
+  mcp?: McpManagement;
 }
 
 export class Agent {
@@ -38,6 +43,7 @@ export class Agent {
   private readonly runningTools = new Map<string, number>();
   private readonly stream: ModelStream;
   private readonly tools: ToolRegistry;
+  private readonly permissions: PermissionManager;
   private controller: AbortController | null = null;
   private task: Promise<void> | null = null;
   private partial: AssistantMessage | null = null;
@@ -64,6 +70,12 @@ export class Agent {
     this.connection = resolveModel(this.config, options.models);
     this.stream = options.stream ?? streamModel;
     this.tools = options.tools ?? createDefaultTools();
+    options.mcp?.onChanged(() => {
+      this.revision++;
+    });
+    this.permissions = new PermissionManager(this.config.permission, () => {
+      this.revision++;
+    });
     this.session = previous ?? {
       version: 1,
       id: randomUUID(),
@@ -134,6 +146,8 @@ export class Agent {
       contextWindow: this.connection.model.contextWindow,
       contextTokens: reportedContextTokens(this.session.messages),
       error: this.error,
+      permissionRequest: this.permissions.request(),
+      mcpServers: this.options.mcp?.snapshots() ?? [],
     };
   }
 
@@ -160,6 +174,8 @@ export class Agent {
       connection: this.connection,
       stream: this.stream,
       tools: this.tools,
+      authorize: (tool, args, context, targets) =>
+        this.permissions.authorize(tool, args, context, targets),
       signal,
       runningTools: this.runningTools,
       context: () => this.context(),
@@ -231,6 +247,28 @@ export class Agent {
     });
   }
 
+  setMcpEnabled(server: string, enabled: boolean): void {
+    if (!this.options.mcp) throw new Error('MCP management is unavailable');
+    this.options.mcp.setEnabled(server, enabled);
+  }
+
+  discoverMcp(server: string): void {
+    if (!this.options.mcp) throw new Error('MCP management is unavailable');
+    this.options.mcp.discover(server);
+  }
+
+  respondPermission(id: string, decision: PermissionDecision, reason?: string): void {
+    this.permissions.respond(id, decision, reason);
+  }
+
+  async close(): Promise<void> {
+    try {
+      await this.cancel();
+    } finally {
+      await this.tools.close();
+    }
+  }
+
   async cancel(): Promise<void> {
     this.controller?.abort();
     await this.task;
@@ -245,7 +283,9 @@ export class Agent {
         this.session.instructionsSent ? '' : (this.session.instructions ?? ''),
       ),
       messages: projectedMessages(this.session),
-      tools: this.tools.declarations(),
+      tools: this.tools
+        .declarations()
+        .filter((tool) => !isToolFullyDenied(this.config.permission, tool.name)),
     };
   }
 }

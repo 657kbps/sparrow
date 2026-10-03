@@ -1,6 +1,7 @@
 import type { Config } from '../config/schema';
 import { log } from '../logging/logger';
 import type { ModelsConfig } from '../models/schema';
+import type { PermissionDecision } from '../permissions/schema';
 import type { AgentState, SessionSummary } from '../protocol/state';
 
 export interface AgentInitialization {
@@ -17,6 +18,10 @@ export interface ActiveAgent {
   state(): AgentState;
   prompt(text: string): void;
   cancel(): Promise<void>;
+  close?(): Promise<void>;
+  respondPermission?(id: string, decision: PermissionDecision, reason?: string): void;
+  setMcpEnabled?(server: string, enabled: boolean): void;
+  discoverMcp?(server: string): void;
   configuration(): Config;
   cycleModel(): void;
   cycleThinking(): void;
@@ -66,6 +71,30 @@ export class AgentService {
     return agent.state();
   }
 
+  respondPermission(id: string, decision: PermissionDecision, reason?: string): AgentState {
+    if (this.pending !== null) throw new Error('Wait for session initialization to finish');
+    const agent = this.current();
+    if (!agent.respondPermission) throw new Error('Permission confirmation is unavailable');
+    agent.respondPermission(id, decision, reason);
+    return agent.state();
+  }
+
+  setMcpEnabled(server: string, enabled: boolean): AgentState {
+    if (this.pending !== null) throw new Error('Wait for session initialization to finish');
+    const agent = this.current();
+    if (!agent.setMcpEnabled) throw new Error('MCP management is unavailable');
+    agent.setMcpEnabled(server, enabled);
+    return agent.state();
+  }
+
+  discoverMcp(server: string): AgentState {
+    if (this.pending !== null) throw new Error('Wait for session initialization to finish');
+    const agent = this.current();
+    if (!agent.discoverMcp) throw new Error('MCP management is unavailable');
+    agent.discoverMcp(server);
+    return agent.state();
+  }
+
   newSession(): Promise<AgentState> {
     return this.replaceSession();
   }
@@ -97,6 +126,7 @@ export class AgentService {
         ...(id === undefined ? {} : { sessionId: id }),
       };
     });
+    await previous.close?.();
     return next.state();
   }
 
@@ -129,7 +159,8 @@ export class AgentService {
 
   private async stop(): Promise<void> {
     await this.pending?.catch(() => {});
-    await this.agent?.cancel();
+    if (this.agent?.close) await this.agent.close();
+    else await this.agent?.cancel();
     log('info', 'Agent service closed');
   }
 

@@ -5,7 +5,8 @@ use crossterm::{
     SynchronizedUpdate,
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        EventStream,
+        EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::EndSynchronizedUpdate,
@@ -18,9 +19,14 @@ use super::{App, Command, Update};
 use crate::logging::{Level, log};
 use serde_json::json;
 
-struct TerminalGuard;
+struct TerminalGuard {
+    keyboard_enhanced: bool,
+}
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        if self.keyboard_enhanced {
+            let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+        }
         let _ = execute!(
             std::io::stdout(),
             EndSynchronizedUpdate,
@@ -56,7 +62,9 @@ pub(crate) async fn run(
     updates: &mut mpsc::Receiver<Update>,
 ) -> Result<()> {
     // Restore even if terminal initialization fails partway through.
-    let _guard = TerminalGuard;
+    let mut guard = TerminalGuard {
+        keyboard_enhanced: false,
+    };
     let mut terminal = ratatui::try_init()?;
     execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
     match super::theme::initialize() {
@@ -71,6 +79,12 @@ pub(crate) async fn run(
             json!({"error":error.to_string()}),
         ),
     }
+    // Report modified characters such as Ctrl+backtick distinctly.
+    execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )?;
+    guard.keyboard_enhanced = true;
     log(Level::Info, "Terminal initialized", json!({}));
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));

@@ -122,7 +122,7 @@ describe('CLI error handling and file logging', { timeout: 5000 }, () => {
       assert.equal(result.stderr, '');
       const ready = JSON.parse(result.stdout.trim());
       assert.equal(ready.type, 'ready');
-      assert.equal(ready.protocolVersion, 3);
+      assert.equal(ready.protocolVersion, 4);
       assert.doesNotMatch(result.rawLog, new RegExp(ready.token));
       assert.ok(result.logs.some((entry) => entry.fields.reason === signal));
       assert.ok(result.logs.some((entry) => entry.message === 'RPC server shutdown completed'));

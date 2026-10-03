@@ -21,6 +21,9 @@ mod keyboard;
 mod keyboard_test;
 mod markdown;
 mod markdown_emphasis;
+mod mcp;
+#[cfg(test)]
+mod mcp_test;
 mod message;
 mod message_layout;
 mod message_view;
@@ -29,6 +32,9 @@ mod overlays;
 #[cfg(test)]
 mod panel_test;
 mod paste;
+mod permission;
+#[cfg(test)]
+mod permission_test;
 mod render;
 #[cfg(test)]
 mod render_test;

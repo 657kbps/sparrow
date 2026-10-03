@@ -16,10 +16,10 @@ describe('core-owned configuration files', () => {
   it('creates private templates and returns defaults and core-owned session paths', async (t) => {
     const home = await temporaryDirectory(t);
     const settings = await loadSettings(home);
-    assert.deepEqual(settings.config, exampleConfig);
+    assert.deepEqual(settings.config, configSchema.parse({}));
     assert.deepEqual(settings.models, exampleModels);
     assert.deepEqual(defaultModels, exampleModels);
-    assert.deepEqual(configSchema.parse({}), exampleConfig);
+    assert.deepEqual(configSchema.parse({}).permission, { '*': 'ask' });
     assert.equal(settings.sessionDir, path.join(home, '.local/share/sparrow/sessions'));
     for (const file of ['config.json', 'models.json']) {
       assert.equal((await stat(path.join(home, '.config/sparrow', file))).mode & 0o777, 0o600);

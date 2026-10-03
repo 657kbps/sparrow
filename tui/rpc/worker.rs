@@ -22,6 +22,25 @@ impl Request {
                 ("agent.prompt", json!({"text": text}), Some(Action::Prompt))
             }
             Some(Command::Cancel) => ("agent.cancel", json!({}), Some(Action::Selection)),
+            Some(Command::RespondPermission {
+                id,
+                decision,
+                reason,
+            }) => {
+                let mut params = json!({"id": id, "decision": decision});
+                if let Some(reason) = reason {
+                    params["reason"] = json!(reason);
+                }
+                ("permission.respond", params, Some(Action::Permission))
+            }
+            Some(Command::SetMcpEnabled { server, enabled }) => (
+                "mcp.setEnabled",
+                json!({"server": server, "enabled": enabled}),
+                Some(Action::Mcp),
+            ),
+            Some(Command::DiscoverMcp(server)) => {
+                ("mcp.discover", json!({"server": server}), Some(Action::Mcp))
+            }
             Some(Command::NewSession) => ("session.new", json!({}), Some(Action::Session)),
             Some(Command::ResumeSession(id)) => {
                 ("session.resume", json!({"id": id}), Some(Action::Session))
@@ -144,6 +163,50 @@ mod tests {
             "contextTokens": 0, "error": null,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn mcp_commands_use_management_methods_and_state_acknowledgements() {
+        let request = Request::from_command(Some(Command::SetMcpEnabled {
+            server: "local".into(),
+            enabled: false,
+        }));
+        assert_eq!(request.method, "mcp.setEnabled");
+        assert_eq!(request.params, json!({"server": "local", "enabled": false}));
+        assert_eq!(request.action, Some(Action::Mcp));
+        let request = Request::from_command(Some(Command::DiscoverMcp("local".into())));
+        assert_eq!(request.method, "mcp.discover");
+        assert_eq!(request.params, json!({"server": "local"}));
+        assert_eq!(request.action, Some(Action::Mcp));
+        assert!(matches!(
+            PollState::default().state_update(state("one", 1), request.action),
+            Some(Update::Applied(Action::Mcp, _))
+        ));
+    }
+
+    #[test]
+    fn permission_responses_omit_absent_reasons_and_forward_provided_reasons() {
+        use crate::protocol::PermissionDecision;
+        let request = Request::from_command(Some(Command::RespondPermission {
+            id: "request".into(),
+            decision: PermissionDecision::AllowSession,
+            reason: None,
+        }));
+        assert_eq!(request.method, "permission.respond");
+        assert_eq!(
+            request.params,
+            json!({"id": "request", "decision": "allow_session"})
+        );
+        assert_eq!(request.action, Some(Action::Permission));
+        let request = Request::from_command(Some(Command::RespondPermission {
+            id: "request".into(),
+            decision: PermissionDecision::Deny,
+            reason: Some("Use pnpm".into()),
+        }));
+        assert_eq!(
+            request.params,
+            json!({"id": "request", "decision": "deny", "reason": "Use pnpm"})
+        );
     }
 
     #[test]

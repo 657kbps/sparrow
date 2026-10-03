@@ -1,5 +1,68 @@
 {
   "version": 1,
+  "permission": {
+    "*": "ask",
+    "read": {
+      "*": "allow",
+      "*.env": "deny",
+      "*.env.example": "allow"
+    },
+    "write": {
+      "*": "ask",
+      "*.env": "deny",
+      "*.env.example": "ask"
+    },
+    "edit": {
+      "*": "ask",
+      "*.env": "deny",
+      "*.env.example": "ask"
+    },
+    "bash": {
+      "*": "ask",
+      "git status": "allow",
+      "git diff *": "allow",
+      "rm *": "deny",
+      "npm *": {
+        "action": "deny",
+        "reason": "请使用 pnpm"
+      }
+    },
+    "path": {
+      "*": "allow",
+      "*.env": "deny",
+      "*.env.example": "allow"
+    },
+    "path_read": {
+      "*": "allow",
+      "*.env": "deny",
+      "*.env.example": "allow"
+    },
+    "path_write": {
+      "*": "allow",
+      "*.env": "deny",
+      "*.env.example": "allow"
+    },
+    "external_directory": "ask",
+    "external_directory_read": {
+      "*": "ask",
+      "~/Documents/reference/*": "allow"
+    },
+    "external_directory_write": {
+      "*": "ask",
+      "~/.ssh/*": "deny"
+    },
+    "mcp": {
+      "*": "ask",
+      "mcp_status": "allow",
+      "mcp_list": "allow",
+      "mcp_connect": "ask",
+      "mcp_search": "allow",
+      "mcp_describe": "allow",
+      "mcp_call": "ask",
+      "filesystem": "ask",
+      "filesystem:read_file": "allow"
+    }
+  },
   "defaultProvider": "openai",
   "defaultModel": "gpt-4.1",
   "thinkingLevel": "off",
