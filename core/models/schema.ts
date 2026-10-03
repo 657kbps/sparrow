@@ -46,7 +46,7 @@ export const modelsSchema = z.object({
     z.object({
       api: z.literal('openai-completions'),
       baseUrl: z.url().refine((value) => ['http:', 'https:'].includes(new URL(value).protocol)),
-      apiKey: z.string().min(1),
+      apiKey: z.string().optional(),
       // Only verified compatibility differences should be specified here.
       compat: compatSchema.optional(),
       models: z

@@ -4,8 +4,16 @@ import path from 'node:path';
 import { it } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import type { Context } from '@earendil-works/pi-ai';
+import { requestApiKey } from '../models/provider';
 import { agentOptions, waitIdle } from '../testing/agent';
-import { assistant, MemoryStore, responseStream, temporaryDirectory } from '../testing/support';
+import {
+  assistant,
+  MemoryStore,
+  responseStream,
+  temporaryDirectory,
+  testDeepseekModels,
+  testModels,
+} from '../testing/support';
 import { Agent } from './agent';
 import { loadInstructions } from './instructions';
 
@@ -61,6 +69,84 @@ it('sends instructions only on the first model round, including tools, new sessi
     assert.doesNotMatch(context.systemPrompt ?? '', /Unique project policy/);
   assert.match(contexts[4]?.systemPrompt ?? '', /Unique project policy/);
 });
+for (const apiKey of ['$SPARROW_MISSING_INSTRUCTIONS_KEY', '']) {
+  for (const resume of [false, true]) {
+    it(`preserves first instructions after ${apiKey === '' ? 'an empty' : 'a missing'} credential, then ${resume ? 'resume' : 'model switch'}`, async () => {
+      const models = testModels();
+      const provider = models.providers.openai;
+      const other = testDeepseekModels().providers.custom;
+      assert.ok(provider);
+      assert.ok(other);
+      provider.apiKey = apiKey;
+      models.providers.custom = other;
+      const store = new MemoryStore();
+      const contexts: Context[] = [];
+      const options = agentOptions({
+        models,
+        store,
+        instructions: 'Unique project policy',
+        stream: (connection, context) => {
+          requestApiKey(connection);
+          contexts.push(structuredClone(context));
+          return responseStream(assistant([{ type: 'text', text: 'done' }]));
+        },
+      });
+      let agent = await Agent.create(options);
+      agent.prompt('First');
+      await waitIdle(agent);
+      assert.match(agent.state().error ?? '', /Missing API key|API key cannot be empty/);
+      assert.equal(contexts.length, 0);
+      assert.equal(store.session?.instructionsSent, false);
+      assert.ok(store.snapshots.every((snapshot) => snapshot.instructionsSent === false));
+
+      if (resume) {
+        provider.apiKey = 'test-key';
+        agent = await Agent.create({ ...options, resume: true });
+      } else {
+        agent.cycleModel();
+      }
+      agent.prompt('Retry');
+      await waitIdle(agent);
+      assert.equal(agent.state().error, null);
+      assert.match(contexts[0]?.systemPrompt ?? '', /Unique project policy/);
+      assert.equal(store.session?.instructionsSent, true);
+
+      agent.prompt('Next');
+      await waitIdle(agent);
+      assert.doesNotMatch(contexts[1]?.systemPrompt ?? '', /Unique project policy/);
+    });
+  }
+}
+
+it('does not resend first instructions after an upstream request failure', async () => {
+  const store = new MemoryStore();
+  const contexts: Context[] = [];
+  const agent = await Agent.create(
+    agentOptions({
+      store,
+      instructions: 'Unique project policy',
+      stream: (_connection, context) => {
+        contexts.push(structuredClone(context));
+        return responseStream(
+          contexts.length === 1
+            ? { ...assistant([], 'error'), errorMessage: 'Upstream failure' }
+            : assistant([{ type: 'text', text: 'done' }]),
+        );
+      },
+    }),
+  );
+  agent.prompt('First');
+  await waitIdle(agent);
+  assert.equal(agent.state().error, 'Upstream failure');
+  assert.equal(store.session?.instructionsSent, true);
+  assert.match(contexts[0]?.systemPrompt ?? '', /Unique project policy/);
+
+  agent.prompt('Retry');
+  await waitIdle(agent);
+  assert.equal(agent.state().error, null);
+  assert.doesNotMatch(contexts[1]?.systemPrompt ?? '', /Unique project policy/);
+});
+
 it('does not persist a new session for initialization, selection, listing or empty cancellation', async () => {
   const store = new MemoryStore();
   const agent = await Agent.create(agentOptions({ store }));

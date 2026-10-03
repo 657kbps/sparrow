@@ -4,6 +4,7 @@ import { isContextOverflow } from '@earendil-works/pi-ai/utils/overflow';
 import type { Config } from '../config/schema';
 import { log } from '../logging/logger';
 import type { ModelStream } from '../models/provider';
+import { requestApiKey } from '../models/provider';
 import type { ModelConnection } from '../models/resolver';
 import { recoverSession } from '../sessions/recovery';
 import type { Session, SessionRepository } from '../sessions/schema';
@@ -65,6 +66,8 @@ async function requestAndSave(options: RunOptions, turn: number): Promise<Assist
     throw new Error('Context window is nearly full. Start a new session with /new.');
   }
 
+  // A local credential failure must not consume the first-request instructions.
+  requestApiKey(connection);
   // Instructions belong only to the first model request, including on session resume.
   session.instructionsSent = true;
   await store.save(session);

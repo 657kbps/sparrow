@@ -95,6 +95,19 @@ describe('core-owned configuration files', () => {
     await writeSettings(home, { ...exampleConfig, thinkingLevel: 'high' }, models);
     await assert.rejects(loadSettings(home), /without reasoning/);
   });
+  it('loads an empty credential without blocking configuration or rewriting it', async (t) => {
+    const home = await temporaryDirectory(t);
+    const models = structuredClone(exampleModels);
+    assert.ok(models.providers.openai);
+    models.providers.openai.apiKey = '';
+    await writeSettings(home, exampleConfig, models);
+    const file = path.join(home, '.config/sparrow/models.json');
+    const original = await readFile(file, 'utf8');
+
+    const settings = await loadSettings(home);
+    assert.equal(settings.models.providers.openai?.apiKey, '');
+    assert.equal(await readFile(file, 'utf8'), original);
+  });
   it('handles simultaneous template creation without overwriting existing configuration', async (t) => {
     const home = await temporaryDirectory(t);
     const settings = await Promise.all([loadSettings(home), loadSettings(home)]);

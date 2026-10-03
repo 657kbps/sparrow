@@ -13,9 +13,18 @@ export type ModelStream = (
   options: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
 
+/** pi-ai refuses a falsy key unless headers own auth; keyless providers get its own placeholder. */
+const KEYLESS_API_KEY = 'unused';
+
+/** Credentials are checked at the request boundary, so a missing key never blocks the selection. */
+export function requestApiKey(connection: ModelConnection): string {
+  if (connection.apiKeyError !== null) throw new Error(connection.apiKeyError);
+  return connection.apiKey ?? KEYLESS_API_KEY;
+}
+
 /** Keep provider-specific imports and dispatch out of the agent loop. */
 export const streamModel: ModelStream = (connection, context, options) =>
   streamSimple(connection.model, normalizeContext(context), {
     ...options,
-    apiKey: connection.apiKey,
+    apiKey: requestApiKey(connection),
   });

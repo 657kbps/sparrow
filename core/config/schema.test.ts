@@ -42,23 +42,30 @@ describe('configuration contract', () => {
     });
     assert.deepEqual(parsed, exampleConfig);
   });
-  it('resolves environment references and rejects missing keys without exposing credentials', () => {
+  it('defers missing or malformed credentials to the request without exposing them', () => {
     // biome-ignore lint/suspicious/noTemplateCurlyInString: Literal environment-reference syntax.
     for (const apiKey of ['$SPARROW_MISSING_TEST_KEY', '${SPARROW_MISSING_TEST_KEY}']) {
       const models = testModels();
       assert.ok(models.providers.openai);
       models.providers.openai.apiKey = apiKey;
-      assert.throws(
-        () => resolveModel(exampleConfig, models),
-        /Missing API key environment variable/,
-      );
+      const connection = resolveModel(exampleConfig, models);
+      assert.equal(connection.apiKey, undefined);
+      assert.match(connection.apiKeyError ?? '', /Missing API key environment variable/);
     }
     for (const apiKey of ['!echo secret', '$INVALID-REFERENCE']) {
       const models = testModels();
       assert.ok(models.providers.openai);
       models.providers.openai.apiKey = apiKey;
-      assert.throws(() => resolveModel(exampleConfig, models), /not supported|Invalid API key/);
+      const connection = resolveModel(exampleConfig, models);
+      assert.match(connection.apiKeyError ?? '', /not supported|Invalid API key/);
     }
+    const keyless = testModels();
+    assert.ok(keyless.providers.openai);
+    delete keyless.providers.openai.apiKey;
+    const connection = resolveModel(exampleConfig, keyless);
+    assert.equal(connection.apiKey, undefined);
+    assert.equal(connection.apiKeyError, null);
+
     assert.throws(
       () => resolveModel({ ...exampleConfig, defaultModel: 'missing' }, testModels()),
       /not found/,

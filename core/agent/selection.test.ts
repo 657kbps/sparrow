@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
+import { streamModel } from '../models/provider';
 import { agentOptions as options, waitIdle } from '../testing/agent';
 import {
   assistant,
@@ -61,13 +62,17 @@ it('shows selections immediately but freezes model and reasoning through all act
   assert.equal(store.session?.model, 'second');
   assert.equal(store.session?.thinkingLevel, 'Extreme');
 });
-it('keeps a valid selection when the next model cannot resolve credentials', async () => {
+it('defers a missing credential to the request instead of blocking the selection', async () => {
   const models = testModels();
   const other = testDeepseekModels().providers.custom;
   assert.ok(other);
   models.providers.custom = { ...other, apiKey: '$SPARROW_MISSING_SELECTION_KEY' };
-  const agent = await Agent.create(options({ models }));
-  const before = agent.state();
-  assert.throws(() => agent.cycleModel(), /Missing API key/);
-  assert.deepEqual(agent.state(), before);
+  const agent = await Agent.create(options({ models, stream: streamModel }));
+  agent.cycleModel();
+  assert.equal(agent.state().modelName, 'deepseek-flash');
+
+  agent.prompt('Hi');
+  await waitIdle(agent);
+  assert.match(agent.state().error ?? '', /Missing API key environment variable/);
+  assert.equal(agent.state().modelName, 'deepseek-flash');
 });
