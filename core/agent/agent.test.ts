@@ -119,6 +119,36 @@ describe('agent loop', { timeout: 5000 }, () => {
     assert.equal(resumed.state().thinkingLevel, 'Deep');
   });
 
+  it('resumes past selections that configuration no longer offers', async () => {
+    const store = new MemoryStore();
+    const original = await Agent.create(
+      options({ config: exampleDeepseekConfig, models: testDeepseekModels(), store }),
+    );
+    original.prompt('Hi');
+    await waitIdle(original);
+    assert.equal(store.session?.thinkingLevel, 'Deep');
+
+    // A renamed thinking name keeps the model and takes the first level it still accepts.
+    const renamed = testDeepseekModels();
+    const provider = renamed.providers.custom;
+    assert.ok(provider);
+    const model = provider.models[0];
+    assert.ok(model);
+    model.thinkingLevelMap = { Quick: 'low', Deepest: 'max' };
+    const renamedThinking = await Agent.create(options({ models: renamed, store, resume: true }));
+    assert.equal(renamedThinking.state().modelName, 'deepseek-flash');
+    assert.equal(renamedThinking.state().thinkingLevel, 'Quick');
+    assert.equal(store.session?.thinkingLevel, 'Quick');
+
+    // A removed model falls back to the current configuration.
+    const missingModel = await Agent.create(options({ store, resume: true }));
+    assert.equal(missingModel.state().modelName, 'GPT-4.1');
+    assert.equal(missingModel.state().thinkingLevel, 'off');
+    assert.equal(store.session?.provider, 'openai');
+    assert.equal(store.session?.model, 'gpt-4.1');
+    assert.equal(store.session?.thinkingLevel, 'off');
+  });
+
   it('turns tool failures into results and allows the model to recover', async () => {
     let calls = 0;
     const tools = new ToolRegistry([

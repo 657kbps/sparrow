@@ -1,14 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { AssistantMessage, Context } from '@earendil-works/pi-ai';
 import type { Config } from '../config/schema';
-import { configSchema } from '../config/schema';
 import { log, redactText } from '../logging/logger';
 import type { ModelStream } from '../models/provider';
 import { streamModel } from '../models/provider';
 import type { ModelConnection } from '../models/resolver';
 import { resolveModel } from '../models/resolver';
 import type { ModelsConfig } from '../models/schema';
-import { nextModel, nextThinking } from '../models/selection';
+import { nextModel, nextThinking, resumedConfig } from '../models/selection';
 import type { AgentState } from '../protocol/state';
 import { recoverSession } from '../sessions/recovery';
 import type { Session, SessionRepository } from '../sessions/schema';
@@ -53,12 +52,15 @@ export class Agent {
     this.config =
       previous === null
         ? options.config
-        : configSchema.parse({
-            ...options.config,
-            defaultProvider: previous.provider,
-            defaultModel: previous.model,
-            thinkingLevel: previous.thinkingLevel,
-          });
+        : resumedConfig(
+            {
+              provider: previous.provider,
+              model: previous.model,
+              thinkingLevel: previous.thinkingLevel,
+            },
+            options.config,
+            options.models,
+          );
     this.connection = resolveModel(this.config, options.models);
     this.stream = options.stream ?? streamModel;
     this.tools = options.tools ?? createDefaultTools();
@@ -76,6 +78,29 @@ export class Agent {
     this.session.instructions ??=
       this.session.messages.length === 0 ? (options.instructions ?? '') : '';
     this.session.instructionsSent ??= this.session.messages.length > 0;
+    if (
+      previous !== null &&
+      (this.config.defaultProvider !== previous.provider ||
+        this.config.defaultModel !== previous.model ||
+        this.config.thinkingLevel !== previous.thinkingLevel)
+    ) {
+      log('warn', 'Resumed selection is no longer available; using an available selection', {
+        sessionId: this.session.id,
+        previous: {
+          provider: previous.provider,
+          model: previous.model,
+          thinkingLevel: previous.thinkingLevel,
+        },
+        using: {
+          provider: this.config.defaultProvider,
+          model: this.config.defaultModel,
+          thinkingLevel: this.config.thinkingLevel,
+        },
+      });
+    }
+    // Persist the selection actually in use, so a fallback does not repeat on the next resume.
+    this.session.provider = this.config.defaultProvider;
+    this.session.model = this.config.defaultModel;
     this.session.thinkingLevel = this.config.thinkingLevel;
     recoverSession(this.session);
   }
