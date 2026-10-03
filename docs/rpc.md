@@ -74,11 +74,11 @@ interface AgentState {
 
 上下文百分比只使用模型 API 返回的完整用量统计，不做本地估算，也不显示 `~`。发送新消息、流式回复、工具结果和上下文压缩期间保留上次统计值；错误、取消或未报告用量的回复不覆盖它。恢复会话时使用历史中最近一次有效统计，新会话从 0 开始。自动压缩和请求前容量检查仍使用内部估算。
 
-TUI 只根据这个快照渲染对话、目录、状态栏和内容限高，不再维护应用/模型配置类型及默认值。输入编辑、键盘映射、终端尺寸、折行、滚动和光标定位仍属于 UI 交互。
+TUI 只根据这个快照渲染对话、目录和状态栏，不再维护应用/模型配置类型及默认值。为兼容既有配置，快照仍保留 `ui.thinkingMaxLines` 和 `ui.toolMaxLines`，当前 TUI 不再按这些字段限制展开内容的展示行数。输入编辑、键盘映射、终端尺寸、折行、滚动和光标定位仍属于 UI 交互。
 
-stream 中的正文/思考/工具参数显示为当前 partial；完成后由完整消息替换，不追加重复文本。显示限高不改变 LLM 上下文或存储消息。`maxTokens` 即使等于 `contextWindow` 也能接受正常 prompt，pi-ai 会按剩余空间调整实际输出上限。
+stream 中的正文/思考/工具参数显示为当前 partial；完成后由完整消息替换，不追加重复文本。UI 展开或收起不改变 LLM 上下文或存储消息。`maxTokens` 即使等于 `contextWindow` 也能接受正常 prompt，pi-ai 会按剩余空间调整实际输出上限。
 
-工具调用与对应结果在展示层合并为一个 `toolCall`，不改变存储/provider 消息。工具项增加可选 `toolName`、`command`、`output`、`status: pending|running|success|error`、`startedAt`、`finishedAt`（Unix 毫秒）。孤立结果仍可显示为 `toolResult`；思考和正文分别是 thinking/assistant。thinking 项复用 `status: running|success` 和时间字段表示思考块生命周期，文本生成尚未结束时也可结束思考计时；旧会话缺失计时元数据时显示 `0.0s`。压缩过程中附加 `notice` 项，带 `status: compacting`，供 TUI 使用独立的压缩状态配色；文本仍为 `Compacting context...`。不把摘要作为普通 assistant 回复展示。
+工具调用与对应结果在展示层合并为一个 `toolCall`，不改变存储/provider 消息。工具项增加可选 `toolName`、`command`、`output`、`status: pending|running|success|error`、`startedAt`、`finishedAt`（Unix 毫秒）。`command` 是展示摘要：bash 保留命令，read/write/edit 仅显示 `path`，MCP 显示 `<action>::<target>`（search、describe、tool、connect、list、status），其他工具保留原参数展示。完整调用参数仍保存在 provider/会话消息中，不改变执行输入；工具名称大小写、状态符号及名称与命令之间的空格由 UI 决定。孤立结果仍可显示为 `toolResult`；思考和正文分别是 thinking/assistant。thinking 项复用 `status: running|success` 和时间字段表示思考块生命周期，文本生成尚未结束时也可结束思考计时；旧会话缺失计时元数据时显示 `0.0s`。压缩过程中附加 `notice` 项，带 `status: compacting`，供 TUI 使用独立的压缩状态配色；文本仍为 `Compacting context...`。不把摘要作为普通 assistant 回复展示。
 
 ```typescript
 interface SessionSummary {
