@@ -5,10 +5,9 @@ import { describe, it } from 'node:test';
 import { defaultModels } from '../models/defaults';
 import {
   exampleConfig,
-  exampleDeepseekConfig,
   exampleModels,
   temporaryDirectory,
-  testDeepseekModels,
+  testModels,
   writeSettings,
 } from '../testing/support';
 import { configSchema } from './schema';
@@ -33,7 +32,7 @@ describe('core-owned configuration files', () => {
     const directory = path.join(home, '.config/sparrow');
     const file = path.join(directory, 'config.json');
     const original = JSON.stringify({
-      defaultProvider: 'openai',
+      defaultProvider: 'deepseek',
       futureSetting: 42,
       agent: { requestTimeoutMs: 7500 },
     });
@@ -88,17 +87,26 @@ describe('core-owned configuration files', () => {
   it('does not resolve credentials until model creation and silently falls back to an available thinking level', async (t) => {
     const home = await temporaryDirectory(t);
     const models = structuredClone(exampleModels);
-    assert.ok(models.providers.openai);
-    models.providers.openai.apiKey = '$MISSING_CONFIG_TEST_KEY';
+    assert.ok(models.providers.deepseek);
+    models.providers.deepseek.apiKey = '$MISSING_CONFIG_TEST_KEY';
     await writeSettings(home, exampleConfig, models);
     assert.equal(
-      (await loadSettings(home)).models.providers.openai?.apiKey,
+      (await loadSettings(home)).models.providers.deepseek?.apiKey,
       '$MISSING_CONFIG_TEST_KEY',
     );
 
     // A non-reasoning model only offers off.
+    const provider = models.providers.deepseek;
+    assert.ok(provider);
+    const model = provider.models[0];
+    assert.ok(model);
+    model.reasoning = false;
     const file = path.join(home, '.config/sparrow/config.json');
-    await writeSettings(home, { ...exampleConfig, defaultThinkingLevel: 'high' }, models);
+    await writeSettings(
+      home,
+      { ...exampleConfig, defaultThinkingLevel: 'high', modelThinkingLevels: {} },
+      models,
+    );
     const raw = await readFile(file, 'utf8');
     assert.equal((await loadSettings(home)).config.defaultThinkingLevel, 'off');
     assert.equal(
@@ -108,24 +116,24 @@ describe('core-owned configuration files', () => {
     );
 
     // A custom map exposes only its own names; the first one is used.
-    await writeSettings(
-      home,
-      { ...exampleDeepseekConfig, defaultThinkingLevel: 'high' },
-      testDeepseekModels(),
-    );
+    model.reasoning = true;
+    model.thinkingLevelMap = { Deep: 'high', Extreme: 'max' };
+    await writeSettings(home, { ...exampleConfig, defaultThinkingLevel: 'high' }, models);
     assert.equal((await loadSettings(home)).config.defaultThinkingLevel, 'Deep');
   });
   it('applies per-model thinking defaults and silently falls back to an available name', async (t) => {
     const home = await temporaryDirectory(t);
-    const models = testDeepseekModels();
+    const models = testModels();
+    assert.ok(models.providers.deepseek?.models[0]);
+    models.providers.deepseek.models[0].thinkingLevelMap = { Deep: 'high', Extreme: 'max' };
 
     // The default for the configured model overrides the global thinking name.
     await writeSettings(
       home,
       {
-        ...exampleDeepseekConfig,
+        ...exampleConfig,
         defaultThinkingLevel: 'Deep',
-        modelThinkingLevels: { 'custom/deepseek-flash': 'Extreme' },
+        modelThinkingLevels: { 'deepseek/deepseek-flash': 'Extreme' },
       },
       models,
     );
@@ -135,9 +143,9 @@ describe('core-owned configuration files', () => {
     await writeSettings(
       home,
       {
-        ...exampleDeepseekConfig,
+        ...exampleConfig,
         defaultThinkingLevel: 'Extreme',
-        modelThinkingLevels: { 'custom/deepseek-flash': 'max' },
+        modelThinkingLevels: { 'deepseek/deepseek-flash': 'max' },
       },
       models,
     );
@@ -147,9 +155,9 @@ describe('core-owned configuration files', () => {
     await writeSettings(
       home,
       {
-        ...exampleDeepseekConfig,
+        ...exampleConfig,
         defaultThinkingLevel: 'missing',
-        modelThinkingLevels: { 'custom/deepseek-flash': 'max' },
+        modelThinkingLevels: { 'deepseek/deepseek-flash': 'max' },
       },
       models,
     );
@@ -158,14 +166,14 @@ describe('core-owned configuration files', () => {
   it('loads an empty credential without blocking configuration or rewriting it', async (t) => {
     const home = await temporaryDirectory(t);
     const models = structuredClone(exampleModels);
-    assert.ok(models.providers.openai);
-    models.providers.openai.apiKey = '';
+    assert.ok(models.providers.deepseek);
+    models.providers.deepseek.apiKey = '';
     await writeSettings(home, exampleConfig, models);
     const file = path.join(home, '.config/sparrow/models.json');
     const original = await readFile(file, 'utf8');
 
     const settings = await loadSettings(home);
-    assert.equal(settings.models.providers.openai?.apiKey, '');
+    assert.equal(settings.models.providers.deepseek?.apiKey, '');
     assert.equal(await readFile(file, 'utf8'), original);
   });
   it('handles simultaneous template creation without overwriting existing configuration', async (t) => {

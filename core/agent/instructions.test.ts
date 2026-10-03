@@ -11,7 +11,6 @@ import {
   MemoryStore,
   responseStream,
   temporaryDirectory,
-  testDeepseekModels,
   testModels,
 } from '../testing/support';
 import { Agent } from './agent';
@@ -73,12 +72,9 @@ for (const apiKey of ['$SPARROW_MISSING_INSTRUCTIONS_KEY', '']) {
   for (const resume of [false, true]) {
     it(`preserves first instructions after ${apiKey === '' ? 'an empty' : 'a missing'} credential, then ${resume ? 'resume' : 'model switch'}`, async () => {
       const models = testModels();
-      const provider = models.providers.openai;
-      const other = testDeepseekModels().providers.custom;
+      const provider = models.providers.deepseek;
       assert.ok(provider);
-      assert.ok(other);
       provider.apiKey = apiKey;
-      models.providers.custom = other;
       const store = new MemoryStore();
       const contexts: Context[] = [];
       const options = agentOptions({

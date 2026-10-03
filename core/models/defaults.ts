@@ -1,20 +1,49 @@
 import type { ModelsConfig } from './schema';
 
+/** Template written when `models.json` is missing; keep in sync with docs/models.example.json. */
 export const defaultModels: ModelsConfig = {
   version: 1,
   providers: {
-    openai: {
+    deepseek: {
       api: 'openai-completions',
-      baseUrl: 'https://api.openai.com/v1',
-      apiKey: '$OPENAI_API_KEY',
+      baseUrl: 'http://localhost:33000/v1',
+      apiKey: '$SPARROW_API_KEY',
       models: [
         {
-          id: 'gpt-4.1',
-          name: 'GPT-4.1',
-          reasoning: false,
+          id: 'deepseek-flash',
+          name: 'deepseek-flash',
+          reasoning: true,
           input: ['text', 'image'],
-          contextWindow: 1_047_576,
-          maxTokens: 8192,
+          contextWindow: 384_000,
+          maxTokens: 384_000,
+          compat: {
+            supportsStore: false,
+            supportsDeveloperRole: false,
+            maxTokensField: 'max_tokens',
+            requiresReasoningContentOnAssistantMessages: true,
+            thinkingFormat: 'deepseek',
+          },
+        },
+      ],
+    },
+    xiaomi: {
+      api: 'openai-completions',
+      baseUrl: 'http://localhost:33000/v1',
+      apiKey: '$SPARROW_API_KEY',
+      models: [
+        {
+          id: 'mimo-v2.6-pro',
+          name: 'mimo-v2.6-pro',
+          reasoning: true,
+          input: ['text', 'image'],
+          contextWindow: 272_000,
+          maxTokens: 128_000,
+          compat: {
+            supportsStore: false,
+            supportsDeveloperRole: false,
+            maxTokensField: 'max_tokens',
+            requiresReasoningContentOnAssistantMessages: true,
+          },
         },
       ],
     },

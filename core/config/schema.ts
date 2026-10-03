@@ -7,8 +7,8 @@ const positiveInteger = z.int().positive();
 export const configSchema = z.object({
   version: z.literal(1).default(1),
   permission: permissionSchema,
-  defaultProvider: z.string().min(1).default('openai'),
-  defaultModel: z.string().min(1).default('gpt-4.1'),
+  defaultProvider: z.string().min(1).default('deepseek'),
+  defaultModel: z.string().min(1).default('deepseek-flash'),
   defaultThinkingLevel: z.string().min(1).default('off'),
   /** Per-model default names, keyed by "provider/model". */
   modelThinkingLevels: z.record(z.string().min(1), z.string().min(1)).default({}),

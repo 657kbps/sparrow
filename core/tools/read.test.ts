@@ -203,8 +203,8 @@ test('read attaches images detected from content, preserves native formats, and 
       version: 1,
       id: randomUUID(),
       cwd,
-      provider: 'openai',
-      model: 'gpt-4.1',
+      provider: 'deepseek',
+      model: 'deepseek-flash',
       thinkingLevel: 'off',
       messages: [result],
     });

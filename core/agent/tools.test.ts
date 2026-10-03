@@ -91,8 +91,8 @@ it('passes image results to the next model round, resumes them, and keeps base64
   let rounds = 0;
   const stream = () => responseStream(assistant([{ type: 'text', text: 'done' }]));
   const options = agentOptions({ cwd, store });
-  assert.ok(options.models.providers.openai);
-  for (const model of options.models.providers.openai.models) model.input = ['text', 'image'];
+  assert.ok(options.models.providers.deepseek);
+  for (const model of options.models.providers.deepseek.models) model.input = ['text', 'image'];
   const agent = await Agent.create({
     ...options,
     stream: (_connection, context) => {

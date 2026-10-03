@@ -44,8 +44,8 @@ function sessionWith(messages: Message[]): Session {
     version: 1,
     id: 'test-session',
     cwd: '/test',
-    provider: 'openai',
-    model: 'gpt-4.1',
+    provider: 'deepseek',
+    model: 'deepseek-flash',
     thinkingLevel: 'off',
     messages,
   };

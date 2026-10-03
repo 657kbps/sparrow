@@ -6,27 +6,27 @@ import { streamModel } from '../models/provider';
 import { agentOptions as options, waitIdle } from '../testing/agent';
 import {
   assistant,
-  exampleDeepseekConfig,
+  exampleConfig,
   MemoryStore,
   responseStream,
-  testDeepseekModels,
   testModels,
 } from '../testing/support';
 import { Agent } from './agent';
 
 it('shows selections immediately but freezes model and reasoning through all active tool rounds', async () => {
-  const models = testDeepseekModels();
-  const provider = models.providers.custom;
+  const models = testModels();
+  const provider = models.providers.deepseek;
   assert.ok(provider);
   const model = provider.models[0];
   assert.ok(model);
+  model.thinkingLevelMap = { Deep: 'high', Extreme: 'max' };
   provider.models.push({ ...model, id: 'second', name: 'Second Model' });
   const pending = new AssistantMessageEventStream();
   const seen: { model: string; thinking: string }[] = [];
   const store = new MemoryStore();
   const agent = await Agent.create(
     options({
-      config: exampleDeepseekConfig,
+      config: { ...exampleConfig, defaultThinkingLevel: 'Deep', modelThinkingLevels: {} },
       models,
       store,
       stream: (connection) => {
@@ -64,15 +64,15 @@ it('shows selections immediately but freezes model and reasoning through all act
 });
 it('defers a missing credential to the request instead of blocking the selection', async () => {
   const models = testModels();
-  const other = testDeepseekModels().providers.custom;
-  assert.ok(other);
-  models.providers.custom = { ...other, apiKey: '$SPARROW_MISSING_SELECTION_KEY' };
+  const provider = models.providers.xiaomi;
+  assert.ok(provider);
+  provider.apiKey = '$SPARROW_MISSING_SELECTION_KEY';
   const agent = await Agent.create(options({ models, stream: streamModel }));
   agent.cycleModel();
-  assert.equal(agent.state().modelName, 'deepseek-flash');
+  assert.equal(agent.state().modelName, 'mimo-v2.6-pro');
 
   agent.prompt('Hi');
   await waitIdle(agent);
   assert.match(agent.state().error ?? '', /Missing API key environment variable/);
-  assert.equal(agent.state().modelName, 'deepseek-flash');
+  assert.equal(agent.state().modelName, 'mimo-v2.6-pro');
 });

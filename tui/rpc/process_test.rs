@@ -8,7 +8,7 @@ async fn each_default_start_creates_a_new_session_and_resume_is_explicit() {
     let home = TestDirectory::new();
     let mut models: Value =
         serde_json::from_str(include_str!("../../docs/models.example.json")).unwrap();
-    models["providers"]["openai"]["baseUrl"] = json!("http://127.0.0.1:9/v1");
+    models["providers"]["deepseek"]["baseUrl"] = json!("http://127.0.0.1:9/v1");
     std::fs::create_dir_all(home.0.join(".config/sparrow")).unwrap();
     std::fs::write(
         home.0.join(".config/sparrow/models.json"),
@@ -68,7 +68,7 @@ async fn requests_all_display_data_from_core_and_stops_on_parent_eof() {
     let state = core.initialize(false).await.unwrap();
     assert!(!state.busy);
     assert!(state.items.is_empty());
-    assert_eq!(state.model_name, "GPT-4.1");
+    assert_eq!(state.model_name, "deepseek-flash");
     assert_eq!(
         state.cwd,
         std::env::current_dir()
@@ -107,14 +107,14 @@ async fn cycles_models_lists_titles_and_resumes_the_selected_snapshot_through_rp
     std::fs::create_dir_all(&configuration).unwrap();
     let mut models: Value =
         serde_json::from_str(include_str!("../../docs/models.example.json")).unwrap();
-    let entries = models["providers"]["openai"]["models"]
+    let entries = models["providers"]["deepseek"]["models"]
         .as_array_mut()
         .unwrap();
     let mut second = entries[0].clone();
     second["id"] = json!("second");
     second["name"] = json!("Second Model");
     entries.push(second);
-    models["providers"]["openai"]["baseUrl"] = json!("http://127.0.0.1:9/v1");
+    models["providers"]["deepseek"]["baseUrl"] = json!("http://127.0.0.1:9/v1");
     std::fs::write(configuration.join("models.json"), models.to_string()).unwrap();
     let mut core = CoreProcess::start_for_test(Path::new(env!("CARGO_MANIFEST_DIR")), &home.0)
         .await
@@ -130,7 +130,7 @@ async fn cycles_models_lists_titles_and_resumes_the_selected_snapshot_through_rp
     let selected: AgentState = core.client.call("model.cycle", json!({})).await.unwrap();
     assert_eq!(selected.model_name, "Second Model");
     let thinking: AgentState = core.client.call("thinking.cycle", json!({})).await.unwrap();
-    assert_eq!(thinking.thinking_level, "off");
+    assert_eq!(thinking.thinking_level, "minimal");
     let fresh: AgentState = core.client.call("session.new", json!({})).await.unwrap();
     assert_eq!(fresh.model_name, "Second Model");
     let catalog: Vec<SessionSummary> = core.client.call("session.list", json!({})).await.unwrap();

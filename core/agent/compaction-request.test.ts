@@ -19,7 +19,7 @@ for (const respond of [true, false]) {
     timeout: 5000,
   }, async (t) => {
     const models = testModels();
-    const model = models.providers.openai?.models[0];
+    const model = models.providers.deepseek?.models[0];
     assert.ok(model);
     model.contextWindow = 6000;
     const config = {

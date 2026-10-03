@@ -5,10 +5,8 @@ import { agentOptions as options, waitIdle } from '../testing/agent';
 import {
   assistant,
   exampleConfig,
-  exampleDeepseekConfig,
   MemoryStore,
   responseStream,
-  testDeepseekModels,
   testModels,
 } from '../testing/support';
 import { bashDeclaration } from '../tools/bash';
@@ -86,10 +84,14 @@ describe('agent loop', { timeout: 5000 }, () => {
   it('accepts equal model/output windows and resolves custom thinking names before generation', async () => {
     const store = new MemoryStore();
     let requested = false;
+    const models = testModels();
+    assert.ok(models.providers.deepseek?.models[0]);
+    models.providers.deepseek.models[0].thinkingLevelMap = { Deep: 'high', Extreme: 'max' };
+    const config = { ...exampleConfig, defaultThinkingLevel: 'Deep', modelThinkingLevels: {} };
     const agent = await Agent.create(
       options({
-        config: exampleDeepseekConfig,
-        models: testDeepseekModels(),
+        config,
+        models,
         store,
         stream: (connection, _context, request) => {
           requested = true;
@@ -111,8 +113,8 @@ describe('agent loop', { timeout: 5000 }, () => {
     assert.equal(response.thinkingLevel, 'high');
     const resumed = await Agent.create(
       options({
-        config: { ...exampleDeepseekConfig, defaultThinkingLevel: 'Extreme' },
-        models: testDeepseekModels(),
+        config: { ...config, defaultThinkingLevel: 'Extreme' },
+        models,
         store,
         resume: true,
       }),
@@ -121,10 +123,13 @@ describe('agent loop', { timeout: 5000 }, () => {
   });
 
   it('normalizes an unavailable configured thinking level before the first request', async () => {
+    const models = testModels();
+    assert.ok(models.providers.deepseek?.models[0]);
+    models.providers.deepseek.models[0].reasoning = false;
     const agent = await Agent.create(
       options({
-        config: { ...exampleConfig, defaultThinkingLevel: 'high' },
-        models: testModels(),
+        config: { ...exampleConfig, defaultThinkingLevel: 'high', modelThinkingLevels: {} },
+        models,
       }),
     );
     assert.equal(agent.state().thinkingLevel, 'off');
@@ -132,14 +137,17 @@ describe('agent loop', { timeout: 5000 }, () => {
   });
 
   it('starts with the configured per-model default and still cycles away from it', async () => {
+    const models = testModels();
+    assert.ok(models.providers.deepseek?.models[0]);
+    models.providers.deepseek.models[0].thinkingLevelMap = { Deep: 'high', Extreme: 'max' };
     const agent = await Agent.create(
       options({
         config: {
-          ...exampleDeepseekConfig,
+          ...exampleConfig,
           defaultThinkingLevel: 'Deep',
-          modelThinkingLevels: { 'custom/deepseek-flash': 'Extreme' },
+          modelThinkingLevels: { 'deepseek/deepseek-flash': 'Extreme' },
         },
-        models: testDeepseekModels(),
+        models,
       }),
     );
     assert.equal(agent.state().thinkingLevel, 'Extreme');
@@ -150,16 +158,23 @@ describe('agent loop', { timeout: 5000 }, () => {
 
   it('resumes past selections that configuration no longer offers', async () => {
     const store = new MemoryStore();
+    const models = testModels();
+    assert.ok(models.providers.deepseek?.models[0]);
+    models.providers.deepseek.models[0].thinkingLevelMap = { Deep: 'high', Extreme: 'max' };
     const original = await Agent.create(
-      options({ config: exampleDeepseekConfig, models: testDeepseekModels(), store }),
+      options({
+        config: { ...exampleConfig, defaultThinkingLevel: 'Deep', modelThinkingLevels: {} },
+        models,
+        store,
+      }),
     );
     original.prompt('Hi');
     await waitIdle(original);
     assert.equal(store.session?.thinkingLevel, 'Deep');
 
     // A renamed thinking name keeps the model and takes the first level it still accepts.
-    const renamed = testDeepseekModels();
-    const provider = renamed.providers.custom;
+    const renamed = structuredClone(models);
+    const provider = renamed.providers.deepseek;
     assert.ok(provider);
     const model = provider.models[0];
     assert.ok(model);
@@ -170,12 +185,14 @@ describe('agent loop', { timeout: 5000 }, () => {
     assert.equal(store.session?.thinkingLevel, 'Quick');
 
     // A removed model falls back to the current configuration.
+    assert.ok(store.session);
+    store.session.model = 'removed';
     const missingModel = await Agent.create(options({ store, resume: true }));
-    assert.equal(missingModel.state().modelName, 'GPT-4.1');
-    assert.equal(missingModel.state().thinkingLevel, 'off');
-    assert.equal(store.session?.provider, 'openai');
-    assert.equal(store.session?.model, 'gpt-4.1');
-    assert.equal(store.session?.thinkingLevel, 'off');
+    assert.equal(missingModel.state().modelName, 'deepseek-flash');
+    assert.equal(missingModel.state().thinkingLevel, 'max');
+    assert.equal(store.session?.provider, 'deepseek');
+    assert.equal(store.session?.model, 'deepseek-flash');
+    assert.equal(store.session?.thinkingLevel, 'max');
   });
 
   it('turns tool failures into results and allows the model to recover', async () => {
@@ -217,7 +234,7 @@ describe('agent loop', { timeout: 5000 }, () => {
   });
   it('refuses exhausted model context', async () => {
     const models = testModels();
-    const model = models.providers.openai?.models[0];
+    const model = models.providers.deepseek?.models[0];
     assert.ok(model);
     model.contextWindow = 10;
     model.maxTokens = 5;

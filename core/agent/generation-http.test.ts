@@ -24,7 +24,7 @@ it('sends valid HTTP tool history after cancelling a partial call, including on 
     requests.push(JSON.parse(body).messages);
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const chunk = (delta: object, finish: string | null) =>
-      `data: ${JSON.stringify({ id: 'mock', object: 'chat.completion.chunk', created: 1, model: 'gpt-4.1', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+      `data: ${JSON.stringify({ id: 'mock', object: 'chat.completion.chunk', created: 1, model: 'deepseek-flash', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
     if (requests.length <= 2) {
       const completed = requests.length === 1;
       response.write(
@@ -67,8 +67,8 @@ it('sends valid HTTP tool history after cancelling a partial call, including on 
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   const models = testModels();
-  assert.ok(models.providers.openai);
-  models.providers.openai.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+  assert.ok(models.providers.deepseek);
+  models.providers.deepseek.baseUrl = `http://127.0.0.1:${address.port}/v1`;
   const store = new MemoryStore();
   const executed: string[] = [];
   const tools = new ToolRegistry([
@@ -141,7 +141,7 @@ for (const headersImmediately of [true, false]) {
       if (headersImmediately) await setTimeout(500);
       if (response.destroyed) return;
       const chunk = (delta: object, finish: string | null) =>
-        `data: ${JSON.stringify({ id: 'mock', object: 'chat.completion.chunk', created: 1, model: 'gpt-4.1', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+        `data: ${JSON.stringify({ id: 'mock', object: 'chat.completion.chunk', created: 1, model: 'deepseek-flash', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
       response.end(
         chunk({ role: 'assistant', content: 'Delayed reply' }, null) +
           chunk({}, 'stop') +
@@ -159,8 +159,8 @@ for (const headersImmediately of [true, false]) {
     const address = server.address();
     assert.ok(address && typeof address !== 'string');
     const models = testModels();
-    assert.ok(models.providers.openai);
-    models.providers.openai.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+    assert.ok(models.providers.deepseek);
+    models.providers.deepseek.baseUrl = `http://127.0.0.1:${address.port}/v1`;
     const config = { ...exampleConfig, agent: { requestTimeoutMs: 250 } };
     const agent = await Agent.create(agentOptions({ models, config, stream: streamModel }));
     agent.prompt('Delayed response');

@@ -17,7 +17,7 @@ import { projectedMessages } from './context';
 
 function setup() {
   const models = testModels();
-  const model = models.providers.openai?.models[0];
+  const model = models.providers.deepseek?.models[0];
   assert.ok(model);
   model.contextWindow = 6000;
   model.maxTokens = 1000;

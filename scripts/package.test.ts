@@ -88,7 +88,7 @@ for (const variant of ['bundled', 'SEA'] as const) {
         id: 'bundle-response',
         object: 'chat.completion.chunk',
         created: 1,
-        model: 'gpt-4.1',
+        model: 'deepseek-flash',
         choices: [{ index: 0, delta, finish_reason: finishReason }],
       });
       const chunks = [completion(delta, null), completion({}, first ? 'tool_calls' : 'stop')];
@@ -102,9 +102,9 @@ for (const variant of ['bundled', 'SEA'] as const) {
     const address = upstreamHttp.address();
     assert.ok(address && typeof address !== 'string');
     const models = testModels();
-    assert.ok(models.providers.openai);
-    models.providers.openai.baseUrl = `http://127.0.0.1:${address.port}/v1`;
-    for (const model of models.providers.openai.models) model.input = ['text', 'image'];
+    assert.ok(models.providers.deepseek);
+    models.providers.deepseek.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+    for (const model of models.providers.deepseek.models) model.input = ['text', 'image'];
     await writeSettings(home, undefined, models);
     await writeFile(path.join(home, 'image.bmp'), bmpBytes());
     await writeFile(path.join(home, 'text.txt'), 'BUNDLED-READ');

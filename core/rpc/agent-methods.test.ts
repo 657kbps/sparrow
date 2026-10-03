@@ -8,14 +8,7 @@ import { AgentService } from '../agent/service';
 import type { AgentState } from '../protocol/state';
 import { PROTOCOL_VERSION } from '../protocol/state';
 import { createAgent, initializationLoader } from '../runtime/agent-factory';
-import {
-  exampleConfig,
-  exampleDeepseekConfig,
-  temporaryDirectory,
-  testDeepseekModels,
-  testModels,
-  writeSettings,
-} from '../testing/support';
+import { exampleConfig, temporaryDirectory, testModels, writeSettings } from '../testing/support';
 import { registerAgentRPC } from './agent-methods';
 import { createRPCServer } from './server';
 
@@ -136,13 +129,15 @@ describe('agent HTTP RPC integration', { timeout: 10_000 }, () => {
       const http = await upstream.start();
       const address = http.address();
       assert.ok(address && typeof address !== 'string');
-      const models = testDeepseekModels();
-      const provider = models.providers.custom;
+      const models = testModels();
+      const provider = models.providers.deepseek;
       assert.ok(provider?.models[0]);
+      provider.models[0].thinkingLevelMap = { Deep: 'high', Extreme: 'max' };
       provider.baseUrl = `http://127.0.0.1:${address.port}/v1`;
       const config = {
-        ...exampleDeepseekConfig,
+        ...exampleConfig,
         defaultThinkingLevel: thinkingName,
+        modelThinkingLevels: {},
       };
       await writeSettings(root, config, models);
       const parameters = { protocolVersion: PROTOCOL_VERSION, resume: true };
@@ -211,16 +206,18 @@ describe('agent HTTP RPC integration', { timeout: 10_000 }, () => {
     const http = await upstream.start();
     const address = http.address();
     assert.ok(address && typeof address !== 'string');
-    const models = testDeepseekModels();
-    const provider = models.providers.custom;
+    const models = testModels();
+    const provider = models.providers.deepseek;
     assert.ok(provider?.models[0]);
+    provider.models[0].thinkingLevelMap = { Deep: 'high', Extreme: 'max' };
     provider.baseUrl = `http://127.0.0.1:${address.port}/v1`;
     provider.models.push({ ...provider.models[0], id: 'second', name: 'Second Model' });
     const config = {
-      ...exampleDeepseekConfig,
+      ...exampleConfig,
+      defaultThinkingLevel: 'Deep',
       modelThinkingLevels: {
-        'custom/deepseek-flash': 'Extreme',
-        'custom/second': 'Extreme',
+        'deepseek/deepseek-flash': 'Extreme',
+        'deepseek/second': 'Extreme',
       },
     };
     await writeSettings(home, config, models);
@@ -280,8 +277,8 @@ describe('agent HTTP RPC integration', { timeout: 10_000 }, () => {
     const address = http.address();
     assert.ok(address && typeof address !== 'string');
     const models = testModels();
-    assert.ok(models.providers.openai);
-    models.providers.openai.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+    assert.ok(models.providers.deepseek);
+    models.providers.deepseek.baseUrl = `http://127.0.0.1:${address.port}/v1`;
     await writeSettings(home, exampleConfig, models);
     await writeFile(path.join(home, '.config/sparrow/AGENTS.md'), 'Unique global AGENTS policy');
     await writeFile(path.join(cwd, 'AGENTS.md'), 'Unique project AGENTS policy');
@@ -348,8 +345,8 @@ describe('agent HTTP RPC integration', { timeout: 10_000 }, () => {
     const address = http.address();
     assert.ok(address && typeof address !== 'string');
     const models = testModels();
-    assert.ok(models.providers.openai);
-    models.providers.openai.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+    assert.ok(models.providers.deepseek);
+    models.providers.deepseek.baseUrl = `http://127.0.0.1:${address.port}/v1`;
     await writeSettings(root, exampleConfig, models);
     await assert.rejects(
       core.call('agent.initialize', { protocolVersion: PROTOCOL_VERSION, config: exampleConfig }),
@@ -413,8 +410,8 @@ describe('agent HTTP RPC integration', { timeout: 10_000 }, () => {
     const address = http.address();
     assert.ok(address && typeof address !== 'string');
     const models = testModels();
-    assert.ok(models.providers.openai);
-    models.providers.openai.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+    assert.ok(models.providers.deepseek);
+    models.providers.deepseek.baseUrl = `http://127.0.0.1:${address.port}/v1`;
     await writeSettings(root, { ...exampleConfig, permission: { '*': 'ask' } }, models);
     const core = await startCore(t, root, root);
     await core.call('agent.initialize', { protocolVersion: PROTOCOL_VERSION });

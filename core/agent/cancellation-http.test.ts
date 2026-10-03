@@ -6,7 +6,7 @@ import { it } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { streamModel } from '../models/provider';
 import { agentOptions, waitIdle } from '../testing/agent';
-import { exampleDeepseekConfig, MemoryStore, testDeepseekModels } from '../testing/support';
+import { exampleConfig, MemoryStore, testModels } from '../testing/support';
 import { Agent } from './agent';
 
 interface WireMessage {
@@ -55,14 +55,15 @@ async function fixture(t: TestContext, interrupt: (response: ServerResponse) => 
   );
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  const models = testDeepseekModels();
-  assert.ok(models.providers.custom);
-  models.providers.custom.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+  const models = testModels();
+  const provider = models.providers.deepseek;
+  assert.ok(provider);
+  provider.baseUrl = `http://127.0.0.1:${address.port}/v1`;
   const store = new MemoryStore();
   const config = {
-    ...exampleDeepseekConfig,
+    ...exampleConfig,
     agent: { requestTimeoutMs: 250 },
-    compaction: { ...exampleDeepseekConfig.compaction, enabled: false },
+    compaction: { ...exampleConfig.compaction, enabled: false },
   };
   const options = agentOptions({
     models,

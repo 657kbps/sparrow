@@ -92,8 +92,8 @@ pnpm run package
 
 ```json
 "modelThinkingLevels": {
-  "custom/deepseek-flash": "max",
-  "custom/mimo-v2.6-pro": "on"
+  "deepseek/deepseek-flash": "max",
+  "xiaomi/mimo-v2.6-pro": "high"
 }
 ```
 
@@ -101,7 +101,7 @@ pnpm run package
 
 `compat` 可放在 provider 或单个模型中，模型字段优先覆盖 provider 默认值。当前支持 `supportsStore`、`supportsDeveloperRole`、`supportsReasoningEffort`、`supportsUsageInStreaming`、`requiresReasoningContentOnAssistantMessages`、`maxTokensField`、`thinkingFormat`（`openai/deepseek/qwen/qwen-chat-template`）。未知兼容字段会明确报错，不静默忽略。不要仅因为接口声称 OpenAI-compatible 就开启兼容选项。
 
-完整示例见 [DeepSeek-compatible 配置](docs/models.deepseek.example.json)。该示例使用英文自定义名称 `Deep` / `Extreme`；使用它时，程序配置应设置 `defaultProvider: "custom"`、`defaultModel: "deepseek-flash"`、`defaultThinkingLevel: "Deep"`，并调整端点和 API key 环境变量。`input: ["text", "image"]` 声明模型的图片能力；`read` 可将本地图片作为附件交给模型。新建的 GPT-4.1 模板已声明图片能力；已有配置不会自动改写，未声明 `input` 时仍按纯文本模型处理。TUI 仍只提交文本，不提供直接上传或图片预览。
+完整示例见 [模型配置](docs/models.example.json)：`deepseek` provider 的 `deepseek-flash`（含 DeepSeek-compatible 的 `compat` 设置）和 `xiaomi` provider 的 `mimo-v2.6-pro`。使用它时相应调整端点、API key 环境变量以及程序配置中的 `defaultProvider`/`defaultModel`。`input: ["text", "image"]` 声明模型的图片能力；`read` 可将本地图片作为附件交给模型。示例模板已声明该能力；已有配置不会自动改写，未声明 `input` 时仍按纯文本模型处理。TUI 仍只提交文本，不提供直接上传或图片预览。
 
 ## 操作
 

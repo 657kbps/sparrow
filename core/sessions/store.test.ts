@@ -13,8 +13,8 @@ function session(cwd: string): Session {
     version: 1,
     id: randomUUID(),
     cwd,
-    provider: 'openai',
-    model: 'gpt-4.1',
+    provider: 'deepseek',
+    model: 'deepseek-flash',
     thinkingLevel: 'off',
     messages: [{ role: 'user', content: 'hello', timestamp: 1 }],
   };

@@ -19,31 +19,11 @@ export const exampleConfig = configSchema.parse({
 export const exampleModels = modelsSchema.parse(
   JSON.parse(await readFile(new URL('../../docs/models.example.json', import.meta.url), 'utf8')),
 );
-export const exampleDeepseekConfig = configSchema.parse({
-  ...exampleConfig,
-  defaultProvider: 'custom',
-  defaultModel: 'deepseek-flash',
-  defaultThinkingLevel: 'Deep',
-});
-export const exampleDeepseekModels = modelsSchema.parse(
-  JSON.parse(
-    await readFile(new URL('../../docs/models.deepseek.example.json', import.meta.url), 'utf8'),
-  ),
-);
 
-export function testDeepseekModels() {
-  const models = structuredClone(exampleDeepseekModels);
-  const provider = models.providers.custom;
-  if (!provider) throw new Error('Example custom provider missing');
-  provider.apiKey = 'test-key';
-  return models;
-}
-
+/** Every provider gets a credential so tests never depend on the environment. */
 export function testModels() {
   const models = structuredClone(exampleModels);
-  const provider = models.providers.openai;
-  if (!provider) throw new Error('Example provider missing');
-  provider.apiKey = 'test-key';
+  for (const provider of Object.values(models.providers)) provider.apiKey = 'test-key';
   return models;
 }
 
@@ -96,8 +76,8 @@ export function assistant(
     role: 'assistant',
     content,
     api: 'openai-completions',
-    provider: 'openai',
-    model: 'gpt-4.1',
+    provider: 'deepseek',
+    model: 'deepseek-flash',
     timestamp: Date.now(),
     stopReason,
     usage: {
