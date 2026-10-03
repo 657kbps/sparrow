@@ -1,6 +1,7 @@
 import type { AssistantMessage, Message, ToolCall, ToolResultMessage } from '@earendil-works/pi-ai';
 import type { ConversationItem } from '../protocol/state';
 import type { TimedAssistant } from './generation';
+import { toolCommand } from './tool-command';
 
 type PendingCalls = Map<string, ConversationItem[]>;
 
@@ -31,10 +32,7 @@ function thinkingItem(
 }
 
 function toolCallItem(call: ToolCall): ConversationItem {
-  const command =
-    typeof call.arguments.command === 'string'
-      ? call.arguments.command
-      : JSON.stringify(call.arguments, null, 2);
+  const command = toolCommand(call.name, call.arguments);
   return {
     kind: 'toolCall',
     toolName: call.name,

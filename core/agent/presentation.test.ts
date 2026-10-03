@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import type { ToolResultMessage } from '@earendil-works/pi-ai';
+import type { ToolCall, ToolResultMessage } from '@earendil-works/pi-ai';
 import { assistant } from '../testing/support';
 import { conversationItems } from './presentation';
 
@@ -31,4 +31,32 @@ it('groups tool results by occurrence, not by globally unique call IDs', () => {
   assert.equal(running[0]?.startedAt, 10);
   assert.equal(conversationItems([call()])[0]?.status, 'pending');
   assert.equal(conversationItems([result('orphan')])[0]?.kind, 'toolResult');
+});
+
+it('projects compact tool commands without modifying provider arguments or results', () => {
+  for (const [name, input, command] of [
+    ['read', { path: 'config/settings.json', offset: 5, limit: 10 }, 'config/settings.json'],
+    ['write', { path: 'config/settings.json', content: 'PRIVATE' }, 'config/settings.json'],
+    [
+      'edit',
+      { path: 'config/settings.json', edits: [{ oldText: 'PRIVATE OLD', newText: 'PRIVATE NEW' }] },
+      'config/settings.json',
+    ],
+    ['mcp', { search: 'read file', limit: 5 }, 'search::read file'],
+    ['mcp', { describe: 'filesystem:read_file' }, 'describe::filesystem:read_file'],
+    [
+      'mcp',
+      { tool: 'filesystem:read_file', args: { path: '/PRIVATE' } },
+      'tool::filesystem:read_file',
+    ],
+  ] as [string, ToolCall['arguments'], string][]) {
+    const call = assistant([{ type: 'toolCall', name, id: 'reused', arguments: input }], 'toolUse');
+    const original = structuredClone(call);
+    const [item] = conversationItems([call, { ...result('RESULT'), toolName: name }]);
+    assert.equal(item?.toolName, name);
+    assert.equal(item?.command, command);
+    assert.equal(item?.text, `${name}\n${command}\nRESULT`);
+    assert.equal(item?.output, 'RESULT');
+    assert.deepEqual(call, original);
+  }
 });
