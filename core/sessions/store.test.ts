@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rename, stat, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { imageBytes } from '../testing/images';
@@ -186,6 +186,98 @@ describe('session persistence', () => {
     await Promise.all(sessions.map((snapshot) => store.save(snapshot)));
     assert.deepEqual(await store.load(), sessions.at(-1));
     assert.equal((await store.list()).length, sessions.length);
+  });
+
+  it('keeps titles in an optional index and prunes removed snapshots', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    const current = session(process.cwd());
+    current.messages = [{ role: 'user', content: 'Indexed title', timestamp: 1 }];
+    await store.save(current);
+    const [project] = await readdir(root);
+    assert.ok(project);
+    const directory = path.join(root, project);
+    const index = JSON.parse(await readFile(path.join(directory, 'index.json'), 'utf8'));
+    assert.equal(index.titles[current.id], 'Indexed title');
+    assert.equal(
+      (await new SessionStore(root, process.cwd()).list()).find((item) => item.id === current.id)
+        ?.title,
+      'Indexed title',
+    );
+    await rename(path.join(directory, `${current.id}.json`), path.join(directory, 'removed.bak'));
+    assert.deepEqual(await store.list(), []);
+    const pruned = JSON.parse(await readFile(path.join(directory, 'index.json'), 'utf8'));
+    assert.equal(current.id in pruned.titles, false);
+  });
+
+  it('skips indexed snapshots that become corrupt and revalidates them after repair', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    const current = session(process.cwd());
+    await store.save(current);
+    const [project] = await readdir(root);
+    assert.ok(project);
+    const directory = path.join(root, project);
+    const file = path.join(directory, `${current.id}.json`);
+    const pointer = await readFile(path.join(directory, 'latest.json'), 'utf8');
+    const load = t.mock.method(store, 'load');
+    assert.equal((await store.list()).length, 1);
+    const validated = load.mock.callCount();
+    assert.equal(validated, 1, 'persisted titles do not bypass snapshot validation');
+    assert.equal((await store.list()).length, 1);
+    assert.equal(load.mock.callCount(), validated, 'unchanged validated snapshots stay cached');
+
+    for (const contents of [
+      '{broken',
+      JSON.stringify({ ...current, id: randomUUID() }),
+      JSON.stringify({ ...current, cwd: '/different/project' }),
+    ]) {
+      await writeFile(file, contents);
+      assert.deepEqual(await store.list(), []);
+      assert.deepEqual(await new SessionStore(root, process.cwd()).list(), []);
+      assert.equal(await readFile(file, 'utf8'), contents);
+      assert.equal(await readFile(path.join(directory, 'latest.json'), 'utf8'), pointer);
+    }
+
+    current.messages = [{ role: 'user', content: 'Repaired title', timestamp: 1 }];
+    await writeFile(file, JSON.stringify(current));
+    assert.equal((await store.list())[0]?.title, 'Repaired title');
+    assert.equal((await new SessionStore(root, process.cwd()).list())[0]?.title, 'Repaired title');
+  });
+
+  it('revalidates same-size edits and replacements even when mtime is restored', async (t) => {
+    const root = await temporaryDirectory(t);
+    const store = new SessionStore(root, process.cwd());
+    const current = session(process.cwd());
+    await store.save(current);
+    const [project] = await readdir(root);
+    assert.ok(project);
+    const file = path.join(root, project, `${current.id}.json`);
+    // Fixed timestamps make unchanged mtime explicit rather than relying on clock resolution.
+    const time = new Date('2025-01-01T00:00:00Z');
+    await writeFile(file, JSON.stringify(current));
+    await utimes(file, time, time);
+    const original = await stat(file, { bigint: true });
+    const load = t.mock.method(store, 'load');
+    assert.equal((await store.list())[0]?.title, 'hello');
+
+    for (const [title, replace] of [
+      ['world', false],
+      ['other', true],
+    ] as const) {
+      current.messages = [{ role: 'user', content: title, timestamp: 1 }];
+      const destination = replace ? `${file}.replacement` : file;
+      await writeFile(destination, JSON.stringify(current));
+      await utimes(destination, time, time);
+      if (replace) await rename(destination, file);
+      const updated = await stat(file, { bigint: true });
+      assert.equal(updated.size, original.size);
+      assert.equal(updated.mtimeNs, original.mtimeNs);
+      assert.equal((await store.list())[0]?.title, title);
+    }
+    assert.equal(load.mock.callCount(), 3);
+    assert.equal((await store.list())[0]?.title, 'other');
+    assert.equal(load.mock.callCount(), 3);
   });
 
   it('allows later saves after an earlier filesystem failure', async (t) => {
