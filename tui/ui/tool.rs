@@ -71,10 +71,11 @@ fn collapsed_marker(name: &str) -> &'static str {
     }
 }
 
-fn ellipsize(line: Line<'static>, width: u16) -> Line<'static> {
+pub(super) fn ellipsize(line: Line<'static>, width: u16) -> Line<'static> {
     if line.width() <= usize::from(width) {
         return line;
     }
+    let fallback = Theme::tool_name().patch(line.style);
     let available = usize::from(width).saturating_sub(3);
     let mut used = 0;
     let mut spans = Vec::new();
@@ -89,9 +90,7 @@ fn ellipsize(line: Line<'static>, width: u16) -> Line<'static> {
     // The dots continue whichever span the width cut, so a truncation never changes hue.
     spans.push(Span::styled(
         ".".repeat(usize::from(width.min(3))),
-        spans
-            .last()
-            .map_or_else(Theme::tool_name, |span| span.style),
+        spans.last().map_or(fallback, |span| span.style),
     ));
     Line::from(spans)
 }
@@ -272,6 +271,16 @@ mod tests {
             cut_name.spans.last().unwrap().style.fg,
             Theme::tool_name().fg
         );
+    }
+
+    #[test]
+    fn very_narrow_ellipsis_preserves_the_enclosing_recipe() {
+        let style = Style::new().fg(ratatui::style::Color::Indexed(2));
+        for width in 1..=3 {
+            let line = ellipsize(Line::from("⌘ Context compacted").style(style), width);
+            assert_eq!(line.to_string(), ".".repeat(usize::from(width)));
+            assert_eq!(line.spans.last().unwrap().style.fg, style.fg);
+        }
     }
 
     #[test]

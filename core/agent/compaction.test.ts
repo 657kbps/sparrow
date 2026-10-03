@@ -43,6 +43,9 @@ it('compacts projected context, preserves the complete transcript and resumes th
     if (context.systemPrompt?.startsWith('Summarize')) {
       assert.equal(request.cacheRetention, 'none');
       assert.equal(agent.state().contextTokens, 5020);
+      assert.equal(agent.state().items.at(-1)?.status, 'compacting');
+      assert.equal(agent.state().items.at(-1)?.text, 'Compacting context');
+      assert.equal(store.session?.compactionNotices?.at(-1)?.status, 'compacting');
       return responseStream(
         assistant([
           {
@@ -70,8 +73,24 @@ it('compacts projected context, preserves the complete transcript and resumes th
   assert.equal(store.session?.compaction?.firstKeptIndex, 2);
   assert.match(JSON.stringify(contexts[1]), /src\/main.ts|Keep files recoverable/);
   assert.match(JSON.stringify(contexts[2]?.messages), /Previous conversation summary/);
-  assert.equal(agent.state().items.filter((item) => item.kind === 'user').length, 2);
+  assert.deepEqual(
+    agent.state().items.map((item) => [item.kind, item.text]),
+    [
+      ['user', 'Fix src/main.ts'],
+      ['assistant', 'done'],
+      ['user', 'Run the tests'],
+      ['notice', 'Context compacted'],
+      ['assistant', 'done'],
+    ],
+  );
+  const notice = agent.state().items[3];
+  assert.equal(notice?.status, 'compacted');
+  assert.ok(notice?.startedAt);
+  assert.ok((notice.finishedAt ?? 0) >= notice.startedAt);
+  assert.equal(store.session?.compactionNotices?.[0]?.messageIndex, 3);
+  assert.doesNotMatch(JSON.stringify(contexts), /Context compacted|Compacting context/);
   const resumed = await Agent.create(agentOptions({ ...settings, store, resume: true, stream }));
+  assert.deepEqual(resumed.state().items, agent.state().items);
   resumed.prompt('Continue');
   await waitIdle(resumed);
   assert.match(JSON.stringify(contexts.at(-1)?.messages), /Previous conversation summary/);
@@ -102,6 +121,9 @@ it('leaves the previous projection untouched when summarization fails', async ()
   assert.match(agent.state().error ?? '', /summary failed/);
   assert.equal(store.session?.compaction, undefined);
   assert.equal(store.session?.messages.length, 3);
+  assert.equal(agent.state().items.at(-1)?.status, 'compactionError');
+  assert.equal(agent.state().items.at(-1)?.text, 'Context compaction failed');
+  assert.equal(store.session?.compactionNotices?.[0]?.status, 'compactionError');
 });
 it('retries one provider overflow after compaction and omits only the failed response from model input', async () => {
   const store = new MemoryStore();
@@ -189,19 +211,29 @@ it('preserves the previous summary and retries after cancelling a partial summar
   assert.ok(previous);
   agent.prompt('Third');
   while (!summarizing) await setImmediate();
-  assert.deepEqual(
-    agent.state().items.find((item) => item.text === 'Compacting context...'),
-    { kind: 'notice', text: 'Compacting context...', status: 'compacting' },
-  );
+  const active = agent.state().items.at(-1);
+  assert.equal(active?.kind, 'notice');
+  assert.equal(active?.text, 'Compacting context');
+  assert.equal(active?.status, 'compacting');
+  assert.ok(active?.startedAt);
+  assert.equal(active.finishedAt, undefined);
   await agent.cancel();
   assert.deepEqual(store.session?.compaction, previous);
   assert.equal(store.session?.messages.length, 5);
   assert.match(agent.state().error ?? '', /Compaction cancelled/);
-  assert.ok(!agent.state().items.some((item) => item.kind === 'notice'));
+  assert.deepEqual(
+    agent
+      .state()
+      .items.filter((item) => item.kind === 'notice')
+      .map((item) => item.text),
+    ['Context compacted', 'Context compaction cancelled'],
+  );
+  assert.ok(!agent.state().items.some((item) => item.status === 'compacting'));
   assert.doesNotMatch(JSON.stringify(store.session), /Unfinished summary/);
   const interruptedHistory = structuredClone(store.session?.messages);
 
   const resumed = await Agent.create({ ...options, resume: true });
+  assert.deepEqual(resumed.state().items, agent.state().items);
   t.after(() => resumed.cancel());
   for (const current of [agent, resumed]) {
     current.prompt('Continue');
@@ -243,6 +275,26 @@ it('carries the previous summary forward and summarizes only the next raw span',
   assert.doesNotMatch(JSON.stringify(summaries[1]), /Unique first request/);
   assert.equal(store.session?.compaction?.firstKeptIndex, 4);
   assert.equal(store.session?.messages.length, 6);
+  assert.deepEqual(
+    store.session?.compactionNotices?.map((notice) => [notice.messageIndex, notice.status]),
+    [
+      [3, 'compacted'],
+      [5, 'compacted'],
+    ],
+  );
+  assert.deepEqual(
+    agent.state().items.map((item) => item.text),
+    [
+      'Unique first request',
+      'done',
+      'Unique second request',
+      'Context compacted',
+      'done',
+      'Third request',
+      'Context compacted',
+      'done',
+    ],
+  );
 });
 it('does not compact or retry when disabled', async () => {
   const settings = setup();
@@ -267,6 +319,7 @@ it('does not compact or retry when disabled', async () => {
   agent.prompt('First');
   await waitIdle(agent);
   assert.equal(count, 1);
+  assert.equal(agent.state().items.filter((item) => item.kind === 'notice').length, 0);
   assert.match(agent.state().error ?? '', /maximum context/);
 });
 it('keeps call/result pairs together and never uses a tool result as the boundary', () => {

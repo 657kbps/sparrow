@@ -50,6 +50,10 @@ fn idle_scroll_and_clock_ticks_reuse_cached_body_and_height_index() {
             json!({"kind":"thinking", "text":"private", "status":"running", "startedAt":1000}),
         )
         .unwrap(),
+        serde_json::from_value(
+            json!({"kind":"notice", "text":"Compacting context", "status":"compacting", "startedAt":1000}),
+        )
+        .unwrap(),
     ];
     let mut cache = TranscriptCache::default();
     let mut scroll = 0;
@@ -60,6 +64,7 @@ fn idle_scroll_and_clock_ticks_reuse_cached_body_and_height_index() {
     let ends = cache.ends.clone();
     let thinking = cache.blocks[2].heading.clone();
     let tool_heading = cache.blocks[1].heading.clone();
+    let compaction_heading = cache.blocks[3].heading.clone();
     scroll = 10;
     cache.update_at(&state, area, &mut scroll, 3500);
     assert_eq!(cache.blocks[0].body.lines.as_ptr(), history);
@@ -68,8 +73,29 @@ fn idle_scroll_and_clock_ticks_reuse_cached_body_and_height_index() {
     assert_eq!(cache.blocks[1].rows(), 0);
     assert_ne!(cache.blocks[1].heading, tool_heading);
     assert_ne!(cache.blocks[2].heading, thinking);
+    assert_ne!(cache.blocks[3].heading, compaction_heading);
+    assert_eq!(cache.blocks[3].height(), 2);
+    assert!(!cache.blocks[3].expanded);
     assert_eq!(cache.ends, ends);
     assert!(!cache.dirty);
+
+    state.items[3].status = Some("compacted".into());
+    state.items[3].text = "Context compacted".into();
+    cache.invalidate();
+    cache.update_at(&state, area, &mut scroll, 4000);
+    let completed = cache.blocks[3].heading.clone();
+    assert!(
+        completed
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("⌘ Context compacted")
+    );
+    cache.update_at(&state, area, &mut scroll, 4800);
+    assert_eq!(cache.blocks[3].heading, completed);
+    assert!(!cache.active.contains(&3));
+    assert_eq!(cache.ends, ends);
+    assert_eq!(cache.blocks.len(), 4);
 }
 
 #[test]

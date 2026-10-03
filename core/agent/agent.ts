@@ -18,7 +18,7 @@ import type { Session, SessionRepository } from '../sessions/schema';
 import { createDefaultTools } from '../tools/defaults';
 import type { ToolRegistry } from '../tools/registry';
 import { projectedMessages, reportedContextTokens } from './context';
-import { conversationItems } from './presentation';
+import { ConversationProjection } from './presentation';
 import { systemPrompt } from './prompts';
 import type { RunOptions } from './run';
 import { runAgent } from './run';
@@ -50,8 +50,8 @@ export class Agent {
   private task: Promise<void> | null = null;
   private partial: AssistantMessage | null = null;
   private error: string | null = null;
-  private compacting = false;
   private revision = 0;
+  private readonly projection = new ConversationProjection();
 
   private constructor(
     private readonly options: AgentOptions,
@@ -133,12 +133,12 @@ export class Agent {
   }
 
   state(): AgentState {
-    const messages =
-      this.partial === null ? this.session.messages : [...this.session.messages, this.partial];
-    const items = conversationItems(messages, this.runningTools, this.partial);
-    if (this.compacting) {
-      items.push({ kind: 'notice', text: 'Compacting context...', status: 'compacting' });
-    }
+    const items = this.projection.project(
+      this.session.messages,
+      this.runningTools,
+      this.partial,
+      this.session.compactionNotices,
+    );
     return {
       sessionId: this.session.id,
       cwd: this.session.cwd,
@@ -190,11 +190,8 @@ export class Agent {
         this.partial = message;
         this.revision++;
       },
-      compacting: (active) => {
-        if (this.compacting !== active) {
-          this.compacting = active;
-          this.revision++;
-        }
+      compacting: () => {
+        this.revision++;
       },
     };
   }

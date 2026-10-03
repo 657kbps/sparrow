@@ -56,6 +56,16 @@ const messageShape = z.discriminatedUnion('role', [
   }),
 ]);
 
+const compactionNoticeSchema = z.object({
+  messageIndex: z.int().nonnegative(),
+  status: z.enum(['compacting', 'compacted', 'compactionError']),
+  text: z.string(),
+  startedAt: z.number(),
+  finishedAt: z.number().optional(),
+});
+
+export type CompactionNotice = z.infer<typeof compactionNoticeSchema>;
+
 export const sessionSchema = z.object({
   version: z.literal(1),
   id: z.uuid(),
@@ -67,6 +77,7 @@ export const sessionSchema = z.object({
   instructions: z.string().optional(),
   instructionsSent: z.boolean().optional(),
   omittedResponses: z.array(z.int().nonnegative()).optional(),
+  compactionNotices: z.array(compactionNoticeSchema).optional(),
   compaction: z
     .object({
       summary: z.string().min(1),
@@ -81,6 +92,14 @@ export const sessionSchema = z.object({
 export type Session = z.infer<typeof sessionSchema>;
 
 export function validateProjection(session: Session): void {
+  if (
+    session.compactionNotices?.some(
+      (notice, index, notices) =>
+        notice.messageIndex > session.messages.length ||
+        notice.messageIndex < (notices[index - 1]?.messageIndex ?? 0),
+    )
+  )
+    throw new Error('Invalid compaction notice index');
   const cut = session.compaction?.firstKeptIndex;
   if (
     cut !== undefined &&

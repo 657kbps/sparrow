@@ -59,10 +59,20 @@ export function recoverSession(session: Session): void {
     if (session.compaction && session.compaction.firstKeptIndex >= insertion) {
       session.compaction.firstKeptIndex++;
     }
+    for (const notice of session.compactionNotices ?? []) {
+      if (notice.messageIndex >= insertion) notice.messageIndex++;
+    }
     if (session.omittedResponses !== undefined) {
       session.omittedResponses = session.omittedResponses.map((index) =>
         index >= insertion ? index + 1 : index,
       );
+    }
+  }
+  for (const notice of session.compactionNotices ?? []) {
+    if (notice.status === 'compacting') {
+      notice.status = 'compactionError';
+      notice.text = 'Context compaction interrupted';
+      notice.finishedAt = Date.now();
     }
   }
 }

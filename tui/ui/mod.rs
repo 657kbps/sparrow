@@ -5,6 +5,7 @@ mod app;
 mod app_test;
 mod clipboard;
 mod commands;
+mod compaction;
 #[cfg(test)]
 mod diagnostic_test;
 mod display;

@@ -8,6 +8,16 @@ export function Message({ kind, children }: { kind: string; children: ReactNode 
   return <div className={`message ${kind}`}>{children}</div>;
 }
 
+export function Compaction({ finished, elapsed }: { finished: boolean; elapsed: number }) {
+  return (
+    <Message kind="compaction">
+      <div className="compaction-divider">
+        <span className="compaction-label">{model.compactionLabel(finished, elapsed)}</span>
+      </div>
+    </Message>
+  );
+}
+
 export function ExpandedBody({
   children,
   className = '',

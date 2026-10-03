@@ -94,13 +94,18 @@ fn chinese_punctuation_strong_text_stays_bold_through_wrapping_and_terminal_rend
 }
 
 #[test]
-fn compaction_notice_uses_its_recipe_without_recoloring_errors_or_changing_text() {
+fn compaction_dividers_are_centered_with_normal_spacing_and_tool_name_colors() {
     let mut app = app();
-    let mut compacting = item("notice", "Compacting context...");
+    let mut compacting = item("notice", "Compacting context");
     compacting.status = Some("compacting".into());
+    compacting.started_at = Some(100);
+    let mut compacted = item("notice", "Context compacted");
+    compacted.status = Some("compacted".into());
     app.state.items = vec![
+        item("assistant", "Before compaction"),
         compacting,
-        item("notice", "Compacting context..."),
+        compacted,
+        item("assistant", "After compaction"),
         item("notice", "Request failed"),
     ];
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -111,18 +116,32 @@ fn compaction_notice_uses_its_recipe_without_recoloring_errors_or_changing_text(
     let rows = text
         .lines()
         .enumerate()
-        .filter_map(|(y, line)| {
-            (line.contains("Compacting context...") || line.contains("Request failed")).then_some(y)
-        })
+        .filter(|(_, line)| !line.trim().is_empty())
+        .take(5)
         .collect::<Vec<_>>();
-    assert_eq!(rows.len(), 3);
-    for (y, foreground) in rows.into_iter().zip([7, 1, 1]) {
-        assert_eq!(
-            terminal.backend().buffer()[(2, y as u16)].fg,
-            Color::Indexed(foreground)
-        );
+    assert_eq!(rows.len(), 5, "{text}");
+    for pair in rows.windows(2) {
+        assert_eq!(pair[1].0 - pair[0].0, 2, "{text}");
     }
-    assert!(!text.contains("Compacted"));
+    for &(y, line) in &rows[1..3] {
+        let content = line.strip_prefix("  ").unwrap().strip_suffix("  ").unwrap();
+        assert_eq!(content.chars().count(), 76);
+        let left = content.chars().take_while(|&c| c == '―').count();
+        let right = content.chars().rev().take_while(|&c| c == '―').count();
+        assert!(left.abs_diff(right) <= 1, "{line}");
+        for x in 2..78 {
+            assert_eq!(
+                terminal.backend().buffer()[(x, y as u16)].fg,
+                Color::Indexed(7)
+            );
+        }
+    }
+    assert!(rows[1].1.contains("Compacting context"));
+    assert!(rows[2].1.contains("⌘ Context compacted"));
+    assert_eq!(
+        terminal.backend().buffer()[(2, rows[4].0 as u16)].fg,
+        Color::Indexed(1)
+    );
 }
 
 #[test]

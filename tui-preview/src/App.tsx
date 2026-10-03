@@ -79,7 +79,6 @@ export function App() {
   const [showRecipe, setShowRecipe] = useState(false);
   const [message, setMessage] = useState<string | null>(draft.error);
   const [thoughtDuration, setThoughtDuration] = useState(1000);
-  const [compactDuration, setCompactDuration] = useState(12500);
   const thinking = useDemo(sceneId === 'overview');
   const compaction = useDemo(sceneId === 'compact');
   const scene = scenes.find((item) => item.id === sceneId) ?? scenes[0];
@@ -339,7 +338,6 @@ export function App() {
               thinking={thinking}
               compaction={compaction}
               thoughtDuration={thoughtDuration}
-              compactDuration={compactDuration}
             />
           </div>
           {(sceneId === 'overview' || sceneId === 'compact' || sceneId === 'compact-done') && (
@@ -373,25 +371,23 @@ export function App() {
               >
                 结束
               </button>
-              <label className="ml-auto flex items-center gap-2 text-zinc-500">
-                完成时长
-                <select
-                  className="select py-1"
-                  aria-label="已完成示例时长"
-                  value={sceneId === 'overview' ? thoughtDuration : compactDuration}
-                  onChange={(event) =>
-                    (sceneId === 'overview' ? setThoughtDuration : setCompactDuration)(
-                      Number(event.target.value),
-                    )
-                  }
-                >
-                  {durations.map((value) => (
-                    <option key={value} value={value}>
-                      {model.compactedLabel(value).replace('Compacted · ', '')}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {sceneId === 'overview' && (
+                <label className="ml-auto flex items-center gap-2 text-zinc-500">
+                  完成时长
+                  <select
+                    className="select py-1"
+                    aria-label="已完成示例时长"
+                    value={thoughtDuration}
+                    onChange={(event) => setThoughtDuration(Number(event.target.value))}
+                  >
+                    {durations.map((value) => (
+                      <option key={value} value={value}>
+                        {model.formatThinkingDuration(value)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
             </div>
           )}
         </section>

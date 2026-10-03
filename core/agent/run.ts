@@ -7,7 +7,7 @@ import type { ModelStream } from '../models/provider';
 import { requestApiKey } from '../models/provider';
 import type { ModelConnection } from '../models/resolver';
 import { recoverSession } from '../sessions/recovery';
-import type { Session, SessionRepository } from '../sessions/schema';
+import type { CompactionNotice, Session, SessionRepository } from '../sessions/schema';
 import type { ToolContext, ToolRegistry } from '../tools/registry';
 import { compact } from './compaction';
 import { contextEstimate } from './context';
@@ -34,8 +34,20 @@ export interface RunOptions {
   changed(): void;
 }
 
+function finishCompactionNotice(
+  notice: CompactionNotice | null,
+  status: 'compacted' | 'compactionError',
+  text: string,
+): void {
+  if (notice === null) return;
+  notice.status = status;
+  notice.text = text;
+  notice.finishedAt = Date.now();
+}
+
 async function compactAndSave(options: RunOptions, force = false): Promise<boolean> {
   const previous = options.session.compaction;
+  let notice: CompactionNotice | null = null;
   try {
     const changed = await compact(
       options.session,
@@ -45,9 +57,21 @@ async function compactAndSave(options: RunOptions, force = false): Promise<boole
       options.stream,
       options.signal,
       force,
-      () => options.compacting(true),
+      async () => {
+        notice = {
+          messageIndex: options.session.messages.length,
+          status: 'compacting',
+          text: 'Compacting context',
+          startedAt: Date.now(),
+        };
+        options.session.compactionNotices ??= [];
+        options.session.compactionNotices.push(notice);
+        options.compacting(true);
+        await options.store.save(options.session);
+      },
     );
     if (changed) {
+      finishCompactionNotice(notice, 'compacted', 'Context compacted');
       await options.store.save(options.session);
       options.changed();
       log('info', 'Context compacted', {
@@ -57,6 +81,11 @@ async function compactAndSave(options: RunOptions, force = false): Promise<boole
     }
     return changed;
   } catch (error) {
+    finishCompactionNotice(
+      notice,
+      'compactionError',
+      options.signal.aborted ? 'Context compaction cancelled' : 'Context compaction failed',
+    );
     if (previous === undefined) delete options.session.compaction;
     else options.session.compaction = previous;
     throw error;

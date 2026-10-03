@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "test": "node --import tsx --test \"src/**/*.test.ts\"",
     "preview:dev": "vite --host 127.0.0.1",
     "preview:build": "tsc --noEmit && vite build",
     "preview:serve": "vite preview --host 127.0.0.1"

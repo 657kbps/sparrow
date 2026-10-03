@@ -204,8 +204,8 @@ function thoughtLabel(expanded, elapsedMs) {
   return `${expanded ? '-' : '+'} Thought · ${formatThinkingDuration(elapsedMs)}`;
 }
 
-function compactedLabel(elapsedMs) {
-  return `Compacted · ${formatThinkingDuration(elapsedMs)}`;
+function compactionLabel(finished, elapsedMs) {
+  return finished ? '⌘ Context compacted' : `${spinnerFrame(elapsedMs)} Compacting context`;
 }
 
 export const colorModel = {
@@ -224,5 +224,5 @@ export const colorModel = {
   spinnerFrame,
   formatThinkingDuration,
   thoughtLabel,
-  compactedLabel,
+  compactionLabel,
 };

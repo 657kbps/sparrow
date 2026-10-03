@@ -176,6 +176,25 @@
   color: var(--compaction-fg);
   background: var(--compaction-bg);
 }
+.compaction-divider {
+  display: flex;
+  align-items: center;
+  gap: 2ch;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.compaction-divider::before,
+.compaction-divider::after {
+  content: "";
+  flex: 1 0 0;
+  border-top: 1px solid currentColor;
+}
+.compaction-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .input {
   flex: none;
   padding: 1.55em 2ch 0;

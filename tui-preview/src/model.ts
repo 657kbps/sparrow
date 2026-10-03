@@ -26,7 +26,8 @@ interface ColorModel {
   validate(data: unknown): Colors;
   spinnerFrame(elapsed: number): string;
   thoughtLabel(expanded: boolean, elapsed: number): string;
-  compactedLabel(elapsed: number): string;
+  formatThinkingDuration(elapsed: number): string;
+  compactionLabel(finished: boolean, elapsed: number): string;
 }
 export const model = colorModel as unknown as ColorModel;
 export const storageKey = 'sparrow-tui-color-recipes-v2';

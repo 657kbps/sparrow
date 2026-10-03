@@ -1,5 +1,6 @@
 use super::{
-    HORIZONTAL_PADDING, app::Diagnostic, message::MessageBlock, message_view::MessageView, tool,
+    HORIZONTAL_PADDING, app::Diagnostic, compaction, message::MessageBlock,
+    message_view::MessageView, tool,
 };
 use crate::protocol::{AgentState, ConversationItem, ItemKind};
 use ratatui::{
@@ -107,11 +108,12 @@ impl TranscriptCache {
         let mut first_changed = self.blocks.len().min(items.len());
         self.active.clear();
         for (index, &item) in items.iter().enumerate() {
-            if item.status.as_deref() == Some("running")
+            if (item.status.as_deref() == Some("running")
                 && matches!(
                     item.kind,
                     ItemKind::Thinking | ItemKind::ToolCall | ItemKind::ToolResult
-                )
+                ))
+                || (compaction::is_compaction(item) && item.status.as_deref() == Some("compacting"))
             {
                 self.active.push(index);
             }

@@ -47,7 +47,7 @@ export async function compact(
   streamModel: ModelStream,
   signal: AbortSignal,
   force = false,
-  started: () => void = () => {},
+  started: () => void | Promise<void> = () => {},
 ): Promise<boolean> {
   if (!config.compaction.enabled) return false;
   const before = contextEstimate(context).tokens;
@@ -66,7 +66,7 @@ export async function compact(
     messages,
   );
 
-  started();
+  await started();
   const { summary, usage } = await summarize(input, config, connection, streamModel, signal);
   const timestamp = session.messages.reduce(
     (latest, message) => Math.max(latest, message.timestamp + 1),

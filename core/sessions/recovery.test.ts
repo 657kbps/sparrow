@@ -73,11 +73,29 @@ it('keeps compaction and omitted-response indices aligned after recovering earli
     messages: [call(), call(), kept, omitted],
     compaction: { summary: 'Previous work', firstKeptIndex: 2, timestamp: 3, tokensBefore: 100 },
     omittedResponses: [3],
+    compactionNotices: [
+      {
+        messageIndex: 2,
+        status: 'compacted',
+        text: 'Context compacted',
+        startedAt: 1,
+        finishedAt: 2,
+      },
+      { messageIndex: 4, status: 'compacting', text: 'Compacting context', startedAt: 3 },
+    ],
   };
 
   recoverSession(session);
   assert.equal(session.compaction?.firstKeptIndex, 4);
   assert.deepEqual(session.omittedResponses, [5]);
+  assert.deepEqual(
+    session.compactionNotices?.map((notice) => notice.messageIndex),
+    [4, 6],
+  );
+  assert.equal(session.compactionNotices?.[0]?.status, 'compacted');
+  assert.equal(session.compactionNotices?.[1]?.status, 'compactionError');
+  assert.equal(session.compactionNotices?.[1]?.text, 'Context compaction interrupted');
+  assert.ok(session.compactionNotices?.[1]?.finishedAt);
   assert.equal(session.messages[4], kept);
   assert.equal(session.messages[5], omitted);
   assert.doesNotThrow(() => validateProjection(session));

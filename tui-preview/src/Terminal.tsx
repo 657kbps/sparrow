@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { McpPanel } from './McpPanel';
-import { ExpandedBody, Message, Tool } from './Messages';
+import { Compaction, ExpandedBody, Message, Tool } from './Messages';
 import { initialMcp, mcpKey } from './mcp';
 import type { Colors } from './model';
 import { model } from './model';
@@ -71,13 +71,11 @@ function Conversation({
   thinking,
   compaction,
   thoughtDuration,
-  compactDuration,
 }: {
   id: string;
   thinking: Demo;
   compaction: Demo;
   thoughtDuration: number;
-  compactDuration: number;
 }) {
   if (id.startsWith('tool-')) return <ToolScenes id={id} />;
   const permission = permissionExamples[id];
@@ -195,14 +193,11 @@ function Conversation({
           <Tool name="read" command="core/config/store.ts">
             Loaded 218 lines
           </Tool>
-          <Message kind="compaction">
-            {id === 'compact-done'
-              ? model.compactedLabel(compactDuration)
-              : compaction.finished === null
-                ? `${model.spinnerFrame(compaction.elapsed)} Compacting`
-                : model.compactedLabel(compaction.elapsed)}
-          </Message>
-          {id === 'compact-done' && (
+          <Compaction
+            finished={id === 'compact-done' || compaction.finished !== null}
+            elapsed={compaction.elapsed}
+          />
+          {(id === 'compact-done' || compaction.finished !== null) && (
             <Message kind="assistant">
               损坏文件会触发校验错误，不会覆盖原文件。继续补充恢复流程测试。
             </Message>
@@ -299,7 +294,6 @@ export function Terminal({
   thinking,
   compaction,
   thoughtDuration,
-  compactDuration,
 }: {
   colors: Colors;
   theme: string;
@@ -310,7 +304,6 @@ export function Terminal({
   thinking: Demo;
   compaction: Demo;
   thoughtDuration: number;
-  compactDuration: number;
 }) {
   const [selectedSession, setSelectedSession] = useState(0);
   const sessionList = useRef<HTMLDivElement>(null);
@@ -428,7 +421,6 @@ export function Terminal({
               thinking={thinking}
               compaction={compaction}
               thoughtDuration={thoughtDuration}
-              compactDuration={compactDuration}
             />
           </div>
           {scene.permission ? (

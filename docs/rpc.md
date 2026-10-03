@@ -77,7 +77,7 @@ TUI 只根据这个快照渲染对话、目录和状态栏，不再维护应用/
 
 stream 中的正文/思考/工具参数显示为当前 partial；完成后由完整消息替换，不追加重复文本。UI 展开或收起不改变 LLM 上下文或存储消息。`maxTokens` 即使等于 `contextWindow` 也能接受正常 prompt，pi-ai 会按剩余空间调整实际输出上限。
 
-工具调用与对应结果在展示层合并为一个 `toolCall`，不改变存储/provider 消息。工具项增加可选 `toolName`、`command`、`output`、`status: pending|running|success|error`、`startedAt`、`finishedAt`（Unix 毫秒）。`command` 是展示摘要：bash 保留命令，read/write/edit 仅显示 `path`，MCP 显示 `<action>::<target>`（search、describe、tool、connect、list、status），其他工具保留原参数展示。完整调用参数仍保存在 provider/会话消息中，不改变执行输入；工具名称大小写、状态符号及名称与命令之间的空格由 UI 决定。孤立结果仍可显示为 `toolResult`；思考和正文分别是 thinking/assistant。thinking 项复用 `status: running|success` 和时间字段表示思考块生命周期，文本生成尚未结束时也可结束思考计时；旧会话缺失计时元数据时显示 `0.0s`。压缩过程中附加 `notice` 项，带 `status: compacting`，供 TUI 使用独立的压缩状态配色；文本仍为 `Compacting context...`。不把摘要作为普通 assistant 回复展示。
+工具调用与对应结果在展示层合并为一个 `toolCall`，不改变存储/provider 消息。工具项增加可选 `toolName`、`command`、`output`、`status: pending|running|success|error`、`startedAt`、`finishedAt`（Unix 毫秒）。`command` 是展示摘要：bash 保留命令，read/write/edit 仅显示 `path`，MCP 显示 `<action>::<target>`（search、describe、tool、connect、list、status），其他工具保留原参数展示。完整调用参数仍保存在 provider/会话消息中，不改变执行输入；工具名称大小写、状态符号及名称与命令之间的空格由 UI 决定。孤立结果仍可显示为 `toolResult`；思考和正文分别是 thinking/assistant。thinking 项复用 `status: running|success` 和时间字段表示思考块生命周期，文本生成尚未结束时也可结束思考计时；旧会话缺失计时元数据时显示 `0.0s`。每次压缩在发生位置插入 `notice` 项，带 `status: compacting`、`startedAt` 和文本 `Compacting context`；成功后原地更新为 `status: compacted`、文本 `Context compacted` 并补充 `finishedAt`。失败、取消或中断使用 `status: compactionError` 和相应文本。这些项随会话保存，结束后不移除，也不参与模型输入。TUI 居中展示状态文本，两侧以横线填满正文宽度，压缩中显示 80ms spinner，成功显示 `⌘`，整体使用独立的 `compaction` 配方（默认前景为 ANSI 7，与工具名称相同）及普通消息间距。不把摘要作为普通 assistant 回复展示。
 
 ```typescript
 interface SessionSummary {

@@ -1,5 +1,5 @@
 use super::{
-    markdown,
+    compaction, markdown,
     message_layout::MessageLayout,
     theme::{Role, Theme},
     thinking, tool,
@@ -53,7 +53,9 @@ impl MessageBlock {
 
     /// Spinner ticks update only the single-line heading, never the cached body.
     pub fn update_clock(&mut self, now: u64) {
-        if self.item.kind == ItemKind::Thinking {
+        if compaction::is_compaction(&self.item) {
+            self.heading = Some(compaction::heading(&self.item, self.width, now));
+        } else if self.item.kind == ItemKind::Thinking {
             self.heading = Some(Line::from(thinking::heading(
                 &self.item,
                 self.expanded,
@@ -100,6 +102,8 @@ fn heading(item: &ConversationItem, expanded: bool, width: u16, now: u64) -> Opt
         Some(Line::from(thinking::heading(item, expanded, now)))
     } else if tool::is_tool(item) {
         Some(tool::heading(item, expanded, width, now))
+    } else if compaction::is_compaction(item) {
+        Some(compaction::heading(item, width, now))
     } else {
         None
     }
@@ -110,9 +114,7 @@ fn item_style(item: &ConversationItem) -> ratatui::style::Style {
         ItemKind::User => Theme::user(),
         ItemKind::Thinking => Theme::thinking(),
         ItemKind::ToolCall | ItemKind::ToolResult => Theme::tool(),
-        ItemKind::Notice if item.status.as_deref() == Some("compacting") => {
-            Theme::style(Role::Compaction)
-        }
+        ItemKind::Notice if compaction::is_compaction(item) => Theme::style(Role::Compaction),
         ItemKind::Notice => Theme::error(),
         _ => Theme::style(Role::Assistant),
     }
