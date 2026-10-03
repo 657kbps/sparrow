@@ -9,7 +9,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::Text,
 };
-use std::{borrow::Cow, sync::LazyLock};
+use std::{borrow::Cow, iter::Peekable, str::Chars, sync::LazyLock};
 use syntect::parsing::SyntaxSet;
 use tui_markdown::{CodeTheme, Options, StyleSheet};
 use two_face::syntax::extra_newlines;
@@ -291,11 +291,94 @@ fn wrap_list_item(
         .collect()
 }
 
+/// Drop terminal controls and complete escape sequences, keeping only the visible text.
+///
+/// Colored tools (`rustfmt`, `git`, `grep`, ...) keep emitting sequences such as
+/// `ESC [ 3 1 m` even through a pipe, so removing just the ESC byte would leave the
+/// printable tail of every sequence behind.
 pub(super) fn sanitize(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-        .collect::<String>()
-        .replace('\t', "    ")
+    let mut clean = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\n' | '\t' => clean.push(character),
+            '\u{1b}' => skip_escape(&mut chars),
+            // 8-bit C1 forms that some tools emit instead of ESC sequences.
+            '\u{9b}' => skip_control_sequence(&mut chars),
+            '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => skip_control_string(&mut chars),
+            character if !character.is_control() => clean.push(character),
+            _ => {}
+        }
+    }
+    clean.replace('\t', "    ")
+}
+
+/// Consume the sequence that follows an ESC byte.
+fn skip_escape(chars: &mut Peekable<Chars<'_>>) {
+    match chars.peek() {
+        Some('[') => {
+            chars.next();
+            skip_control_sequence(chars);
+        }
+        // OSC, plus the DCS / SOS / PM / APC strings.
+        Some(']' | 'P' | 'X' | '^' | '_') => {
+            chars.next();
+            skip_control_string(chars);
+        }
+        // Intermediates (0x20–0x2F), such as the `(` of a character set selection,
+        // followed by one final byte (0x30–0x7E).
+        Some('\u{20}'..='\u{7e}') => {
+            while let Some(&character) = chars.peek() {
+                if character == '\n' {
+                    return;
+                }
+                chars.next();
+                if !('\u{20}'..='\u{2f}').contains(&character) {
+                    return;
+                }
+            }
+        }
+        // ESC at the end of the text or before a control byte owns nothing more.
+        _ => {}
+    }
+}
+
+/// A CSI sequence ends at its final byte (0x40–0x7E); parameters and intermediates are
+/// dropped. A newline means the sequence was never finished, so it is left to the caller.
+fn skip_control_sequence(chars: &mut Peekable<Chars<'_>>) {
+    while let Some(&character) = chars.peek() {
+        if character == '\n' {
+            return;
+        }
+        chars.next();
+        if ('\u{40}'..='\u{7e}').contains(&character) {
+            return;
+        }
+    }
+}
+
+/// A control string ends at ST; OSC also ends at BEL. An unfinished sequence stops at the
+/// first newline instead of hiding the rest of the output.
+fn skip_control_string(chars: &mut Peekable<Chars<'_>>) {
+    while let Some(&character) = chars.peek() {
+        match character {
+            '\n' => return,
+            '\u{7}' | '\u{9c}' => {
+                chars.next();
+                return;
+            }
+            '\u{1b}' => {
+                chars.next();
+                if chars.peek() == Some(&'\\') {
+                    chars.next();
+                    return;
+                }
+            }
+            _ => {
+                chars.next();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -309,10 +392,7 @@ mod tests {
                 .lines
                 .iter()
                 .flat_map(|line| &line.spans)
-                .any(|span| matches!(
-                    span.style.fg,
-                    Some(Color::Indexed(2 | 3 | 8 | 11 | 12 | 13))
-                )),
+                .any(|span| matches!(span.style.fg, Some(Color::Indexed(2 | 3 | 8 | 12 | 13)))),
             "{source}"
         );
     }
@@ -354,6 +434,37 @@ mod tests {
                 .to_string()
                 .contains("let value")
         );
+    }
+
+    #[test]
+    fn code_block_tokens_use_the_confirmed_ansi_palette() {
+        let output = render(
+            "```rust\n// sample comment\nstruct Widget {}\nfn build() -> Widget {\n    let answer = 42;\n    let label = \"hello\";\n    Widget {}\n}\n```",
+            80,
+        );
+        for (token, index) in [
+            ("struct", 13),
+            ("build", 12),
+            ("hello", 2),
+            ("42", 15),
+            ("sample comment", 8),
+            ("answer", 15),
+        ] {
+            let span = output
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains(token))
+                .unwrap();
+            assert_eq!(span.style.fg, Some(Color::Indexed(index)), "{token}");
+            assert_eq!(span.style.bg, None, "{token}");
+        }
+        // Check every semantic token ID independently of language grammar scopes.
+        for (token, index) in [(0, 15), (1, 13), (2, 2), (3, 12), (4, 15), (5, 3), (6, 8)] {
+            let style = terminal_style(Style::default().fg(Color::Rgb(0, 0, token)));
+            assert_eq!(style.fg, Some(Color::Indexed(index)), "token ID {token}");
+            assert_eq!(style.bg, None, "token ID {token}");
+        }
     }
 
     #[test]
@@ -903,5 +1014,29 @@ mod tests {
         }
         assert!(render("```sh\ncafé\n", 20).to_string().contains("café"));
         assert_eq!(sanitize("ok\x1b\x07\n"), "ok\n");
+    }
+
+    #[test]
+    fn sanitize_drops_whole_escape_sequences_instead_of_their_esc_prefix() {
+        // rustfmt colors its diff even when stdout is a pipe.
+        let colored = "Diff in file.rs:1:\n\x1b[31m-let old = 1;\x1b(B\x1b[m\n\x1b[32m+let new = 1;\x1b(B\x1b[m\n";
+        assert_eq!(
+            sanitize(colored),
+            "Diff in file.rs:1:\n-let old = 1;\n+let new = 1;\n"
+        );
+        // OSC titles and clipboard payloads end at BEL or ST.
+        assert_eq!(sanitize("a\x1b]0;sparrow\x07b"), "ab");
+        assert_eq!(sanitize("a\x1b]52;c;cGF5bG9hZA==\x1b\\b"), "ab");
+        // An unterminated sequence must not hide the remaining lines.
+        assert_eq!(sanitize("a\x1b]0;broken\nnext"), "a\nnext");
+        assert_eq!(sanitize("a\x1b[31\nnext"), "a\nnext");
+        assert_eq!(sanitize("a\x1b(\nnext"), "a\nnext");
+        // DCS / SOS / PM / APC payloads and the 8-bit C1 forms.
+        assert_eq!(sanitize("a\x1bPq#0;2;0;0;0\x1b\\b"), "ab");
+        assert_eq!(sanitize("a\u{90}payload\u{9c}b"), "ab");
+        assert_eq!(sanitize("a\u{9b}31mred\u{9b}0m"), "ared");
+        // Plain two-byte escapes and character set selections.
+        assert_eq!(sanitize("a\x1b7b\x1b8c\x1b(Bd"), "abcd");
+        assert_eq!(sanitize("tail\x1b"), "tail");
     }
 }

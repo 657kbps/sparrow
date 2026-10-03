@@ -84,22 +84,16 @@ impl Theme {
         Self::style(Role::Thinking)
     }
 
-    pub fn tool(status: Option<&str>) -> Style {
-        Self::style(match status {
-            Some("success") => Role::ToolSuccess,
-            Some("error") => Role::ToolFailure,
-            _ => Role::Tool,
-        })
+    pub fn tool() -> Style {
+        Self::style(Role::Tool)
     }
 
-    pub fn tool_name(error: bool) -> Style {
-        Style::default().fg(Self::style(if error {
-            Role::ToolError
-        } else {
-            Role::ToolName
-        })
-        .fg
-        .unwrap_or(Color::Reset))
+    pub fn tool_name() -> Style {
+        Style::default().fg(Self::style(Role::ToolName).fg.unwrap_or(Color::Reset))
+    }
+
+    pub fn tool_command() -> Style {
+        Style::default().fg(Self::style(Role::ToolCommand).fg.unwrap_or(Color::Reset))
     }
 
     pub fn syntax(token: u8) -> Style {

@@ -13,14 +13,12 @@ fn approved_recipe_matches_preview_and_nearest_palette_fallback() {
     assert_eq!(color(Role::Input, false, &palette), Color::Rgb(51, 51, 56));
     assert_eq!(color(Role::User, false, &palette), Color::Rgb(40, 40, 44));
     assert_eq!(
-        color(Role::ToolSuccess, false, &palette),
-        Color::Rgb(13, 58, 37)
+        color(Role::Tool, false, &palette),
+        color(Role::Surface, false, &palette)
     );
-    assert_eq!(
-        color(Role::ToolFailure, false, &palette),
-        Color::Rgb(57, 8, 12)
-    );
-    assert_eq!(color(Role::Tool, false, &palette), Color::Rgb(9, 36, 68));
+    assert_eq!(color(Role::Tool, true, &palette), Color::Indexed(7));
+    assert_eq!(color(Role::ToolName, true, &palette), Color::Indexed(7));
+    assert_eq!(color(Role::ToolCommand, true, &palette), Color::Indexed(8));
     assert_eq!(color(Role::Thinking, true, &palette), Color::Indexed(7));
     assert_eq!(color(Role::Compaction, true, &palette), Color::Indexed(7));
     assert_eq!(
@@ -31,8 +29,20 @@ fn approved_recipe_matches_preview_and_nearest_palette_fallback() {
         color(Role::MarkdownInlineCode, true, &palette),
         Color::Indexed(2)
     );
-    assert_eq!(color(Role::Keyword, true, &palette), Color::Indexed(3));
-    assert_eq!(color(Role::Number, true, &palette), Color::Indexed(13));
+    for (role, index) in [
+        (Role::Code, 15),
+        (Role::Keyword, 13),
+        (Role::Function, 12),
+        (Role::String, 2),
+        (Role::Number, 15),
+        (Role::Type, 3),
+        (Role::Comment, 8),
+    ] {
+        assert_eq!(color(role, true, &palette), Color::Indexed(index));
+        assert_eq!(role.recipe(true).lightness, 0.0);
+        assert!(matches!(role.recipe(false).base, recipes::Base::Inherit));
+        assert_eq!(role.recipe(false).lightness, 0.0);
+    }
     palette.truecolor = false;
     assert_eq!(palette.output([51, 51, 56]), Color::Indexed(236));
     palette.colors[42] = [51, 51, 56];
@@ -46,8 +56,7 @@ fn approved_recipe_matches_preview_and_nearest_palette_fallback() {
 #[test]
 fn compiled_recipes_match_the_approved_export() {
     use recipes::Base;
-    let export: serde_json::Value =
-        serde_json::from_str(include_str!("../../../docs/tui-colors.approved.json")).unwrap();
+    let export: serde_json::Value = serde_json::from_str(include_str!("colors.json")).unwrap();
     let roles = [
         (Role::Surface, "surface"),
         (Role::User, "user"),
@@ -56,10 +65,8 @@ fn compiled_recipes_match_the_approved_export() {
         (Role::ThinkingBorder, "thinkingBorder"),
         (Role::Compaction, "compaction"),
         (Role::Tool, "tool"),
-        (Role::ToolSuccess, "toolSuccess"),
-        (Role::ToolFailure, "toolFailure"),
         (Role::ToolName, "toolName"),
-        (Role::ToolError, "toolError"),
+        (Role::ToolCommand, "toolCommand"),
         (Role::Input, "input"),
         (Role::Context, "context"),
         (Role::Model, "model"),

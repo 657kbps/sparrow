@@ -97,3 +97,48 @@ fn only_the_actual_padding_edges_use_half_lines_not_the_viewport_cutoffs() {
     assert_eq!(screen(&terminal).matches('╵').count(), 1);
     assert_eq!(terminal.backend().buffer()[(2, 16)].symbol(), "╵");
 }
+
+#[test]
+fn expanded_thinking_keeps_markdown_syntax_literal_while_model_replies_render_markdown() {
+    use super::theme::Theme;
+    use ratatui::style::Modifier;
+    let mut app = app();
+    let thought = "# Heading\n**bold** and `code`\n```rust\nlet x = 1;\n```\n- item";
+    app.state.items = vec![
+        serde_json::from_value(json!({"kind":"thinking", "text":thought})).unwrap(),
+        serde_json::from_value(json!({"kind":"assistant", "text":"**model bold**"})).unwrap(),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    expand(&mut app);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = screen(&terminal);
+    for (index, line) in thought.lines().enumerate() {
+        assert!(
+            text.lines()
+                .nth(index + 2)
+                .unwrap()
+                .contains(&format!("│  {line}"))
+        );
+        for x in 5..78 {
+            let cell = &terminal.backend().buffer()[(x, index as u16 + 2)];
+            assert_eq!(cell.fg, Theme::thinking().fg.unwrap());
+            assert!(
+                !cell
+                    .modifier
+                    .intersects(Modifier::BOLD | Modifier::ITALIC | Modifier::UNDERLINED)
+            );
+        }
+    }
+    assert!(text.contains("model bold"));
+    assert!(!text.contains("**model bold**"));
+    assert!(
+        terminal.backend().buffer()[(2, 10)]
+            .modifier
+            .contains(Modifier::BOLD)
+    );
+}

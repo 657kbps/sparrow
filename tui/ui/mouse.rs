@@ -10,7 +10,7 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
             let dragged = app.selection.is_dragging();
             app.clipboard = app.selection.finish(position);
             if !dragged && app.clipboard.is_none() && matches!(app.screen, Screen::Conversation) {
-                app.cache.toggle_thinking(position);
+                app.cache.toggle_expansion(position);
             }
         }
         _ => {}

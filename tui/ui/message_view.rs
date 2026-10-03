@@ -1,10 +1,11 @@
 use super::{
     HORIZONTAL_PADDING,
-    message::MessageBlock,
+    message::{MessageBlock, body_inset},
     message_layout::MessageRow,
     theme::{Role, Theme},
-    thinking,
+    tool,
 };
+use crate::protocol::ItemKind;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -63,37 +64,31 @@ impl MessageView {
         if let Some(heading) = &block.heading
             && let Some(row) = self.row(heading_start)
         {
-            frame.render_widget(
-                Paragraph::new(heading.clone()).style(Theme::thinking()),
-                row,
-            );
+            frame.render_widget(Paragraph::new(heading.clone()).style(block.style()), row);
         }
 
         let content_start = heading_start + usize::from(block.heading.is_some());
         let body_start = content_start + block.body_padding;
-        if block.heading.is_some() && block.expanded {
+        if block.expanded && block.heading.is_some() {
             self.draw_border(
                 frame,
                 content_start,
-                content_start + block.rows + block.body_padding * 2,
+                body_start + block.rows + block.body_padding,
             );
         }
         self.draw_body(frame, block, body_start);
-        if block.hidden > 0
-            && let Some(row) = self.row(body_start + block.rows)
+        if block.item.kind == ItemKind::Thinking
+            || (tool::is_tool(&block.item) && tool::finished(&block.item))
         {
-            frame.render_widget(
-                Paragraph::new(format!("… {} lines hidden", block.hidden)).style(Theme::muted()),
-                row,
-            );
+            Some(self.rect(self.from, self.to, HORIZONTAL_PADDING, HORIZONTAL_PADDING))
+        } else {
+            None
         }
-
-        block
-            .heading
-            .as_ref()
-            .map(|_| self.rect(self.from, self.to, HORIZONTAL_PADDING, HORIZONTAL_PADDING))
     }
 
+    /// Both expanded kinds keep a padding row above and below the body, so the top row
+    /// uses `╷`, the bottom row `╵`, and every body row stays `│`. Only the real padding
+    /// edges use half lines; a viewport cut is not an edge.
     fn draw_border(&self, frame: &mut Frame, start: usize, end: usize) {
         for offset in self.from.max(start)..self.to.min(end) {
             let symbol = if offset == start {
@@ -119,12 +114,7 @@ impl MessageView {
             return;
         }
 
-        let inset = HORIZONTAL_PADDING
-            + if block.heading.is_some() {
-                thinking::BODY_INSET
-            } else {
-                0
-            };
+        let inset = HORIZONTAL_PADDING + body_inset(&block.item);
         for offset in from..to {
             frame.render_widget(
                 MessageRow {

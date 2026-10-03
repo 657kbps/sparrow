@@ -376,7 +376,7 @@ fn help_is_fullscreen_and_hides_editor_without_losing_the_draft() {
     assert_eq!(app.editor.lines().join("\n"), "Private draft");
 }
 #[test]
-fn markdown_updates_in_place_and_tool_thinking_content_is_capped() {
+fn markdown_updates_in_place_while_thinking_stays_collapsed() {
     let mut app = app();
     app.state.items = vec![
         item("thinking", &"Thought content\n".repeat(100)),
@@ -407,14 +407,16 @@ fn markdown_updates_in_place_and_tool_thinking_content_is_capped() {
     );
 }
 #[test]
-fn tool_cards_show_status_runtime_and_capped_results() {
+fn tool_headers_show_spinner_and_hide_unfinished_output() {
     let mut app = app();
     app.state.items = vec![serde_json::from_value(json!({ "kind":"toolCall", "text":"", "toolName":"bash", "command":"date", "output":"line\n".repeat(100), "status":"error" })).unwrap()];
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("bash ×") && screen(&terminal).contains("hidden"));
+    assert!(screen(&terminal).contains("$ Bash date"));
+    assert!(!screen(&terminal).contains("line"));
+    assert!(!screen(&terminal).contains('×'));
     app.state.items[0].status = Some("running".into());
     app.state.items[0].output = None;
     app.state.items[0].started_at = Some(
@@ -427,7 +429,13 @@ fn tool_cards_show_status_runtime_and_capped_results() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("Running for"));
+    assert!(screen(&terminal).contains("Bash date"));
+    assert!(!screen(&terminal).contains("$ Bash"));
+    assert!(!screen(&terminal).contains("Running for"));
+    assert!(
+        ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+            .contains(&terminal.backend().buffer()[(2, 0)].symbol())
+    );
 }
 
 #[test]

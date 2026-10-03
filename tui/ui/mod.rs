@@ -46,6 +46,9 @@ mod theme;
 mod thinking;
 #[cfg(test)]
 mod thinking_layout_test;
+mod tool;
+#[cfg(test)]
+mod tool_layout_test;
 mod transcript;
 
 pub(crate) use app::{App, Screen};

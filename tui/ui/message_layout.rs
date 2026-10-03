@@ -46,7 +46,7 @@ pub(super) struct MessageLayout {
 }
 
 impl MessageLayout {
-    /// Count every row, but retain only displayable rows for capped tool output.
+    /// Count visual rows, optionally retaining only an initial subset.
     pub fn new(text: Text<'static>, width: u16, cap: Option<usize>) -> Self {
         let mut layout = Self::default();
         for line in &text.lines {

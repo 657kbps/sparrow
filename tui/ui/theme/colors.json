@@ -28,23 +28,15 @@
       "background": { "base": "inherit", "lightness": 0 }
     },
     "tool": {
-      "foreground": { "base": "inherit", "lightness": 0 },
-      "background": { "base": "ansi.4", "lightness": -0.7 }
-    },
-    "toolSuccess": {
-      "foreground": { "base": "inherit", "lightness": 0 },
-      "background": { "base": "ansi.2", "lightness": -0.7 }
-    },
-    "toolFailure": {
-      "foreground": { "base": "inherit", "lightness": 0 },
-      "background": { "base": "ansi.1", "lightness": -0.7 }
-    },
-    "toolName": {
-      "foreground": { "base": "ansi.2", "lightness": 0 },
+      "foreground": { "base": "ansi.7", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     },
-    "toolError": {
-      "foreground": { "base": "ansi.9", "lightness": 0 },
+    "toolName": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "toolCommand": {
+      "foreground": { "base": "ansi.8", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     },
     "input": {
@@ -116,7 +108,7 @@
       "background": { "base": "inherit", "lightness": 0 }
     },
     "keyword": {
-      "foreground": { "base": "ansi.3", "lightness": 0 },
+      "foreground": { "base": "ansi.13", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     },
     "function": {
@@ -128,11 +120,11 @@
       "background": { "base": "inherit", "lightness": 0 }
     },
     "number": {
-      "foreground": { "base": "ansi.13", "lightness": 0 },
+      "foreground": { "base": "ansi.15", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     },
     "type": {
-      "foreground": { "base": "ansi.11", "lightness": 0 },
+      "foreground": { "base": "ansi.3", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     },
     "comment": {

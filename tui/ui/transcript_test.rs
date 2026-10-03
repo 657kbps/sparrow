@@ -59,22 +59,21 @@ fn idle_scroll_and_clock_ticks_reuse_cached_body_and_height_index() {
     let output = cache.blocks[1].body.lines.as_ptr();
     let ends = cache.ends.clone();
     let thinking = cache.blocks[2].heading.clone();
+    let tool_heading = cache.blocks[1].heading.clone();
     scroll = 10;
     cache.update_at(&state, area, &mut scroll, 3500);
     assert_eq!(cache.blocks[0].body.lines.as_ptr(), history);
     assert_eq!(cache.blocks[1].body.lines.as_ptr(), output);
-    assert_eq!(cache.blocks[1].second, Some(2));
-    assert_eq!(
-        cache.blocks[1].body.lines.len(),
-        usize::from(state.ui.tool_max_lines)
-    );
+    assert!(cache.blocks[1].body.lines.is_empty());
+    assert_eq!(cache.blocks[1].rows, 0);
+    assert_ne!(cache.blocks[1].heading, tool_heading);
     assert_ne!(cache.blocks[2].heading, thinking);
     assert_eq!(cache.ends, ends);
     assert!(!cache.dirty);
 }
 
 #[test]
-fn height_index_updates_for_changed_prefix_truncation_resize_limits_and_sessions() {
+fn height_index_updates_for_changed_prefix_expansion_resize_and_sessions() {
     let mut state = app().state;
     state.items = vec![
         item("user", "first"),
@@ -97,9 +96,15 @@ fn height_index_updates_for_changed_prefix_truncation_resize_limits_and_sessions
         cache.blocks.iter().map(MessageBlock::height).sum::<usize>()
     );
 
+    cache.expanded.insert(2);
+    cache.invalidate();
+    cache.update_at(&state, area, &mut scroll, 0);
+    assert_eq!(cache.blocks[2].rows, 3);
+    let output = cache.blocks[2].body.lines.as_ptr();
     state.ui.tool_max_lines = 1;
     cache.update_at(&state, area, &mut scroll, 0);
-    assert_eq!(cache.blocks[2].rows, 1);
+    assert_eq!(cache.blocks[2].rows, 3);
+    assert_eq!(cache.blocks[2].body.lines.as_ptr(), output);
     cache.update_at(&state, Rect::new(0, 0, 6, 4), &mut scroll, 0);
     assert_eq!(cache.width, 2);
     assert_eq!(
@@ -128,7 +133,7 @@ fn height_index_updates_for_changed_prefix_truncation_resize_limits_and_sessions
 }
 
 #[test]
-fn runtime_footer_growth_updates_heights_without_rewrapping_output() {
+fn spinner_ticks_keep_single_line_headings_and_stable_heights_at_narrow_widths() {
     let mut state = app().state;
     state.ui.tool_max_lines = 100;
     state.items = vec![
@@ -144,7 +149,16 @@ fn runtime_footer_growth_updates_heights_without_rewrapping_output() {
     let old_total = cache.total;
     cache.update_at(&state, area, &mut scroll, 100_000_000);
     assert_eq!(cache.blocks[0].body.lines.as_ptr(), output);
-    assert!(cache.total > old_total);
+    assert_eq!(cache.total, old_total);
+    assert_eq!(cache.blocks[0].height(), 2);
+    assert!(
+        cache.blocks[0]
+            .heading
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .ends_with("...")
+    );
     assert_eq!(cache.ends[0], cache.blocks[0].height());
 }
 

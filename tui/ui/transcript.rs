@@ -1,5 +1,5 @@
 use super::{
-    HORIZONTAL_PADDING, app::Diagnostic, message::MessageBlock, message_view::MessageView,
+    HORIZONTAL_PADDING, app::Diagnostic, message::MessageBlock, message_view::MessageView, tool,
 };
 use crate::protocol::{AgentState, ConversationItem, ItemKind};
 use ratatui::{
@@ -23,9 +23,8 @@ pub(super) struct TranscriptCache {
     total: usize,
     viewport: usize,
     width: u16,
-    limits: Option<(u16, u16)>,
     expanded: HashSet<usize>,
-    thinking_regions: Vec<(Rect, usize)>,
+    toggle_regions: Vec<(Rect, usize)>,
 }
 
 impl TranscriptCache {
@@ -63,29 +62,29 @@ impl TranscriptCache {
             self.blocks.clear();
             self.ends.clear();
             self.expanded.clear();
-            self.thinking_regions.clear();
+            self.toggle_regions.clear();
             *scroll = 0;
         }
         let width = area.width.saturating_sub(HORIZONTAL_PADDING * 2).max(1);
-        let limits = (state.ui.thinking_max_lines, state.ui.tool_max_lines);
         let mut first_changed = self.blocks.len();
-        if self.dirty || !same || self.width != width || self.limits != Some(limits) {
+        if self.dirty || !same || self.width != width {
             let items = display_items(&state.items, diagnostics);
             self.expanded.retain(|index| {
-                items
-                    .get(*index)
-                    .is_some_and(|item| item.kind == ItemKind::Thinking)
+                items.get(*index).is_some_and(|item| {
+                    (item.kind == ItemKind::Thinking
+                        || (tool::is_tool(item) && tool::finished(item)))
+                        && self.blocks.get(*index).is_some_and(|block| {
+                            block.item.kind == item.kind
+                                && block.item.tool_name == item.tool_name
+                                && block.item.command == item.command
+                        })
+                })
             });
-            first_changed = self.update_blocks(state, &items, width, limits, now);
+            first_changed = self.update_blocks(&items, width, now);
             self.dirty = false;
         }
         for &index in &self.active {
-            let block = &mut self.blocks[index];
-            let old_height = block.height();
-            block.update_clock(second(&block.item, now), now);
-            if block.height() != old_height {
-                first_changed = first_changed.min(index);
-            }
+            self.blocks[index].update_clock(now);
         }
         self.update_ends(first_changed);
         let total = self.ends.last().copied().unwrap_or(0);
@@ -102,17 +101,9 @@ impl TranscriptCache {
         self.total = total;
         self.viewport = usize::from(area.height);
         self.width = width;
-        self.limits = Some(limits);
     }
 
-    fn update_blocks(
-        &mut self,
-        state: &AgentState,
-        items: &[&ConversationItem],
-        width: u16,
-        limits: (u16, u16),
-        now: u64,
-    ) -> usize {
+    fn update_blocks(&mut self, items: &[&ConversationItem], width: u16, now: u64) -> usize {
         let mut first_changed = self.blocks.len().min(items.len());
         self.active.clear();
         for (index, &item) in items.iter().enumerate() {
@@ -127,10 +118,9 @@ impl TranscriptCache {
             let expanded = self.expanded.contains(&index);
             let changed = self.blocks.get(index).is_none_or(|block| {
                 block.item != *item || block.width != width || block.expanded != expanded
-            }) || self.limits != Some(limits);
+            });
             if changed {
-                let block =
-                    MessageBlock::new(item, width, &state.ui, second(item, now), expanded, now);
+                let block = MessageBlock::new(item, width, expanded, now);
                 if index < self.blocks.len() {
                     if block.height() != self.blocks[index].height() {
                         first_changed = first_changed.min(index);
@@ -164,9 +154,9 @@ impl TranscriptCache {
         from..to
     }
 
-    pub fn toggle_thinking(&mut self, position: Position) {
+    pub fn toggle_expansion(&mut self, position: Position) {
         if let Some((_, index)) = self
-            .thinking_regions
+            .toggle_regions
             .iter()
             .find(|(area, _)| area.contains(position))
         {
@@ -178,7 +168,7 @@ impl TranscriptCache {
     }
 
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, scroll: usize) {
-        self.thinking_regions.clear();
+        self.toggle_regions.clear();
         let start = self
             .total
             .saturating_sub(scroll)
@@ -189,7 +179,7 @@ impl TranscriptCache {
             if let Some(view) = MessageView::new(area, start, position, block.height())
                 && let Some(region) = view.draw(frame, block)
             {
-                self.thinking_regions.push((region, index));
+                self.toggle_regions.push((region, index));
             }
         }
     }
@@ -210,10 +200,4 @@ fn display_items<'a>(
     }
     display.extend(&items[start..]);
     display
-}
-
-fn second(item: &ConversationItem, now: u64) -> Option<u64> {
-    item.started_at
-        .filter(|_| item.status.as_deref() == Some("running") && item.kind != ItemKind::Thinking)
-        .map(|start| now.saturating_sub(start) / 1000)
 }

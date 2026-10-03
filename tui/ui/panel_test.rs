@@ -30,11 +30,7 @@ fn messages_and_wrapped_input_have_two_columns_of_horizontal_padding() {
         terminal
             .draw(|frame| render::render(frame, &mut app))
             .unwrap();
-        let row = if kind == "user" || kind == "toolCall" {
-            1
-        } else {
-            0
-        };
+        let row = if kind == "user" { 1 } else { 0 };
         assert_ne!(
             terminal.backend().buffer()[(2, row)].symbol(),
             " ",

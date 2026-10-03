@@ -14,13 +14,14 @@ pub fn duration(milliseconds: u64) -> String {
     }
 }
 
+pub fn spinner(elapsed: u64) -> &'static str {
+    FRAMES[((elapsed / 80) % 10) as usize]
+}
+
 pub fn heading(item: &ConversationItem, expanded: bool, now: u64) -> String {
     let start = item.started_at.unwrap_or(now);
     if item.status.as_deref() == Some("running") {
-        format!(
-            "{} Thinking",
-            FRAMES[((now.saturating_sub(start) / 80) % 10) as usize]
-        )
+        format!("{} Thinking", spinner(now.saturating_sub(start)))
     } else {
         format!(
             "{} Thought · {}",

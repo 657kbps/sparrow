@@ -311,23 +311,19 @@ fn thinking_lifecycle_and_tool_titles_follow_the_confirmed_design() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    let success = terminal.backend().buffer()[(1, 1)].bg;
+    let success = terminal.backend().buffer()[(1, 0)].bg;
+    assert!(screen(&terminal).contains("$ Bash pwd"));
     assert!(!screen(&terminal).contains('✓'));
     app.state.items[0].status = Some("error".into());
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("bash ×"));
+    assert!(screen(&terminal).contains("$ Bash pwd"));
+    assert!(!screen(&terminal).contains('×'));
+    assert_eq!(success, super::theme::Theme::text().bg.unwrap());
+    assert_eq!(terminal.backend().buffer()[(1, 0)].bg, success);
     assert_eq!(
-        success,
-        super::theme::Theme::tool(Some("success")).bg.unwrap()
-    );
-    assert_eq!(
-        terminal.backend().buffer()[(1, 1)].bg,
-        super::theme::Theme::tool(Some("error")).bg.unwrap()
-    );
-    assert_eq!(
-        terminal.backend().buffer()[(1, 1)].bg,
-        terminal.backend().buffer()[(1, 2)].bg
+        terminal.backend().buffer()[(1, 0)].bg,
+        terminal.backend().buffer()[(1, 1)].bg
     );
 }
