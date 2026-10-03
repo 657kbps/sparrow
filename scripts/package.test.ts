@@ -5,13 +5,20 @@ import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import { imageSize } from 'image-size';
 import type { AgentState } from '../core/protocol/state';
 import { PROTOCOL_VERSION } from '../core/protocol/state';
 import { createRPCServer } from '../core/rpc/server';
 import { bmpBytes } from '../core/testing/images';
 import { temporaryDirectory, testModels, writeSettings } from '../core/testing/support';
-import { assertMatchingVersions, buildCoreExecutable, bundleCore, publishBinary } from './package';
+import {
+  archiveCore,
+  assertMatchingVersions,
+  buildCoreExecutable,
+  bundleCore,
+  publishBinary,
+} from './package';
 
 test('requires identical Node and TUI versions', async () => {
   assert.doesNotThrow(() => assertMatchingVersions('0.1.0', '0.1.0'));
@@ -21,6 +28,18 @@ test('requires identical Node and TUI versions', async () => {
   const tuiVersion = cargo.match(/^version = "([^"]+)"$/m)?.[1];
   assert.equal(manifest.version, '0.1.0');
   assert.equal(tuiVersion, manifest.version);
+});
+
+test('archives the core as gzip with a trailer that reports its uncompressed size', async (t) => {
+  const root = await temporaryDirectory(t);
+  const source = path.join(root, 'sparrow-core');
+  const archive = path.join(root, 'sparrow-core.gz');
+  const contents = 'bundled core binary';
+  await writeFile(source, contents);
+  await archiveCore(source, archive);
+  const compressed = await readFile(archive);
+  assert.equal(gunzipSync(compressed).toString(), contents);
+  assert.equal(compressed.readUInt32LE(compressed.length - 4), contents.length);
 });
 
 test('publishes executables atomically and preserves the previous release on failure', async (t) => {

@@ -1,10 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { createGzip } from 'node:zlib';
 import { build } from 'esbuild';
 import { moveToTrash } from '../core/storage/files';
 import { embeddedBash } from './bash';
@@ -113,6 +116,15 @@ export async function buildCoreExecutable(
   return { binary, digest };
 }
 
+/** The TUI embeds the gzip stream, so its address space never holds the raw 129 MB core. */
+export async function archiveCore(source: string, destination: string): Promise<void> {
+  await pipeline(
+    createReadStream(source),
+    createGzip({ level: 9 }),
+    createWriteStream(destination, { mode: 0o600 }),
+  );
+}
+
 export async function publishBinary(source: string, dist: string): Promise<string> {
   await mkdir(dist, { recursive: true });
   const output = path.join(dist, 'sparrow');
@@ -138,10 +150,12 @@ async function main(): Promise<void> {
   const work = await mkdtemp(path.join(os.homedir(), '.sparrow-package-'));
   try {
     const core = await buildCoreExecutable(work);
+    const archive = path.join(work, 'core.gz');
+    await archiveCore(core.binary, archive);
     run('cargo', ['build', '--release', '--locked', '--features', 'bundled-core'], {
       ...process.env,
       CARGO_TARGET_DIR: metadata.target,
-      SPARROW_CORE_BINARY: core.binary,
+      SPARROW_CORE_ARCHIVE: archive,
       SPARROW_CORE_SHA256: core.digest,
     });
     const output = await publishBinary(

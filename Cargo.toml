@@ -15,6 +15,7 @@ anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 dirs = "6.0"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 log = { version = "0.4", features = ["std"] }
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
@@ -38,6 +39,7 @@ pulldown-cmark = { version = "0.13.4", default-features = false }
 regex = { version = "1.12", default-features = false, features = ["std", "unicode"] }
 syntect = { version = "5.3.0", default-features = false, features = ["default-onig"] }
 two-face = "0.5.2"
+sha2 = "0.10"
 
 # Local patch: Options::syntax_set, so sparrow can highlight with the two-face set.
 # See vendor/tui-markdown/PATCHES.md.
