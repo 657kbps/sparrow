@@ -31,7 +31,7 @@ tui/
 
 - 入口和 `runtime/` 负责组装具体实现；业务代码不反向引用入口、HTTP 或终端。
 - `AgentService` 管理初始化、新会话、取消与关闭，通过 `InitializationLoader` 加载 core 自己的设置，再通过 `AgentFactory` 创建 agent；RPC 只接受协议版本和恢复选项。配置加载也受初始化/关闭并发保护。
-- core 的 `config/` 负责应用设置及配置文件读写、模板和迁移；模型元数据、thinking 映射、凭据解析和 provider 差异归 `models/`。`catalog.ts` 与 `thinking.ts` 提供无凭据的查询和选择策略，`credentials.ts` 只解析密钥，`resolver.ts` 负责组装 provider 连接；配置校验不依赖连接组装。
+- core 的 `config/` 负责应用设置及配置文件读写、模板和迁移；模型元数据、thinking 映射、凭据解析和 provider 差异归 `models/`。`catalog.ts` 与 `thinking.ts` 提供无凭据的查询和选择策略，`credentials.ts` 只解析密钥，`resolver.ts` 负责组装 provider 连接；配置校验不依赖连接组装。`provider.apiKey` 可省略（表示该 provider 无需密钥），缺失或无效的引用只在请求时通过 `AgentState.error` 报出，不阻塞启动、恢复或切换。
 - TUI 不读取配置、不解析模型或凭据、不决定工作目录/会话存储路径。目录、UI 限制、对话、会话列表和模型选择状态全部由 core 通过 RPC 返回；本地只保存输入草稿、滚动位置等交互状态。
 - `tools/registry.ts` 不依赖具体工具。`tools/defaults.ts` 负责组装 bash、write、edit、read；扩展工具不必修改注册表或 agent 循环。bash 在 `tools/bash/` 中本地移植 pi-coding-agent 0.99.2 的执行、输出累积、截断、shell 选择及进程等待源码，`tools/bash.ts` 适配参数校验、调用身份和结果格式；不依赖 pi-coding-agent 包及其 SDK，也不创建 pi 会话。write/edit/read 参考 0.87.1 源码进行本地移植。read 的图片解码/缩放使用独立的 Photon WASM 库，尺寸解析使用 image-size；`tools/truncate.ts` 共享文本头部与 bash 尾部截断。工具上下文接收本次 prompt 固定的模型信息。移植代码的许可保留在 `core/tools/PI-LICENSE`，打包后的 core 也保留许可声明。工具行为与参数见 [core 工具说明](tools.md)。
 - `sessions/schema.ts` 定义快照和存储接口，`store.ts` 负责落盘、当前目录快照列表和按 ID 读取，`recovery.ts` 修复中断消息并同步调整压缩/省略索引。通用的文件发布和回收站处理归 `storage/files.ts`，供配置、会话和打包共用。
@@ -92,7 +92,7 @@ core 是配置文件的唯一所有者。两个文件各自带版本，当前为
 - 恢复时按每条 assistant 消息及紧随其后的结果匹配调用，允许不同轮次复用调用 ID。为缺失结果补失败结果，并提示可能已有副作用；绝不自动重新执行。插入结果后同步维护压缩与省略响应的原始消息索引。
 - 新会话不删除旧文件。`latest.json` 原子指向最近保存的会话。
 - 默认启动不读取旧会话，创建新 UUID，并使用当前配置的默认模型/thinking 名称；旧会话文件保留。新会话在第一条用户消息后才保存；空会话取消/退出不落盘。
-- `--resume` 显式恢复最近会话，坏会话拒绝加载；不带该参数启动即可绕过旧会话。兼容选项 `--new` 同样新建，与 `--resume` 互斥。
+- `--resume` 显式恢复最近会话，无法读取或校验的会话拒绝加载；不带该参数启动即可绕过旧会话。会话引用的 provider/model/thinking 已从配置中删除时不算坏会话，静默回退到可用选择并写回快照。兼容选项 `--new` 同样新建，与 `--resume` 互斥。
 - 历史列表按修改时间排序，按 ID 恢复；首版不支持跨进程并发写同一会话或跨模型迁移。
 
 ## 输入法与终端光标
