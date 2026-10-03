@@ -286,6 +286,28 @@ it('fails closed on excessive input and nesting, and remains usable afterwards',
   assert.deepEqual(facts.commands[0]?.values, ['git status']);
 });
 
+it('rechecks physical cd destinations when an identical command follows a symlink change', async (t) => {
+  const cwd = await temporaryDirectory(t);
+  const allowed = path.join(cwd, 'allowed');
+  const protectedDirectory = path.join(cwd, 'protected');
+  await mkdir(allowed);
+  await mkdir(protectedDirectory);
+  const link = path.join(cwd, 'link');
+  await symlink(allowed, link);
+  const policy: PermissionPolicy = {
+    '*': 'allow',
+    path_write: { '*': 'allow', [`${protectedDirectory}/*`]: 'deny' },
+  };
+  const command = 'cd ./link && touch ./secret.txt';
+  assert.ok((await bashChecks(policy, command, cwd)).every((check) => check.action === 'allow'));
+
+  await rename(link, path.join(cwd, 'previous-link'));
+  await symlink(protectedDirectory, link);
+  const checks = await bashChecks(policy, command, cwd);
+  assert.ok(checks.some((check) => check.action === 'deny' && check.surface === 'path_write'));
+  await assert.rejects(readFile(path.join(protectedDirectory, 'secret.txt')), { code: 'ENOENT' });
+});
+
 it('asks even for a comment-only request under the default policy', async (t) => {
   const cwd = await temporaryDirectory(t);
   assert.ok(

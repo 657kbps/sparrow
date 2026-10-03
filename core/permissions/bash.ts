@@ -1,9 +1,20 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import v8 from 'node:v8';
 import type { Node, Tree } from 'web-tree-sitter';
 import { Language, Parser } from 'web-tree-sitter';
 import { bashAssets } from './bash-assets';
+
+// V8's Liftoff baseline compiler leaks native memory (~0.4 MB) for every
+// web-tree-sitter parse under Node 24, so a long bash-heavy session grows
+// hundreds of megabytes. NODE_OPTIONS cannot carry this V8 flag, so it must be
+// set in-process before the first wasm module is compiled.
+try {
+  v8.setFlagsFromString('--no-liftoff');
+} catch {
+  // Unexpected flag rejection: parsing stays correct, only the workaround is lost.
+}
 
 export type PathDirection = 'read' | 'write' | null;
 export interface BashPath {
@@ -635,7 +646,7 @@ class Analyzer {
   }
 }
 
-/** Parse and inspect Bash; this never runs commands or expands runtime values. */
+/** Resolve physical directories afresh on every check; symlink targets may have changed. */
 export async function analyzeBash(source: string, cwd: string): Promise<BashAnalysis> {
   const grammar = await bashLanguage();
   const parser = new Parser();
