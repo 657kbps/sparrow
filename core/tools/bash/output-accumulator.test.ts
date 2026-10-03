@@ -16,7 +16,6 @@ it('decodes fragmented UTF-8, counts trailing newlines and stays in memory below
   assert.equal(snapshot.truncation.totalBytes, bytes.length);
   assert.equal(snapshot.truncation.truncated, false);
   assert.equal(snapshot.fullOutputPath, undefined);
-  assert.deepEqual(await output.readFullOutput(1024), { content: 'α\nβ\n', truncated: false });
   await output.closeTempFile();
   assert.throws(() => output.append(Buffer.from('x')), /finished output accumulator/);
 });
@@ -42,15 +41,6 @@ it('persists raw chunks before and after overflow while keeping a UTF-8-safe rol
   assert.equal(snapshot.truncation.totalLines, 1);
   assert.equal(snapshot.fullOutputPath, file);
   assert.equal(await readFile(file, 'utf8'), `start${'α'.repeat(40)}βγ`);
-  assert.deepEqual(await output.readFullOutput(100), {
-    content: `start${'α'.repeat(40)}βγ`,
-    truncated: false,
-  });
-  const full = await output.readFullOutput(10);
-  assert.equal(full.truncated, true);
-  assert.doesNotMatch(full.content, /\ufffd/);
-  assert.ok(full.content.startsWith('start'));
-  assert.ok(full.content.endsWith('βγ'));
 });
 
 it('spills on line overflow even when the byte budget is not exceeded', async (t) => {

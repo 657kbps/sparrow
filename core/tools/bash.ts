@@ -1,4 +1,4 @@
-import type { JsonValue, Tool, ToolCall, ToolResultMessage } from '@earendil-works/pi-ai';
+import type { Tool, ToolCall, ToolResultMessage } from '@earendil-works/pi-ai';
 import { validateToolArguments } from '@earendil-works/pi-ai';
 import { createBashTool } from './bash/tool';
 import type { ToolContext } from './registry';
@@ -16,7 +16,7 @@ export const bashDeclaration = {
     : { constrainedSampling: piBash.constrainedSampling }),
 } satisfies Tool;
 
-export type BashResult = ToolResultMessage & { structuredContent?: JsonValue };
+export type BashResult = ToolResultMessage;
 
 /** Adapt the call/result boundary; the local pi source port owns execution and output handling. */
 export async function executeBash(
@@ -41,9 +41,6 @@ export async function executeBash(
       isError: result.isError ?? false,
       timestamp: Date.now(),
       ...(result.details === undefined ? {} : { details: result.details }),
-      ...(result.structuredContent === undefined
-        ? {}
-        : { structuredContent: result.structuredContent }),
     };
   } catch (error) {
     return toolResult('bash', id, errorText(error), true);

@@ -2,7 +2,6 @@
 import { randomBytes } from 'node:crypto';
 import type { WriteStream } from 'node:fs';
 import { createWriteStream } from 'node:fs';
-import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TruncationResult } from '../truncate';
@@ -17,10 +16,6 @@ export interface OutputSnapshot {
   content: string;
   truncation: TruncationResult;
   fullOutputPath?: string;
-}
-export interface FullOutput {
-  content: string;
-  truncated: boolean;
 }
 
 function defaultTempFilePath(prefix: string): string {
@@ -120,36 +115,6 @@ export class OutputAccumulator {
       stream.once('finish', onFinish);
       stream.end();
     });
-  }
-
-  /** Programmatic output keeps the head and tail when it exceeds the independent byte budget. */
-  async readFullOutput(maxBytes: number): Promise<FullOutput> {
-    if (!this.tempFilePath) {
-      return { content: new TextDecoder().decode(Buffer.concat(this.rawChunks)), truncated: false };
-    }
-    const file = await open(this.tempFilePath, 'r');
-    try {
-      const size = (await file.stat()).size;
-      if (size <= maxBytes)
-        return { content: new TextDecoder().decode(await file.readFile()), truncated: false };
-      const headBytes = Math.floor(maxBytes / 2);
-      const tailBytes = maxBytes - headBytes;
-      const head = Buffer.alloc(headBytes);
-      const tail = Buffer.alloc(tailBytes);
-      await file.read(head, 0, headBytes, 0);
-      await file.read(tail, 0, tailBytes, size - tailBytes);
-      const headText = new TextDecoder().decode(head, { stream: true });
-      let tailStart = 0;
-      while (tailStart < tail.length && ((tail[tailStart] ?? 0) & 0xc0) === 0x80) tailStart++;
-      const tailText = new TextDecoder().decode(tail.subarray(tailStart));
-      const omitted = size - headBytes - tailBytes;
-      return {
-        content: `${headText}\n\n[... ${omitted} bytes omitted ...]\n\n${tailText}`,
-        truncated: true,
-      };
-    } finally {
-      await file.close();
-    }
   }
 
   getLastLineBytes(): number {

@@ -58,7 +58,7 @@ describe('pi bash source port', { timeout: 10_000 }, () => {
     );
   });
 
-  it('executes in the supplied cwd and preserves content, identity and structured results', async (t) => {
+  it('executes in the supplied cwd and preserves content and identity', async (t) => {
     const cwd = await temporaryDirectory(t);
     const result = await executeBash(
       'call',
@@ -73,9 +73,6 @@ describe('pi bash source port', { timeout: 10_000 }, () => {
     assert.match(output(result), /hello/);
     assert.match(output(result), /warning/);
     assert.equal(await readFile(path.join(cwd, 'example.txt'), 'utf8'), 'changed');
-    assert.ok(result.structuredContent && typeof result.structuredContent === 'object');
-    assert.match(JSON.stringify(result.structuredContent), /"exit_code":0/);
-    assert.match(JSON.stringify(result.structuredContent), /wall_time_seconds/);
   });
 
   it('uses pi-ai argument validation without executing invalid commands', async () => {
@@ -92,11 +89,10 @@ describe('pi bash source port', { timeout: 10_000 }, () => {
     );
   });
 
-  it('returns upstream nonzero exit errors with structured exit information', async () => {
+  it('returns upstream nonzero exit errors', async () => {
     const result = await executeBash('exit', { command: 'printf partial; exit 7' }, context);
     assert.equal(result.isError, true);
     assert.match(output(result), /partial\n\nCommand exited with code 7/);
-    assert.match(JSON.stringify(result.structuredContent), /"exit_code":7/);
     const signal = await executeBash('signal', { command: 'kill -TERM $$' }, context);
     assert.equal(signal.isError, true);
     assert.match(output(signal), /Command exited with code 143/);
@@ -151,29 +147,6 @@ describe('pi bash source port', { timeout: 10_000 }, () => {
     assert.match(output(result), /^6\n7\n/);
     assert.match(output(result), /2005\n\n\[Showing lines 6-2005 of 2005/);
     assert.equal((await readFile(file, 'utf8')).split('\n').length, 2006);
-  });
-
-  it('retains pi structured output limits independently of model-facing truncation', async (t) => {
-    const result = await executeBash(
-      'structured',
-      {
-        command: nodeCommand("process.stdout.write('x'.repeat(1100000) + 'TAIL')"),
-      },
-      context,
-    );
-    const file = fullOutputPath(output(result));
-    t.after(() => moveToTrash(file));
-    assert.match(output(result), /TAIL\n\n\[Showing last/);
-    const structured = result.structuredContent as {
-      output: string;
-      truncated: boolean;
-      full_output_path: string;
-    };
-    assert.equal(structured.truncated, true);
-    assert.equal(structured.full_output_path, file);
-    assert.match(structured.output, /bytes omitted/);
-    assert.ok(structured.output.endsWith('TAIL'));
-    assert.equal((await readFile(file)).length, 1100004);
   });
 
   it('preserves output and log paths when pi returns or throws an error', async (t) => {

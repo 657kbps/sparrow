@@ -7,7 +7,6 @@ import type { OutputSnapshot } from './output-accumulator';
 import { OutputAccumulator } from './output-accumulator';
 import { getShellEnv } from './shell';
 
-const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024;
 const bashSchema = Type.Object({
   command: Type.String({ description: 'Shell command to execute' }),
   timeout: Type.Optional(
@@ -15,17 +14,9 @@ const bashSchema = Type.Object({
   ),
 });
 
-type BashToolOutput = {
-  output: string;
-  truncated: boolean;
-  full_output_path?: string;
-  exit_code: number;
-  wall_time_seconds: number;
-};
 type BashToolResult = {
   content: ToolResultMessage['content'];
   details?: ToolResultMessage['details'];
-  structuredContent?: BashToolOutput;
   isError?: boolean;
 };
 
@@ -83,7 +74,6 @@ export function createBashTool(cwd: string) {
       };
       const appendStatus = (text: string, status: string) =>
         `${text ? `${text}\n\n` : ''}${status}`;
-      const startedAt = performance.now();
       let exitCode: number | null;
       try {
         const result = await ops.exec(command, cwd, {
@@ -109,17 +99,6 @@ export function createBashTool(cwd: string) {
       const { text: outputText, details } = formatOutput(snapshot);
       if (exitCode === null)
         throw new Error(appendStatus(outputText, 'Command terminated without an exit code'));
-      const wallTimeSeconds = Math.round((performance.now() - startedAt) / 100) / 10;
-      const fullOutput = await output.readFullOutput(STRUCTURED_OUTPUT_MAX_BYTES);
-      const structuredContent: BashToolOutput = {
-        output: fullOutput.content,
-        truncated: fullOutput.truncated,
-        ...(fullOutput.truncated && snapshot.fullOutputPath
-          ? { full_output_path: snapshot.fullOutputPath }
-          : {}),
-        exit_code: exitCode,
-        wall_time_seconds: wallTimeSeconds,
-      };
       return {
         content: [
           {
@@ -131,7 +110,6 @@ export function createBashTool(cwd: string) {
           },
         ],
         ...(details === null ? {} : { details }),
-        structuredContent,
         ...(exitCode !== 0 ? { isError: true } : {}),
       };
     },
