@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "defaultProvider": "openai",
-  "defaultModel": "gpt-4.1",
+  "defaultProvider": "deepseek",
+  "defaultModel": "deepseek-flash",
   "defaultThinkingLevel": "off",
   "modelThinkingLevels": {
-    "custom/deepseek-flash": "max",
-    "custom/mimo-v2.6-pro": "on"
+    "deepseek/deepseek-flash": "max",
+    "xiaomi/mimo-v2.6-pro": "high"
   },
   "agent": {
     "requestTimeoutMs": 120000
