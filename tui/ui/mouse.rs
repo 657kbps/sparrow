@@ -24,6 +24,14 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
         return;
     }
     app.selection.clear();
+    if app.state.permission_request.is_some() {
+        if app.permission.area.contains(position) {
+            app.permission.scroll = app.permission.scroll.saturating_add_signed(-delta);
+        } else if app.message_area.contains(position) {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(delta.into());
+        }
+        return;
+    }
     match &mut app.screen {
         Screen::Conversation if app.message_area.contains(position) => {
             if delta > 0 {
@@ -33,6 +41,14 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
             }
         }
         Screen::Help { scroll } => *scroll = scroll.saturating_add_signed(-delta),
+        Screen::Mcp {
+            scroll,
+            follow_selection,
+            ..
+        } => {
+            *scroll = scroll.saturating_add_signed(if delta > 0 { -3 } else { 3 });
+            *follow_selection = false;
+        }
         Screen::Sessions {
             entries, selected, ..
         } => {

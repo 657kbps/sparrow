@@ -4,7 +4,10 @@ import { Agent } from '../agent/agent';
 import { loadInstructions } from '../agent/instructions';
 import type { AgentFactory, InitializationLoader } from '../agent/service';
 import { loadSettings } from '../config/storage';
+import { McpAdapter } from '../mcp/adapter';
+import { loadMcpConfig } from '../mcp/config';
 import { SessionStore } from '../sessions/store';
+import { createDefaultTools } from '../tools/defaults';
 
 export function initializationLoader(
   home: string = os.homedir(),
@@ -20,7 +23,10 @@ export function initializationLoader(
 export const createAgent: AgentFactory = async (options) => {
   const cwd = await realpath(options.cwd);
   if (!(await stat(cwd)).isDirectory()) throw new Error('cwd must be a directory');
+  const mcp = new McpAdapter(await loadMcpConfig(options.home ?? os.homedir()), cwd);
   return Agent.create({
+    tools: createDefaultTools([mcp.tool()]),
+    mcp,
     config: options.config,
     models: options.models,
     cwd,

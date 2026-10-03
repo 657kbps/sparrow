@@ -1,11 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { moveToTrash } from '../core/storage/files';
+import { embeddedBash } from './bash';
 import { embeddedPhoton, imageLibraryLicenses } from './photon';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -20,6 +22,27 @@ export function assertMatchingVersions(nodeVersion: string, tuiVersion: string):
   }
 }
 
+async function integrationLicenses(): Promise<string> {
+  const require = createRequire(import.meta.url);
+  const libraries = [
+    [
+      '@modelcontextprotocol/sdk',
+      path.resolve(
+        path.dirname(require.resolve('@modelcontextprotocol/sdk/client/index.js')),
+        '../../..',
+      ),
+    ],
+    ['web-tree-sitter', path.dirname(require.resolve('web-tree-sitter'))],
+    ['tree-sitter-bash', path.dirname(require.resolve('tree-sitter-bash/package.json'))],
+  ] as const;
+  const notices = await Promise.all(
+    libraries.map(async ([name, directory]) => {
+      return `${name}\n${await readFile(path.join(directory, 'LICENSE'), 'utf8')}`;
+    }),
+  );
+  return `/*!\n${notices.join('\n')}\n*/`;
+}
+
 export async function bundleCore(outfile: string): Promise<void> {
   await build({
     absWorkingDir: root,
@@ -30,8 +53,8 @@ export async function bundleCore(outfile: string): Promise<void> {
     target: 'node22',
     format: 'cjs',
     minify: true,
-    plugins: [embeddedPhoton()],
-    banner: { js: await imageLibraryLicenses() },
+    plugins: [embeddedPhoton(), embeddedBash()],
+    banner: { js: `${await imageLibraryLicenses()}\n${await integrationLicenses()}` },
   });
 }
 
@@ -49,7 +72,9 @@ async function packageMetadata(): Promise<{ version: string; target: string }> {
   return { version: manifest.version, target: path.join(metadata.target_directory, 'package') };
 }
 
-async function buildCoreExecutable(work: string): Promise<{ binary: string; digest: string }> {
+export async function buildCoreExecutable(
+  work: string,
+): Promise<{ binary: string; digest: string }> {
   const bundle = path.join(work, 'core.cjs');
   const blob = path.join(work, 'core.blob');
   const configuration = path.join(work, 'sea.json');

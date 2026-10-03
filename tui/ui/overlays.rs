@@ -10,9 +10,13 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-const HELP: &str = "Sparrow Help\n\nEnter sends a message.\nShift+Enter / Ctrl+J inserts a newline.\nShift+Tab changes thinking for the next message.\nCtrl+P changes the model for the next message.\nCtrl+N / /new creates a fresh session.\nCtrl+R lists sessions in the current directory.\nEsc / Ctrl+C cancels the current request.\nCtrl+D exits.\nCtrl+H opens this help. Esc returns to the conversation.\n\nUse the mouse wheel or PageUp / PageDown to scroll. Home / End jumps.\nClick Thinking / Thought to expand or collapse.\nClick expanded thought content to collapse it.\nDrag to select any visible text; release to copy to the clipboard.\nThe terminal must allow OSC 52 clipboard writes.\nThe editor draft is preserved while overlays are open.";
+const HELP: &str = "Sparrow Help\n\nEnter sends a message.\nShift+Enter / Ctrl+J inserts a newline.\nShift+Tab changes thinking for the next message.\nCtrl+P changes the model for the next message.\nCtrl+N / /new creates a fresh session.\nCtrl+R lists sessions in the current directory.\nCtrl+` opens MCP servers; Space toggles, Enter lists tools.\nEsc / Ctrl+C cancels the current request.\nCtrl+D exits.\nCtrl+H opens this help. Esc returns to the conversation.\n\nPermission Required appears over the input area.\nDifferent permission categories are confirmed separately.\nUp/Down selects; Enter confirms; Esc denies.\ny: allow once; s: allow matching rules this session.\nn: deny; r: deny with a reason sent to the model.\nPress a letter once to select, then again to confirm.\nIn reason entry, Enter submits and Esc returns to the options.\n\nUse the mouse wheel or PageUp / PageDown to scroll. Home / End jumps.\nClick Thinking / Thought to expand or collapse.\nClick expanded thought content to collapse it.\nDrag to select any visible text; release to copy to the clipboard.\nThe terminal must allow OSC 52 clipboard writes.\nThe editor draft is preserved while overlays are open.";
 
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
+    if matches!(app.screen, Screen::Mcp { .. }) {
+        super::mcp::render(frame, app, area);
+        return;
+    }
     let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
     match &mut app.screen {
         Screen::Help { scroll } => {
@@ -73,6 +77,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                 parts[1],
             );
         }
-        Screen::Conversation => {}
+        Screen::Conversation | Screen::Mcp { .. } => {}
     }
 }

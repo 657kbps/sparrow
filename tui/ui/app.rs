@@ -3,12 +3,19 @@ use crate::protocol::{AgentState, ConversationItem, ItemKind, SessionSummary};
 use crossterm::event::{Event, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui_textarea::TextArea;
+use std::collections::HashSet;
 use tokio::sync::mpsc;
 
 pub enum Screen {
     Conversation,
     Help {
         scroll: u16,
+    },
+    Mcp {
+        selected: usize,
+        expanded: HashSet<String>,
+        scroll: usize,
+        follow_selection: bool,
     },
     Sessions {
         entries: Vec<SessionSummary>,
@@ -31,6 +38,8 @@ pub struct App {
     pub(super) diagnostics: Vec<Diagnostic>,
     connection_error: Option<String>,
     pub pending_prompt: bool,
+    pub(super) mcp_pending: bool,
+    pub(super) permission: super::permission::Dialog,
     pending_reset: bool,
     pub screen: Screen,
     pub message_area: Rect,
@@ -50,6 +59,8 @@ impl App {
             diagnostics: Vec::new(),
             connection_error: None,
             pending_prompt: false,
+            mcp_pending: false,
+            permission: super::permission::Dialog::default(),
             pending_reset: false,
             screen: Screen::Conversation,
             message_area: Rect::default(),
@@ -82,6 +93,7 @@ impl App {
                 self.pending_prompt = false;
                 self.editor = editor();
             }
+            Action::Mcp => self.mcp_pending = false,
             Action::Session => {
                 self.pending_reset = false;
                 self.editor = editor();
@@ -113,6 +125,8 @@ impl App {
         match action {
             Some(Action::Prompt) => self.pending_prompt = false,
             Some(Action::Session) => self.pending_reset = false,
+            Some(Action::Permission) => self.permission.pending = false,
+            Some(Action::Mcp) => self.mcp_pending = false,
             _ => {}
         }
         if let Screen::Sessions { loading, .. } = &mut self.screen {
@@ -128,12 +142,37 @@ impl App {
     }
 
     fn set_state(&mut self, state: AgentState) {
+        if state.permission_request.as_ref().map(|request| &request.id)
+            != self
+                .state
+                .permission_request
+                .as_ref()
+                .map(|request| &request.id)
+        {
+            self.permission = super::permission::Dialog::default();
+            self.selection.clear();
+        }
+        if state.mcp_servers != self.state.mcp_servers && matches!(self.screen, Screen::Mcp { .. })
+        {
+            self.selection.clear();
+        }
+        if let Screen::Mcp {
+            selected, expanded, ..
+        } = &mut self.screen
+        {
+            *selected = (*selected).min(state.mcp_servers.len().saturating_sub(1));
+            expanded.retain(|name| state.mcp_servers.iter().any(|server| &server.name == name));
+        }
         let new_session = state.session_id != self.state.session_id;
         let new_error = state
             .error
             .clone()
             .filter(|error| new_session || self.state.error.as_ref() != Some(error));
         if new_session {
+            self.mcp_pending = false;
+            if matches!(self.screen, Screen::Mcp { .. }) {
+                self.screen = Screen::Conversation;
+            }
             self.selection.clear();
             self.diagnostics.clear();
             self.connection_error = None;
@@ -197,7 +236,17 @@ impl App {
         match event {
             Event::Mouse(mouse) => super::mouse::handle(self, mouse),
             Event::Paste(text)
-                if matches!(self.screen, Screen::Conversation) && !self.input_pending() =>
+                if self.state.permission_request.is_some() && !self.permission.pending =>
+            {
+                if let Some(reason) = &mut self.permission.reason {
+                    reason.insert_str(text.replace('\r', ""));
+                    self.permission.reason_error = false;
+                }
+            }
+            Event::Paste(text)
+                if matches!(self.screen, Screen::Conversation)
+                    && !self.input_pending()
+                    && self.state.permission_request.is_none() =>
             {
                 self.editor.insert_str(text.replace('\r', ""));
             }

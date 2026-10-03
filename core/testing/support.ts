@@ -11,9 +11,11 @@ import type { ModelsConfig } from '../models/schema';
 import { modelsSchema } from '../models/schema';
 import type { Session, SessionRepository } from '../sessions/schema';
 
-export const exampleConfig = configSchema.parse(
-  JSON.parse(await readFile(new URL('../../docs/config.example.json', import.meta.url), 'utf8')),
-);
+export const exampleConfig = configSchema.parse({
+  ...JSON.parse(await readFile(new URL('../../docs/config.example.json', import.meta.url), 'utf8')),
+  // Tests unrelated to permissions execute tools without interactive confirmation.
+  permission: { '*': 'allow' },
+});
 export const exampleModels = modelsSchema.parse(
   JSON.parse(await readFile(new URL('../../docs/models.example.json', import.meta.url), 'utf8')),
 );

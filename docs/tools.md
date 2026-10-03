@@ -1,6 +1,6 @@
 # Core 内置工具
 
-默认工具组包含 `bash`、`write`、`edit`、`read`，通过 `ToolRegistry` 向模型声明和执行。bash 所需的源码从 `@earendil-works/pi-coding-agent` 0.99.2 移植到 `core/tools/bash/`，包括执行、输出累积、截断、shell 选择和进程等待。`core/tools/bash.ts` 适配 pi-ai 参数校验、Sparrow 的 `ToolResultMessage` 和取消信号。项目不依赖 pi-coding-agent 包，也不创建 pi 的 agent 或会话。write/edit/read 及 read 的图片缩放策略参考 0.87.1 源码，本地移植；图片解码使用独立的 Photon WASM 库，头部尺寸解析使用 image-size。移植部分的 MIT 许可见 `core/tools/PI-LICENSE`；Photon 的 Apache-2.0 和 image-size 的 MIT 许可随打包产物保留。
+默认工具组包含 `bash`、`write`、`edit`、`read`；生产工厂还接入 `mcp` 代理，通过 `ToolRegistry` 向模型声明和执行。工具执行受 permission 策略检查；配置及 MCP 能力分别见 [权限控制](permissions.md) 和 [MCP](mcp.md)。bash 所需的源码从 `@earendil-works/pi-coding-agent` 0.99.2 移植到 `core/tools/bash/`，包括执行、输出累积、截断、shell 选择和进程等待。`core/tools/bash.ts` 适配 pi-ai 参数校验、Sparrow 的 `ToolResultMessage` 和取消信号。项目不依赖 pi-coding-agent 包，也不创建 pi 的 agent 或会话。write/edit/read 及 read 的图片缩放策略参考 0.87.1 源码，本地移植；图片解码使用独立的 Photon WASM 库，头部尺寸解析使用 image-size。移植部分的 MIT 许可见 `core/tools/PI-LICENSE`；Photon 的 Apache-2.0 和 image-size 的 MIT 许可随打包产物保留。
 
 ## bash
 
@@ -9,6 +9,7 @@
 ```
 
 - 声明、参数 schema 和 constrained sampling 配置直接采用上游。参数校验使用同一个 pi-ai 校验器，包括它的类型转换行为。
+- 执行前通过 tree-sitter Bash 语法树检查命令、嵌套调用和路径权限，不通过运行 shell 来分析输入；详细范围见 [权限控制](permissions.md#bash-语法树分析)。
 - 在调用的项目工作目录执行，合并 stdout/stderr；shell 选择及进程处理沿用移植的 pi 源码。
 - 模型可见输出保留末尾最多 **2000 行或 50KiB**，先触及哪个限制就按哪个截断。通常只保留完整行；最后一行本身过长时保留其末尾，不截断 UTF-8 字符。
 - 输出超限时，完整原始输出保存到系统临时目录的 `pi-bash-<随机标识>.log`。结果文字包含完整路径；成功或非零退出的返回值也保留上游 `details`，包括截断信息与 `fullOutputPath`。超时和取消由移植的执行器抛出异常，core 转为失败结果，日志路径仍保留在异常文字中。
@@ -74,4 +75,4 @@ read 额外兼容 macOS 截图文件名的 Unicode 空格、组合字符和弯�
 
 同进程内 write/edit 对同一文件排队，已有符号链接别名按真实路径识别。等待队列及文件操作之间检查取消信号；正在执行的文件操作完成前不会释放队列。队列不覆盖 bash、其他进程、硬链接或尚不存在文件的所有别名，也不是跨进程锁。
 
-四个工具都没有确认或沙箱。取消不能回滚已写入的内容，普通文件写入也不是原子事务。仅在可信项目中使用；文件内容、图片附件和 bash 临时日志可能含敏感信息；图片会保存到会话，并可能发给所选模型服务。
+工具默认需要权限确认，但没有沙箱。取消不能回滚已写入的内容，普通文件写入也不是原子事务。仅在可信项目中使用；文件内容、图片附件和 bash 临时日志可能含敏感信息；图片会保存到会话，并可能发给所选模型服务。

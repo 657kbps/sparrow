@@ -1,0 +1,35 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/path/to/mcp-server.mjs", "/path/to/project"],
+      "env": {
+        "EXAMPLE": "value"
+      },
+      "inheritEnv": true,
+      "cwd": "/path/to/project",
+      "disabled": false
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer replace-with-your-token"
+      },
+      "disabled": true
+    },
+    "legacy": {
+      "type": "sse",
+      "url": "https://example.com/sse",
+      "headers": {
+        "Authorization": "Bearer replace-with-your-token"
+      },
+      "disabled": true
+    }
+  },
+  "settings": {
+    "timeoutMs": 60000,
+    "idleTimeoutMs": 600000
+  }
+}

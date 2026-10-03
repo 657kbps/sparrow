@@ -1,10 +1,12 @@
 import { z } from 'zod';
+import { permissionSchema } from '../permissions/schema';
 
 const positiveInteger = z.int().positive();
 
 /** Core-owned application settings. Missing fields use the version-1 defaults. */
 export const configSchema = z.object({
   version: z.literal(1).default(1),
+  permission: permissionSchema,
   defaultProvider: z.string().min(1).default('openai'),
   defaultModel: z.string().min(1).default('gpt-4.1'),
   thinkingLevel: z.string().min(1).default('off'),

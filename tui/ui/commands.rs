@@ -1,9 +1,19 @@
-use crate::protocol::{AgentState, SessionSummary};
+use crate::protocol::{AgentState, PermissionDecision, SessionSummary};
 
 /// Local UI/worker messages. Explicit acknowledgements never confuse polls with submitted input.
 pub(crate) enum Command {
     Prompt(String),
     Cancel,
+    RespondPermission {
+        id: String,
+        decision: PermissionDecision,
+        reason: Option<String>,
+    },
+    SetMcpEnabled {
+        server: String,
+        enabled: bool,
+    },
+    DiscoverMcp(String),
     NewSession,
     ListSessions,
     ResumeSession(String),
@@ -18,6 +28,8 @@ pub(crate) enum Action {
     Session,
     Selection,
     Catalog,
+    Permission,
+    Mcp,
 }
 
 pub(crate) enum Update {

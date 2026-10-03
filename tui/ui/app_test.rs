@@ -20,6 +20,8 @@ fn state() -> AgentState {
         context_window: 272_000,
         context_tokens: 0,
         error: None,
+        permission_request: None,
+        mcp_servers: vec![],
     }
 }
 #[test]

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub(crate) const PROTOCOL_VERSION: u32 = 3;
+pub(crate) const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +23,64 @@ pub struct AgentState {
     pub context_window: u64,
     pub context_tokens: u64,
     pub error: Option<String>,
+    #[serde(default)]
+    pub permission_request: Option<PermissionRequest>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerState {
+    pub name: String,
+    pub enabled: bool,
+    pub status: McpStatus,
+    pub tools_known: bool,
+    pub tools: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpStatus {
+    Disabled,
+    Connecting,
+    Connected,
+    Failed,
+    #[serde(other)]
+    NotConnected,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRequest {
+    pub id: String,
+    pub tool: String,
+    pub input: String,
+    pub rules: Vec<String>,
+    #[serde(default)]
+    pub surface: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub full_command: Option<String>,
+    #[serde(default)]
+    pub session_scope: PermissionScope,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionScope {
+    #[default]
+    Rules,
+    Request,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]

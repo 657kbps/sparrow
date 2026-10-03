@@ -1,15 +1,15 @@
-# RPC v3
+# RPC v4
 
 传输：`POST http://127.0.0.1:<port>/rpc`，JSON-RPC 2.0，`Content-Type: application/json`，`Authorization: Bearer <token>`。core CLI 默认 port 为 `0`，让 OS 分配可用端口。
 
-**core 是配置、模型、会话和工作目录的唯一所有者。** TUI 只发送用户操作，不读取模型配置、解析密钥或提供会话存储路径。v3 移除欢迎字段、扩展工具展示和会话/模型操作，与旧客户端不兼容；两个配置文件及会话文件仍是版本 1。请同时更新 core 和 TUI。
+**core 是配置、模型、会话和工作目录的唯一所有者。** TUI 只发送用户操作，不读取模型配置、解析密钥或提供会话存储路径。v4 增加权限请求与确认操作，与旧客户端不兼容；config/models 及会话文件仍是版本 1。请同时更新 core 和 TUI。
 
 TUI 启动 `node --import <repo>/node_modules/tsx/dist/loader.mjs <repo>/core/main.ts --port 0`，设置 `SPARROW_RPC_TOKEN` 和 `SPARROW_MANAGED=1`，保持 stdin 管道打开。core 继承启动时的工作目录；配置从该进程的用户 home 下读取，不从工作项目中读取。
 
 core stdout 第一行是唯一的握手消息，常规日志写入文件：
 
 ```json
-{"type":"ready","protocolVersion":3,"port":12345,"token":"<local secret>","logFile":"/home/user/.local/state/sparrow/logs/core-<runId>-<pid>.jsonl"}
+{"type":"ready","protocolVersion":4,"port":12345,"token":"<local secret>","logFile":"/home/user/.local/state/sparrow/logs/core-<runId>-<pid>.jsonl"}
 ```
 
 token 只用于本地进程认证，不要转发端口、公开握手或将 token 写入日志。独立运行 `pnpm run core` 也会生成 token；可以指定 `SPARROW_RPC_TOKEN`，但不应把 token 写入版本控制。握手中的 `logFile` 用于故障定位，不是配置文件位置。
@@ -20,10 +20,13 @@ token 只用于本地进程认证，不要转发端口、公开握手或将 toke
 
 | 方法 | params | 行为 |
 | --- | --- | --- |
-| `agent.initialize` | `{protocolVersion:3, resume?:boolean}` | 初始化一次。core 读取并迁移配置、解析模型和凭据、规范化工作目录并创建/恢复会话。resume 默认为 false。 |
+| `agent.initialize` | `{protocolVersion:4, resume?:boolean}` | 初始化一次。core 读取并迁移配置、解析模型和凭据、规范化工作目录并创建/恢复会话。resume 默认为 false。 |
 | `agent.state` | `{}` | 获取完整展示状态，不含配置密钥或 provider 内部消息。 |
 | `agent.prompt` | `{text:string}` | 提交非空文本，立即返回 busy 状态；生成在后台继续。 |
-| `agent.cancel` | `{}` | 取消模型/工具并等本轮保存结束，返回最终状态。 |
+| `agent.cancel` | `{}` | 取消模型/工具及等待中的权限确认，并等本轮保存结束，返回最终状态。 |
+| `permission.respond` | `{id:UUID, decision:'allow_once'|'allow_session'|'deny', reason?:string}` | 回答当前权限请求，立即返回状态；失效请求 ID 会被拒绝。reason 仅用于 deny，trim 后须为 1–4000 个 UTF-16 单元，并作为工具失败结果返回模型。 |
+| `mcp.setEnabled` | `{server:string, enabled:boolean}` | 修改当前会话的 MCP 启用状态；禁用会关闭连接和取消未完成请求，不写入配置。 |
+| `mcp.discover` | `{server:string}` | 明确的用户发现操作，在后台连接并获取工具名；立即返回状态，不执行工具，也不触发模型权限确认。 |
 | `session.new` | `{}` | 空闲时创建新会话，继承当前模型/thinking 选择，不删除旧文件。 |
 | `session.list` | `{}` | 当前目录的历史会话，按更新时间倒序；损坏快照跳过并记日志，不改写文件或 latest 指针。 |
 | `session.resume` | `{id:UUID}` | 空闲时恢复指定快照及其模型/thinking 选择，失败保留当前会话。 |
@@ -32,7 +35,7 @@ token 只用于本地进程认证，不要转发端口、公开握手或将 toke
 
 所有方法参数都采用严格校验，未知字段会被拒绝；无参数的方法也可省略 params，但显式提供时必须是空对象。初始化传入旧版 `config`、`models`、`cwd` 或 `sessionDir` 会被拒绝。TUI 默认发送 `resume:false`；仅 `--resume` 发送 true。配置读取期间也属于初始化中，拒绝重复初始化、prompt 和新会话；关闭会等待正在加载配置/创建会话的操作并完成取消。
 
-恢复会话优先使用会话记录中的 provider、model、thinking 名称，但端点和密钥始终来自 core 当前读取的 models 配置。如果对应模型或 thinking 名称已删除，需要恢复配置或不带 `--resume` 启动。首版不做配置热更新，`/new` 不重新读取文件。
+恢复会话优先使用会话记录中的 provider、model、thinking 名称，但端点和密钥始终来自 core 当前读取的 models 配置。如果对应模型或 thinking 名称已删除，需要恢复配置或不带 `--resume` 启动。应用和模型配置不做热更新，`/new` 不重新读取这两个文件；MCP 配置在创建会话时重新读取，启用状态的会话覆盖不会继承。
 
 ## 状态
 
@@ -49,8 +52,25 @@ interface AgentState {
   contextWindow: number;
   contextTokens: number; // 最近一次完成的模型回复所报告的用量，不是累计计费量；首次统计前为 0
   error: string | null;
+  permissionRequest: {
+    id: string; tool: string; input: string; rules: string[];
+    surface?: string; // 当前待确认的权限项，例如 external_directory_read 或 bash
+    command?: string; fullCommand?: string; // Bash：触发确认的命令与完整工具命令
+    sessionScope?: 'rules' | 'request'; // 默认 rules；分析不确定时仅批准相同请求
+  } | null;
+  mcpServers: {
+    name: string;
+    enabled: boolean;
+    status: 'disabled' | 'not-connected' | 'connecting' | 'connected' | 'failed';
+    toolsKnown: boolean;
+    tools: string[]; // 只含工具名，不返回完整 schema、服务器命令、环境变量或凭据
+  }[];
 }
 ```
+
+`permissionRequest` 非 null 时，工具尚未执行，`busy` 保持 true。客户端显示请求并用其 ID 回答；一次操作涉及不同权限项时分别确认，批准后可能出现新 ID 的下一项请求，全部批准后才执行工具，拒绝任意一项就停止。允许一次或会话批准只覆盖当前请求列出的规则，不写入配置，也不能覆盖 deny。规则批准按工具、工作目录和权限项隔离，其他参数命中同一规则时可复用；未批准的规则仍须确认。若 `sessionScope` 为 `request`，分析不确定，该请求的会话批准仅覆盖相同请求。拒绝可附理由，模型收到包含该理由的失败工具结果。无人回答时保持等待；`agent.cancel` 和进程关闭会解除等待。input、command、fullCommand 和拒绝理由可能含敏感信息，不应记录或转发。详见 [权限控制](permissions.md)。
+
+`mcpServers` 和两个 MCP 管理方法是在 v4 上增加的可选能力，不改变既有方法；旧客户端可忽略新增字段。状态查询和打开列表页不会连接服务器；`mcp.discover` 在后台获取元数据，连接及空闲断开会递增 revision，TUI 通过原有轮询刷新。发现操作不改变对话、模型用量或生成 busy 状态，也不写入会话。失败只报告 `failed`，不将可能含凭据的传输错误发给客户端。用户明确请求发现时不应用模型工具调用权限，但模型的 `mcp` 工具仍正常检查 permission。MCP 配置及列表页操作见 [MCP](mcp.md)。
 
 上下文百分比只使用模型 API 返回的完整用量统计，不做本地估算，也不显示 `~`。发送新消息、流式回复、工具结果和上下文压缩期间保留上次统计值；错误、取消或未报告用量的回复不覆盖它。恢复会话时使用历史中最近一次有效统计，新会话从 0 开始。自动压缩和请求前容量检查仍使用内部估算。
 

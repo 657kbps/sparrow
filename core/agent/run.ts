@@ -7,7 +7,7 @@ import type { ModelStream } from '../models/provider';
 import type { ModelConnection } from '../models/resolver';
 import { recoverSession } from '../sessions/recovery';
 import type { Session, SessionRepository } from '../sessions/schema';
-import type { ToolRegistry } from '../tools/registry';
+import type { ToolContext, ToolRegistry } from '../tools/registry';
 import { compact } from './compaction';
 import { contextEstimate } from './context';
 import { generate } from './generation';
@@ -19,6 +19,12 @@ export interface RunOptions {
   connection: ModelConnection;
   stream: ModelStream;
   tools: ToolRegistry;
+  authorize?(
+    tool: string,
+    args: unknown,
+    context: ToolContext,
+    targets?: string[][],
+  ): Promise<void>;
   signal: AbortSignal;
   runningTools: Map<string, number>;
   context(): Context;
@@ -132,11 +138,15 @@ async function executeTools(options: RunOptions, calls: ToolCall[]): Promise<voi
     options.runningTools.set(call.id, Date.now());
     options.changed();
     try {
-      const result = await options.tools.execute(call.name, call.id, call.arguments, {
+      const context: ToolContext = {
         cwd: options.session.cwd,
         signal: options.signal,
         model: options.connection.model,
-      });
+      };
+      if (options.authorize)
+        context.authorize = (tool, args, targets) =>
+          options.authorize?.(tool, args, context, targets) ?? Promise.resolve();
+      const result = await options.tools.execute(call.name, call.id, call.arguments, context);
       options.session.messages.push(result);
       options.changed();
       await options.store.save(options.session);

@@ -1,4 +1,6 @@
-export const PROTOCOL_VERSION = 3;
+import type { PermissionRequest } from '../permissions/schema';
+
+export const PROTOCOL_VERSION = 4;
 
 export interface UiOptions {
   thinkingMaxLines: number;
@@ -23,6 +25,14 @@ export interface SessionSummary {
   updatedAt: number;
 }
 
+export interface McpServerState {
+  name: string;
+  enabled: boolean;
+  status: 'disabled' | 'not-connected' | 'connecting' | 'connected' | 'failed';
+  toolsKnown: boolean;
+  tools: string[];
+}
+
 export interface AgentState {
   sessionId: string;
   cwd: string;
@@ -35,4 +45,6 @@ export interface AgentState {
   contextWindow: number;
   contextTokens: number;
   error: string | null;
+  permissionRequest?: PermissionRequest | null;
+  mcpServers?: McpServerState[];
 }
