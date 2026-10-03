@@ -10,7 +10,7 @@ use serde_json::json;
 pub(super) fn app() -> App {
     App::new(
         serde_json::from_value::<AgentState>(json!({
-            "sessionId":"test", "cwd":"/core/project", "ui":{"thinkingMaxLines":3,"toolMaxLines":4},
+            "sessionId":"test", "cwd":"/core/project",
             "revision":0,"busy":false,"items":[],"modelName":"Core Model","thinkingLevel":"high",
             "contextWindow":272000,"contextTokens":27200,"error":null
         }))
@@ -218,6 +218,67 @@ fn newlines_grow_the_editor_immediately_without_hiding_previous_text() {
         assert_eq!(app.editor.lines(), &["first line"]);
         terminal.backend_mut().assert_cursor_position((12, 19));
     }
+}
+
+#[test]
+fn closing_wide_parenthesis_grows_the_editor_on_soft_wrap() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let prefix = "为配置文件增加模型默认 thinking level 的选项（~/.config/sparrow/config.json";
+    app.editor.insert_str(prefix);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let original_height = app.message_area.height;
+    assert!(screen(&terminal).lines().nth(19).unwrap().contains(prefix));
+    terminal.backend_mut().assert_cursor_position((77, 19));
+
+    app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('）'), KeyModifiers::NONE)),
+        &commands,
+    );
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(app.message_area.height, original_height - 1);
+    assert!(screen(&terminal).lines().nth(18).unwrap().contains(prefix));
+    assert_eq!(terminal.backend().buffer()[(2, 19)].symbol(), "）");
+    terminal.backend_mut().assert_cursor_position((4, 19));
+
+    terminal.backend_mut().resize(84, 24);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(app.message_area.height, original_height);
+    assert!(
+        screen(&terminal)
+            .lines()
+            .nth(19)
+            .unwrap()
+            .contains(&format!("{prefix}）"))
+    );
+
+    terminal.backend_mut().resize(80, 24);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(app.message_area.height, original_height - 1);
+    assert!(screen(&terminal).lines().nth(18).unwrap().contains(prefix));
+    terminal.backend_mut().assert_cursor_position((4, 19));
+
+    app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+        &commands,
+    );
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(app.message_area.height, original_height);
+    assert!(screen(&terminal).lines().nth(19).unwrap().contains(prefix));
+    terminal.backend_mut().assert_cursor_position((77, 19));
 }
 
 #[test]

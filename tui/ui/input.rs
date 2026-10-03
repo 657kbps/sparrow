@@ -7,10 +7,11 @@ use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Margin, Position, Rect},
     style::Modifier,
-    text::{Line, Span, Text},
-    widgets::{Block, Padding, Paragraph, Wrap},
+    text::{Line, Span},
+    widgets::{Block, Padding, Paragraph},
 };
 use ratatui_textarea::{TextArea, WrapMode};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) struct InputLayout {
     pub transcript: Rect,
@@ -106,16 +107,42 @@ fn configure_editor(area: &mut TextArea<'_>) {
 }
 
 pub(super) fn editor_rows(editor: &TextArea<'_>, width: u16) -> usize {
-    let width = width.saturating_sub(HORIZONTAL_PADDING * 2).max(1);
-    // Keep trailing empty lines: converting through a string drops the new cursor row.
-    let lines: Vec<Line<'_>> = editor
+    let width = usize::from(width.saturating_sub(HORIZONTAL_PADDING * 2).max(1));
+    // Match TextArea's Glyph wrapping, not Paragraph's word wrapping, which can discard
+    // spaces. Count each grapheme intact and expand tabs from the start of its visual row.
+    editor
         .lines()
         .iter()
-        .map(|line| Line::raw(line.as_str()))
-        .collect();
-    Paragraph::new(Text::from(lines))
-        .wrap(Wrap { trim: false })
-        .line_count(width)
+        .map(|text| {
+            let mut rows = 1;
+            let mut column = 0;
+            let mut has_grapheme = false;
+            for grapheme in text.graphemes(true) {
+                let mut next = editor_column(grapheme, column, editor.tab_length());
+                if has_grapheme && next > width {
+                    rows += 1;
+                    next = editor_column(grapheme, 0, editor.tab_length());
+                }
+                column = next;
+                has_grapheme = true;
+            }
+            rows
+        })
+        .sum()
+}
+
+fn editor_column(text: &str, start: usize, tab_length: u8) -> usize {
+    use unicode_width::UnicodeWidthChar;
+
+    // TextArea measures the characters within a grapheme separately, including emoji.
+    text.chars().fold(start, |column, character| {
+        if character == '\t' {
+            let tab = usize::from(tab_length);
+            column + if tab > 0 { tab - column % tab } else { 0 }
+        } else {
+            column + character.width().unwrap_or(0)
+        }
+    })
 }
 
 pub(super) fn editor_height(terminal_height: u16, rows: usize) -> u16 {
@@ -158,8 +185,7 @@ fn clear_area(frame: &mut Frame, area: Rect) {
 /// Rows by which the editor viewport sits past the last content row.
 ///
 /// The result is capped at how far the viewport can move up while keeping the cursor on the row
-/// where it was drawn: `rows` is counted with the wrapping used for the panel layout, which can
-/// differ from the wrapping inside `TextArea` for text with tabs or spaces.
+/// where it was drawn.
 fn scroll_overshoot(
     frame: &mut Frame,
     editor: &TextArea<'_>,
@@ -239,6 +265,46 @@ pub(super) fn cursor_position(frame: &mut Frame, area: Rect) -> Option<Position>
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{buffer::Buffer, widgets::Widget};
+    use ratatui_textarea::CursorMove;
+
+    #[test]
+    fn row_count_matches_glyph_wrapping_for_unicode_spaces_tabs_and_empty_lines() {
+        for text in [
+            "",
+            "\n\n",
+            "abc\n\n",
+            "为配置文件增加模型默认 thinking level 的选项（~/.config/sparrow/config.json）",
+            "a b  c   d    e     ",
+            "a\tb\t中\tc\t",
+            "中文ＡＢ（mixed）中文",
+            "e\u{301}e\u{301} 中 👩‍💻 🇨🇳 👍🏽",
+            "\u{301}a\u{301}中",
+        ] {
+            for width in 5..=84 {
+                for tab_length in [0, 2, 4, 8] {
+                    let mut editor = editor();
+                    editor.set_tab_length(tab_length);
+                    editor.insert_str(text);
+                    editor.move_cursor(CursorMove::Bottom);
+                    editor.move_cursor(CursorMove::End);
+                    let area = Rect::new(0, 0, width, 24);
+                    let mut buffer = Buffer::empty(area);
+                    (&editor).render(area, &mut buffer);
+                    assert_eq!(
+                        editor_rows(&editor, width),
+                        editor.screen_cursor().row + 1,
+                        "text={text:?}, width={width}, tab_length={tab_length}",
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn token_count(tokens: u64) -> String {
