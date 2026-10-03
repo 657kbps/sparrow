@@ -40,6 +40,9 @@ mod render;
 mod render_test;
 mod selection;
 mod terminal;
+mod terminal_integration;
+#[cfg(test)]
+mod terminal_integration_test;
 #[cfg(test)]
 mod terminal_test;
 mod theme;

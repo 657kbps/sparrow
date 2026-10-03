@@ -1,5 +1,6 @@
 use super::{
     Action, Command, Update, input::editor, input_history::InputHistory, render::TranscriptCache,
+    terminal_integration::Notification,
 };
 use crate::protocol::{AgentState, ConversationItem, ItemKind, SessionSummary};
 use crossterm::event::{Event, KeyEventKind};
@@ -57,6 +58,7 @@ pub struct App {
     clipboard_copy_pending: bool,
     pub(super) clipboard_paste_pending: bool,
     notice: Option<Notice>,
+    pub(super) notifications: Vec<Notification>,
 }
 
 impl App {
@@ -81,7 +83,11 @@ impl App {
             clipboard_copy_pending: false,
             clipboard_paste_pending: false,
             notice: None,
+            notifications: Vec::new(),
         };
+        if let Some(request) = &app.state.permission_request {
+            app.notifications.push(Notification::permission(request));
+        }
         if let Some(error) = initial_error {
             app.record_error(error);
         }
@@ -92,7 +98,7 @@ impl App {
         match update {
             Update::State(state) => {
                 self.connection_error = None;
-                self.set_state(state);
+                self.set_state(state, false);
             }
             Update::Applied(action, state) => self.apply_action(action, state),
             Update::Sessions(entries) => self.show_sessions(entries),
@@ -117,7 +123,7 @@ impl App {
             }
             _ => {}
         }
-        self.set_state(state);
+        self.set_state(state, action == Action::Prompt);
         self.connection_error = None;
     }
 
@@ -156,7 +162,29 @@ impl App {
         self.record_error(error);
     }
 
-    fn set_state(&mut self, state: AgentState) {
+    fn set_state(&mut self, state: AgentState, prompt_accepted: bool) {
+        let new_session = state.session_id != self.state.session_id;
+        if let Some(request) = &state.permission_request
+            && (new_session
+                || state.permission_request.as_ref().map(|request| &request.id)
+                    != self
+                        .state
+                        .permission_request
+                        .as_ref()
+                        .map(|request| &request.id))
+        {
+            self.notifications.push(Notification::permission(request));
+        }
+        // The prompt acknowledgement may already be idle for a very fast response.
+        // Polls alone must not interpret startup/session restoration as completion.
+        if !new_session
+            && (self.state.busy || prompt_accepted)
+            && !state.busy
+            && state.error.is_none()
+            && state.permission_request.is_none()
+        {
+            self.notifications.push(Notification::completed(&state));
+        }
         if state.permission_request.as_ref().map(|request| &request.id)
             != self
                 .state
@@ -178,11 +206,9 @@ impl App {
             *selected = (*selected).min(state.mcp_servers.len().saturating_sub(1));
             expanded.retain(|name| state.mcp_servers.iter().any(|server| &server.name == name));
         }
-        let new_session = state.session_id != self.state.session_id;
-        let new_error = state
-            .error
-            .clone()
-            .filter(|error| new_session || self.state.error.as_ref() != Some(error));
+        let new_error = state.error.clone().filter(|error| {
+            new_session || prompt_accepted || self.state.error.as_ref() != Some(error)
+        });
         if new_session {
             self.input_history.reset();
             self.mcp_pending = false;
@@ -255,6 +281,7 @@ impl App {
     }
 
     pub(super) fn record_error(&mut self, error: String) {
+        self.notifications.push(Notification::error(&error));
         self.diagnostics.push(Diagnostic {
             after: self.state.items.len(),
             item: ConversationItem {

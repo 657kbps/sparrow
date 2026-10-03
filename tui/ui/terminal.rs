@@ -4,9 +4,9 @@ use anyhow::Result;
 use crossterm::{
     SynchronizedUpdate,
     event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, EventStream, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::EndSynchronizedUpdate,
@@ -14,13 +14,17 @@ use crossterm::{
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
-use super::render;
 use super::{App, Command, Update};
+use super::{
+    render,
+    terminal_integration::{Integration, Notification},
+};
 use crate::logging::{Level, log};
 use serde_json::json;
 
 struct TerminalGuard {
     keyboard_enhanced: bool,
+    integration: Integration,
 }
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
@@ -31,9 +35,20 @@ impl Drop for TerminalGuard {
             std::io::stdout(),
             EndSynchronizedUpdate,
             DisableBracketedPaste,
+            DisableFocusChange,
             DisableMouseCapture
         );
         ratatui::restore();
+        if let Err(error) = self
+            .integration
+            .restore_title(&mut std::io::stdout().lock())
+        {
+            log(
+                Level::Warn,
+                "Cannot restore terminal title",
+                json!({"error": error.to_string()}),
+            );
+        }
         log(Level::Info, "Terminal restored", json!({}));
     }
 }
@@ -64,8 +79,43 @@ pub(crate) async fn run(
     // Restore even if terminal initialization fails partway through.
     let mut guard = TerminalGuard {
         keyboard_enhanced: false,
+        integration: Integration::new(),
     };
+    let result = run_terminal(app, commands, updates, &mut guard).await;
+    if let Err(error) = &result {
+        notify(
+            &guard.integration,
+            &Notification::error(&format!("{error:#}")),
+        );
+    }
+    result
+}
+
+fn notify(integration: &Integration, notification: &Notification) {
+    if let Err(error) = integration.notify(&mut std::io::stdout().lock(), notification) {
+        // Notification failures must not stop the task or recursively notify errors.
+        log(
+            Level::Warn,
+            "Cannot send terminal notification",
+            json!({"error": error.to_string()}),
+        );
+    }
+}
+
+async fn run_terminal(
+    app: &mut App,
+    commands: &mpsc::Sender<Command>,
+    updates: &mut mpsc::Receiver<Update>,
+    guard: &mut TerminalGuard,
+) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
+    if let Err(error) = guard.integration.set_title(&mut std::io::stdout().lock()) {
+        log(
+            Level::Warn,
+            "Cannot set terminal title",
+            json!({"error": error.to_string()}),
+        );
+    }
     execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
     match super::theme::initialize() {
         Ok(pending) => {
@@ -79,9 +129,11 @@ pub(crate) async fn run(
             json!({"error":error.to_string()}),
         ),
     }
+    // Enable focus reports after palette probing, so its parser cannot consume them.
     // Report modified characters such as Ctrl+backtick distinctly.
     execute!(
         std::io::stdout(),
+        EnableFocusChange,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )?;
     guard.keyboard_enhanced = true;
@@ -91,6 +143,9 @@ pub(crate) async fn run(
     let mut paste_task = None;
     let mut paste_session = None;
     loop {
+        for notification in std::mem::take(&mut app.notifications) {
+            notify(&guard.integration, &notification);
+        }
         if app.clipboard_paste_pending && paste_task.is_none() {
             paste_session = Some(app.state.session_id.clone());
             paste_task = Some(Box::pin(super::paste::read()));
@@ -100,8 +155,13 @@ pub(crate) async fn run(
         }
         std::io::stdout().sync_update(|_| draw_frame(&mut terminal, app))??;
         tokio::select! {
+            // Apply a ready focus change before a simultaneous core update.
+            biased;
             event = events.next() => match event {
-                Some(Ok(event)) => if app.handle(event, commands) { break; },
+                Some(Ok(event)) => {
+                    guard.integration.handle_focus(&event);
+                    if app.handle(event, commands) { break; }
+                },
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
             },
