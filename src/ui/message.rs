@@ -35,8 +35,7 @@ impl MessageBlock {
             && (item.kind == ItemKind::Thinking || (tool::is_tool(item) && tool::finished(item)));
         let heading = heading(item, expanded, width, now);
         let body_width = width.saturating_sub(body_inset(item)).max(1);
-        let worktree_error = item.status.as_deref() == Some("worktreeError");
-        let body = if heading.is_some() && !expanded && !worktree_error {
+        let body = if heading.is_some() && !expanded {
             MessageLayout::default()
         } else {
             MessageLayout::new(message_content(item, body_width, expanded), body_width)

@@ -119,6 +119,13 @@ async fn mock(
     let count = state
         .count
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if summary && state.mode == "worktree-http-error" {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error":{"message":"invalid credentials"}})),
+        )
+            .into_response();
+    }
     if summary && state.mode == "worktree-stalled-stream" {
         use futures_util::StreamExt;
         let first = futures_util::stream::once(async {
@@ -177,7 +184,32 @@ async fn mock(
         if state.mode == "worktree-delayed" {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
-        data["choices"][0]["delta"]["content"] = json!(if state.mode == "worktree-invalid" {
+        let delay = match (state.mode, count) {
+            ("worktree-retry-floor", 0) => 800,
+            ("worktree-retry-floor", 1) => 350,
+            ("worktree-retry-budget", 0) => 300,
+            ("worktree-retry-budget", 1) => 900,
+            ("worktree-retry-cancel", 1) => 30_000,
+            _ => 0,
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        let empty =
+            state.mode == "worktree-empty" || (state.mode == "worktree-empty-retry" && count == 0);
+        let invalid = match state.mode {
+            "worktree-invalid" => true,
+            "worktree-retry-floor" | "worktree-retry-budget" | "worktree-retry-cancel" => {
+                count == 0
+            }
+            // The guided retry after a rejected name succeeds.
+            "worktree-retry" => count == 0,
+            // Both names of the first attempt are rejected; the next attempt succeeds.
+            "worktree-fail-then-create" => count < 2,
+            "worktree-fail-twice-then-create" => count < 4,
+            _ => false,
+        };
+        data["choices"][0]["delta"]["content"] = json!(if empty {
+            " \n\t"
+        } else if invalid {
             "Here is a branch name that describes your requirement"
         } else {
             "  \"Modify_Title@@Style\"  "

@@ -20,6 +20,10 @@ pub(super) fn requirement(text: &str) -> Option<&str> {
 }
 
 pub(super) fn normalize(text: &str) -> Result<String> {
+    ensure!(
+        !text.trim().is_empty(),
+        "Branch model returned an empty branch name"
+    );
     let text = text.trim().trim_matches(['\"', '\'', '`']).trim();
     let mut name = String::new();
     for c in text.chars() {
@@ -404,14 +408,60 @@ pub(super) async fn generate(
     cancel: &CancellationToken,
 ) -> Result<String> {
     let timeout = timeout.min(Duration::from_secs(60));
+    let started = tokio::time::Instant::now();
+    let output = branch_name(
+        client,
+        provider,
+        selection,
+        requirement,
+        None,
+        timeout,
+        cancel,
+    )
+    .await?;
+    match normalize(&output) {
+        Ok(name) => Ok(name),
+        Err(error) => {
+            // Give the model the rejection and its previous answer once before
+            // failing the whole creation on a formatting slip.
+            let output = branch_name(
+                client,
+                provider,
+                selection,
+                requirement,
+                Some((&output, &format!("{error:#}"))),
+                retry_budget(timeout, started.elapsed()),
+                cancel,
+            )
+            .await?;
+            normalize(&output)
+        }
+    }
+}
+
+// Share the original deadline, but give a guided correction at least half of
+// the total budget even when the first response consumed most of it.
+fn retry_budget(total: Duration, elapsed: Duration) -> Duration {
+    total.saturating_sub(elapsed).max(total / 2)
+}
+
+async fn branch_name(
+    client: &reqwest::Client,
+    provider: &super::config::Provider,
+    selection: &super::config::Selection,
+    requirement: &str,
+    rejection: Option<(&str, &str)>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<String> {
     // The normal conversation transport only bounds response headers. Branch naming
     // needs a deadline for the entire response, including a stalled streaming body.
-    let output = tokio::time::timeout(
+    tokio::time::timeout(
         timeout,
-        model::complete_text(
+        model::complete_text_output(
             client,
             provider,
-            model::branch_request(requirement, selection, provider),
+            model::branch_request(requirement, rejection, selection, provider),
             timeout,
             cancel,
             "Branch model",
@@ -419,6 +469,22 @@ pub(super) async fn generate(
     )
     .await
     .context("Branch name generation timed out")?
-    .context("Branch name generation failed")?;
-    normalize(&output)
+    .context("Branch name generation failed")
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn correction_uses_remaining_budget_with_a_half_budget_floor() {
+        let total = Duration::from_secs(60);
+        for (elapsed, expected) in [(0, 60), (10, 50), (30, 30), (50, 30), (60, 30), (70, 30)] {
+            assert_eq!(
+                retry_budget(total, Duration::from_secs(elapsed)),
+                Duration::from_secs(expected)
+            );
+        }
+        assert_eq!(retry_budget(Duration::ZERO, Duration::ZERO), Duration::ZERO);
+    }
 }

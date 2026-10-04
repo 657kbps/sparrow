@@ -422,16 +422,19 @@ async fn invalid_name_and_main_model_failure_have_distinct_commit_boundaries() {
         let (home, repo, service, mock, server) = repo_fixture(mode).await;
         prompt(&service, "/worktree title task").await;
         let snapshot = saved(home.path(), &repo).await;
-        assert!(state(&service).await.error.is_some());
         if mode == "worktree-invalid" {
+            // The rejected name is retried once with the error; a second rejection
+            // fails the creation without duplicating the error as a transient one.
+            assert_eq!(state(&service).await.error, None);
             assert_eq!(snapshot.cwd, repo.to_string_lossy());
             assert!(snapshot.messages.is_empty());
             assert_eq!(
                 snapshot.notices[0].1.status.as_deref(),
                 Some("worktreeError")
             );
-            assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+            assert_eq!(mock.count.load(Ordering::Relaxed), 2);
         } else {
+            assert!(state(&service).await.error.is_some());
             assert_ne!(snapshot.cwd, repo.to_string_lossy());
             assert_eq!(
                 snapshot.notices[0].1.status.as_deref(),
@@ -439,6 +442,346 @@ async fn invalid_name_and_main_model_failure_have_distinct_commit_boundaries() {
             );
             assert_eq!(snapshot.messages[0].text, "title task");
         }
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn rejected_branch_names_are_retried_with_the_error_before_failing() {
+    let (home, repo, service, mock, server) = repo_fixture("worktree-retry").await;
+    prompt(&service, "/worktree title task").await;
+    let state = state(&service).await;
+    assert_eq!(state.error, None);
+    let target = PathBuf::from(&state.cwd);
+    assert_eq!(target.file_name().unwrap(), "modify-title-style");
+    assert_eq!(
+        git(&target, &["branch", "--show-current"]),
+        "modify-title-style"
+    );
+    assert_eq!(state.items[0].status.as_deref(), Some("worktreeCreated"));
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[0].to_string().contains("previousOutput"));
+    let retry = requests[1].to_string();
+    assert!(retry.contains("Here is a branch name that describes your requirement"));
+    assert!(retry.contains("Branch model must return 2–3 English words, at most 64 characters"));
+    assert!(retry.contains("title task"));
+    drop(requests);
+    assert_eq!(saved(home.path(), &repo).await.cwd, state.cwd);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn a_successful_creation_drops_superseded_failure_notices() {
+    let (home, repo, service, mock, server) = repo_fixture("worktree-fail-twice-then-create").await;
+    let mut app = crate::ui::App::new(state(&service).await);
+    let missing = service
+        .call("agent.prompt", json!({"text":"/worktree"}))
+        .await
+        .err()
+        .unwrap();
+    app.update(crate::ui::Update::Error(
+        Some(crate::ui::Action::Prompt),
+        missing.to_string(),
+    ));
+    let input = "/worktree title task";
+    prompt(&service, input).await;
+    let failed = state(&service).await;
+    assert_eq!(failed.items.len(), 1);
+    assert_eq!(failed.items[0].status.as_deref(), Some("worktreeError"));
+    assert_eq!(failed.restored_input.as_deref(), Some(input));
+    assert_eq!(mock.count.load(Ordering::Relaxed), 2);
+    app.update(crate::ui::Update::Applied(
+        crate::ui::Action::Prompt,
+        failed.clone(),
+    ));
+    let text = crate::ui::render_test::rendered_screen(&mut app);
+    assert!(!text.contains("Worktree creation failed"));
+    assert_eq!(text.matches("Branch model must return").count(), 1);
+    assert_eq!(
+        text.matches("Residual branch/worktree status is unknown")
+            .count(),
+        1
+    );
+    assert!(text.contains("Missing requirement"));
+
+    prompt(&service, input).await;
+    let failed_again = state(&service).await;
+    assert_eq!(failed_again.items.len(), 2);
+    assert_eq!(mock.count.load(Ordering::Relaxed), 4);
+    app.update(crate::ui::Update::Applied(
+        crate::ui::Action::Prompt,
+        failed_again,
+    ));
+    assert_eq!(
+        crate::ui::render_test::rendered_screen(&mut app)
+            .matches("Branch model must return")
+            .count(),
+        2
+    );
+
+    prompt(&service, input).await;
+    let created = state(&service).await;
+    assert_eq!(created.error, None);
+    assert_ne!(created.cwd, repo.to_string_lossy());
+    assert_eq!(created.items[0].status.as_deref(), Some("worktreeCreated"));
+    assert_eq!(created.items[1].text, input);
+    assert!(
+        !created
+            .items
+            .iter()
+            .any(|item| item.status.as_deref() == Some("worktreeError"))
+    );
+    let snapshot = saved(home.path(), &repo).await;
+    assert_eq!(snapshot.notices.len(), 1);
+    assert_eq!(
+        snapshot.notices[0].1.status.as_deref(),
+        Some("worktreeCreated")
+    );
+    assert_eq!(snapshot.messages.len(), 2);
+    assert_eq!(snapshot.messages[0].text, "title task");
+    app.update(crate::ui::Update::Applied(
+        crate::ui::Action::Prompt,
+        created.clone(),
+    ));
+    let text = crate::ui::render_test::rendered_screen(&mut app);
+    assert!(text.contains(input));
+    for removed in [
+        "Missing requirement",
+        "Branch model must return",
+        "Residual branch/worktree",
+        "Worktree creation failed",
+    ] {
+        assert!(
+            !text.contains(removed),
+            "stale preparation message {removed}: {text}"
+        );
+    }
+    // A later poll must not clear errors belonging to the new conversation.
+    app.update(crate::ui::Update::Error(
+        None,
+        "NEW_CONVERSATION_ERROR".into(),
+    ));
+    app.update(crate::ui::Update::State(created));
+    assert!(crate::ui::render_test::rendered_screen(&mut app).contains("NEW_CONVERSATION_ERROR"));
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn empty_branch_outputs_are_corrected_once_with_an_accurate_error() {
+    for mode in ["worktree-empty-retry", "worktree-empty"] {
+        let (home, repo, service, mock, server) = repo_fixture(mode).await;
+        prompt(&service, "/worktree title task").await;
+        let current = state(&service).await;
+        let succeeded = mode == "worktree-empty-retry";
+        assert_eq!(current.cwd != repo.to_string_lossy(), succeeded);
+        assert_eq!(current.error, None);
+        assert_eq!(
+            mock.count.load(Ordering::Relaxed),
+            if succeeded { 3 } else { 2 }
+        );
+        let requests = mock.requests.lock().await;
+        let retry = requests[1].to_string();
+        assert!(retry.contains("previousOutput"));
+        assert!(retry.contains("Branch model returned an empty branch name"));
+        assert!(!retry.contains("empty summary"));
+        drop(requests);
+        let snapshot = saved(home.path(), &repo).await;
+        if !succeeded {
+            assert!(snapshot.messages.is_empty());
+            assert!(
+                snapshot.notices[0]
+                    .1
+                    .output
+                    .as_ref()
+                    .unwrap()
+                    .contains("empty branch name")
+            );
+        }
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn branch_transport_failures_are_not_guided_retries() {
+    let (_home, repo, service, mock, server) = repo_fixture("worktree-http-error").await;
+    prompt(&service, "/worktree title task").await;
+    let current = state(&service).await;
+    assert_eq!(current.cwd, repo.to_string_lossy());
+    assert_eq!(current.items[0].status.as_deref(), Some("worktreeError"));
+    assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn correction_shares_the_deadline_but_gets_at_least_half_the_budget() {
+    for (mode, succeeds) in [
+        ("worktree-retry-floor", true),
+        ("worktree-retry-budget", false),
+    ] {
+        let (home, repo, service, mock, server) = repo_fixture(mode).await;
+        let path = home.path().join(".config/sparrow/config.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["agent"] = json!({"requestTimeoutMs":1000});
+        std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+        service.call("agent.reload", json!({})).await.unwrap();
+        prompt(&service, "/worktree title task").await;
+        let current = state(&service).await;
+        assert_eq!(current.cwd != repo.to_string_lossy(), succeeds);
+        assert_eq!(
+            mock.count.load(Ordering::Relaxed),
+            if succeeds { 3 } else { 2 }
+        );
+        if !succeeds {
+            assert!(
+                current.items[0]
+                    .output
+                    .as_ref()
+                    .unwrap()
+                    .contains("timed out")
+            );
+        }
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_correction_does_not_create_a_worktree() {
+    let (home, repo, service, mock, server) = repo_fixture("worktree-retry-cancel").await;
+    service
+        .call("agent.prompt", json!({"text":"/worktree title task"}))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while mock.count.load(Ordering::Relaxed) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        service.call("agent.cancel", json!({})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let current = state(&service).await;
+    assert!(!current.busy);
+    assert_eq!(current.cwd, repo.to_string_lossy());
+    assert_eq!(current.items[0].text, "Worktree creation cancelled");
+    assert_eq!(mock.count.load(Ordering::Relaxed), 2);
+    assert!(saved(home.path(), &repo).await.messages.is_empty());
+    assert_eq!(git(&repo, &["branch", "--list"]), "* main");
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn successful_creation_clears_preparation_notices_but_keeps_conversation_history() {
+    for established in [false, true] {
+        let mode = if established {
+            "worktree"
+        } else {
+            "worktree-fail-then-create"
+        };
+        let (home, repo, service, _mock, server) = repo_fixture(mode).await;
+        // Ensure there is a saved session even in the notice-only case.
+        if established {
+            prompt(&service, "ORIGINAL_QUESTION").await;
+        } else {
+            prompt(&service, "/worktree initial task").await;
+        }
+        let current = state(&service).await;
+        let id = current.session_id.clone();
+        service.close().await.unwrap();
+        let store = Store::new(home.path(), &repo);
+        let mut session = store.load(Some(&id)).await.unwrap().unwrap();
+        let mut historical = crate::protocol::ConversationItem {
+            kind: crate::protocol::ItemKind::Notice,
+            text: "PREPARATION_NOTICE".into(),
+            status: None,
+            started_at: Some(100),
+            finished_at: Some(200),
+            tool_name: None,
+            command: None,
+            output: None,
+        };
+        if established {
+            historical.text = "HISTORICAL_NOTICE".into();
+            session.notices.push((0, historical.clone()));
+            let mut compacted = historical.clone();
+            compacted.text = "Context compacted".into();
+            compacted.status = Some("compacted".into());
+            session.notices.push((session.messages.len(), compacted));
+        }
+        historical.text = "PREPARATION_NOTICE".into();
+        session.notices.push((session.messages.len(), historical));
+        store.save(&session).await.unwrap();
+        let service = Service::new(home.path().into(), repo.clone()).unwrap();
+        service
+            .call("agent.initialize", json!({"resume":true}))
+            .await
+            .unwrap();
+        let before = state(&service).await;
+        let mut app = crate::ui::App::new(before.clone());
+        if established {
+            // Even an error anchored after the last reply is conversation
+            // history, rather than a worktree preparation error.
+            app.update(crate::ui::Update::Error(
+                None,
+                "HISTORICAL_DIAGNOSTIC".into(),
+            ));
+        }
+        app.editor.insert_str("/worktree final task");
+        app.update(crate::ui::Update::Error(
+            Some(crate::ui::Action::Prompt),
+            "PREPARATION_DIAGNOSTIC".into(),
+        ));
+        prompt(&service, "/worktree final task").await;
+        let after = state(&service).await;
+        app.update(crate::ui::Update::Applied(crate::ui::Action::Prompt, after));
+        let text = crate::ui::render_test::rendered_screen(&mut app);
+        assert!(text.contains("/worktree final task"));
+        assert!(!text.contains("PREPARATION_NOTICE"));
+        assert!(!text.contains("PREPARATION_DIAGNOSTIC"));
+        assert_eq!(text.contains("ORIGINAL_QUESTION"), established);
+        assert_eq!(text.contains("HISTORICAL_NOTICE"), established);
+        assert_eq!(text.contains("HISTORICAL_DIAGNOSTIC"), established);
+        if established {
+            assert!(
+                text.find("HISTORICAL_DIAGNOSTIC").unwrap()
+                    < text.find("/worktree final task").unwrap()
+            );
+        }
+        let snapshot = saved(home.path(), &repo).await;
+        assert_eq!(
+            snapshot
+                .notices
+                .iter()
+                .any(|(_, notice)| notice.status.as_deref() == Some("compacted")),
+            established
+        );
+        assert!(
+            !snapshot
+                .notices
+                .iter()
+                .any(|(_, notice)| notice.text == "PREPARATION_NOTICE")
+        );
+        assert_eq!(snapshot.messages.len(), if established { 4 } else { 2 });
         service.close().await.unwrap();
         server.abort();
         let _ = server.await;
@@ -480,6 +823,14 @@ async fn cancellation_and_interrupted_recovery_keep_input_without_user_history()
     assert_eq!(
         interrupted.notices[0].1.text,
         "Worktree creation interrupted"
+    );
+    assert!(
+        interrupted.notices[0]
+            .1
+            .output
+            .as_deref()
+            .unwrap()
+            .starts_with("Worktree creation interrupted\n")
     );
     assert!(interrupted.messages.is_empty());
     let activity = interrupted.last_activity_at();

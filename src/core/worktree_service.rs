@@ -56,9 +56,10 @@ impl Service {
         }
         .into();
         notice.finished_at = Some(now());
-        notice.output = Some(details.clone());
+        // The notice renders the reason and residuals in the transcript; also
+        // raising the transient error would repeat them as a second message.
+        notice.output = Some(details);
         active.session.restored_input = Some(attempt.input);
-        active.error = Some(details);
         log(
             Level::Warn,
             &notice.text,
@@ -212,6 +213,17 @@ impl Service {
                 .worktree_attempt
                 .take()
                 .context("Worktree operation is no longer active")?;
+            // Clear the preparation notices at this message boundary, not
+            // notices belonging to earlier, established conversation turns.
+            // With no user conversation yet, only the successful command remains.
+            let (at, mut notice) = next.notices.remove(attempt.notice_index);
+            let has_conversation = next.messages.iter().any(|message| message.role == "user");
+            next.notices.retain(|(position, notice)| {
+                has_conversation && (*position < at
+                    // Compaction notices carry context-usage boundaries and
+                    // belong to the existing conversation, not preparation.
+                    || matches!(notice.status.as_deref(), Some("compacting" | "compacted" | "compactionError")))
+            });
             next.cwd = path.to_string_lossy().into_owned();
             next.worktree_identity = Some(identity);
             next.git_branch = Some(branch.clone());
@@ -224,10 +236,10 @@ impl Service {
                 to: next.cwd.clone(),
                 baseline: repo.baseline.clone(),
             });
-            let notice = &mut next.notices[attempt.notice_index].1;
             notice.status = Some("worktreeCreated".into());
             notice.text = format!("Worktree created ({branch})");
             notice.finished_at = Some(now());
+            next.notices.push((at, notice));
             let mut message = Message::user(requirement.into());
             message.display_text = Some(input.into());
             let first_message = !next.messages.iter().any(|m| m.role == "user");

@@ -36,6 +36,16 @@ pub(super) fn screen(terminal: &Terminal<TestBackend>) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+pub(crate) fn rendered_screen(app: &mut App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| {
+            render::render_frame(frame, app);
+        })
+        .unwrap();
+    screen(&terminal)
+}
+
 #[test]
 fn worktree_creation_replaces_everything_with_a_centered_spinner() {
     let mut app = app();
@@ -141,7 +151,7 @@ fn worktree_creation_handles_tiny_terminals_and_returns_to_normal_generation() {
 #[test]
 fn failed_worktree_creation_restores_the_normal_view_and_error_details() {
     let mut app = app();
-    let mut notice = item("notice", "Worktree creation cancelled");
+    let mut notice = item("notice", "Worktree creation failed");
     notice.status = Some("worktreeError".into());
     notice.output = Some("retained branch and worktree".into());
     app.state.items.push(notice);
@@ -152,13 +162,16 @@ fn failed_worktree_creation_restores_the_normal_view_and_error_details() {
         .unwrap();
     let text = screen(&terminal);
     for visible in [
-        "Worktree creation cancelled",
         "retained branch and worktree",
         "/worktree retry task",
         "Core Model",
     ] {
         assert!(text.contains(visible), "missing {visible}: {text}");
     }
+    // The failure is one error message: no divider repeats its status above the
+    // details, and no transient error repeats them below.
+    assert!(!text.contains("Worktree creation failed"));
+    assert_eq!(text.matches("retained branch and worktree").count(), 1);
 }
 
 #[test]

@@ -29,10 +29,12 @@ fn hidden_worktree_notices_preserve_local_message_order_and_core_history() {
     let diagnostics = vec![LocalMessage {
         after: 2,
         item: item("notice", "local error"),
+        worktree_preparation: false,
     }];
     let help = LocalMessage {
         after: 4,
         item: item("notice", "help"),
+        worktree_preparation: false,
     };
     let display = display_items(&items, &diagnostics, Some(&help));
     let texts: Vec<_> = display.iter().map(|item| item.text.as_str()).collect();

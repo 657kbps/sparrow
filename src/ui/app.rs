@@ -32,6 +32,7 @@ pub enum Screen {
 pub(super) struct LocalMessage {
     pub after: usize,
     pub item: ConversationItem,
+    pub worktree_preparation: bool,
 }
 
 struct Notice {
@@ -198,12 +199,40 @@ impl App {
             }
             self.connection_error = Some(error.clone());
         }
+        let worktree_submission = action == Some(Action::Prompt)
+            && self.editor.lines().first().is_some_and(|line| {
+                line.strip_prefix("/worktree")
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            });
         self.record_error(error);
+        if worktree_submission {
+            self.diagnostics.last_mut().unwrap().worktree_preparation = true;
+        }
     }
 
     fn set_state(&mut self, state: AgentState, action: Option<Action>) {
         let prompt_accepted = matches!(action, Some(Action::Prompt | Action::Compact));
         let new_session = state.session_id != self.state.session_id;
+        let worktree_created = state.items.iter().position(|item| {
+            !new_session
+                && item.kind == ItemKind::Notice
+                && item.status.as_deref() == Some("worktreeCreated")
+                && !self.state.items.contains(item)
+        });
+        if !new_session && action != Some(Action::Session) {
+            for (index, item) in state.items.iter().enumerate() {
+                if item.kind == ItemKind::Notice
+                    && item.status.as_deref() == Some("worktreeError")
+                    && self.state.items.get(index) != Some(item)
+                {
+                    // The core notice already supplies the transcript message.
+                    // Notify without adding a duplicate local diagnostic.
+                    self.notifications.push(Notification::error(
+                        item.output.as_deref().unwrap_or(&item.text),
+                    ));
+                }
+            }
+        }
         if let Some(request) = &state.permission_request
             && (new_session
                 || state.permission_request.as_ref().map(|request| &request.id)
@@ -223,7 +252,11 @@ impl App {
             && state.error.is_none()
             && state.permission_request.is_none()
             && !state.items.last().is_some_and(|item| {
-                item.kind == ItemKind::Notice && item.status.as_deref() == Some("compactionError")
+                item.kind == ItemKind::Notice
+                    && matches!(
+                        item.status.as_deref(),
+                        Some("compactionError" | "worktreeError")
+                    )
             })
         {
             self.notifications.push(Notification::completed(&state));
@@ -264,6 +297,40 @@ impl App {
             self.help = None;
             self.connection_error = None;
         } else {
+            if let Some(created_index) = worktree_created {
+                // Remove preparation messages at the current boundary, but
+                // keep diagnostics from established conversation turns (even
+                // errors anchored after the last reply).
+                let boundary = if self
+                    .state
+                    .items
+                    .iter()
+                    .any(|item| item.kind == ItemKind::User)
+                {
+                    self.state
+                        .items
+                        .iter()
+                        .rposition(|item| item.kind != ItemKind::Notice)
+                        .map_or(0, |index| index + 1)
+                } else {
+                    0
+                };
+                self.diagnostics.retain(|message| {
+                    message.after < boundary || (boundary > 0 && !message.worktree_preparation)
+                });
+                if self.help.as_ref().is_some_and(|message| {
+                    message.after >= boundary && (boundary == 0 || message.worktree_preparation)
+                }) {
+                    self.help = None;
+                }
+                for message in self.diagnostics.iter_mut().chain(self.help.iter_mut()) {
+                    if message.after >= boundary {
+                        message.after = created_index;
+                    }
+                }
+                self.selection.clear();
+                self.scroll_from_bottom = 0;
+            }
             // A streamed/temporary item can disappear in a later snapshot.
             // Keep existing diagnostics in order, before any future items.
             for message in self.diagnostics.iter_mut().chain(self.help.iter_mut()) {
@@ -343,16 +410,33 @@ impl App {
         self.help = Some(LocalMessage {
             after: self.state.items.len(),
             item: super::help::item(),
+            worktree_preparation: self.is_worktree_preparation(),
         });
         self.cache.invalidate();
         self.selection.clear();
         self.scroll_from_bottom = 0;
     }
 
+    fn is_worktree_preparation(&self) -> bool {
+        !self
+            .state
+            .items
+            .iter()
+            .any(|item| item.kind == ItemKind::User)
+            || self.state.items.last().is_some_and(|item| {
+                item.kind == ItemKind::Notice
+                    && matches!(
+                        item.status.as_deref(),
+                        Some("creatingWorktree" | "worktreeError")
+                    )
+            })
+    }
+
     pub(super) fn record_error(&mut self, error: String) {
         self.notifications.push(Notification::error(&error));
         self.diagnostics.push(LocalMessage {
             after: self.state.items.len(),
+            worktree_preparation: self.is_worktree_preparation(),
             item: ConversationItem {
                 kind: ItemKind::Notice,
                 text: error,

@@ -27,6 +27,61 @@ fn permission_notice() -> Notification {
 }
 
 #[test]
+fn worktree_failures_notify_once_per_attempt_without_local_messages() {
+    for fast in [false, true] {
+        let mut app = app();
+        let mut state = app.state.clone();
+        for attempt in 0..2 {
+            if !fast {
+                state.busy = true;
+                let mut pending = item("notice", "Creating worktree");
+                pending.status = Some("creatingWorktree".into());
+                state.items.push(pending);
+                app.update(Update::Applied(Action::Prompt, state.clone()));
+            }
+            let mut failure = item("notice", "Worktree creation failed");
+            failure.status = Some("worktreeError".into());
+            failure.output = Some("invalid branch name".into());
+            failure.started_at = Some(100 + attempt);
+            failure.finished_at = Some(200 + attempt);
+            if fast {
+                state.items.push(failure);
+            } else {
+                *state.items.last_mut().unwrap() = failure;
+            }
+            state.busy = false;
+            let update = if fast {
+                Update::Applied(Action::Prompt, state.clone())
+            } else {
+                Update::State(state.clone())
+            };
+            app.update(update);
+            assert_eq!(take(&mut app), [Notification::error("invalid branch name")]);
+            assert!(app.diagnostics.is_empty());
+            app.update(Update::State(state.clone()));
+            app.update(Update::Applied(Action::Selection, state.clone()));
+            assert!(take(&mut app).is_empty());
+        }
+    }
+}
+
+#[test]
+fn restored_worktree_errors_do_not_notify_as_new_failures() {
+    let mut state = app().state;
+    let mut failure = item("notice", "Worktree creation interrupted");
+    failure.status = Some("worktreeError".into());
+    failure.output = Some("interrupted".into());
+    state.items.push(failure);
+    let mut restored = App::new(state.clone());
+    assert!(take(&mut restored).is_empty());
+    restored.update(Update::Applied(Action::Session, state.clone()));
+    assert!(take(&mut restored).is_empty());
+    state.session_id = "another session".into();
+    restored.update(Update::Applied(Action::Session, state));
+    assert!(take(&mut restored).is_empty());
+}
+
+#[test]
 fn completion_is_once_per_busy_to_idle_transition_not_per_snapshot() {
     let mut app = app();
     let mut state = app.state.clone();

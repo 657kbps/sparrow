@@ -15,7 +15,6 @@ pub fn is_compaction(item: &ConversationItem) -> bool {
                     | "compactionError"
                     | "creatingWorktree"
                     | "worktreeCreated"
-                    | "worktreeError"
             )
         )
 }
@@ -101,11 +100,6 @@ mod tests {
                 "compacted",
                 "Worktree created (modify-title-style)",
             ),
-            (
-                "worktreeError",
-                "compactionError",
-                "Worktree creation cancelled",
-            ),
         ] {
             let notice = item(worktree, label);
             assert!(is_compaction(&notice));
@@ -118,6 +112,11 @@ mod tests {
                 }
             }
         }
+        // A failure is an error message with details, not a status divider.
+        assert!(!is_compaction(&item(
+            "worktreeError",
+            "Worktree creation failed"
+        )));
     }
 
     #[test]

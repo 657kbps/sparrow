@@ -14,6 +14,28 @@ fn item(kind: &str, text: &str) -> ConversationItem {
 }
 
 #[test]
+fn first_successful_worktree_clears_preparation_help_and_errors() {
+    let mut app = app();
+    app.show_help();
+    app.record_error("PREPARATION_ERROR".into());
+    let mut state = app.state.clone();
+    let mut created = item("notice", "Worktree created (title-style)");
+    created.status = Some("worktreeCreated".into());
+    state.items = vec![
+        created,
+        item("user", "/worktree title task"),
+        item("assistant", "done"),
+    ];
+    app.update(Update::Applied(Action::Prompt, state));
+    assert!(app.help.is_none());
+    assert!(app.diagnostics.is_empty());
+    let text = super::render_test::rendered_screen(&mut app);
+    assert!(text.contains("/worktree title task"));
+    assert!(!text.contains("PREPARATION_ERROR"));
+    assert!(!text.contains("Worktree created"));
+}
+
+#[test]
 fn generation_errors_are_recorded_once_per_failure_and_survive_successful_operations() {
     let mut app = app();
     let mut state = app.state.clone();

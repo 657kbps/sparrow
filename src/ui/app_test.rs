@@ -131,6 +131,33 @@ fn worktree_creation_keeps_cancel_and_exit_but_disables_hidden_controls() {
 }
 
 #[test]
+fn failed_worktree_creation_is_not_announced_as_completion() {
+    use crate::protocol::{ConversationItem, ItemKind};
+    let mut app = App::new(state());
+    app.state.busy = true;
+    let mut failed = state();
+    failed.items.push(ConversationItem {
+        kind: ItemKind::Notice,
+        text: "Worktree creation failed".into(),
+        status: Some("worktreeError".into()),
+        started_at: Some(100),
+        finished_at: Some(200),
+        tool_name: None,
+        command: None,
+        output: Some("Branch model must return 2–3 English words".into()),
+    });
+    app.update(Update::State(failed));
+    assert!(!app.state.busy);
+    assert_eq!(
+        app.notifications,
+        [super::terminal_integration::Notification::error(
+            "Branch model must return 2–3 English words",
+        )]
+    );
+    assert!(app.diagnostics.is_empty());
+}
+
+#[test]
 fn shortcuts_route_to_core_and_overlays_keep_the_draft() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = App::new(state());

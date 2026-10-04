@@ -44,7 +44,7 @@ mod permission;
 mod permission_test;
 mod render;
 #[cfg(test)]
-mod render_test;
+pub(crate) mod render_test;
 mod selection;
 mod slash;
 #[cfg(test)]

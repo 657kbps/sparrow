@@ -52,11 +52,27 @@ fn worktree_context_survives_protocol_fallbacks_and_instruction_updates() {
             assert!(encoded.contains("reloaded rules"));
             assert!(encoded.contains("Do not assume"));
             assert!(encoded.contains("baseline-commit"));
-            let branch = branch_request("quoted task", &selection, &provider);
+            let branch = branch_request("quoted task", None, &selection, &provider);
             assert!(branch.tools.is_empty());
             let body = protocol::prepare(&provider, &branch).unwrap().request.body;
             assert!(body.to_string().contains("Generate a git branch name"));
             assert!(!body.to_string().contains("worktree rules"));
+            let retry = branch_request(
+                "quoted task",
+                Some((
+                    "previous answer",
+                    "Branch model must return 2–3 English words, at most 64 characters",
+                )),
+                &selection,
+                &provider,
+            );
+            assert!(retry.tools.is_empty());
+            let body = protocol::prepare(&provider, &retry).unwrap().request.body;
+            let encoded = body.to_string();
+            assert!(encoded.contains("previous answer"));
+            assert!(encoded.contains("2–3 English words"));
+            assert!(encoded.contains("A previous answer was rejected"));
+            assert!(!encoded.contains("worktree rules"));
         }
     }
 }

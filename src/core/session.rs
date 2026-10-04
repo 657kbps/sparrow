@@ -474,7 +474,9 @@ impl Store {
             if let Some((_, notice)) = session.notices.get_mut(attempt.notice_index) {
                 notice.status = Some("worktreeError".into());
                 notice.text = "Worktree creation interrupted".into();
-                notice.output = Some(attempt.residuals());
+                // The transcript renders the output as one error message; the
+                // reason stays visible without a separate status divider.
+                notice.output = Some(format!("{}\n{}", notice.text, attempt.residuals()));
                 notice.finished_at = Some(interrupted_at);
             }
             session.cwd = attempt.original_cwd;
