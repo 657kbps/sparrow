@@ -363,6 +363,17 @@ impl App {
         self.state.busy || self.input_pending()
     }
 
+    /// An empty conversation shows the wordmark until the first prompt or local message.
+    pub(super) fn welcome(&self) -> bool {
+        matches!(self.screen, Screen::Conversation)
+            && self.state.permission_request.is_none()
+            && self.state.items.is_empty()
+            && self.diagnostics.is_empty()
+            && self.help.is_none()
+            && !self.pending_prompt
+            && !self.pending_reset
+    }
+
     pub(super) fn request_clipboard_paste(&mut self) {
         if matches!(self.screen, Screen::Conversation) && !self.input_pending() {
             self.clipboard_paste_pending = true;

@@ -24,6 +24,16 @@ fn draw(app: &mut App) -> Terminal<TestBackend> {
     terminal
 }
 
+/// The menu paints its edge and entries inside its own popup. The wordmark of a fresh session
+/// also draws half blocks, so only the popup rows can say whether the menu is on screen.
+fn menu_shown(app: &mut App) -> bool {
+    let terminal = draw(app);
+    let popup = super::slash::popup(app);
+    !popup.is_empty()
+        && (popup.x..popup.right())
+            .any(|x| terminal.backend().buffer()[(x, popup.y)].symbol() != " ")
+}
+
 #[test]
 fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
     let (tx, mut rx) = mpsc::channel(8);
@@ -46,7 +56,12 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
         ["/compact", "/help", "/mcp", "/new", "/reload", "/resume"]
     );
     let menu_row = text.lines().position(|line| line.contains("/new")).unwrap();
-    assert_eq!(app.message_area.height, 18);
+    // The wordmark of a new session keeps its own rows above the menu and the input.
+    assert_eq!(
+        app.message_area.height,
+        18 - super::logo::height(true, 80, 18)
+    );
+    assert!(menu_row >= usize::from(super::logo::HEIGHT));
     assert!(menu_row < usize::from(app.message_area.bottom()));
     assert!(menu_row > usize::from(super::slash::popup(&app).y));
     assert!(text.lines().nth(19).unwrap().trim() == "/");
@@ -59,7 +74,7 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
     assert!(text.find("/reload").unwrap() < text.find("/resume").unwrap());
     assert!(!text.contains("/new") && !text.contains("/compact") && !text.contains("/mcp"));
     press(&mut app, &tx, KeyCode::Char('x'));
-    assert!(!screen(&draw(&mut app)).contains('▄'));
+    assert!(!menu_shown(&mut app));
     press(&mut app, &tx, KeyCode::Backspace);
     assert!(screen(&draw(&mut app)).contains("/reload"));
 }
@@ -74,7 +89,7 @@ fn arrows_wrap_tab_completes_without_sending_and_enter_executes_selection() {
     press(&mut app, &tx, KeyCode::Tab);
     assert_eq!(app.editor.lines(), &["/reload"]);
     assert!(rx.try_recv().is_err());
-    assert!(!screen(&draw(&mut app)).contains('▄'));
+    assert!(!menu_shown(&mut app));
     press(&mut app, &tx, KeyCode::Enter);
     assert!(matches!(rx.try_recv().unwrap(), Command::Reload));
     app.update(Update::Applied(Action::Reload, app.state.clone()));
@@ -126,14 +141,14 @@ fn escape_closes_menu_without_losing_input_and_editing_reopens_it() {
     press(&mut app, &tx, KeyCode::Esc);
     assert_eq!(app.editor.lines(), &["/"]);
     assert!(rx.try_recv().is_err());
-    assert!(!screen(&draw(&mut app)).contains('▄'));
+    assert!(!menu_shown(&mut app));
     press(&mut app, &tx, KeyCode::Char('n'));
     assert!(screen(&draw(&mut app)).contains("/new"));
     app.state.busy = true;
     press(&mut app, &tx, KeyCode::Esc);
     assert!(rx.try_recv().is_err());
     assert_eq!(app.editor.lines(), &["/n"]);
-    assert!(!screen(&draw(&mut app)).contains('▄'));
+    assert!(!menu_shown(&mut app));
     press(&mut app, &tx, KeyCode::Esc);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
 }
@@ -145,16 +160,16 @@ fn escape_prioritizes_the_open_menu_over_cancelling_generation() {
         let mut app = app();
         app.state.busy = true;
         app.editor.insert_str(text);
-        assert!(screen(&draw(&mut app)).contains('▄'));
+        assert!(menu_shown(&mut app));
         press(&mut app, &tx, KeyCode::Esc);
         assert!(rx.try_recv().is_err());
         assert!(app.state.busy);
         assert_eq!(app.editor.lines(), &[text]);
         assert!(app.diagnostics.is_empty());
-        assert!(!screen(&draw(&mut app)).contains('▄'));
+        assert!(!menu_shown(&mut app));
         // Streaming updates must not reopen a dismissed menu.
         app.update(Update::State(app.state.clone()));
-        assert!(!screen(&draw(&mut app)).contains('▄'));
+        assert!(!menu_shown(&mut app));
         press(&mut app, &tx, KeyCode::Esc);
         assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     }
@@ -166,7 +181,7 @@ fn escape_still_cancels_generation_when_there_are_no_command_candidates() {
     let mut app = app();
     app.state.busy = true;
     app.editor.insert_str("/unknown");
-    assert!(!screen(&draw(&mut app)).contains('▄'));
+    assert!(!menu_shown(&mut app));
     press(&mut app, &tx, KeyCode::Esc);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     assert_eq!(app.editor.lines(), &["/unknown"]);
@@ -177,19 +192,19 @@ fn menu_is_hidden_for_plain_text_arguments_multiline_overlays_and_pending_input(
     for text in ["hello /", "/compact later", "/new\n", " /new", "/unknown"] {
         let mut app = app();
         app.editor.insert_str(text);
-        assert!(!screen(&draw(&mut app)).contains('▄'), "{text:?}");
+        assert!(!menu_shown(&mut app), "{text:?}");
     }
     let mut app = app();
     app.editor.insert_str("/");
     app.pending_prompt = true;
-    assert!(!screen(&draw(&mut app)).contains('▄'));
+    assert!(!menu_shown(&mut app));
     app.pending_prompt = false;
     app.screen = Screen::Sessions {
         entries: vec![],
         selected: 0,
         loading: false,
     };
-    assert!(!screen(&draw(&mut app)).contains('▄'));
+    assert!(!menu_shown(&mut app));
     app.screen = Screen::Conversation;
     app.state.permission_request = Some(
         serde_json::from_value(serde_json::json!({
@@ -197,7 +212,7 @@ fn menu_is_hidden_for_plain_text_arguments_multiline_overlays_and_pending_input(
         }))
         .unwrap(),
     );
-    assert!(!screen(&draw(&mut app)).contains('▄'));
+    assert!(!menu_shown(&mut app));
 }
 
 #[test]
@@ -601,11 +616,11 @@ fn acknowledgements_reset_dismissed_menu_even_before_the_next_frame() {
     assert!(matches!(rx.try_recv().unwrap(), Command::NewSession));
     app.update(Update::Applied(Action::Session, app.state.clone()));
     app.handle(Event::Paste("/new".into()), &tx);
-    assert!(screen(&draw(&mut app)).contains('▄'));
+    assert!(menu_shown(&mut app));
     press(&mut app, &tx, KeyCode::Left);
-    assert!(!screen(&draw(&mut app)).contains('▄'));
+    assert!(!menu_shown(&mut app));
     press(&mut app, &tx, KeyCode::Right);
-    assert!(screen(&draw(&mut app)).contains('▄'));
+    assert!(menu_shown(&mut app));
 }
 
 #[test]

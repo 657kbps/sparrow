@@ -15,6 +15,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) struct InputLayout {
     pub transcript: Rect,
+    /// Band above the transcript reserved for the wordmark, empty when it stays hidden.
+    pub(super) header: Rect,
     pub(super) panel: Rect,
     editor: Rect,
     status: Rect,
@@ -24,7 +26,8 @@ pub(super) struct InputLayout {
 }
 
 impl InputLayout {
-    pub fn new(area: Rect, rows: usize) -> Self {
+    /// `welcome` reserves the top rows of a new conversation for the Sparrow wordmark.
+    pub fn new(area: Rect, rows: usize, welcome: bool) -> Self {
         let padding = u16::from(area.height >= 6);
         let input_height = editor_height(area.height, rows).saturating_add(1 + padding * 3);
         let top_height = area.height.saturating_sub(input_height.saturating_add(1));
@@ -42,8 +45,15 @@ impl InputLayout {
             Constraint::Length(padding),
         ])
         .split(panel);
+        let header_height = super::logo::height(welcome, area.width, top_height);
         Self {
-            transcript: Rect::new(area.x, area.y, area.width, top_height),
+            transcript: Rect::new(
+                area.x,
+                area.y.saturating_add(header_height),
+                area.width,
+                top_height.saturating_sub(header_height),
+            ),
+            header: Rect::new(area.x, area.y, area.width, header_height),
             panel,
             editor: parts[1],
             status: parts[3].inner(Margin::new(HORIZONTAL_PADDING, 0)),

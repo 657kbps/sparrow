@@ -48,7 +48,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     let area = frame.area();
     frame.render_widget(Block::default().style(Theme::text()), area);
     if app.state.permission_request.is_some() {
-        let input = InputLayout::new(area, editor_rows(&app.editor, area.width));
+        let input = InputLayout::new(area, editor_rows(&app.editor, area.width), false);
         let popup = PermissionLayout::new(app, area, input.panel.height);
         let transcript = Rect::new(
             area.x,
@@ -75,7 +75,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         return (None, vec![area]);
     }
 
-    let layout = InputLayout::new(area, editor_rows(&app.editor, area.width));
+    let layout = InputLayout::new(area, editor_rows(&app.editor, area.width), app.welcome());
     super::slash::sync(app);
     app.message_area = layout.transcript;
     app.cache.update_with_local_messages(
@@ -87,6 +87,9 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     );
     app.cache
         .draw(frame, layout.transcript, app.scroll_from_bottom);
+    if !layout.header.is_empty() {
+        super::logo::draw(frame, layout.header);
+    }
     let cursor = layout.draw(frame, app);
     let mut selectable = layout.selectable();
     // The popup covers messages without changing their viewport or scroll anchor.

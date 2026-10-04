@@ -82,8 +82,15 @@ fn resizing_across_the_padding_threshold_keeps_content_and_cursor_valid() {
             .unwrap();
         let text = screen(&terminal);
         assert!(text.contains("draft"));
-        assert!(!text.contains('▄'));
-        assert_eq!(text.contains('▀'), padded);
+        // Only the input panel and the path row hold half blocks in this state: the wordmark
+        // of a fresh session has half blocks of its own.
+        let panel = text
+            .lines()
+            .skip(text.lines().count().saturating_sub(6))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!panel.contains('▄'));
+        assert_eq!(panel.contains('▀'), padded);
         terminal.backend_mut().assert_cursor_position((7, cursor_y));
     }
 }

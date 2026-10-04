@@ -476,7 +476,11 @@ fn editor_has_full_row_padding_and_status_keeps_half_height_padding() {
     let text = screen(&terminal);
     assert!(text.lines().nth(19).unwrap().contains("DRAFT"));
     assert!(text.lines().nth(21).unwrap().contains("0.0%/272K"));
-    assert_eq!(app.message_area.height, 18);
+    // The new session keeps the top rows for the wordmark, above the transcript.
+    assert_eq!(
+        app.message_area.height,
+        18 - super::logo::height(true, 80, 18)
+    );
     for y in [18, 20] {
         assert!(text.lines().nth(usize::from(y)).unwrap().trim().is_empty());
         for x in 0..80 {
