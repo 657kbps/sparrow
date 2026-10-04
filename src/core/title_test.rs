@@ -17,6 +17,8 @@ struct Mock {
     outcome: AtomicUsize,
     tool_first: bool,
     fail_main: AtomicBool,
+    block_main: AtomicBool,
+    main_permits: tokio::sync::Semaphore,
 }
 struct StreamGuard {
     mock: Arc<Mock>,
@@ -89,6 +91,9 @@ async fn model_mock(
             .unwrap();
     }
     let count = mock.main_calls.fetch_add(1, Ordering::Relaxed);
+    if mock.block_main.load(Ordering::Relaxed) {
+        mock.main_permits.acquire().await.unwrap().forget();
+    }
     if mock.fail_main.load(Ordering::Relaxed) {
         return HttpResponse::builder()
             .status(503)
@@ -123,6 +128,8 @@ impl Fixture {
             outcome: AtomicUsize::new(0),
             tool_first,
             fail_main: AtomicBool::new(false),
+            block_main: AtomicBool::new(false),
+            main_permits: tokio::sync::Semaphore::new(0),
         });
         let app = axum::Router::new()
             .route("/main/v1/chat/completions", axum::routing::post(model_mock))
@@ -161,6 +168,9 @@ impl Fixture {
             .call("agent.prompt", json!({"text":text}))
             .await
             .unwrap();
+        self.finished_turn().await;
+    }
+    async fn finished_turn(&self) {
         let mut changes = self.service.subscribe();
         tokio::time::timeout(Duration::from_secs(3), async {
             while self.service.state().await.unwrap().busy {
@@ -169,6 +179,42 @@ impl Fixture {
         })
         .await
         .unwrap();
+    }
+    async fn title_before_main_reply(&self) {
+        self.mock.block_main.store(true, Ordering::Relaxed);
+        // Submit directly: prompt() would wait for the blocked conversation turn.
+        self.service
+            .call("agent.prompt", json!({"text":"请修复请求问题"}))
+            .await
+            .unwrap();
+        self.wait_count(&self.mock.main_calls, 1).await;
+        self.wait_count(&self.mock.waiting, 1).await;
+        self.mock.permits.add_permits(1);
+        self.finished_titles().await;
+
+        let state = self.service.state().await.unwrap();
+        assert!(state.busy, "the main model must still be blocked");
+        assert_eq!(state.session_title, "修复首轮请求问题");
+        assert_eq!(state.error, None);
+        let saved = self.saved(None).await;
+        assert_eq!(saved.title.as_deref(), Some("修复首轮请求问题"));
+        assert_eq!(saved.first_user_message(), Some("请修复请求问题"));
+        assert!(
+            saved
+                .messages
+                .iter()
+                .all(|message| message.text != "首轮最终回复")
+        );
+        let requests = self.mock.requests.lock().await;
+        let body = &requests
+            .iter()
+            .find(|(_, _, body)| body["model"] == "title")
+            .unwrap()
+            .2;
+        assert_eq!(
+            quoted_transcript(body),
+            json!([{"role":"user","content":"请修复请求问题"}])
+        );
     }
     async fn wait_count(&self, counter: &AtomicUsize, expected: usize) {
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -201,19 +247,71 @@ impl Fixture {
         let _ = self.server.await;
     }
 }
-fn quoted_pair(body: &Value) -> Value {
+fn quoted_transcript(body: &Value) -> Value {
     serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap()
 }
 
 #[tokio::test]
-async fn title_uses_only_first_user_and_final_reply_with_a_separate_tool_free_model() {
+async fn title_is_saved_before_first_reply_and_survives_turn_completion() {
+    let f = Fixture::new(Some("aux/title"), false, 0).await;
+    f.title_before_main_reply().await;
+
+    f.mock.main_permits.add_permits(1);
+    f.finished_turn().await;
+    let state = f.service.state().await.unwrap();
+    assert!(!state.busy);
+    assert_eq!(state.error, None);
+    assert_eq!(state.session_title, "修复首轮请求问题");
+    let saved = f.saved(None).await;
+    assert_eq!(saved.title.as_deref(), Some("修复首轮请求问题"));
+    assert_eq!(saved.first_user_message(), Some("请修复请求问题"));
+    assert!(saved.messages.iter().any(|message| {
+        message.role == "assistant"
+            && message.text == "首轮最终回复"
+            && message.finished_at.is_some()
+    }));
+    assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 1);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn title_is_saved_before_first_reply_and_survives_turn_cancellation() {
+    let f = Fixture::new(Some("aux/title"), false, 0).await;
+    f.title_before_main_reply().await;
+
+    // No main permit is released: cancellation must not need a model reply.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        f.service.call("agent.cancel", json!({})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let state = f.service.state().await.unwrap();
+    assert!(!state.busy);
+    assert_eq!(state.error, None);
+    assert_eq!(state.session_title, "修复首轮请求问题");
+    let saved = f.saved(None).await;
+    assert_eq!(saved.title.as_deref(), Some("修复首轮请求问题"));
+    assert_eq!(saved.first_user_message(), Some("请修复请求问题"));
+    assert!(
+        saved
+            .messages
+            .iter()
+            .all(|message| message.text != "首轮最终回复")
+    );
+    assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 1);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn title_uses_only_the_first_user_message_with_a_separate_tool_free_model() {
     let f = Fixture::new(Some("aux/title"), true, 0).await;
     let mut catalog = f.service.subscribe_catalog();
     f.prompt("请修复请求问题").await;
     f.wait_count(&f.mock.waiting, 1).await;
     let before = f.service.state().await.unwrap();
     let activity = f.saved(None).await.last_activity_at();
-    assert!(f.saved(None).await.first_reply_complete);
     assert_eq!(f.saved(None).await.title, None);
     assert!(!before.busy);
     let requests = f.mock.requests.lock().await;
@@ -228,8 +326,8 @@ async fn title_uses_only_first_user_and_final_reply_with_a_separate_tool_free_mo
     assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
     assert_eq!(body["messages"].as_array().unwrap().len(), 2);
     assert_eq!(
-        quoted_pair(body),
-        json!([{"role":"user","content":"请修复请求问题"},{"role":"assistant","content":"首轮最终回复"}])
+        quoted_transcript(body),
+        json!([{"role":"user","content":"请修复请求问题"}])
     );
     let wire = body.to_string();
     for excluded in [
@@ -239,6 +337,7 @@ async fn title_uses_only_first_user_and_final_reply_with_a_separate_tool_free_mo
         "private project instructions",
         "tool_calls",
         "reasoning_content",
+        "首轮最终回复",
     ] {
         assert!(
             !wire.contains(excluded),
@@ -377,7 +476,7 @@ async fn switching_sessions_does_not_cancel_old_titles_or_change_latest_pointer(
 }
 
 #[tokio::test]
-async fn exit_interrupts_titles_and_resume_retries_only_the_original_first_pair() {
+async fn exit_interrupts_titles_and_resume_retries_only_the_original_first_message() {
     let f = Fixture::new(Some("aux/title"), false, 0).await;
     f.mock.outcome.store(5, Ordering::Relaxed);
     f.prompt("original user message").await;
@@ -406,7 +505,10 @@ async fn exit_interrupts_titles_and_resume_retries_only_the_original_first_pair(
         .filter(|(_, _, b)| b["model"] == "title")
         .collect();
     assert_eq!(bodies.len(), 2);
-    assert_eq!(quoted_pair(&bodies[0].2), quoted_pair(&bodies[1].2));
+    assert_eq!(
+        quoted_transcript(&bodies[0].2),
+        quoted_transcript(&bodies[1].2)
+    );
     assert!(!bodies[1].2.to_string().contains("later user message"));
     drop(requests);
     f.mock.permits.add_permits(1);
@@ -426,7 +528,7 @@ async fn exit_interrupts_titles_and_resume_retries_only_the_original_first_pair(
 }
 
 #[tokio::test]
-async fn reload_enabling_auxiliary_model_generates_missing_title_from_the_first_pair_once() {
+async fn reload_enabling_auxiliary_model_generates_missing_title_from_the_first_message_once() {
     for auxiliary in [None, Some("")] {
         let f = Fixture::new(auxiliary, false, 0).await;
         f.prompt("original first user").await;
@@ -434,7 +536,6 @@ async fn reload_enabling_auxiliary_model_generates_missing_title_from_the_first_
         assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 0);
         let before = f.service.state().await.unwrap();
         let saved = f.saved(None).await;
-        assert!(saved.first_reply_complete);
         assert_eq!(saved.title, None);
         let path = f.home.path().join(".config/sparrow/config.json");
         let mut config: Value =
@@ -461,11 +562,8 @@ async fn reload_enabling_auxiliary_model_generates_missing_title_from_the_first_
             .unwrap()
             .2;
         assert_eq!(
-            quoted_pair(body),
-            json!([
-                {"role":"user", "content":"original first user"},
-                {"role":"assistant", "content":"首轮最终回复"}
-            ])
+            quoted_transcript(body),
+            json!([{"role":"user", "content":"original first user"}])
         );
         drop(requests);
 
@@ -487,14 +585,11 @@ async fn reload_enabling_auxiliary_model_generates_missing_title_from_the_first_
 }
 
 #[tokio::test]
-async fn reload_does_not_generate_titles_without_a_completed_first_reply_or_auxiliary_model() {
-    for auxiliary in [None, Some(""), Some("aux/title")] {
+async fn reload_does_not_generate_titles_without_a_first_user_message_or_auxiliary_model() {
+    for auxiliary in [None, Some("")] {
         let f = Fixture::new(auxiliary, false, 0).await;
         f.service.call("agent.reload", json!({})).await.unwrap();
         assert!(f.service.shared.title_jobs.lock().await.is_empty());
-        if auxiliary == Some("aux/title") {
-            f.mock.fail_main.store(true, Ordering::Relaxed);
-        }
         f.prompt("first user").await;
         f.service.call("agent.reload", json!({})).await.unwrap();
         assert!(f.service.shared.title_jobs.lock().await.is_empty());
@@ -502,6 +597,11 @@ async fn reload_does_not_generate_titles_without_a_completed_first_reply_or_auxi
         assert_eq!(f.saved(None).await.title, None);
         f.stop().await;
     }
+    let f = Fixture::new(Some("aux/title"), false, 0).await;
+    f.service.call("agent.reload", json!({})).await.unwrap();
+    assert!(f.service.shared.title_jobs.lock().await.is_empty());
+    assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 0);
+    f.stop().await;
 }
 
 #[tokio::test]
@@ -593,13 +693,30 @@ async fn shutdown_cancels_titles_for_both_active_and_inactive_sessions() {
 }
 
 #[tokio::test]
-async fn failed_first_reply_is_not_mistaken_for_a_completed_turn_on_resume() {
+async fn failed_first_reply_still_titles_the_session_from_the_first_message() {
     let f = Fixture::new(Some("aux/title"), false, 0).await;
     f.mock.fail_main.store(true, Ordering::Relaxed);
     f.prompt("failed first user").await;
     assert!(f.service.state().await.unwrap().error.is_some());
-    assert!(!f.saved(None).await.first_reply_complete);
-    assert!(f.service.shared.title_jobs.lock().await.is_empty());
+    f.wait_count(&f.mock.waiting, 1).await;
+    let requests = f.mock.requests.lock().await;
+    let body = &requests
+        .iter()
+        .find(|(_, _, body)| body["model"] == "title")
+        .unwrap()
+        .2;
+    assert_eq!(
+        quoted_transcript(body),
+        json!([{"role":"user","content":"failed first user"}])
+    );
+    drop(requests);
+    f.mock.permits.add_permits(1);
+    f.finished_titles().await;
+    assert_eq!(
+        f.saved(None).await.title.as_deref(),
+        Some("修复首轮请求问题")
+    );
+    // Resuming an already titled session must not generate another title.
     let id = f.service.state().await.unwrap().session_id;
     f.service.call("session.new", json!({})).await.unwrap();
     f.service
@@ -607,7 +724,7 @@ async fn failed_first_reply_is_not_mistaken_for_a_completed_turn_on_resume() {
         .await
         .unwrap();
     assert!(f.service.shared.title_jobs.lock().await.is_empty());
-    assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 1);
     f.stop().await;
 }
 

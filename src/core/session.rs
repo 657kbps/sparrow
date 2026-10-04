@@ -117,8 +117,6 @@ pub struct Session {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
-    pub first_reply_complete: bool,
-    #[serde(default)]
     pub instructions: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_instructions: Option<String>,
@@ -149,7 +147,6 @@ impl Session {
             thinking_level: selection.thinking.clone(),
             messages: vec![],
             title: None,
-            first_reply_complete: false,
             instructions,
             initial_instructions: None,
             initial_tools: None,
@@ -191,25 +188,12 @@ impl Session {
         self.model.clone_from(&selection.model.id);
         self.thinking_level.clone_from(&selection.thinking);
     }
-    pub fn first_reply(&self) -> Option<(&str, &str)> {
-        if !self.first_reply_complete {
-            return None;
-        }
-        let mut turn = self.messages.iter().skip_while(|m| m.role != "user");
-        let user = turn.next()?;
-        let assistant = turn
-            .take_while(|m| m.role != "user")
-            .filter(|m| {
-                m.role == "assistant"
-                    && m.calls.is_empty()
-                    && m.finished_at.is_some()
-                    && !m.is_error
-            })
-            .last()?;
-        if assistant.text.trim().is_empty() {
-            return None;
-        }
-        Some((&user.text, &assistant.text))
+    pub fn first_user_message(&self) -> Option<&str> {
+        self.messages
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| m.text.trim())
+            .filter(|text| !text.is_empty())
     }
     pub fn title(&self) -> String {
         if let Some(title) = self
@@ -220,11 +204,8 @@ impl Session {
         {
             return title.chars().take(200).collect();
         }
-        self.messages
-            .iter()
-            .find(|m| m.role == "user")
-            .map(|m| m.text.trim().chars().take(200).collect())
-            .filter(|s: &String| !s.is_empty())
+        self.first_user_message()
+            .map(|text| text.chars().take(200).collect())
             .unwrap_or_else(|| "New session".into())
     }
     pub fn last_activity_at(&self) -> u64 {

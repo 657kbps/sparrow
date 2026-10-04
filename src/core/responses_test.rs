@@ -104,7 +104,6 @@ async fn responses_tool_loop_resizes_new_images_and_never_executes_incomplete_ca
         } else {
             assert_eq!(requests.len(), 2);
             assert!(state(&service).await.error.is_none());
-            assert!(saved.first_reply_complete);
             assert_eq!(
                 saved
                     .messages

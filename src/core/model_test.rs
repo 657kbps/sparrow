@@ -155,7 +155,7 @@ fn title_requests_honor_provider_compatibility_without_tools_or_reasoning_histor
         .model
         .thinking_level_map
         .insert("off".into(), "high".into());
-    let body = encoded_title_request("user", "reply", &selection, provider);
+    let body = encoded_title_request("user", &selection, provider);
     assert_eq!(body["thinking"]["type"], "disabled");
     assert!(body.get("reasoning_effort").is_none());
     assert_eq!(body["max_tokens"], 256);
@@ -164,19 +164,20 @@ fn title_requests_honor_provider_compatibility_without_tools_or_reasoning_histor
     assert!(body.get("store").is_none());
     assert!(!body.to_string().contains("reasoning_content"));
     assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
     selection.thinking = "medium".into();
-    let body = encoded_title_request("user", "reply", &selection, provider);
+    let body = encoded_title_request("user", &selection, provider);
     assert_eq!(body["thinking"]["type"], "enabled");
     assert_eq!(body["reasoning_effort"], "high");
     assert_eq!(body["max_tokens"], 1024);
     selection.model.compat.supports_developer_role = Some(true);
     selection.model.max_tokens = 12;
     assert_eq!(
-        encoded_title_request("user", "reply", &selection, provider)["max_tokens"],
+        encoded_title_request("user", &selection, provider)["max_tokens"],
         12
     );
     assert_eq!(
-        encoded_title_request("user", "reply", &selection, provider)["messages"][0]["role"],
+        encoded_title_request("user", &selection, provider)["messages"][0]["role"],
         "developer"
     );
 }

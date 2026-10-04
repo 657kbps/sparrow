@@ -230,6 +230,7 @@ impl Service {
             notice.finished_at = Some(now());
             let mut message = Message::user(requirement.into());
             message.display_text = Some(input.into());
+            let first_message = !next.messages.iter().any(|m| m.role == "user");
             next.messages.push(message);
             // This single snapshot commits directory, notice, model input and display text together.
             active.store.save_cancellable(&next, cancel).await.context(
@@ -239,6 +240,10 @@ impl Service {
             active.grants.clear();
             active.directory_error = None;
             active.error = None;
+            if first_message {
+                // The requirement is the session's first user message and can be titled now.
+                self.schedule_title(active).await;
+            }
             std::mem::replace(&mut active.mcp, manager)
         };
         self.changed();

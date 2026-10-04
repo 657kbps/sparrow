@@ -25,17 +25,13 @@ pub(super) fn encoded_request(
 }
 pub(super) fn encoded_title_request(
     user: &str,
-    assistant: &str,
     selection: &Selection,
     provider: &Provider,
 ) -> Value {
-    protocol::prepare(
-        provider,
-        &title_request(user, assistant, selection, provider),
-    )
-    .unwrap()
-    .request
-    .body
+    protocol::prepare(provider, &title_request(user, selection, provider))
+        .unwrap()
+        .request
+        .body
 }
 pub(super) fn encoded_summary_request(
     previous: &str,

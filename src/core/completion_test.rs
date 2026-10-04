@@ -40,7 +40,6 @@ async fn incomplete_tool_responses_never_execute_or_continue() {
             .await
             .unwrap()
             .unwrap();
-        assert!(!saved.first_reply_complete, "{mode}");
         assert_eq!(saved.messages[1].tokens, None, "{mode}");
         assert!(saved.messages[1].context_usage.is_none(), "{mode}");
         assert!(saved.messages[2].is_error, "{mode}");
@@ -79,7 +78,6 @@ async fn incomplete_text_responses_are_not_successful_turns() {
             .await
             .unwrap()
             .unwrap();
-        assert!(!saved.first_reply_complete, "{mode}");
         assert_eq!(saved.messages[1].tokens, None, "{mode}");
         assert!(saved.messages[1].context_usage.is_none(), "{mode}");
         service.close().await.unwrap();

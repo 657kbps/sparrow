@@ -12,7 +12,6 @@ pub(super) async fn generate(
     provider: &Provider,
     selection: &Selection,
     user: &str,
-    assistant: &str,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<String> {
@@ -20,7 +19,7 @@ pub(super) async fn generate(
     model::stream(
         client,
         provider,
-        model::title_request(user, assistant, selection, provider),
+        model::title_request(user, selection, provider),
         timeout,
         cancel,
         |chunk| {

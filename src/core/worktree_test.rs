@@ -899,8 +899,14 @@ async fn auxiliary_branch_model_does_not_change_main_selection_and_timeout_is_a_
     prompt(&service, "/worktree title task").await;
     assert_eq!(state(&service).await.model_name, "Mock");
     let requests = mock.requests.lock().await;
+    // The branch-name request is first; the title and conversation requests follow.
     assert_eq!(requests[0]["model"], "auxiliary");
-    assert_eq!(requests[1]["model"], "model");
+    assert!(
+        requests
+            .iter()
+            .any(|request| request["model"] == "model" && request.get("tools").is_some()),
+        "the conversation turn must keep using the main model"
+    );
     drop(requests);
     assert_ne!(saved(home.path(), &repo).await.cwd, repo.to_string_lossy());
     service.close().await.unwrap();

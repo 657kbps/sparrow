@@ -89,7 +89,7 @@ fn requests_convert_tools_images_history_and_auxiliary_prompts() {
     }
     selection.thinking = "off".into();
     for body in [
-        super::super::test_support::encoded_title_request("u", "a", &selection, &provider),
+        super::super::test_support::encoded_title_request("u", &selection, &provider),
         super::super::test_support::encoded_summary_request(
             "old",
             "transcript",

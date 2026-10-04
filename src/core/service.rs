@@ -112,7 +112,6 @@ struct TitleJob {
     selection: Selection,
     provider: config::Provider,
     user: String,
-    assistant: String,
     timeout: Duration,
 }
 
@@ -360,6 +359,8 @@ impl Service {
             "Working directory is unavailable; restore it or start a new session"
         );
         let manual_compaction = matches!(job, Job::Compact);
+        let first_prompt = matches!(job, Job::Prompt(_))
+            && !active.session.messages.iter().any(|m| m.role == "user");
         let worktree_input = match &job {
             Job::Prompt(text) if worktree::requirement(text).is_some() => {
                 ensure!(
@@ -431,6 +432,10 @@ impl Service {
             active.session.restored_input = previous_input;
             return Err(error).context("Cannot save session before starting generation");
         }
+        if first_prompt && worktree_input.is_none() {
+            // The title only needs the first user message, so it starts with the turn.
+            self.schedule_title(active).await;
+        }
         active.busy = true;
         active.error = None;
         active.cancel = CancellationToken::new();
@@ -452,25 +457,11 @@ impl Service {
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Generation task panicked")));
-            // A cancellation arriving after a complete reply must not erase retry
-            // eligibility (especially when shutdown races with this final save).
-            let successful_reply = result.is_ok() && !manual_compaction;
             let mut data = service.shared.data.lock().await;
             if let Some(active) = data.as_mut() {
                 let worktree_failed = active.session.worktree_attempt.is_some();
                 if worktree_failed {
                     service.fail_worktree(active, &result, cancel.is_cancelled());
-                }
-                let first_reply = successful_reply
-                    && active
-                        .session
-                        .messages
-                        .iter()
-                        .filter(|m| m.role == "user")
-                        .count()
-                        == 1;
-                if first_reply {
-                    active.session.first_reply_complete = true;
                 }
                 if let Err(error) = result
                     && !cancel.is_cancelled()
@@ -510,9 +501,6 @@ impl Service {
                 active.session.select(&active.selection);
                 if let Err(error) = active.store.save(&active.session).await {
                     active.error = Some(format!("Cannot save session: {error}"));
-                } else if first_reply {
-                    // Persist retry eligibility before starting this independent background task.
-                    service.schedule_title(active).await;
                 }
                 active.busy = false;
             }
@@ -534,7 +522,7 @@ impl Service {
         if self.shared.closing.load(Ordering::Relaxed) || active.session.title.is_some() {
             return;
         }
-        let Some((user, assistant)) = active.session.first_reply() else {
+        let Some(user) = active.session.first_user_message() else {
             return;
         };
         let selection = match active.models.auxiliary_selection(&active.config) {
@@ -559,7 +547,6 @@ impl Service {
             provider: active.models.providers[&selection.provider].clone(),
             selection,
             user: user.into(),
-            assistant: assistant.into(),
             timeout: Duration::from_millis(active.config.agent.request_timeout_ms),
         };
         let service = self.clone();
@@ -589,7 +576,6 @@ impl Service {
             &work.provider,
             &work.selection,
             &work.user,
-            &work.assistant,
             work.timeout,
             &self.shared.title_cancel,
         )
@@ -1489,7 +1475,7 @@ impl Service {
         active.selection = selection;
         active.mcp = manager;
         active.grants.clear();
-        // A newly enabled auxiliary model can title an already completed first turn.
+        // A newly enabled auxiliary model can title a session whose first user message is already saved.
         self.schedule_title(active).await;
         self.changed();
         log(

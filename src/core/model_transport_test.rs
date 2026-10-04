@@ -440,7 +440,6 @@ async fn titles_require_a_normal_finish_reason_for_both_transports() {
                 &provider,
                 &selection,
                 "goal",
-                "reply",
                 Duration::from_secs(2),
                 &CancellationToken::new(),
             )
