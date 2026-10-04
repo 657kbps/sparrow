@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {
     pub action: String,
     pub rule: String,

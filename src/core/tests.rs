@@ -6,6 +6,8 @@ mod completion_test;
 mod persistence_test;
 #[path = "reload_test.rs"]
 mod reload_test;
+#[path = "tool_batch_test.rs"]
+mod tool_batch_test;
 async fn state(service: &Service) -> crate::protocol::AgentState {
     service.state().await.unwrap()
 }
@@ -120,7 +122,10 @@ async fn mock(
             | "tool-checkpoint"
             | "tool-error-checkpoint"
             | "running-tool-checkpoint"
+            | "parallel-tools"
+            | "parallel-permission"
     ) && count == 0)
+        || (mode.starts_with("batch-") && count == 0)
         || (state.mode == "repeated-tool" && count % 2 == 0)
         || (state.mode == "tool-after-compaction" && count == 2 && !summary)
         || (state.mode == "many-tools" && count < 260)
@@ -144,6 +149,75 @@ async fn mock(
     if state.mode == "mcp-connect" && count == 0 {
         data["choices"][0]["delta"]["tool_calls"][0]["function"] =
             json!({"name":"mcp","arguments":"{\"connect\":\"slow\"}"});
+    }
+    if mode == "parallel-tools" && count == 0 {
+        // Each command only exits successfully once the other call has started.
+        // Written without `[`, substitutions or shell wrappers so the permission
+        // analyzer still classifies the batch as direct commands.
+        let peer = |first: &str, second: &str| {
+            format!(
+                "touch {first}.started; for round in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do test -f {second}.started && break; sleep 0.1; done; test -f {second}.started && printf {first} > {first}.done"
+            )
+        };
+        data["choices"][0]["delta"]["tool_calls"] = json!([
+            {"index":0,"id":"call-a","function":{"name":"bash","arguments":json!({"command":peer("a","b")}).to_string()}},
+            {"index":1,"id":"call-b","function":{"name":"bash","arguments":json!({"command":peer("b","a")}).to_string()}}
+        ]);
+    }
+    if mode == "parallel-permission" && count == 0 {
+        data["choices"][0]["delta"]["tool_calls"] = json!([
+            {"index":0,"id":"call-a","function":{"name":"bash","arguments":json!({"command":"printf a > prompt-a.done"}).to_string()}},
+            {"index":1,"id":"call-b","function":{"name":"bash","arguments":json!({"command":"printf b > prompt-b.done"}).to_string()}}
+        ]);
+    }
+    if mode.starts_with("batch-") && count == 0 {
+        let call = |index: usize, id: &str, name: &str, args: Value| json!({"index":index,"id":id,"function":{"name":name,"arguments":args.to_string()}});
+        data["choices"][0]["delta"]["tool_calls"] = match mode {
+            "batch-duplicate-id" | "batch-empty-id" => {
+                let id = if mode == "batch-empty-id" { "" } else { "duplicate" };
+                json!([
+                    call(0, id, "write", json!({"path":"first.txt","content":"a"})),
+                    call(1, id, "write", json!({"path":"second.txt","content":"b"}))
+                ])
+            }
+            "batch-file-order" => json!([
+                call(0, "write-first", "write", json!({"path":"shared.txt","content":"one"})),
+                call(1, "edit-second", "edit", json!({"path":"alias/shared.txt","edits":[{"oldText":"one","newText":"two"}]})),
+                call(2, "read-third", "read", json!({"path":"./shared.txt"})),
+                call(3, "write-last", "write", json!({"path":"shared.txt","content":"last"}))
+            ]),
+            "batch-out-of-order" => json!([
+                call(0, "slow", "bash", json!({"command":"touch a.started; while test ! -f release-a; do sleep 0.01; done; printf slow-result"})),
+                call(1, "fast", "bash", json!({"command":"printf fast-result"}))
+            ]),
+            "batch-many" => Value::Array((0..10).map(|index| {
+                call(index, &format!("job-{index}"), "bash", json!({"command":format!(
+                    "touch job-{index}.started; while test ! -f release-{index}; do sleep 0.01; done; printf result-{index}"
+                )}))
+            }).collect()),
+            "batch-stale-target" => json!([
+                call(0, "file", "write", json!({"path":"link/new.txt","content":"must not escape"})),
+                call(1, "permission", "bash", json!({"command":"printf done > prompt-b.done"}))
+            ]),
+            "batch-file-queue" => json!([
+                call(0, "file", "write", json!({"path":"link/new.txt","content":"must not escape"}))
+            ]),
+            "batch-independent-files" => json!([
+                call(0, "blocked-read", "read", json!({"path":"left.txt"})),
+                call(1, "independent-write", "write", json!({"path":"right.txt","content":"right"})),
+                call(2, "ordered-edit", "edit", json!({"path":"right.txt","edits":[{"oldText":"right","newText":"done"}]}))
+            ]),
+            "batch-host-barrier" => json!([
+                call(0, "host-first", "bash", json!({"command":"touch host.started; while test ! -f release-host; do sleep 0.01; done; printf created > from-bash.txt"})),
+                call(1, "file-second", "read", json!({"path":"from-bash.txt"})),
+                call(2, "host-last", "bash", json!({"command":"test -f from-bash.txt && printf last"}))
+            ]),
+            "batch-mixed-errors" => json!([
+                call(0, "invalid", "write", json!({"path":"","content":"invalid"})),
+                call(1, "valid", "write", json!({"path":"valid.txt","content":"valid"}))
+            ]),
+            _ => panic!("Unknown batch test mode"),
+        };
     }
     if mode == "running-tool-checkpoint" && count == 0 {
         data["choices"][0]["delta"]["tool_calls"][0]["function"] = json!({
@@ -610,6 +684,122 @@ async fn wait_requests(mock: &MockState, count: usize) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn tool_calls_in_one_message_run_concurrently_and_keep_call_order() {
+    let (home, service, mock, server) = fixture("parallel-tools", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"rendezvous"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert_eq!(snapshot.error, None);
+    // Both commands reach their peer marker only while the other call is in flight;
+    // a sequential batch fails the first command with `missing-peer`.
+    for done in ["a.done", "b.done"] {
+        assert_eq!(
+            tokio::fs::read_to_string(home.path().join(done))
+                .await
+                .unwrap(),
+            &done[..1]
+        );
+    }
+    let tools: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter(|item| item.tool_name.is_some())
+        .collect();
+    assert_eq!(tools.len(), 2);
+    assert!(tools[0].command.as_deref().unwrap().contains("a.started"));
+    assert!(tools[1].command.as_deref().unwrap().contains("b.started"));
+    assert!(
+        tools
+            .iter()
+            .all(|item| item.status.as_deref() == Some("success"))
+    );
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let assistant = messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap();
+    let calls: Vec<_> = assistant["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| call["id"].clone())
+        .collect();
+    assert_eq!(calls, vec![json!("call-a"), json!("call-b")]);
+    let results: Vec<_> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["tool_call_id"].clone())
+        .collect();
+    assert_eq!(results, vec![json!("call-a"), json!("call-b")]);
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+#[tokio::test]
+async fn batch_permissions_are_asked_before_any_tool_runs() {
+    let (home, service, _, server) = fixture("parallel-permission", json!({"*":"ask"})).await;
+    service
+        .call("agent.prompt", json!({"text":"two prompts"}))
+        .await
+        .unwrap();
+    let first = wait_permission(&service).await;
+    assert!(
+        first
+            .full_command
+            .as_deref()
+            .unwrap()
+            .contains("prompt-a.done")
+    );
+    service
+        .call(
+            "permission.respond",
+            json!({"id":first.id,"decision":"allow_once"}),
+        )
+        .await
+        .unwrap();
+    let second = wait_permission(&service).await;
+    assert_ne!(second.id, first.id);
+    assert!(
+        second
+            .full_command
+            .as_deref()
+            .unwrap()
+            .contains("prompt-b.done")
+    );
+    // The batch settles every approval before the first side effect runs.
+    assert!(!home.path().join("prompt-a.done").exists());
+    assert!(!home.path().join("prompt-b.done").exists());
+    service
+        .call(
+            "permission.respond",
+            json!({"id":second.id,"decision":"allow_once"}),
+        )
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert_eq!(snapshot.error, None);
+    assert!(home.path().join("prompt-a.done").exists());
+    assert!(home.path().join("prompt-b.done").exists());
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .filter(|item| item.tool_name.is_some())
+            .all(|item| item.status.as_deref() == Some("success"))
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]

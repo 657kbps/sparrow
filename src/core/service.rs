@@ -11,9 +11,10 @@ use crate::{
     protocol::{AgentState, ItemKind, PermissionRequest, PermissionScope},
 };
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -27,6 +28,57 @@ use tokio_util::sync::CancellationToken;
 enum Job {
     Prompt(String),
     Compact,
+}
+
+/// Upper bound on tool calls executing at the same time within one batch.
+const MAX_PARALLEL_TOOLS: usize = 8;
+
+/// Outcome of preparing one tool call, before any host side effect.
+enum PreparedToolCall {
+    /// Validated and approved arguments, ready to execute.
+    Ready(PreparedTool),
+    /// Failed validation or permissions; recorded as an error result instead of running.
+    Rejected(ToolOutput),
+}
+
+struct PreparedTool {
+    args: Value,
+    permission: ToolPermission,
+}
+impl PreparedTool {
+    fn file_target(&self, name: &str) -> Option<&Path> {
+        self.permission
+            .target
+            .as_deref()
+            .filter(|_| matches!(name, "read" | "write" | "edit"))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ToolPermission {
+    checks: Vec<permissions::Check>,
+    target: Option<PathBuf>,
+}
+
+// Opaque host tools may have arbitrary side effects. Keep them apart from file
+// tools; dependencies between opaque calls must be split into separate turns.
+fn tool_calls_conflict(
+    left: &(ToolCall, PreparedToolCall),
+    right: &(ToolCall, PreparedToolCall),
+) -> bool {
+    let (PreparedToolCall::Ready(left_tool), PreparedToolCall::Ready(right_tool)) =
+        (&left.1, &right.1)
+    else {
+        return false;
+    };
+    match (
+        left_tool.file_target(&left.0.name),
+        right_tool.file_target(&right.0.name),
+    ) {
+        (Some(left), Some(right)) => left.starts_with(right) || right.starts_with(left),
+        (None, None) => false,
+        _ => true,
+    }
 }
 
 struct PermissionReply {
@@ -583,38 +635,141 @@ impl Service {
             if calls.is_empty() {
                 return Ok(());
             }
-            for call in calls {
-                if cancel.is_cancelled() {
-                    bail!("Generation cancelled");
-                }
-                self.execute_tool(
-                    call,
-                    &config,
-                    &manager,
-                    cancel,
-                    selection.model.input.iter().any(|v| v == "image"),
-                )
-                .await?;
-            }
+            self.execute_tools(
+                calls,
+                &config,
+                &manager,
+                cancel,
+                selection.model.input.iter().any(|v| v == "image"),
+            )
+            .await?;
         }
     }
-    async fn execute_tool(
+    /// Execute one assistant message's tool calls.
+    ///
+    /// Permissions are settled serially before execution. Independent calls execute
+    /// concurrently; conflicting file accesses retain call order. One coordinator
+    /// persists completed results before starting more calls, and drains in-flight
+    /// operations safely if persistence fails. Message indices fix transcript order.
+    async fn execute_tools(
         &self,
-        call: ToolCall,
+        calls: Vec<ToolCall>,
         config: &Config,
         manager: &Arc<Manager>,
         cancel: &CancellationToken,
         images: bool,
     ) -> Result<()> {
+        let mut ids = HashSet::new();
+        for call in &calls {
+            ensure!(!call.id.is_empty(), "Tool call ID is empty");
+            ensure!(ids.insert(&call.id), "Duplicate tool call ID: {}", call.id);
+        }
+        let mut prepared = Vec::with_capacity(calls.len());
+        for call in calls {
+            ensure!(!cancel.is_cancelled(), "Generation cancelled");
+            let outcome = self.prepare_tool(&call, config, manager, cancel).await;
+            prepared.push((call, outcome));
+        }
+        ensure!(!cancel.is_cancelled(), "Generation cancelled");
+        let first_message = {
+            let mut data = self.shared.data.lock().await;
+            let active = data.as_mut().context("Agent unavailable")?;
+            let first_message = active.session.messages.len();
+            // Persist every tool intention before any side effect runs. Save failures
+            // abort the turn, rather than becoming tool errors that could allow later
+            // tools to run without durable records.
+            for (call, _) in &prepared {
+                active.session.messages.push(Message {
+                    role: "tool".into(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    started_at: now(),
+                    ..Message::default()
+                });
+            }
+            active.session.select(&active.selection);
+            active
+                .store
+                .save(&active.session)
+                .await
+                .context("Cannot save session before executing tools")?;
+            self.changed();
+            first_message
+        };
+        let dependencies: Vec<Vec<usize>> = prepared
+            .iter()
+            .enumerate()
+            .map(|(index, current)| {
+                (0..index)
+                    .filter(|&previous| tool_calls_conflict(current, &prepared[previous]))
+                    .collect()
+            })
+            .collect();
+        let mut pending: VecDeque<_> = prepared.into_iter().enumerate().collect();
+        let mut completed = vec![false; dependencies.len()];
+        let batch_cancel = cancel.child_token();
+        let run_cancel = &batch_cancel;
+        let mut running = FuturesUnordered::new();
+        let mut failure = None;
+        loop {
+            if failure.is_none() && !cancel.is_cancelled() {
+                while running.len() < MAX_PARALLEL_TOOLS {
+                    let Some(position) = pending.iter().position(|(index, _)| {
+                        dependencies[*index].iter().all(|&prior| completed[prior])
+                    }) else {
+                        break;
+                    };
+                    let (index, (call, outcome)) = pending.remove(position).unwrap();
+                    running.push(async move {
+                        let output = match outcome {
+                            PreparedToolCall::Ready(prepared) => {
+                                self.run_tool(&call, prepared, config, manager, run_cancel, images)
+                                    .await
+                            }
+                            PreparedToolCall::Rejected(output) => output,
+                        };
+                        (index, call, output)
+                    });
+                }
+            }
+            let Some((index, call, output)) = running.next().await else {
+                break;
+            };
+            if let Err(error) = self
+                .record_tool_result(first_message + index, &call, output, images)
+                .await
+                && failure.is_none()
+            {
+                failure = Some(error);
+                // Never drop in-flight filesystem writes. Cancel cancellable tools
+                // and continue polling every started call to its safe completion.
+                batch_cancel.cancel();
+            }
+            completed[index] = true;
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        ensure!(!cancel.is_cancelled(), "Generation cancelled");
+        Ok(())
+    }
+    /// Validate a call and settle its permissions without touching the host.
+    async fn prepare_tool(
+        &self,
+        call: &ToolCall,
+        config: &Config,
+        manager: &Manager,
+        cancel: &CancellationToken,
+    ) -> PreparedToolCall {
         let result = async {
             let args: Value =
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
             tools::validate(&call.name, &args)?;
             let mut approved = HashSet::new();
             for attempt in 0..16 {
-                let checks = self.tool_checks(config, manager, &call.name, &args)?;
+                let permission = self.tool_permission(call, &args, config, manager)?;
                 // Denials take precedence over every approval, including session grants.
-                if let Some(check) = checks.iter().find(|c| c.action == "deny") {
+                if let Some(check) = permission.checks.iter().find(|c| c.action == "deny") {
                     bail!(
                         "Permission denied: {}{}",
                         check.rule,
@@ -625,22 +780,13 @@ impl Service {
                             .unwrap_or_default()
                     );
                 }
-                let path = args["path"]
-                    .as_str()
-                    .or_else(|| args["args"]["path"].as_str());
-                let target = path
-                    .map(|path| {
-                        permissions::canonical(&permissions::resolve(
-                            path,
-                            &self.shared.cwd,
-                            &self.shared.home,
-                        ))
-                    })
-                    .transpose()?
+                let target = permission
+                    .target
+                    .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let mut confirmed = false;
-                for check in checks.into_iter().filter(|c| c.action == "ask") {
+                for check in permission.checks.iter().filter(|c| c.action == "ask") {
                     let key = format!(
                         "{}:{}:{}:{target}",
                         check.surface,
@@ -650,86 +796,136 @@ impl Service {
                     if approved.contains(&key) {
                         continue;
                     }
-                    self.authorize(&call, &args, check, cancel).await?;
+                    self.authorize(call, &args, check.clone(), cancel).await?;
                     approved.insert(key);
                     confirmed = true;
                 }
                 // Re-evaluate after waiting: the target or its symlinks may have changed.
                 if !confirmed {
-                    break;
+                    ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
+                    return Ok(PreparedTool { args, permission });
                 }
                 ensure!(attempt < 15, "Permission targets kept changing; try again");
             }
-            ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
-            Ok(args)
+            bail!("Permission targets kept changing; try again")
         }
         .await;
-        let result = match result {
-            Ok(args) => {
-                {
-                    let mut data = self.shared.data.lock().await;
-                    let active = data.as_mut().context("Agent unavailable")?;
-                    active.session.messages.push(Message {
-                        role: "tool".into(),
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        started_at: now(),
-                        ..Message::default()
-                    });
-                    active.session.select(&active.selection);
-                    // Save failures abort the turn, rather than becoming a tool error
-                    // that could allow later tools to run without durable records.
-                    active
-                        .store
-                        .save(&active.session)
-                        .await
-                        .context("Cannot save session before executing tool")?;
-                    self.changed();
-                }
-                ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
-                if call.name == "mcp" {
-                    manager.execute(args, cancel).await
-                } else {
-                    tools::execute(
-                        &call.name,
-                        args,
-                        &self.shared.cwd,
-                        &self.shared.home,
-                        cancel,
-                        images,
-                    )
-                    .await
-                }
+        match result {
+            Ok(args) => PreparedToolCall::Ready(args),
+            // Validation and permission failures become model-visible results.
+            // The coordinator handles cancellation and persistence failures.
+            Err(error) => PreparedToolCall::Rejected(ToolOutput {
+                text: logging::redact(&error.to_string()),
+                is_error: true,
+                images: vec![],
+            }),
+        }
+    }
+    fn tool_permission(
+        &self,
+        call: &ToolCall,
+        args: &Value,
+        config: &Config,
+        manager: &Manager,
+    ) -> Result<ToolPermission> {
+        let target = args["path"]
+            .as_str()
+            .or_else(|| args["args"]["path"].as_str())
+            .map(|path| {
+                permissions::canonical(&permissions::resolve(
+                    path,
+                    &self.shared.cwd,
+                    &self.shared.home,
+                ))
+            })
+            .transpose()?;
+        Ok(ToolPermission {
+            checks: self.tool_checks(config, manager, &call.name, args)?,
+            // MCP may affect more than its optional path argument; it stays opaque
+            // for scheduling, but the path is still part of permission verification.
+            target,
+        })
+    }
+    /// Run one prepared call against the host.
+    async fn run_tool(
+        &self,
+        call: &ToolCall,
+        prepared: PreparedTool,
+        config: &Config,
+        manager: &Arc<Manager>,
+        cancel: &CancellationToken,
+        images: bool,
+    ) -> ToolOutput {
+        let result = async {
+            ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
+            let _file_guard = match prepared.file_target(&call.name) {
+                Some(path) => Some(tools::lock_file(path, cancel).await?),
+                None => None,
+            };
+            // Recheck after all permission waits, scheduling and file-lock waits.
+            // Changed targets are rejected rather than prompting concurrently. This
+            // narrows the check/use window; host tools are not a filesystem sandbox.
+            ensure!(
+                self.tool_permission(call, &prepared.args, config, manager)? == prepared.permission,
+                "Permission target or rules changed before execution; submit a new call"
+            );
+            ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
+            if call.name == "mcp" {
+                manager.execute(prepared.args, cancel).await
+            } else if call.name == "bash" {
+                tools::execute(
+                    &call.name,
+                    prepared.args,
+                    &self.shared.cwd,
+                    &self.shared.home,
+                    cancel,
+                    images,
+                )
+                .await
+            } else {
+                tools::execute_unlocked(
+                    &call.name,
+                    prepared.args,
+                    &self.shared.cwd,
+                    &self.shared.home,
+                    cancel,
+                    images,
+                )
+                .await
             }
-            Err(error) => Err(error),
-        };
-        let output = match result {
+        }
+        .await;
+        match result {
             Ok(output) => output,
             Err(error) => ToolOutput {
                 text: logging::redact(&error.to_string()),
                 is_error: true,
                 images: vec![],
             },
-        };
+        }
+    }
+    /// Write one result into its placeholder and persist it.
+    async fn record_tool_result(
+        &self,
+        message_index: usize,
+        call: &ToolCall,
+        output: ToolOutput,
+        images: bool,
+    ) -> Result<()> {
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Agent unavailable")?;
-        let message = if active
+        let message = active
             .session
             .messages
-            .last()
-            .is_some_and(|m| m.role == "tool" && m.tool_call_id == call.id)
-        {
-            active.session.messages.last_mut().unwrap()
-        } else {
-            active.session.messages.push(Message {
-                role: "tool".into(),
-                tool_call_id: call.id,
-                tool_name: call.name,
-                started_at: now(),
-                ..Message::default()
-            });
-            active.session.messages.last_mut().unwrap()
-        };
+            .get_mut(message_index)
+            .context("Missing tool result placeholder")?;
+        ensure!(
+            message.role == "tool"
+                && message.tool_call_id == call.id
+                && message.tool_name == call.name
+                && message.finished_at.is_none(),
+            "Invalid tool result placeholder"
+        );
         message.text = if message.tool_name == "bash" {
             output.text
         } else {
@@ -1260,10 +1456,6 @@ impl Service {
         result
     }
 }
-#[cfg(test)]
-#[path = "title_test.rs"]
-mod title_test;
-
 fn restored_selection(config: &Config, models: &Models, session: &Session) -> Result<Selection> {
     if models.find(&session.provider, &session.model).is_some() {
         models.select(
@@ -1295,4 +1487,72 @@ async fn instructions(home: &Path, cwd: &Path) -> Result<String> {
         }
     }
     Ok(sections.join("\n\n"))
+}
+
+#[cfg(test)]
+#[path = "title_test.rs"]
+mod title_test;
+
+#[cfg(test)]
+mod tool_result_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn results_use_exact_slots_and_invalid_slots_never_append_messages() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(root.path().into(), root.path().into()).unwrap();
+        service
+            .call("agent.initialize", json!({"resume":false}))
+            .await
+            .unwrap();
+        let first = ToolCall {
+            id: "same".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        };
+        let second = ToolCall {
+            id: "same".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        };
+        {
+            let mut data = service.shared.data.lock().await;
+            let active = data.as_mut().unwrap();
+            active.session.messages.push(Message::user("test".into()));
+            for call in [&first, &second] {
+                active.session.messages.push(Message {
+                    role: "tool".into(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    started_at: now(),
+                    ..Message::default()
+                });
+            }
+        }
+        // Even if validation were bypassed, duplicate IDs cannot swap internal
+        // results or cause truncation according to the other tool's name.
+        service
+            .record_tool_result(1, &first, ToolOutput::text("bash-result".into()), false)
+            .await
+            .unwrap();
+        service
+            .record_tool_result(2, &second, ToolOutput::text("read-result".into()), false)
+            .await
+            .unwrap();
+        for index in [0, 1, 3, usize::MAX] {
+            assert!(
+                service
+                    .record_tool_result(index, &first, ToolOutput::text("bad".into()), false)
+                    .await
+                    .is_err()
+            );
+        }
+        let data = service.shared.data.lock().await;
+        let messages = &data.as_ref().unwrap().session.messages;
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].text, "bash-result");
+        assert_eq!(messages[2].text, "read-result");
+        drop(data);
+        service.close().await.unwrap();
+    }
 }

@@ -2,7 +2,14 @@ use super::permissions::resolve;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, LazyLock, Mutex, Weak},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
@@ -115,13 +122,36 @@ pub async fn execute(
     accepts_images: bool,
 ) -> Result<ToolOutput> {
     validate(name, &args)?;
+    if matches!(name, "read" | "write" | "edit") {
+        let path = resolve(args["path"].as_str().context("Missing path")?, cwd, home);
+        with_file_mutation(
+            &path,
+            cancel,
+            execute_unlocked(name, args, cwd, home, cancel, accepts_images),
+        )
+        .await
+    } else {
+        execute_unlocked(name, args, cwd, home, cancel, accepts_images).await
+    }
+}
+// The service also uses this entry point after taking a file lock and checking
+// permissions under that lock. Do not acquire the same lock a second time.
+pub(super) async fn execute_unlocked(
+    name: &str,
+    args: Value,
+    cwd: &Path,
+    home: &Path,
+    cancel: &CancellationToken,
+    accepts_images: bool,
+) -> Result<ToolOutput> {
+    validate(name, &args)?;
     match name {
         "read" => tokio::select! {
             _ = cancel.cancelled() => bail!("Read cancelled"),
             result = read(serde_json::from_value(args)?, cwd, home, accepts_images) => result,
         },
-        "write" => write(serde_json::from_value(args)?, cwd, home).await,
-        "edit" => edit(serde_json::from_value(args)?, cwd, home).await,
+        "write" => write(serde_json::from_value(args)?, cwd, home, cancel).await,
+        "edit" => edit(serde_json::from_value(args)?, cwd, home, cancel).await,
         "bash" => bash(serde_json::from_value(args)?, cwd, cancel).await,
         _ => bail!("Unknown tool"),
     }
@@ -223,11 +253,70 @@ async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> 
     }
     Ok(ToolOutput::text(output))
 }
-async fn write(args: WriteArgs, cwd: &Path, home: &Path) -> Result<ToolOutput> {
+/// Serialize built-in accesses to one canonical path, including reads, so readers
+/// cannot observe an in-flight write. Missing ancestors and dangling symlinks use
+/// the same resolution as permissions. Hard links and external writers are not
+/// covered; batch call order is enforced separately by the service coordinator.
+static FILE_MUTATIONS: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+pub(super) async fn lock_file(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    ensure!(!cancel.is_cancelled(), "File access cancelled");
+    let key = super::permissions::canonical(path)?;
+    let lock = {
+        // No user operation runs under this registry mutex. Recover its mapping
+        // after poisoning without discarding locks still held by other callers.
+        let mut queues = FILE_MUTATIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        queues.retain(|_, queue| queue.strong_count() > 0);
+        match queues.get(&key).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                queues.insert(key.clone(), Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    let guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => bail!("File access cancelled"),
+        guard = lock.lock_owned() => guard,
+    };
+    ensure!(
+        super::permissions::canonical(path)? == key,
+        "File target changed while waiting for its lock"
+    );
+    Ok(guard)
+}
+pub async fn with_file_mutation<T>(
+    path: &Path,
+    cancel: &CancellationToken,
+    operation: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let _guard = lock_file(path, cancel).await?;
+    ensure!(!cancel.is_cancelled(), "File access cancelled");
+    // Once the operation starts, it owns its cancellation boundaries. In-flight
+    // filesystem writes must be awaited even after cancellation.
+    operation.await
+}
+async fn write(
+    args: WriteArgs,
+    cwd: &Path,
+    home: &Path,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput> {
     let path = resolve(&args.path, cwd, home);
+    // Cancellation is only observed between steps: dropping an in-flight write
+    // could leave a half-written file that nothing can undo.
+    ensure!(!cancel.is_cancelled(), "Write cancelled");
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
+    ensure!(!cancel.is_cancelled(), "Write cancelled");
     tokio::fs::write(&path, args.content.as_bytes()).await?;
     Ok(ToolOutput::text(format!(
         "Wrote {} bytes to {}",
@@ -235,13 +324,20 @@ async fn write(args: WriteArgs, cwd: &Path, home: &Path) -> Result<ToolOutput> {
         args.path
     )))
 }
-async fn edit(args: EditArgs, cwd: &Path, home: &Path) -> Result<ToolOutput> {
+async fn edit(
+    args: EditArgs,
+    cwd: &Path,
+    home: &Path,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput> {
     let path = resolve(&args.path, cwd, home);
+    ensure!(!cancel.is_cancelled(), "Edit cancelled");
     ensure!(
         tokio::fs::metadata(&path).await?.len() <= 16 * 1024 * 1024,
         "File exceeds 16 MiB edit limit"
     );
     let original = tokio::fs::read_to_string(&path).await?;
+    ensure!(!cancel.is_cancelled(), "Edit cancelled");
     let crlf = original.contains("\r\n");
     let bom = original.starts_with('\u{feff}');
     let original = original
@@ -282,6 +378,7 @@ async fn edit(args: EditArgs, cwd: &Path, home: &Path) -> Result<ToolOutput> {
     if crlf {
         output = output.replace('\n', "\r\n");
     }
+    ensure!(!cancel.is_cancelled(), "Edit cancelled");
     // All validation is complete before mutating the file. Preserve its permissions and symlink.
     tokio::fs::write(&path, output).await?;
     Ok(ToolOutput::text(format!(
@@ -440,6 +537,288 @@ mod regression_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[tokio::test]
+    async fn file_mutations_serialize_one_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("counter");
+        tokio::fs::write(&path, "0").await.unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = vec![];
+        for _ in 0..16 {
+            let path = path.clone();
+            let active = active.clone();
+            let peak = peak.clone();
+            tasks.push(tokio::spawn(async move {
+                let target = path.clone();
+                with_file_mutation(&path, &CancellationToken::new(), async move {
+                    peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    let counter: u64 = tokio::fs::read_to_string(&target)
+                        .await
+                        .unwrap()
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                    tokio::fs::write(&target, (counter + 1).to_string())
+                        .await
+                        .unwrap();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "16");
+    }
+    #[tokio::test]
+    async fn file_mutations_do_not_serialize_other_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let ping = Arc::new(tokio::sync::Notify::new());
+        let pong = Arc::new(tokio::sync::Notify::new());
+        let first = tokio::spawn({
+            let (ping, pong) = (ping.clone(), pong.clone());
+            let path = root.path().join("left");
+            async move {
+                with_file_mutation(&path, &CancellationToken::new(), async move {
+                    ping.notify_one();
+                    pong.notified().await;
+                    Ok(())
+                })
+                .await
+            }
+        });
+        let second = tokio::spawn({
+            let (ping, pong) = (ping.clone(), pong.clone());
+            let path = root.path().join("right");
+            async move {
+                with_file_mutation(&path, &CancellationToken::new(), async move {
+                    pong.notify_one();
+                    ping.notified().await;
+                    Ok(())
+                })
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            first.await.unwrap().unwrap();
+            second.await.unwrap().unwrap();
+        })
+        .await
+        .expect("mutations of different files must not wait for each other");
+    }
+    #[tokio::test]
+    async fn write_waits_for_the_path_queue() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("queued.txt");
+        tokio::fs::write(&path, "start").await.unwrap();
+        let held = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let holder = tokio::spawn({
+            let (held, release) = (held.clone(), release.clone());
+            let path = path.clone();
+            async move {
+                with_file_mutation(&path, &CancellationToken::new(), async move {
+                    held.notify_one();
+                    release.notified().await;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        });
+        held.notified().await;
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(200),
+            execute(
+                "write",
+                json!({"path":"queued.txt","content":"written"}),
+                root.path(),
+                root.path(),
+                &CancellationToken::new(),
+                false,
+            ),
+        )
+        .await;
+        assert!(blocked.is_err(), "write must wait for the path queue");
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "start");
+        release.notify_one();
+        holder.await.unwrap();
+        execute(
+            "write",
+            json!({"path":"queued.txt","content":"written"}),
+            root.path(),
+            root.path(),
+            &CancellationToken::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "written");
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new_file_aliases_share_the_same_lock_before_and_after_creation() {
+        let root = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir(root.path().join("real"))
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink("real", root.path().join("alias")).unwrap();
+        std::os::unix::fs::symlink("real/nested/file", root.path().join("dangling")).unwrap();
+        let path = root.path().join("real/nested/file");
+        let cancel = CancellationToken::new();
+        let guard = lock_file(&path, &cancel).await.unwrap();
+        for exists in [false, true] {
+            if exists {
+                tokio::fs::create_dir_all(path.parent().unwrap())
+                    .await
+                    .unwrap();
+                tokio::fs::write(&path, "created").await.unwrap();
+            }
+            for alias in ["alias/nested/file", "dangling", "real/./nested/file"] {
+                let alias = root.path().join(alias);
+                let mut waiting = Box::pin(lock_file(&alias, &cancel));
+                assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+            }
+        }
+        drop(guard);
+        lock_file(&root.path().join("dangling"), &cancel)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn poisoned_registry_recovers_without_discarding_a_held_file_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        let cancel = CancellationToken::new();
+        let guard = lock_file(&path, &cancel).await.unwrap();
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _queues = FILE_MUTATIONS
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                panic!("simulate registry poisoning");
+            })
+            .is_err()
+        );
+        let mut waiting = Box::pin(lock_file(&path, &cancel));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        drop(guard);
+        waiting.await.unwrap();
+        FILE_MUTATIONS.clear_poison();
+    }
+
+    #[tokio::test]
+    async fn queued_file_tools_cancel_without_waiting_for_the_holder() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("queued");
+        tokio::fs::write(&path, "original").await.unwrap();
+        let holder_cancel = CancellationToken::new();
+        let guard = lock_file(&path, &holder_cancel).await.unwrap();
+        for (name, args) in [
+            ("read", json!({"path":"queued"})),
+            ("write", json!({"path":"queued","content":"changed"})),
+            (
+                "edit",
+                json!({"path":"queued","edits":[{"oldText":"original","newText":"changed"}]}),
+            ),
+        ] {
+            let cancel = CancellationToken::new();
+            let mut waiting = Box::pin(execute(
+                name,
+                args,
+                root.path(),
+                root.path(),
+                &cancel,
+                false,
+            ));
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+            cancel.cancel();
+            let error = tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .unwrap()
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("cancelled"));
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "original");
+        }
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn already_cancelled_file_tools_do_not_access_or_mutate_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        tokio::fs::write(&path, "original").await.unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        for (name, args) in [
+            ("read", json!({"path":"file"})),
+            ("write", json!({"path":"file","content":"changed"})),
+            (
+                "edit",
+                json!({"path":"file","edits":[{"oldText":"original","newText":"changed"}]}),
+            ),
+        ] {
+            assert!(
+                execute(name, args, root.path(), root.path(), &cancel, false)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("cancelled")
+            );
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "original");
+        }
+    }
+
+    #[tokio::test]
+    async fn started_file_operation_finishes_even_after_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        let cancel = CancellationToken::new();
+        let finish = tokio::sync::Notify::new();
+        let mut operation = Box::pin(with_file_mutation(&path, &cancel, async {
+            finish.notified().await;
+            tokio::fs::write(&path, "complete").await?;
+            Ok(())
+        }));
+        assert!(futures_util::poll!(operation.as_mut()).is_pending());
+        cancel.cancel();
+        assert!(futures_util::poll!(operation.as_mut()).is_pending());
+        finish.notify_one();
+        operation.await.unwrap();
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "complete");
+    }
+
+    #[tokio::test]
+    async fn read_waits_for_a_file_mutation_to_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        tokio::fs::write(&path, "before").await.unwrap();
+        let cancel = CancellationToken::new();
+        let guard = lock_file(&path, &cancel).await.unwrap();
+        let mut reader = Box::pin(execute(
+            "read",
+            json!({"path":"file"}),
+            root.path(),
+            root.path(),
+            &cancel,
+            false,
+        ));
+        assert!(futures_util::poll!(reader.as_mut()).is_pending());
+        tokio::fs::write(&path, "after").await.unwrap();
+        drop(guard);
+        assert_eq!(reader.await.unwrap().text, "after");
+    }
+
     #[tokio::test]
     async fn edit_is_transactional_and_uses_original_offsets() {
         let root = tempfile::tempdir().unwrap();

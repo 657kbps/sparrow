@@ -185,6 +185,63 @@ async fn failed_prompt_save_rejects_submission_without_starting_generation() {
 }
 
 #[tokio::test]
+async fn failed_batch_result_save_stops_queued_calls_and_drains_running_calls() {
+    let (home, service, mock, server) = fixture("batch-many", json!({"*":"allow"})).await;
+    service
+        .call(
+            "agent.prompt",
+            json!({"text":"stop after persistence failure"}),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if (0..8).all(|index| home.path().join(format!("job-{index}.started")).exists()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let path = snapshot_path(home.path(), &state(&service).await.session_id);
+    tokio::fs::rename(&path, path.with_extension("backup"))
+        .await
+        .unwrap();
+    tokio::fs::create_dir(&path).await.unwrap();
+    // Only the first running call can finish naturally; a failed result save
+    // must cancel the other seven and never launch calls nine and ten.
+    tokio::fs::write(home.path().join("release-0"), "go")
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert!(snapshot.error.is_some());
+    assert!(!home.path().join("job-8.started").exists());
+    assert!(!home.path().join("job-9.started").exists());
+    let tools: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter(|item| item.tool_name.is_some())
+        .collect();
+    assert_eq!(tools.len(), 10);
+    assert_eq!(tools[0].output.as_deref(), Some("result-0"));
+    for tool in &tools[1..8] {
+        assert_eq!(tool.status.as_deref(), Some("error"));
+        assert!(
+            tool.output
+                .as_deref()
+                .unwrap()
+                .contains("Command cancelled")
+        );
+    }
+    assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+    assert!(service.close().await.is_err());
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn failed_tool_checkpoint_stops_execution_and_continuation() {
     for decision in ["allow_once", "deny"] {
         let (home, service, mock, server) = fixture("tool", json!({"*":"ask"})).await;
