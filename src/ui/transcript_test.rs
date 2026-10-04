@@ -78,6 +78,67 @@ fn binary_search_matches_linear_visibility_and_ignores_large_offscreen_histories
 }
 
 #[test]
+fn jump_to_prev_message_lands_on_each_user_or_agent_top_and_skips_tool_blocks() {
+    let mut state = app().state;
+    state.items = vec![
+        item("user", "one\n1"),
+        item("assistant", "two\n2"),
+        serde_json::from_value(json!({"kind":"toolCall", "text":"", "toolName":"bash",
+            "output":"out\n".repeat(6), "status":"success"}))
+        .unwrap(),
+        item("assistant", "three\n3"),
+        item("user", "four\n4"),
+    ];
+    let mut cache = TranscriptCache::default();
+    let mut scroll = 0;
+    let area = Rect::new(0, 0, 40, 6);
+    cache.update_at(&state, area, &mut scroll, 0);
+    assert_eq!(cache.total, cache.ends.last().copied().unwrap());
+
+    // Top of each user/agent block in document order.
+    let tops: Vec<usize> = cache
+        .ends
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &end)| {
+            let top = if index == 0 { 0 } else { cache.ends[index - 1] };
+            (top < end
+                && matches!(
+                    cache.blocks[index].item.kind,
+                    ItemKind::User | ItemKind::Assistant
+                ))
+            .then_some(top)
+        })
+        .collect();
+    assert_eq!(tops.len(), 4);
+
+    // From the bottom, walking up lands on user/agent tops and then stops at the first.
+    let mut scroll = 0;
+    let mut landed: Vec<usize> = Vec::new();
+    while let Some(next) = cache.jump_to_prev_message(scroll, area) {
+        assert!(next > scroll, "{landed:?}");
+        scroll = next;
+        landed.push(scroll);
+    }
+    assert!(!landed.is_empty());
+    // The final resting scroll puts the earliest message top at the viewport top.
+    assert_eq!(landed.last(), Some(&cache.scroll_for_top(tops[0], area)));
+    // Each step moves up to exactly one earlier message top: no skips, no repeats.
+    let indices: Vec<usize> = landed
+        .iter()
+        .map(|scroll| {
+            tops.iter()
+                .position(|&top| cache.scroll_for_top(top, area) == *scroll)
+                .expect("landing is a user/agent message top")
+        })
+        .collect();
+    for pair in indices.windows(2) {
+        assert_eq!(pair[1] + 1, pair[0], "{indices:?}");
+    }
+    assert_eq!(*indices.last().unwrap(), 0, "{indices:?}");
+}
+
+#[test]
 fn idle_scroll_and_clock_ticks_reuse_cached_body_and_height_index() {
     let mut state = app().state;
     state.items = vec![

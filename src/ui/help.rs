@@ -21,6 +21,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("", ""),
     ("Esc", "Close popup / cancel generation"),
     ("PageUp / PageDown", "Scroll messages"),
+    ("Alt+↓ / Alt+↑", "Jump to bottom / previous message"),
     ("Ctrl+D", "Exit"),
 ];
 

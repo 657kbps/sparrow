@@ -169,6 +169,60 @@ impl TranscriptCache {
         from..to
     }
 
+    /// Scroll offset (lines from the bottom) that puts the User or Assistant
+    /// message before the current one at the top of the viewport. Returns `None`
+    /// when there is no earlier message to jump to.
+    pub fn jump_to_prev_message(&self, scroll: usize, area: Rect) -> Option<usize> {
+        let (_current, previous) = self.message_tops(scroll, area);
+        previous.map(|top| self.scroll_for_top(top, area))
+    }
+
+    /// Current message is the User or Assistant block whose top row is nearest to
+    /// the viewport top. Returns the top row of the current message and of the
+    /// nearest User/Assistant message strictly above it.
+    fn message_tops(&self, scroll: usize, area: Rect) -> (Option<usize>, Option<usize>) {
+        let start = self
+            .total
+            .saturating_sub(scroll)
+            .saturating_sub(usize::from(area.height));
+        // Top rows of all User/Assistant blocks in ascending order.
+        let tops: Vec<usize> = self
+            .ends
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &end)| {
+                let top = if index == 0 { 0 } else { self.ends[index - 1] };
+                (top < end
+                    && matches!(
+                        self.blocks[index].item.kind,
+                        ItemKind::User | ItemKind::Assistant
+                    ))
+                .then_some(top)
+            })
+            .collect();
+        // The current message is the one whose top is nearest to the viewport top.
+        // On a tie the earlier message wins, so a message sitting exactly at the top
+        // edge stays current.
+        let position = tops
+            .iter()
+            .enumerate()
+            .min_by_key(|&(index, &top)| (top.abs_diff(start), index))
+            .map(|(index, _)| index);
+        let current = position.and_then(|i| tops.get(i).copied());
+        let previous = position
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| tops.get(i).copied());
+        (current, previous)
+    }
+
+    /// Scroll offset that brings `top` to the top of the viewport, clamped to the
+    /// scrollable range.
+    fn scroll_for_top(&self, top: usize, area: Rect) -> usize {
+        let height = usize::from(area.height);
+        let target = self.total.saturating_sub(top).saturating_sub(height);
+        target.min(self.total.saturating_sub(height))
+    }
+
     pub fn toggle_expansion(&mut self, position: Position) {
         if let Some((_, index)) = self
             .toggle_regions

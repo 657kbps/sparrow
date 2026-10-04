@@ -262,3 +262,76 @@ fn only_acknowledged_messages_are_recalled_and_session_changes_reset_browsing() 
     press(&mut app, &tx, KeyCode::Up);
     assert_eq!(text(&app), "");
 }
+
+fn press_alt(app: &mut App, tx: &mpsc::Sender<Command>, code: KeyCode) {
+    assert!(!app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::ALT)), tx));
+}
+
+/// Build an alternating conversation where tool blocks sit between messages, then
+/// render once so the transcript cache knows the message layout.
+fn jump_app(
+    width: u16,
+    height: u16,
+) -> (
+    App,
+    Terminal<TestBackend>,
+    mpsc::Sender<Command>,
+    mpsc::Receiver<Command>,
+) {
+    let (tx, rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.items = vec![
+        item("user", "first user\nline\nline\nline"),
+        item("assistant", "first reply\nline\nline\nline\nline"),
+        serde_json::from_value(
+            serde_json::json!({"kind":"toolCall", "text":"", "toolName":"bash",
+            "output":"output\n".repeat(8), "status":"success"}),
+        )
+        .unwrap(),
+        item("assistant", "second reply\nline\nline\nline\nline"),
+        item("user", "second user\nline\nline\nline"),
+        item("assistant", "third reply\nline\nline\nline\nline"),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    (app, terminal, tx, rx)
+}
+
+#[test]
+fn alt_down_jumps_to_bottom_and_alt_up_walks_back_over_only_user_and_agent_messages() {
+    let (mut app, mut terminal, tx, _rx) = jump_app(80, 12);
+    // Start scrolled up somewhere in the middle.
+    app.scroll_from_bottom = 20;
+    press_alt(&mut app, &tx, KeyCode::Down);
+    assert_eq!(app.scroll_from_bottom, 0);
+
+    // Walk upward. Each Alt+Up moves to the previous user/assistant message and
+    // stops changing once the first message is reached.
+    let mut scrolls = vec![app.scroll_from_bottom];
+    for _ in 0..10 {
+        press_alt(&mut app, &tx, KeyCode::Up);
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        scrolls.push(app.scroll_from_bottom);
+    }
+    // Scrolling up never moves toward the bottom after the first jump.
+    assert!(scrolls[1] > 0, "{scrolls:?}");
+    for pair in scrolls.windows(2) {
+        assert!(pair[1] >= pair[0], "{scrolls:?}");
+    }
+    // It settles (stays put) once it reaches the earliest message.
+    assert_eq!(
+        scrolls[scrolls.len() - 1],
+        scrolls[scrolls.len() - 2],
+        "{scrolls:?}"
+    );
+    // The walk stops at the top of the transcript (clamped), never past the start.
+    assert!(app.scroll_from_bottom > 0, "{scrolls:?}");
+
+    // Alt+Down returns to the bottom from anywhere.
+    press_alt(&mut app, &tx, KeyCode::Down);
+    assert_eq!(app.scroll_from_bottom, 0);
+}

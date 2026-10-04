@@ -107,6 +107,9 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
     if super::slash::handle(app, key) {
         return;
     }
+    if key.modifiers == KeyModifiers::ALT && jump(app, key.code) {
+        return;
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Esc if app.busy() => {
@@ -162,6 +165,23 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
         }
         _ if !app.input_pending() && app.editor.input(key) => app.input_history.reset(),
         _ => {}
+    }
+}
+
+fn jump(app: &mut App, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Down => {
+            app.scroll_from_bottom = 0;
+            true
+        }
+        KeyCode::Up => {
+            let area = app.message_area;
+            if let Some(scroll) = app.cache.jump_to_prev_message(app.scroll_from_bottom, area) {
+                app.scroll_from_bottom = scroll;
+            }
+            true
+        }
+        _ => false,
     }
 }
 
