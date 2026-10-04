@@ -314,6 +314,105 @@ async fn response_bodies_can_outlive_initial_timeout_and_remain_cancellable() {
 }
 
 #[tokio::test]
+async fn responses_completion_drains_delayed_http_tail_without_decoding_it() {
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for tail_mode in ["eof", "open", "error", "cancel"] {
+        let open_tail = matches!(tail_mode, "open" | "cancel");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = Provider {
+            api: "openai-responses".into(),
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            api_key: None,
+            compat: Default::default(),
+            models: vec![],
+        };
+        let drained = Arc::new(AtomicBool::new(false));
+        let observed = drained.clone();
+        let app = Router::new().route(
+            "/responses",
+            post(move || {
+                let observed = observed.clone();
+                async move {
+                    let first = futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(format!(
+                            "data: {}\n\n",
+                            json!({"type":"response.completed","response":{
+                                "status":"completed","output":[{"type":"message",
+                                    "role":"assistant","id":"msg","content":[{
+                                        "type":"output_text","text":"done"
+                                    }]}],"usage":{"total_tokens":7}
+                            }})
+                        ))
+                    });
+                    let tail = futures_util::stream::once(async move {
+                        if open_tail {
+                            std::future::pending::<()>().await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        observed.store(true, Ordering::Relaxed);
+                        if tail_mode == "error" {
+                            return Err(std::io::Error::other("gateway tail failed"));
+                        }
+                        // Neither a duplicate completion nor a gateway diagnostic
+                        // after completion may alter the finished model response.
+                        Ok::<_, std::io::Error>(
+                            "data: {\"type\":\"response.failed\"}\n\ndata: [DONE]\n\n".into(),
+                        )
+                    });
+                    (
+                        [("content-type", "text/event-stream")],
+                        Body::from_stream(first.chain(tail)),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let message = Arc::new(Mutex::new(Message::assistant()));
+        let cancel = CancellationToken::new();
+        let result = tokio::time::timeout(
+            if tail_mode == "cancel" {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(3)
+            },
+            stream(
+                &reqwest::Client::new(),
+                &provider,
+                empty_request(),
+                Duration::from_secs(2),
+                &cancel,
+                |event| {
+                    let message = message.clone();
+                    let cancel = cancel.clone();
+                    async move {
+                        apply_event(&mut *message.lock().await, &event)?;
+                        if tail_mode == "cancel" && matches!(event, StreamEvent::Finish(_)) {
+                            cancel.cancel();
+                        }
+                        Ok(())
+                    }
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let _ = server.await;
+        if tail_mode == "cancel" {
+            assert!(result.unwrap_err().to_string().contains("cancelled"));
+        } else {
+            assert_eq!(result.unwrap(), FinishReason::Stop);
+        }
+        assert_eq!(drained.load(Ordering::Relaxed), !open_tail);
+        let message = message.lock().await;
+        assert_eq!(message.text, "done");
+        assert_eq!(message.tokens, Some(7));
+    }
+}
+
+#[tokio::test]
 async fn titles_require_a_normal_finish_reason_for_both_transports() {
     let models: crate::core::config::Models =
         serde_json::from_str(include_str!("../../assets/models.example.json")).unwrap();

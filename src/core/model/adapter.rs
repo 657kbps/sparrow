@@ -43,7 +43,7 @@ pub trait StreamDecoder: Send {
     /// Called after [DONE] or clean EOF; incomplete output is an error, not success.
     fn finish(&mut self) -> Result<()>;
     fn response(&mut self, payload: Value) -> Result<Vec<StreamEvent>>;
-    // Chat consumes trailing usage; Responses can stop at the terminal event.
+    // Chat decodes trailing usage; Responses only drains HTTP after its terminal event.
     fn terminal(&self) -> bool {
         false
     }
