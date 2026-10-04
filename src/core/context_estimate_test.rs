@@ -21,7 +21,7 @@ fn measured_reply(session: &mut Session, selection: &Selection, provider: &Provi
     let prompt_tokens = estimate.measurement.input_bytes * 2 / 7; // 3.5 bytes/token
     let mut message = Message::assistant();
     message.context_usage = Some(estimate.measurement());
-    apply_chunk(
+    apply_chat_payload(
         &mut message,
         &json!({"choices":[{"delta":{"content":"answer"}}],
             "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":2,"total_tokens":prompt_tokens+2}}),
@@ -65,7 +65,7 @@ fn large_context_requires_verified_usage_to_avoid_early_compaction_or_short_outp
     assert_eq!(estimate.rate, (1, 3));
     assert!(estimate.tokens() >= threshold);
     assert!(
-        request(&session, &selection, &provider)["max_tokens"]
+        encoded_request(&session, &selection, &provider)["max_tokens"]
             .as_u64()
             .unwrap()
             <= 16_384
@@ -84,7 +84,7 @@ fn large_context_requires_verified_usage_to_avoid_early_compaction_or_short_outp
     let estimate = ContextEstimate::new(&session, &selection, &provider);
     assert!((313_966..314_100).contains(&estimate.tokens()));
     assert!(estimate.tokens() < threshold);
-    let body = request(&session, &selection, &provider);
+    let body = encoded_request(&session, &selection, &provider);
     assert_eq!(
         body["max_tokens"],
         selection.model.context_window - estimate.tokens()
@@ -184,7 +184,7 @@ fn unreturned_reasoning_and_unsupported_images_do_not_consume_context() {
         before
     );
     assert_eq!(
-        request(&session, &selection, &provider)["messages"]
+        encoded_request(&session, &selection, &provider)["messages"]
             .as_array()
             .unwrap()
             .len(),
@@ -193,7 +193,7 @@ fn unreturned_reasoning_and_unsupported_images_do_not_consume_context() {
     selection.model.input.push("image".into());
     assert!(ContextEstimate::new(&session, &selection, &provider).tokens() > before + 4_000);
     assert_eq!(
-        request(&session, &selection, &provider)["messages"]
+        encoded_request(&session, &selection, &provider)["messages"]
             .as_array()
             .unwrap()
             .len(),

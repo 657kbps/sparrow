@@ -1,7 +1,10 @@
 pub(crate) mod config;
+mod context;
+mod images;
 pub(crate) mod mcp;
 pub(crate) mod model;
 pub(crate) mod permissions;
+pub(crate) mod registry;
 mod service;
 pub(crate) mod session;
 #[cfg(test)]

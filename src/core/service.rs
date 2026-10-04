@@ -1,7 +1,7 @@
 use super::{
     config::{self, Config, Models, Selection},
     mcp::{self, Manager},
-    model, permissions,
+    model, permissions, registry,
     session::{Message, Session, Store, ToolCall, item, now, repair_calls},
     title,
     tools::{self, ToolOutput},
@@ -42,15 +42,17 @@ enum PreparedToolCall {
 }
 
 struct PreparedTool {
+    name: String,
     args: Value,
     permission: ToolPermission,
+    declaration: Option<Box<registry::Declaration>>,
 }
 impl PreparedTool {
-    fn file_target(&self, name: &str) -> Option<&Path> {
+    fn file_target(&self) -> Option<&Path> {
         self.permission
             .target
             .as_deref()
-            .filter(|_| matches!(name, "read" | "write" | "edit"))
+            .filter(|_| matches!(self.name.as_str(), "read" | "write" | "edit"))
     }
 }
 
@@ -71,10 +73,7 @@ fn tool_calls_conflict(
     else {
         return false;
     };
-    match (
-        left_tool.file_target(&left.0.name),
-        right_tool.file_target(&right.0.name),
-    ) {
+    match (left_tool.file_target(), right_tool.file_target()) {
         (Some(left), Some(right)) => left.starts_with(right) || right.starts_with(left),
         (None, None) => false,
         _ => true,
@@ -302,6 +301,8 @@ impl Service {
             self.shared.changes.clone(),
         )
         .await?;
+        mcp.restore_declarations(&session.current_tools())?;
+        session.sync_tools(available_tools(&config, &mcp)?);
         if resume {
             store.save(&session).await?;
         }
@@ -556,6 +557,20 @@ impl Service {
         }
         loop {
             ensure!(!cancel.is_cancelled(), "Generation cancelled");
+            {
+                let mut data = self.shared.data.lock().await;
+                let active = data.as_mut().context("Agent unavailable")?;
+                if active
+                    .session
+                    .sync_tools(available_tools(&config, &manager)?)
+                {
+                    active
+                        .store
+                        .save(&active.session)
+                        .await
+                        .context("Cannot save tool declaration changes")?;
+                }
+            }
             self.compact(&selection, &provider, &config, cancel, false)
                 .await?;
             let body = {
@@ -588,7 +603,7 @@ impl Service {
                     async move {
                         let mut data = service.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
-                        model::apply_chunk(
+                        model::apply_event(
                             active
                                 .session
                                 .messages
@@ -604,12 +619,12 @@ impl Service {
                 },
             )
             .await?;
-            match finish_reason.as_str() {
-                "stop" | "tool_calls" => {}
-                "length" => bail!(
+            match finish_reason {
+                model::FinishReason::Stop | model::FinishReason::ToolCalls => {}
+                model::FinishReason::Length => bail!(
                     "Model response reached the output token limit; tool calls were not executed"
                 ),
-                "content_filter" => bail!(
+                model::FinishReason::ContentFilter => bail!(
                     "Model response was blocked by content filtering; tool calls were not executed"
                 ),
                 _ => {
@@ -639,14 +654,8 @@ impl Service {
             if calls.is_empty() {
                 return Ok(());
             }
-            self.execute_tools(
-                calls,
-                &config,
-                &manager,
-                cancel,
-                selection.model.input.iter().any(|v| v == "image"),
-            )
-            .await?;
+            self.execute_tools(calls, &config, &manager, cancel, &selection.model)
+                .await?;
         }
     }
     /// Execute one assistant message's tool calls.
@@ -661,8 +670,16 @@ impl Service {
         config: &Config,
         manager: &Arc<Manager>,
         cancel: &CancellationToken,
-        images: bool,
+        model: &super::config::Model,
     ) -> Result<()> {
+        let images = model.input.iter().any(|v| v == "image");
+        let resize = model
+            .input_limits
+            .as_ref()
+            .and_then(|limits| limits.images.as_ref())
+            .and_then(|limits| limits.resize.as_ref())
+            .cloned()
+            .unwrap_or_default();
         let mut ids = HashSet::new();
         for call in &calls {
             ensure!(!call.id.is_empty(), "Tool call ID is empty");
@@ -739,6 +756,17 @@ impl Service {
             let Some((index, call, output)) = running.next().await else {
                 break;
             };
+            let output = if images {
+                super::images::prepare(
+                    output,
+                    resize.clone(),
+                    config.images.auto_resize,
+                    run_cancel.clone(),
+                )
+                .await
+            } else {
+                output
+            };
             if let Err(error) = self
                 .record_tool_result(first_message + index, &call, output, images)
                 .await
@@ -766,12 +794,25 @@ impl Service {
         cancel: &CancellationToken,
     ) -> PreparedToolCall {
         let result = async {
-            let args: Value =
+            let original: Value =
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
-            tools::validate(&call.name, &args)?;
+            let (name, args, declaration) = if matches!(
+                call.name.as_str(),
+                "read" | "write" | "edit" | "bash" | "mcp"
+            ) {
+                (call.name.clone(), original, None)
+            } else {
+                let (declaration, args) = manager.resolve_call(&call.name, &original)?;
+                ("mcp".into(), args, Some(Box::new(declaration)))
+            };
+            let execution_call = ToolCall {
+                name: name.clone(),
+                ..call.clone()
+            };
+            tools::validate(&name, &args)?;
             let mut approved = HashSet::new();
             for attempt in 0..16 {
-                let permission = self.tool_permission(call, &args, config, manager)?;
+                let permission = self.tool_permission(&execution_call, &args, config, manager)?;
                 // Denials take precedence over every approval, including session grants.
                 if let Some(check) = permission.checks.iter().find(|c| c.action == "deny") {
                     bail!(
@@ -800,14 +841,20 @@ impl Service {
                     if approved.contains(&key) {
                         continue;
                     }
-                    self.authorize(call, &args, check.clone(), cancel).await?;
+                    self.authorize(&execution_call, &args, check.clone(), cancel)
+                        .await?;
                     approved.insert(key);
                     confirmed = true;
                 }
                 // Re-evaluate after waiting: the target or its symlinks may have changed.
                 if !confirmed {
                     ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
-                    return Ok(PreparedTool { args, permission });
+                    return Ok(PreparedTool {
+                        name,
+                        args,
+                        permission,
+                        declaration,
+                    });
                 }
                 ensure!(attempt < 15, "Permission targets kept changing; try again");
             }
@@ -862,23 +909,42 @@ impl Service {
     ) -> ToolOutput {
         let result = async {
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
-            let _file_guard = match prepared.file_target(&call.name) {
+            let _file_guard = match prepared.file_target() {
                 Some(path) => Some(tools::lock_file(path, cancel).await?),
                 None => None,
             };
             // Recheck after all permission waits, scheduling and file-lock waits.
             // Changed targets are rejected rather than prompting concurrently. This
             // narrows the check/use window; host tools are not a filesystem sandbox.
+            let execution_call = ToolCall {
+                name: prepared.name.clone(),
+                ..call.clone()
+            };
+            if let Some(declaration) = &prepared.declaration {
+                let (current, _) = manager.resolve_call(&call.name, &prepared.args["args"])?;
+                ensure!(
+                    current == **declaration,
+                    "MCP declaration changed before execution; load the tool again"
+                );
+            }
             ensure!(
-                self.tool_permission(call, &prepared.args, config, manager)? == prepared.permission,
+                self.tool_permission(&execution_call, &prepared.args, config, manager)?
+                    == prepared.permission,
                 "Permission target or rules changed before execution; submit a new call"
             );
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
-            if call.name == "mcp" {
-                manager.execute(prepared.args, cancel).await
-            } else if call.name == "bash" {
+            if prepared.name == "mcp" {
+                match prepared.declaration.as_deref() {
+                    Some(expected) => {
+                        manager
+                            .execute_checked(prepared.args, cancel, Some(expected))
+                            .await
+                    }
+                    None => manager.execute(prepared.args, cancel).await,
+                }
+            } else if prepared.name == "bash" {
                 tools::execute(
-                    &call.name,
+                    &prepared.name,
                     prepared.args,
                     &self.shared.cwd,
                     &self.shared.home,
@@ -888,7 +954,7 @@ impl Service {
                 .await
             } else {
                 tools::execute_unlocked(
-                    &call.name,
+                    &prepared.name,
                     prepared.args,
                     &self.shared.cwd,
                     &self.shared.home,
@@ -1173,6 +1239,8 @@ impl Service {
             self.shared.changes.clone(),
         )
         .await?;
+        manager.restore_declarations(&next.current_tools())?;
+        next.sync_tools(available_tools(&active.config, &manager)?);
         if id.is_some() {
             active.store.save(&next).await?;
         }
@@ -1221,8 +1289,15 @@ impl Service {
             active.session.model.clone(),
             active.session.thinking_level.clone(),
         );
-        let previous_instructions =
-            std::mem::replace(&mut active.session.instructions, instructions);
+        let declarations = available_tools(&config, &manager)?;
+        let previous_context = (
+            active.session.instructions.clone(),
+            active.session.initial_instructions.clone(),
+            active.session.initial_tools.clone(),
+            active.session.context_changes.clone(),
+        );
+        active.session.sync_instructions(instructions);
+        active.session.sync_tools(declarations);
         active.session.select(&selection);
         if let Err(error) = active.store.save(&active.session).await {
             (
@@ -1230,7 +1305,12 @@ impl Service {
                 active.session.model,
                 active.session.thinking_level,
             ) = previous;
-            active.session.instructions = previous_instructions;
+            (
+                active.session.instructions,
+                active.session.initial_instructions,
+                active.session.initial_tools,
+                active.session.context_changes,
+            ) = previous_context;
             return Err(error).context("Cannot save reloaded session configuration");
         }
         active.mcp.close().await;
@@ -1451,6 +1531,12 @@ impl Service {
         result
     }
 }
+fn available_tools(config: &Config, manager: &Manager) -> Result<Vec<registry::Declaration>> {
+    let mut declarations = tools::definitions();
+    declarations.extend(manager.declarations());
+    registry::configured(declarations, config)
+}
+
 fn restored_selection(config: &Config, models: &Models, session: &Session) -> Result<Selection> {
     if models.find(&session.provider, &session.model).is_some() {
         models.select(

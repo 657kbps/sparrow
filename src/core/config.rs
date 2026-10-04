@@ -15,6 +15,8 @@ pub struct Config {
     pub auxiliary_model: Option<String>,
     pub model_thinking_levels: BTreeMap<String, String>,
     pub agent: AgentConfig,
+    pub images: ImagesConfig,
+    pub tool_grammars: BTreeMap<String, super::registry::Grammar>,
     pub compaction: CompactionConfig,
     pub permission: Value,
     pub permission_timeout_ms: u64,
@@ -26,12 +28,27 @@ impl Default for Config {
             default_model: "deepseek-flash".into(),
             default_thinking_level: "off".into(),
             auxiliary_model: None,
-            model_thinking_levels: BTreeMap::new(),
+            model_thinking_levels: BTreeMap::from([(
+                "openai-responses/gpt-5".into(),
+                "minimal".into(),
+            )]),
             agent: AgentConfig::default(),
+            images: ImagesConfig::default(),
+            tool_grammars: BTreeMap::new(),
             compaction: CompactionConfig::default(),
             permission: json!({"*":"ask"}),
             permission_timeout_ms: 180_000,
         }
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct ImagesConfig {
+    pub auto_resize: bool,
+}
+impl Default for ImagesConfig {
+    fn default() -> Self {
+        Self { auto_resize: true }
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -72,6 +89,11 @@ pub struct Compat {
     pub requires_reasoning_content_on_assistant_messages: Option<bool>,
     pub max_tokens_field: Option<String>,
     pub thinking_format: Option<String>,
+    #[serde(rename = "supportsOpenAIGrammarTools")]
+    pub supports_open_ai_grammar_tools: Option<bool>,
+    pub supports_additional_tools: Option<bool>,
+    pub supports_tool_search: Option<bool>,
+    pub supports_mid_convo_system_messages: Option<bool>,
 }
 impl Compat {
     pub fn merged(&self, model: &Self) -> Self {
@@ -97,7 +119,59 @@ impl Compat {
                 .thinking_format
                 .clone()
                 .or_else(|| self.thinking_format.clone()),
+            supports_open_ai_grammar_tools: model
+                .supports_open_ai_grammar_tools
+                .or(self.supports_open_ai_grammar_tools),
+            supports_additional_tools: model
+                .supports_additional_tools
+                .or(self.supports_additional_tools),
+            supports_tool_search: model.supports_tool_search.or(self.supports_tool_search),
+            supports_mid_convo_system_messages: model
+                .supports_mid_convo_system_messages
+                .or(self.supports_mid_convo_system_messages),
         }
+    }
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InputLimits {
+    pub images: Option<ImageLimits>,
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageLimits {
+    pub resize: Option<ImageResize>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct ImageResize {
+    pub max_width: u32,
+    pub max_height: u32,
+    // Limit on the base64-encoded payload, not the decoded file.
+    pub max_bytes: usize,
+    pub jpeg_quality: u8,
+}
+impl Default for ImageResize {
+    fn default() -> Self {
+        Self {
+            max_width: 2000,
+            max_height: 2000,
+            max_bytes: 4_718_592,
+            jpeg_quality: 80,
+        }
+    }
+}
+impl ImageResize {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.max_width > 0 && self.max_height > 0 && self.max_bytes > 0,
+            "Invalid image resize limits"
+        );
+        ensure!(
+            (1..=100).contains(&self.jpeg_quality),
+            "Invalid image jpegQuality"
+        );
+        Ok(())
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -114,6 +188,8 @@ pub struct Model {
     pub thinking_level_map: BTreeMap<String, String>,
     #[serde(default)]
     pub compat: Compat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<InputLimits>,
 }
 fn text_input() -> Vec<String> {
     vec!["text".into()]
@@ -360,10 +436,11 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
         "Invalid permissionTimeoutMs"
     );
     crate::core::permissions::validate(&config.permission)?;
+    super::registry::configured(super::tools::definitions(), &config)?;
     for provider in models.providers.values() {
         ensure!(
-            provider.api == "openai-completions",
-            "Only openai-completions is supported"
+            super::model::supported_api(&provider.api),
+            "Unsupported provider API"
         );
         let url = reqwest::Url::parse(&provider.base_url).context("Invalid provider URL")?;
         ensure!(
@@ -385,6 +462,14 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
                 model.input.iter().any(|v| v == "text"),
                 "Model must accept text"
             );
+            if let Some(resize) = model
+                .input_limits
+                .as_ref()
+                .and_then(|limits| limits.images.as_ref())
+                .and_then(|images| images.resize.as_ref())
+            {
+                resize.validate()?;
+            }
             let compat = provider.compat.merged(&model.compat);
             ensure!(
                 compat.max_tokens_field.as_deref().is_none_or(|v| [
@@ -484,6 +569,8 @@ mod tests {
         assert_eq!(models.default_selection(&config).unwrap().thinking, "off");
         assert_eq!(config.permission_timeout_ms, 180_000);
         assert_eq!(config.auxiliary_model, None);
+        assert!(config.images.auto_resize);
+        assert!(config.tool_grammars.is_empty());
         assert!(serde_json::to_value(&config).unwrap()["auxiliaryModel"].is_null());
         assert_eq!(
             serde_json::to_value(&config).unwrap()["permissionTimeoutMs"],
@@ -509,6 +596,44 @@ mod tests {
             tokio::fs::read(&file).await.unwrap(),
             br#"{"defaultModel":"missing"}"#
         );
+    }
+    #[tokio::test]
+    async fn gpt5_template_selects_and_encodes_only_supported_reasoning_efforts() {
+        let home = tempfile::tempdir().unwrap();
+        for (config, models) in [
+            load(home.path()).await.unwrap(),
+            reload(home.path()).await.unwrap(),
+        ] {
+            let provider = &models.providers["openai-responses"];
+            let model = &provider.models[0];
+            assert_eq!(model.id, "gpt-5");
+            assert_eq!(model.levels(), ["high", "low", "medium", "minimal"]);
+            for requested in [
+                None,
+                Some("off"),
+                Some("xhigh"),
+                Some("max"),
+                Some("unknown"),
+            ] {
+                let selection = models
+                    .select(&config, "openai-responses", "gpt-5", requested)
+                    .unwrap();
+                assert_eq!(selection.thinking, "minimal");
+            }
+            for effort in model.levels() {
+                let selection = models
+                    .select(&config, "openai-responses", "gpt-5", Some(&effort))
+                    .unwrap();
+                let session =
+                    super::super::session::Session::new(home.path(), &selection, String::new());
+                let request = super::super::model::request(&session, &selection, provider);
+                let body = super::super::model::protocol::prepare(provider, &request)
+                    .unwrap()
+                    .request
+                    .body;
+                assert_eq!(body["reasoning"]["effort"], effort);
+            }
+        }
     }
     #[tokio::test]
     async fn reads_configuration_directly_without_rewriting_existing_files() {
@@ -627,6 +752,140 @@ mod tests {
                 expected
             );
             assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_and_unknown_provider_apis_fail_load_and_reload() {
+        let home = tempfile::tempdir().unwrap();
+        let (_, models) = load(home.path()).await.unwrap();
+        let path = home.path().join(".config/sparrow/models.json");
+        for api in ["openai-codex-responses", "unknown"] {
+            let mut document = serde_json::to_value(&models).unwrap();
+            document["providers"]["openai-responses"]["api"] = json!(api);
+            tokio::fs::write(&path, serde_json::to_vec(&document).unwrap())
+                .await
+                .unwrap();
+            assert!(
+                load(home.path())
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Unsupported provider API")
+            );
+            assert!(
+                reload(home.path())
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Unsupported provider API")
+            );
+        }
+    }
+    #[tokio::test]
+    async fn responses_configuration_merges_capabilities_and_validates_image_limits() {
+        let home = tempfile::tempdir().unwrap();
+        let (_, models) = load(home.path()).await.unwrap();
+        let provider = &models.providers["openai-responses"];
+        assert_eq!(provider.api, "openai-responses");
+        let model = &provider.models[0];
+        let resize = model
+            .input_limits
+            .as_ref()
+            .unwrap()
+            .images
+            .as_ref()
+            .unwrap()
+            .resize
+            .as_ref()
+            .unwrap();
+        assert_eq!(resize.max_bytes, 4_718_592);
+        let inherited: Compat = serde_json::from_value(json!({
+            "supportsOpenAIGrammarTools":true,"supportsAdditionalTools":true,
+            "supportsToolSearch":true,"supportsMidConvoSystemMessages":true}))
+        .unwrap();
+        let overrides: Compat = serde_json::from_value(json!({
+            "supportsOpenAIGrammarTools":false,"supportsAdditionalTools":false}))
+        .unwrap();
+        let merged = inherited.merged(&overrides);
+        assert_eq!(merged.supports_open_ai_grammar_tools, Some(false));
+        assert_eq!(merged.supports_additional_tools, Some(false));
+        assert_eq!(merged.supports_tool_search, Some(true));
+        assert_eq!(merged.supports_mid_convo_system_messages, Some(true));
+        assert_eq!(
+            serde_json::to_value(&merged).unwrap()["supportsOpenAIGrammarTools"],
+            false
+        );
+        let path = home.path().join(".config/sparrow/models.json");
+        for invalid in [
+            json!({"maxWidth":0}),
+            json!({"maxHeight":0}),
+            json!({"maxBytes":0}),
+            json!({"jpegQuality":0}),
+            json!({"jpegQuality":101}),
+            json!({"maxWidth":-1}),
+            json!({"maxBytes":1.5}),
+            json!({"jpegQuality":"80"}),
+            json!({"unknown":1}),
+        ] {
+            let mut document = serde_json::to_value(&models).unwrap();
+            document["providers"]["openai-responses"]["models"][0]["inputLimits"]["images"]["resize"] =
+                invalid;
+            tokio::fs::write(&path, serde_json::to_vec(&document).unwrap())
+                .await
+                .unwrap();
+            assert!(load(home.path()).await.is_err());
+            assert!(reload(home.path()).await.is_err());
+        }
+        let mut document = serde_json::to_value(&models).unwrap();
+        document["providers"]["openai-responses"]["models"][0]["inputLimits"]["images"]["resize"] =
+            json!({"maxWidth":1000});
+        tokio::fs::write(&path, serde_json::to_vec(&document).unwrap())
+            .await
+            .unwrap();
+        let (_, loaded) = reload(home.path()).await.unwrap();
+        let resize = loaded.providers["openai-responses"].models[0]
+            .input_limits
+            .as_ref()
+            .unwrap()
+            .images
+            .as_ref()
+            .unwrap()
+            .resize
+            .as_ref()
+            .unwrap();
+        assert_eq!(resize.max_width, 1000);
+        assert_eq!(resize.max_height, 2000);
+        assert_eq!(resize.jpeg_quality, 80);
+    }
+
+    #[tokio::test]
+    async fn image_switch_and_grammar_definitions_are_validated_at_load_and_reload() {
+        let home = tempfile::tempdir().unwrap();
+        load(home.path()).await.unwrap();
+        let path = home.path().join(".config/sparrow/config.json");
+        let valid = json!({"images":{"autoResize":false},"toolGrammars":{
+            "read":{"syntax":"regex","definition":"[\\s\\S]+","inputProperty":"path"}
+        }});
+        tokio::fs::write(&path, serde_json::to_vec(&valid).unwrap())
+            .await
+            .unwrap();
+        let (config, _) = reload(home.path()).await.unwrap();
+        assert!(!config.images.auto_resize);
+        assert_eq!(config.tool_grammars["read"].input_property, "path");
+        for invalid in [
+            json!({"images":{"autoResize":1}}),
+            json!({"toolGrammars":{"read":{"syntax":"unknown","definition":"rule","inputProperty":"path"}}}),
+            json!({"toolGrammars":{"read":{"syntax":"regex","definition":"","inputProperty":"path"}}}),
+            json!({"toolGrammars":{"read":{"syntax":"regex","definition":"rule","inputProperty":"wrong"}}}),
+            json!({"toolGrammars":{"write":{"syntax":"regex","definition":"rule","inputProperty":"content"}}}),
+            json!({"toolGrammars":{"unknown":{"syntax":"regex","definition":"rule","inputProperty":"input"}}}),
+        ] {
+            tokio::fs::write(&path, serde_json::to_vec(&invalid).unwrap())
+                .await
+                .unwrap();
+            assert!(load(home.path()).await.is_err());
+            assert!(reload(home.path()).await.is_err());
         }
     }
 

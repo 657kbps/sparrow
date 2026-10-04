@@ -1,8 +1,10 @@
-use super::config::Selection;
+use super::{config::Selection, registry::Target};
 use crate::protocol::{ConversationItem, ItemKind, SessionSummary};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -42,6 +44,10 @@ pub struct Message {
     pub tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ContextUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_state: Option<super::model::ProviderState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<super::model::Usage>,
 }
 impl Message {
     pub fn user(text: String) -> Self {
@@ -59,20 +65,6 @@ impl Message {
             ..Self::default()
         }
     }
-    pub fn wire(&self, reasoning_required: bool) -> Value {
-        let mut message = json!({"role":self.role,"content":self.text});
-        if self.role == "assistant" {
-            if reasoning_required {
-                message["reasoning_content"] = json!(self.reasoning);
-            }
-            if !self.calls.is_empty() {
-                message["tool_calls"] = Value::Array(self.calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect());
-            }
-        } else if self.role == "tool" {
-            message["tool_call_id"] = json!(self.tool_call_id);
-        }
-        message
-    }
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Session {
@@ -89,6 +81,12 @@ pub struct Session {
     pub first_reply_complete: bool,
     #[serde(default)]
     pub instructions: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_tools: Option<Vec<super::registry::Declaration>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_changes: Vec<super::context::Change>,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
@@ -108,6 +106,9 @@ impl Session {
             title: None,
             first_reply_complete: false,
             instructions,
+            initial_instructions: None,
+            initial_tools: None,
+            context_changes: vec![],
             summary: String::new(),
             first_kept: 0,
             notices: vec![],
@@ -216,9 +217,18 @@ impl Session {
                     for call in &message.calls {
                         let args: Value =
                             serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                        let mut tool = item(ItemKind::ToolCall, tool_command(&call.name, &args));
-                        tool.tool_name = Some(call.name.clone());
-                        tool.command = Some(tool_command(&call.name, &args));
+                        let (name, command) = match self
+                            .tool_declaration_at(&call.name, index)
+                            .map(|declaration| &declaration.target)
+                        {
+                            Some(Target::Mcp { server, tool, .. }) => {
+                                ("mcp".into(), format!("{server}:{tool}"))
+                            }
+                            _ => (call.name.clone(), tool_command(&call.name, &args)),
+                        };
+                        let mut tool = item(ItemKind::ToolCall, command.clone());
+                        tool.tool_name = Some(name);
+                        tool.command = Some(command);
                         let result = self.messages[index + 1..]
                             .iter()
                             .take_while(|m| m.role == "tool")
@@ -403,6 +413,17 @@ impl Store {
         );
         ensure!(
             session
+                .context_changes
+                .iter()
+                .all(|change| change.at <= session.messages.len())
+                && session
+                    .context_changes
+                    .windows(2)
+                    .all(|pair| pair[0].at <= pair[1].at),
+            "Invalid context change position"
+        );
+        ensure!(
+            session
                 .messages
                 .iter()
                 .all(|m| matches!(m.role.as_str(), "user" | "assistant" | "tool")),
@@ -477,6 +498,11 @@ pub fn repair_calls(session: &mut Session, interrupted_at: u64) {
                     // them after repaired results, never in the middle of a tool turn.
                     if session.first_kept >= insert {
                         session.first_kept += 1;
+                    }
+                    for change in &mut session.context_changes {
+                        if change.at >= insert {
+                            change.at += 1;
+                        }
                     }
                     for (position, _) in &mut session.notices {
                         if *position >= insert {

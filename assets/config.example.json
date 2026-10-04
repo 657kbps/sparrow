@@ -5,11 +5,16 @@
   "auxiliaryModel": null,
   "modelThinkingLevels": {
     "deepseek/deepseek-flash": "max",
+    "openai-responses/gpt-5": "minimal",
     "xiaomi/mimo-v2.6-pro": "high"
   },
   "agent": {
     "requestTimeoutMs": 120000
   },
+  "images": {
+    "autoResize": true
+  },
+  "toolGrammars": {},
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,

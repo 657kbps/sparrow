@@ -4,10 +4,14 @@ use serde_json::{Value, json};
 mod compaction_test;
 #[path = "completion_test.rs"]
 mod completion_test;
+#[path = "dynamic_tools_test.rs"]
+mod dynamic_tools_test;
 #[path = "persistence_test.rs"]
 mod persistence_test;
 #[path = "reload_test.rs"]
 mod reload_test;
+#[path = "responses_test.rs"]
+mod responses_test;
 #[path = "tool_batch_test.rs"]
 mod tool_batch_test;
 async fn state(service: &Service) -> crate::protocol::AgentState {

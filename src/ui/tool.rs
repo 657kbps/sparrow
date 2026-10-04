@@ -217,6 +217,11 @@ mod tests {
         use ratatui::style::Color;
         for (name, command, expected) in [
             ("mcp", "search::read file", "# MCP search::read file"),
+            (
+                "mcp",
+                "searxng:searxng_web_search",
+                "# MCP searxng:searxng_web_search",
+            ),
             ("bash", "cargo test", "$ Bash cargo test"),
             (
                 "read",

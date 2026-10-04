@@ -25,11 +25,11 @@ async fn response(
     (provider, server)
 }
 
-async fn consume(provider: &Provider) -> Result<String> {
+async fn consume(provider: &Provider) -> Result<FinishReason> {
     stream(
         &reqwest::Client::new(),
         provider,
-        json!({}),
+        empty_request(),
         Duration::from_secs(2),
         &CancellationToken::new(),
         |_| async { Ok(()) },
@@ -138,18 +138,18 @@ async fn usage_after_finish_and_interleaved_tool_fragments_are_preserved() {
     let result = stream(
         &reqwest::Client::new(),
         &provider,
-        json!({}),
+        empty_request(),
         Duration::from_secs(2),
         &CancellationToken::new(),
         |chunk| {
             let message = message.clone();
-            async move { apply_chunk(&mut *message.lock().await, &chunk) }
+            async move { apply_event(&mut *message.lock().await, &chunk) }
         },
     )
     .await;
     server.abort();
     let _ = server.await;
-    assert_eq!(result.unwrap(), "tool_calls");
+    assert_eq!(result.unwrap(), FinishReason::ToolCalls);
     let message = message.lock().await;
     assert_eq!(message.tokens, Some(27));
     assert_eq!(message.calls.len(), 2);
@@ -188,7 +188,7 @@ async fn waiting_for_response_headers_obeys_deadline_and_cancellation() {
         let operation = stream(
             &client,
             &provider,
-            json!({}),
+            empty_request(),
             if cancellation {
                 Duration::from_secs(30)
             } else {
@@ -277,12 +277,12 @@ async fn response_bodies_can_outlive_initial_timeout_and_remain_cancellable() {
             let operation = stream(
                 &client,
                 &provider,
-                json!({}),
+                empty_request(),
                 Duration::from_millis(500),
                 &cancel,
                 |chunk| {
                     let message = message.clone();
-                    async move { apply_chunk(&mut *message.lock().await, &chunk) }
+                    async move { apply_event(&mut *message.lock().await, &chunk) }
                 },
             );
             tokio::pin!(operation);
@@ -306,7 +306,7 @@ async fn response_bodies_can_outlive_initial_timeout_and_remain_cancellable() {
                 assert!(result.unwrap_err().to_string().contains("cancelled"));
                 assert!(message.lock().await.text.is_empty());
             } else {
-                assert_eq!(result.unwrap(), "stop");
+                assert_eq!(result.unwrap(), FinishReason::Stop);
                 assert_eq!(message.lock().await.text, "delayed reply");
             }
         }
@@ -365,7 +365,7 @@ fn invalid_tool_indices_and_oversized_arguments_are_rejected() {
     ] {
         let mut message = Message::assistant();
         assert!(
-            apply_chunk(
+            apply_chat_payload(
                 &mut message,
                 &json!({"choices":[{"delta":{"tool_calls":[call]}}]})
             )

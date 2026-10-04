@@ -1,0 +1,126 @@
+//! Instruction and tool changes are anchored between messages, not mixed into UI history.
+use super::{registry::Declaration, session::Session, tools};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Change {
+    pub at: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<Declaration>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+#[cfg(test)]
+#[path = "context_test.rs"]
+mod tests;
+
+impl Session {
+    pub fn instructions_at(&self, at: usize) -> &str {
+        self.context_changes
+            .iter()
+            .rev()
+            .find(|change| change.at <= at && change.instructions.is_some())
+            .and_then(|change| change.instructions.as_deref())
+            .unwrap_or_else(|| {
+                self.initial_instructions
+                    .as_deref()
+                    .unwrap_or(&self.instructions)
+            })
+    }
+    pub fn tools_at(&self, at: usize) -> Vec<Declaration> {
+        let mut tools: BTreeMap<_, _> = self
+            .initial_tools
+            .clone()
+            .unwrap_or_else(tools::definitions)
+            .into_iter()
+            .map(|tool| (tool.name.clone(), tool))
+            .collect();
+        for change in self.context_changes.iter().filter(|change| change.at <= at) {
+            for name in &change.removed {
+                tools.remove(name);
+            }
+            for tool in &change.added {
+                tools.insert(tool.name.clone(), tool.clone());
+            }
+        }
+        // Keep built-in declaration order stable, then deterministic MCP aliases.
+        let mut ordered = Vec::new();
+        for tool in tools::definitions() {
+            if let Some(tool) = tools.remove(&tool.name) {
+                ordered.push(tool);
+            }
+        }
+        ordered.extend(tools.into_values());
+        ordered
+    }
+    // Resolve saved metadata at the call's position without cloning tool schemas.
+    pub fn tool_declaration_at(&self, name: &str, at: usize) -> Option<&Declaration> {
+        for change in self
+            .context_changes
+            .iter()
+            .rev()
+            .filter(|change| change.at <= at)
+        {
+            if let Some(tool) = change.added.iter().find(|tool| tool.name == name) {
+                return Some(tool);
+            }
+            if change.removed.iter().any(|removed| removed == name) {
+                return None;
+            }
+        }
+        self.initial_tools
+            .as_ref()?
+            .iter()
+            .find(|tool| tool.name == name)
+    }
+    pub fn current_tools(&self) -> Vec<Declaration> {
+        self.tools_at(self.messages.len())
+    }
+    pub fn sync_instructions(&mut self, instructions: String) -> bool {
+        if self.instructions == instructions {
+            return false;
+        }
+        if !self.messages.is_empty() {
+            if self.initial_instructions.is_none() {
+                self.initial_instructions = Some(self.instructions.clone());
+            }
+            self.context_changes.push(Change {
+                at: self.messages.len(),
+                instructions: Some(instructions.clone()),
+                ..Change::default()
+            });
+        }
+        self.instructions = instructions;
+        true
+    }
+    pub fn sync_tools(&mut self, tools: Vec<Declaration>) -> bool {
+        let current = self.current_tools();
+        if current == tools {
+            return false;
+        }
+        if self.messages.is_empty() {
+            self.initial_tools = Some(tools);
+            return true;
+        }
+        let removed = current
+            .iter()
+            .filter(|old| !tools.contains(old))
+            .map(|old| old.name.clone())
+            .collect();
+        let added = tools
+            .into_iter()
+            .filter(|new| !current.contains(new))
+            .collect();
+        self.context_changes.push(Change {
+            at: self.messages.len(),
+            added,
+            removed,
+            ..Change::default()
+        });
+        true
+    }
+}

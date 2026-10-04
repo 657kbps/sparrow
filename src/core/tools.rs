@@ -68,13 +68,30 @@ impl BashArgs {
         Duration::from_secs_f64(self.timeout.unwrap_or(60.0))
     }
 }
+pub fn definitions() -> Vec<super::registry::Declaration> {
+    declarations()
+        .as_array()
+        .expect("Built-in tools are an array")
+        .iter()
+        .map(|tool| {
+            let function = &tool["function"];
+            super::registry::Declaration {
+                name: function["name"].as_str().unwrap().into(),
+                description: function["description"].as_str().unwrap().into(),
+                parameters: function["parameters"].clone(),
+                grammar: None,
+                target: super::registry::Target::Builtin,
+            }
+        })
+        .collect()
+}
 pub fn declarations() -> Value {
     json!([
         {"type":"function","function":{"name":"read","description":"Read text (first 2000 lines/50 KiB) or an image. Use offset (1-based) and limit to continue large files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"write","description":"Create or overwrite a UTF-8 file. Creates parent directories.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file. Use a single edits array for multiple changes.","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"bash","description":"Run bash in the project directory. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 2000 lines/50 KiB; full truncated output saved on disk. Cancellation terminates the process group.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0,"default":60}},"required":["command"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"mcp","description":"MCP gateway: {} status; {server} lists tools; {connect} connects; {search,server?} searches; {describe,server?} shows schema; {tool,server?,args} calls. Names are server:tool. Do not automatically retry failed calls.","parameters":{"type":"object","properties":{"server":{"type":"string"},"connect":{"type":"string"},"search":{"type":"string"},"describe":{"type":"string"},"tool":{"type":"string"},"args":{"type":"object"},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}}}
+        {"type":"function","function":{"name":"mcp","description":"MCP gateway: {} status; {server} lists tools; {connect} connects; {search,server?} searches; {describe,server?} shows schema; {tool,server?,args} calls. Search, list and describe load selected schemas as directly callable model tools. Qualified gateway names are server:tool; search results also include modelName aliases. Do not automatically retry failed calls.","parameters":{"type":"object","properties":{"server":{"type":"string"},"connect":{"type":"string"},"search":{"type":"string"},"describe":{"type":"string"},"tool":{"type":"string"},"args":{"type":"object"},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}}}
     ])
 }
 pub fn validate(name: &str, args: &Value) -> Result<()> {

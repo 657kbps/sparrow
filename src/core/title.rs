@@ -26,26 +26,24 @@ pub(super) async fn generate(
         |chunk| {
             let text = text.clone();
             async move {
-                let delta = &chunk["choices"][0]["delta"];
-                ensure!(
-                    delta.get("tool_calls").is_none_or(
-                        |calls| calls.is_null() || calls.as_array().is_some_and(Vec::is_empty)
-                    ) && delta["function_call"].is_null(),
-                    "Title model returned a tool call"
-                );
-                ensure!(
-                    chunk["choices"][0]["finish_reason"].is_null()
-                        || chunk["choices"][0]["finish_reason"] == "stop",
-                    "Title model did not finish its answer"
-                );
-                // Reasoning, usage and all other output are deliberately ignored.
-                if let Some(content) = delta["content"].as_str() {
-                    let mut text = text.lock().await;
-                    ensure!(
-                        text.len() + content.len() <= 4096,
-                        "Title response too large"
-                    );
-                    text.push_str(content);
+                match chunk {
+                    model::StreamEvent::ToolCall { .. } => {
+                        anyhow::bail!("Title model returned a tool call")
+                    }
+                    model::StreamEvent::Finish(reason) => ensure!(
+                        reason == model::FinishReason::Stop,
+                        "Title model did not finish its answer"
+                    ),
+                    model::StreamEvent::Text(content) => {
+                        let mut text = text.lock().await;
+                        ensure!(
+                            text.len() + content.len() <= 4096,
+                            "Title response too large"
+                        );
+                        text.push_str(&content);
+                    }
+                    // Reasoning, usage and provider state are deliberately ignored.
+                    _ => {}
                 }
                 Ok(())
             }

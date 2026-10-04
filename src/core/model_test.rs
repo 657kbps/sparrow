@@ -1,0 +1,234 @@
+use super::*;
+#[test]
+fn summary_requests_share_compatibility_thinking_and_token_limits() {
+    let models: super::super::config::Models =
+        serde_json::from_str(include_str!("../../assets/models.example.json")).unwrap();
+    let mut provider = models.providers["deepseek"].clone();
+    provider.compat.supports_developer_role = Some(true);
+    provider.compat.supports_store = Some(true);
+    provider.compat.supports_usage_in_streaming = Some(true);
+    let mut selection = Selection {
+        provider: "deepseek".into(),
+        model: provider.models[0].clone(),
+        thinking: "off".into(),
+    };
+    selection.model.compat = Default::default();
+    selection
+        .model
+        .thinking_level_map
+        .insert("focused".into(), "xhigh".into());
+    for format in ["openai", "deepseek", "qwen", "qwen-chat-template"] {
+        selection.model.compat.thinking_format = Some(format.into());
+        for thinking in ["off", "focused"] {
+            selection.thinking = thinking.into();
+            let body =
+                encoded_summary_request("old summary", "quoted transcript", &selection, &provider);
+            assert_eq!(body["model"], selection.model.id);
+            assert_eq!(body["messages"][0]["role"], "developer");
+            assert_eq!(body["store"], false);
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            assert_eq!(body["max_completion_tokens"], 4096);
+            assert!(body.get("tools").is_none());
+            assert!(
+                body["messages"][1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("old summary\n\nTranscript:\nquoted transcript")
+            );
+            match format {
+                "openai" => assert_eq!(
+                    body["reasoning_effort"],
+                    if thinking == "off" { "none" } else { "xhigh" }
+                ),
+                "deepseek" => {
+                    assert_eq!(
+                        body["thinking"]["type"],
+                        if thinking == "off" {
+                            "disabled"
+                        } else {
+                            "enabled"
+                        }
+                    );
+                    if thinking == "off" {
+                        assert!(body.get("reasoning_effort").is_none());
+                    } else {
+                        assert_eq!(body["reasoning_effort"], "max");
+                    }
+                }
+                "qwen" => assert_eq!(body["enable_thinking"], thinking != "off"),
+                "qwen-chat-template" => assert_eq!(
+                    body["chat_template_kwargs"]["enable_thinking"],
+                    thinking != "off"
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+    selection.model.compat.supports_developer_role = Some(false);
+    selection.model.compat.supports_store = Some(false);
+    selection.model.compat.supports_usage_in_streaming = Some(false);
+    selection.model.compat.max_tokens_field = Some("max_tokens".into());
+    for (context, max_tokens, expected) in [(100000, 12, 12), (800, 600, 200)] {
+        selection.model.context_window = context;
+        selection.model.max_tokens = max_tokens;
+        let body = encoded_summary_request("", "transcript", &selection, &provider);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["max_tokens"], expected);
+        for field in ["tools", "store", "stream_options", "max_completion_tokens"] {
+            assert!(body.get(field).is_none(), "{field}");
+        }
+    }
+}
+#[test]
+fn title_requests_honor_provider_compatibility_without_tools_or_reasoning_history() {
+    let models: super::super::config::Models =
+        serde_json::from_str(include_str!("../../assets/models.example.json")).unwrap();
+    let provider = &models.providers["deepseek"];
+    let mut selection = Selection {
+        provider: "deepseek".into(),
+        model: provider.models[0].clone(),
+        thinking: "off".into(),
+    };
+    selection
+        .model
+        .thinking_level_map
+        .insert("off".into(), "high".into());
+    let body = encoded_title_request("user", "reply", &selection, provider);
+    assert_eq!(body["thinking"]["type"], "disabled");
+    assert!(body.get("reasoning_effort").is_none());
+    assert_eq!(body["max_tokens"], 256);
+    assert!(body.get("max_completion_tokens").is_none());
+    assert!(body.get("tools").is_none());
+    assert!(body.get("store").is_none());
+    assert!(!body.to_string().contains("reasoning_content"));
+    assert_eq!(body["messages"][0]["role"], "system");
+    selection.thinking = "medium".into();
+    let body = encoded_title_request("user", "reply", &selection, provider);
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(body["reasoning_effort"], "high");
+    assert_eq!(body["max_tokens"], 1024);
+    selection.model.compat.supports_developer_role = Some(true);
+    selection.model.max_tokens = 12;
+    assert_eq!(
+        encoded_title_request("user", "reply", &selection, provider)["max_tokens"],
+        12
+    );
+    assert_eq!(
+        encoded_title_request("user", "reply", &selection, provider)["messages"][0]["role"],
+        "developer"
+    );
+}
+
+#[tokio::test]
+async fn reads_fragmented_utf8_sse_and_nonstream_json() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let message = json!({"choices":[{"delta":{"content":"中文🦀"},"finish_reason":"stop"}],"usage":{"total_tokens":42}});
+    let event = format!("data: {message}\r\n\r\ndata: [DONE]\r\n\r\n");
+    let chunks: Vec<_> = event
+        .as_bytes()
+        .chunks(2)
+        .map(|bytes| bytes.to_vec())
+        .collect();
+    let app = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(move || {
+            let chunks = chunks.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    axum::body::Body::from_stream(futures_util::stream::iter(
+                        chunks.into_iter().map(Ok::<_, std::io::Error>),
+                    )),
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let provider = Provider {
+        api: "openai-completions".into(),
+        base_url: url,
+        api_key: None,
+        compat: Default::default(),
+        models: vec![],
+    };
+    let buffer = std::sync::Arc::new(tokio::sync::Mutex::new(Message::assistant()));
+    stream(
+        &reqwest::Client::new(),
+        &provider,
+        empty_request(),
+        Duration::from_secs(2),
+        &CancellationToken::new(),
+        |chunk| {
+            let buffer = buffer.clone();
+            async move { apply_event(&mut *buffer.lock().await, &chunk) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(buffer.lock().await.text, "中文🦀");
+    assert_eq!(buffer.lock().await.tokens, Some(42));
+    server.abort();
+    let _ = server.await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut provider = provider;
+    provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/chat/completions",axum::routing::post(|| async { axum::Json(json!({"choices":[{"message":{"content":"json reply"},"finish_reason":"stop"}],"usage":{"total_tokens":43}})) }));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let buffer = std::sync::Arc::new(tokio::sync::Mutex::new(Message::assistant()));
+    stream(
+        &reqwest::Client::new(),
+        &provider,
+        empty_request(),
+        Duration::from_secs(2),
+        &CancellationToken::new(),
+        |chunk| {
+            let buffer = buffer.clone();
+            async move { apply_event(&mut *buffer.lock().await, &chunk) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(buffer.lock().await.text, "json reply");
+    assert_eq!(buffer.lock().await.tokens, Some(43));
+    server.abort();
+    let _ = server.await;
+}
+#[tokio::test]
+async fn compatibility_and_off_thinking_are_explicit() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let mut selection = models.default_selection(&config).unwrap();
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session.messages.push(Message::user("hello".into()));
+    let provider = &models.providers[&selection.provider];
+    let body = encoded_request(&session, &selection, provider);
+    assert_eq!(body["thinking"]["type"], "disabled");
+    assert!(body["max_tokens"].as_u64().unwrap() < selection.model.context_window);
+    assert!(body.get("store").is_none());
+    selection.model.compat.thinking_format = Some("openai".into());
+    assert_eq!(
+        encoded_request(&session, &selection, provider)["reasoning_effort"],
+        "none"
+    );
+    selection.model.compat.thinking_format = Some("qwen".into());
+    assert_eq!(
+        encoded_request(&session, &selection, provider)["enable_thinking"],
+        false
+    );
+}
+#[test]
+fn merges_fragmented_tools_and_preserves_usage() {
+    let mut message = Message::assistant();
+    apply_chat_payload(&mut message,&json!({"choices":[{"delta":{"reasoning_content":"think","tool_calls":[{"index":0,"id":"call","function":{"name":"bash","arguments":"{\"command\":"}}]}}]})).unwrap();
+    apply_chat_payload(&mut message,&json!({"choices":[{"delta":{"content":"answer","tool_calls":[{"index":0,"function":{"arguments":"\"pwd\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5}})).unwrap();
+    assert_eq!(message.calls[0].arguments, "{\"command\":\"pwd\"}");
+    assert_eq!(message.tokens, Some(15));
+    assert!(message.reasoning_finished_at.is_some());
+    apply_chat_payload(&mut message, &json!({"choices":[]})).unwrap();
+    assert_eq!(message.tokens, Some(15));
+}

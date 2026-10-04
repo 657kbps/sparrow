@@ -1,3 +1,4 @@
+use super::registry::{Declaration, Target};
 use super::tools::ToolOutput;
 use crate::protocol::{McpServerState, McpStatus};
 use anyhow::{Context, Result, bail, ensure};
@@ -10,10 +11,11 @@ use rmcp::{
         streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -27,7 +29,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct Definition {
     command: Option<String>,
@@ -136,6 +138,7 @@ struct Entry {
     snapshot: Mutex<McpServerState>,
     connection: AsyncMutex<Option<RunningService<RoleClient, ()>>>,
     tools: Mutex<Vec<Tool>>,
+    exposed: Mutex<BTreeSet<String>>,
     last_used: Mutex<Instant>,
     cancel: Mutex<CancellationToken>,
     idle_cancel: Mutex<CancellationToken>,
@@ -221,6 +224,7 @@ impl Manager {
                     snapshot: Mutex::new(snapshot),
                     connection: AsyncMutex::new(None),
                     tools: Mutex::new(vec![]),
+                    exposed: Mutex::new(BTreeSet::new()),
                     last_used: Mutex::new(Instant::now()),
                     cancel: Mutex::new(CancellationToken::new()),
                     idle_cancel: Mutex::new(CancellationToken::new()),
@@ -241,6 +245,135 @@ impl Manager {
             .values()
             .map(|e| e.snapshot.lock().unwrap().clone())
             .collect()
+    }
+    fn source(entry: &Entry) -> String {
+        format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&entry.definition).expect("MCP definitions are serializable")
+            )
+        )
+    }
+    fn declaration(server: &str, entry: &Entry, tool: &Tool) -> Declaration {
+        let qualified = format!("{server}:{}", tool.name);
+        let hash = format!("{:x}", Sha256::digest(qualified.as_bytes()));
+        let server_label: String = server.chars().take(12).collect();
+        let label: String = tool
+            .name
+            .chars()
+            .take(20)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mut parameters = Value::Object((*tool.input_schema).clone());
+        if parameters["type"].is_null() {
+            parameters["type"] = json!("object");
+        }
+        Declaration {
+            name: format!("mcp_{server_label}_{label}_{}", &hash[..20]),
+            description: format!(
+                "MCP {qualified}: {}",
+                tool.description.as_deref().unwrap_or_default()
+            ),
+            parameters,
+            grammar: None,
+            target: Target::Mcp {
+                server: server.into(),
+                tool: tool.name.to_string(),
+                source: Self::source(entry),
+            },
+        }
+    }
+    pub fn declarations(&self) -> Vec<Declaration> {
+        let mut declarations = Vec::new();
+        for (server, entry) in &self.entries {
+            if !entry.enabled.load(Ordering::Relaxed) {
+                continue;
+            }
+            let tools = entry.tools.lock().unwrap();
+            let exposed = entry.exposed.lock().unwrap();
+            declarations.extend(
+                tools
+                    .iter()
+                    .filter(|tool| exposed.contains(tool.name.as_ref()))
+                    .map(|tool| Self::declaration(server, entry, tool)),
+            );
+        }
+        declarations.sort_by(|left, right| left.name.cmp(&right.name));
+        declarations
+    }
+    // Only restore declarations for exactly the same server configuration. No connection is opened.
+    pub fn restore_declarations(&self, declarations: &[Declaration]) -> Result<()> {
+        for declaration in declarations {
+            let Target::Mcp {
+                server,
+                tool,
+                source,
+            } = &declaration.target
+            else {
+                continue;
+            };
+            let Some(entry) = self.entries.get(server) else {
+                continue;
+            };
+            if !entry.enabled.load(Ordering::Relaxed) || *source != Self::source(entry) {
+                continue;
+            }
+            if input_validator(&declaration.parameters).is_err() {
+                continue;
+            }
+            let prefix = format!("MCP {server}:{tool}: ");
+            let description = declaration
+                .description
+                .strip_prefix(&prefix)
+                .unwrap_or(&declaration.description);
+            let cached: Tool =
+                serde_json::from_value(json!({"name":tool,"description":description,
+                "inputSchema":declaration.parameters}))
+                .context("Invalid cached MCP declaration")?;
+            // Never let a saved alias redirect execution to a different qualified target.
+            ensure!(
+                Self::declaration(server, entry, &cached).name == declaration.name,
+                "Invalid cached MCP alias"
+            );
+            let mut tools = entry.tools.lock().unwrap();
+            if !tools.iter().any(|cached| cached.name.as_ref() == tool) {
+                tools.push(cached);
+            }
+            entry.exposed.lock().unwrap().insert(tool.clone());
+        }
+        Ok(())
+    }
+    pub fn resolve_call(&self, name: &str, args: &Value) -> Result<(Declaration, Value)> {
+        let declaration = self
+            .declarations()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .context("MCP tool is not loaded or has been removed; use mcp to discover it")?;
+        validate_tool_arguments(&declaration.parameters, args)?;
+        let Target::Mcp { server, tool, .. } = &declaration.target else {
+            unreachable!()
+        };
+        let input = json!({"tool":format!("{server}:{tool}"),"args":args});
+        Ok((declaration, input))
+    }
+    fn expose(&self, found: &[(String, Tool)]) -> Result<()> {
+        for (_, tool) in found {
+            input_validator(&Value::Object((*tool.input_schema).clone()))?;
+        }
+        for (server, tool) in found {
+            self.entry(server)?
+                .exposed
+                .lock()
+                .unwrap()
+                .insert(tool.name.to_string());
+        }
+        Ok(())
     }
     fn entry(&self, name: &str) -> Result<Arc<Entry>> {
         ensure!(!self.closing.is_cancelled(), "MCP manager is closed");
@@ -296,7 +429,13 @@ impl Manager {
         self.status(&entry, McpStatus::Connecting);
         let manager = self.clone();
         tokio::spawn(async move {
-            let _ = manager.ensure_connected(&entry, &manager.closing).await;
+            if manager
+                .ensure_connected(&entry, &manager.closing)
+                .await
+                .is_ok()
+            {
+                let _ = manager.refresh_tools(&entry, &manager.closing).await;
+            }
         });
         Ok(())
     }
@@ -381,6 +520,7 @@ impl Manager {
                 _ = disabled.cancelled() => Err(anyhow::anyhow!("MCP disabled")),
                 result = tokio::time::timeout_at(deadline, client.list_all_tools()) => result.context("MCP discovery timed out").and_then(|r| r.map_err(Into::into)),
             };
+            let tools = tools.and_then(|tools| { validate_tool_names(&tools)?; Ok(tools) });
             match tools {
                 Ok(tools) => Ok((client, tools)),
                 Err(error) => {
@@ -398,7 +538,7 @@ impl Manager {
                     snapshot.tools = tools.iter().map(|t| t.name.to_string()).collect();
                     snapshot.tools_known = true;
                 }
-                *entry.tools.lock().unwrap() = tools;
+                replace_tools(entry, tools);
                 *connection = Some(client);
                 *entry.last_used.lock().unwrap() = Instant::now();
                 self.status(entry, McpStatus::Connected);
@@ -436,10 +576,57 @@ impl Manager {
             }
         }
     }
+    async fn refresh_tools(&self, entry: &Arc<Entry>, cancel: &CancellationToken) -> Result<()> {
+        let disabled = entry.cancel.lock().unwrap().clone();
+        let mut connection = tokio::select! {
+            _ = cancel.cancelled() => bail!("MCP discovery cancelled"),
+            _ = self.closing.cancelled() => bail!("MCP manager is closed"),
+            _ = disabled.cancelled() => bail!("MCP server disabled"),
+            connection = entry.connection.lock() => connection,
+        };
+        let client = connection.as_ref().context("MCP disconnected")?;
+        let result = tokio::select! {
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("MCP discovery cancelled")),
+            _ = self.closing.cancelled() => Err(anyhow::anyhow!("MCP manager is closed")),
+            _ = disabled.cancelled() => Err(anyhow::anyhow!("MCP server disabled")),
+            result = tokio::time::timeout(self.timeout, client.list_all_tools()) => result.context("MCP discovery timed out").and_then(|result| result.map_err(Into::into)),
+        };
+        let result = result.and_then(|tools| {
+            validate_tool_names(&tools)?;
+            Ok(tools)
+        });
+        match result {
+            Ok(tools) => {
+                let names = tools.iter().map(|tool| tool.name.to_string()).collect();
+                replace_tools(entry, tools);
+                let mut snapshot = entry.snapshot.lock().unwrap();
+                snapshot.tools = names;
+                snapshot.tools_known = true;
+                drop(snapshot);
+                self.status(entry, McpStatus::Connected);
+                Ok(())
+            }
+            Err(_) => {
+                if let Some(mut client) = connection.take() {
+                    let _ = client.close().await;
+                }
+                self.status(entry, McpStatus::Failed);
+                bail!("MCP tool discovery failed or was cancelled");
+            }
+        }
+    }
     pub async fn execute(
         self: &Arc<Self>,
         input: Value,
         cancel: &CancellationToken,
+    ) -> Result<ToolOutput> {
+        self.execute_checked(input, cancel, None).await
+    }
+    pub(super) async fn execute_checked(
+        self: &Arc<Self>,
+        input: Value,
+        cancel: &CancellationToken,
+        expected: Option<&Declaration>,
     ) -> Result<ToolOutput> {
         validate_args(&input)?;
         let args: Args = serde_json::from_value(input)?;
@@ -472,6 +659,9 @@ impl Manager {
         for name in names {
             let entry = self.entry(&name)?;
             self.ensure_connected(&entry, cancel).await?;
+            if args.tool.is_none() {
+                self.refresh_tools(&entry, cancel).await?;
+            }
             let tools = entry.tools.lock().unwrap();
             for tool in tools.iter() {
                 let matches = if let Some(query) = &args.search {
@@ -490,6 +680,10 @@ impl Manager {
                 }
             }
         }
+        if args.tool.is_none() && args.describe.is_none() {
+            found.truncate(args.limit.unwrap_or(20));
+        }
+        self.expose(&found)?;
         if args.tool.is_some() {
             ensure!(
                 found.len() == 1,
@@ -498,11 +692,40 @@ impl Manager {
             let (name, tool) = found.pop().unwrap();
             let entry = self.entry(&name)?;
             let disabled = entry.cancel.lock().unwrap().clone();
-            let mut connection = entry.connection.lock().await;
-            let request = CallToolRequestParams::new(tool.name.to_string())
-                .with_arguments(args.args.unwrap_or_default());
+            let mut connection = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("MCP call cancelled"),
+                _ = self.closing.cancelled() => bail!("MCP manager is closed"),
+                _ = disabled.cancelled() => bail!("MCP server disabled"),
+                connection = entry.connection.lock() => connection,
+            };
+            // Refresh and calls share the connection lock. Recheck the live declaration here,
+            // not the snapshot cloned before waiting for this lock or reconnecting.
+            let tool = entry
+                .tools
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|current| current.name == tool.name)
+                .cloned()
+                .context("MCP tool was removed before execution")?;
+            if let Some(expected) = expected {
+                ensure!(
+                    Self::declaration(&name, &entry, &tool) == *expected,
+                    "MCP declaration changed on reconnect; load the tool again"
+                );
+            }
+            let arguments = args.args.unwrap_or_default();
+            validate_tool_arguments(
+                &Value::Object((*tool.input_schema).clone()),
+                &Value::Object(arguments.clone()),
+            )?;
+            let request =
+                CallToolRequestParams::new(tool.name.to_string()).with_arguments(arguments);
             let result = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => Err(anyhow::anyhow!("MCP call cancelled")),
+                _ = self.closing.cancelled() => Err(anyhow::anyhow!("MCP manager is closed")),
                 _ = disabled.cancelled() => Err(anyhow::anyhow!("MCP server disabled")),
                 result = tokio::time::timeout(self.timeout,connection.as_ref().context("MCP disconnected")?.call_tool(request)) => result.context("MCP call timed out").and_then(|r| r.map_err(Into::into)),
             };
@@ -545,7 +768,10 @@ impl Manager {
                 serde_json::to_string(&found[0].1)?,
             )))
         } else {
-            let results:Vec<_> = found.into_iter().take(args.limit.unwrap_or(20)).map(|(server,tool)| json!({"name":format!("{server}:{}",tool.name),"description":tool.description})).collect();
+            let results:Vec<_> = found.into_iter().map(|(server,tool)| {
+                let alias = Self::declaration(&server, &self.entries[&server], &tool).name;
+                json!({"name":format!("{server}:{}",tool.name),"modelName":alias,"description":tool.description})
+            }).collect();
             Ok(ToolOutput::text(super::tools::truncate(
                 serde_json::to_string(&results)?,
             )))
@@ -563,6 +789,66 @@ impl Manager {
         }
     }
 }
+struct NoSchemaRetrieval;
+impl jsonschema::Retrieve for NoSchemaRetrieval {
+    fn retrieve(
+        &self,
+        _: &jsonschema::Uri<String>,
+    ) -> std::result::Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err("External schema references are not supported".into())
+    }
+}
+fn input_validator(schema: &Value) -> Result<jsonschema::Validator> {
+    ensure!(
+        schema.is_object() && (schema["type"].is_null() || schema["type"] == "object"),
+        "MCP input schema must describe an object"
+    );
+    let mut schema = schema.clone();
+    schema["type"] = json!("object");
+    // Reject external retrieval explicitly, even if another dependency enables resolver features.
+    jsonschema::options()
+        .with_retriever(NoSchemaRetrieval)
+        .build(&schema)
+        .map_err(|_| anyhow::anyhow!("Unsupported MCP input schema"))
+}
+fn validate_tool_arguments(schema: &Value, args: &Value) -> Result<()> {
+    ensure!(args.is_object(), "MCP tool arguments must be an object");
+    ensure!(
+        input_validator(schema)?.is_valid(args),
+        "MCP arguments do not match the tool input schema"
+    );
+    Ok(())
+}
+fn validate_tool_names(tools: &[Tool]) -> Result<()> {
+    let mut names = BTreeSet::new();
+    ensure!(
+        tools
+            .iter()
+            .all(|tool| !tool.name.is_empty() && names.insert(tool.name.as_ref())),
+        "Invalid or duplicate MCP tool name"
+    );
+    Ok(())
+}
+fn replace_tools(entry: &Entry, tools: Vec<Tool>) {
+    // Keep the same lock order as declarations(). Invalid or removed schemas cannot leak
+    // into the next model request through a previously exposed name.
+    let mut cached = entry.tools.lock().unwrap();
+    let mut exposed = entry.exposed.lock().unwrap();
+    exposed.retain(|name| {
+        tools
+            .iter()
+            .find(|tool| tool.name.as_ref() == name)
+            .is_some_and(|tool| {
+                input_validator(&Value::Object((*tool.input_schema).clone())).is_ok()
+            })
+    });
+    *cached = tools;
+}
+
+#[cfg(test)]
+#[path = "mcp_registry_test.rs"]
+mod registry_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
