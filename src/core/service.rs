@@ -585,6 +585,14 @@ impl Service {
                 let mut message = Message::assistant();
                 message.context_usage = Some(estimate.measurement());
                 active.session.messages.push(message);
+                log(
+                    Level::Info,
+                    "Model turn requested",
+                    json!({
+                        "sessionId":active.session.id,"messageIndex":active.session.messages.len()-1,
+                        "provider":selection.provider,"model":selection.model.id,"protocol":provider.api,
+                    }),
+                );
                 body
             };
             let mut last_update = Instant::now();
@@ -641,6 +649,15 @@ impl Service {
                     .context("Missing assistant message")?;
                 message.finished_at = Some(now());
                 let calls = message.calls.clone();
+                log(
+                    Level::Info,
+                    "Model turn completed before tool checkpoint",
+                    json!({
+                        "sessionId":active.session.id,"messageIndex":active.session.messages.len()-1,
+                        "toolCount":calls.len(),
+                        "toolArgumentBytes":calls.iter().map(|call| call.arguments.len()).collect::<Vec<_>>(),
+                    }),
+                );
                 // Persist every tool intention before permission waits or side effects.
                 active.session.select(&active.selection);
                 active
@@ -649,6 +666,13 @@ impl Service {
                     .await
                     .context("Cannot save model response before executing tools")?;
                 self.changed();
+                log(
+                    Level::Info,
+                    "Model tool intentions saved",
+                    json!({
+                        "sessionId":active.session.id,"toolCount":calls.len(),
+                    }),
+                );
                 calls
             };
             if calls.is_empty() {
@@ -793,6 +817,14 @@ impl Service {
         manager: &Manager,
         cancel: &CancellationToken,
     ) -> PreparedToolCall {
+        let started = Instant::now();
+        log(
+            Level::Info,
+            "Tool preparation started",
+            json!({
+                "callId":call.id,"toolName":call.name,"argumentBytes":call.arguments.len(),
+            }),
+        );
         let result = async {
             let original: Value =
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
@@ -861,6 +893,14 @@ impl Service {
             bail!("Permission targets kept changing; try again")
         }
         .await;
+        log(
+            Level::Info,
+            "Tool preparation finished",
+            json!({
+                "callId":call.id,"toolName":call.name,"durationMs":started.elapsed().as_millis(),
+                "approved":result.is_ok(),"cancelled":cancel.is_cancelled(),
+            }),
+        );
         match result {
             Ok(args) => PreparedToolCall::Ready(args),
             // Validation and permission failures become model-visible results.
@@ -907,6 +947,12 @@ impl Service {
         cancel: &CancellationToken,
         images: bool,
     ) -> ToolOutput {
+        let started = Instant::now();
+        log(
+            Level::Info,
+            "Tool scheduled",
+            json!({"callId":call.id,"toolName":call.name}),
+        );
         let result = async {
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
             let _file_guard = match prepared.file_target() {
@@ -933,6 +979,13 @@ impl Service {
                 "Permission target or rules changed before execution; submit a new call"
             );
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
+            log(
+                Level::Info,
+                "Tool host execution started",
+                json!({
+                    "callId":call.id,"toolName":call.name,"waitMs":started.elapsed().as_millis(),
+                }),
+            );
             if prepared.name == "mcp" {
                 match prepared.declaration.as_deref() {
                     Some(expected) => {
@@ -965,6 +1018,15 @@ impl Service {
             }
         }
         .await;
+        log(
+            Level::Info,
+            "Tool host execution finished",
+            json!({
+                "callId":call.id,"toolName":call.name,"durationMs":started.elapsed().as_millis(),
+                "isError":match &result { Ok(output) => output.is_error, Err(_) => true },
+                "cancelled":cancel.is_cancelled(),
+            }),
+        );
         match result {
             Ok(output) => output,
             Err(error) => ToolOutput {
@@ -982,6 +1044,14 @@ impl Service {
         output: ToolOutput,
         images: bool,
     ) -> Result<()> {
+        log(
+            Level::Info,
+            "Tool result checkpoint started",
+            json!({
+                "callId":call.id,"messageIndex":message_index,"resultBytes":output.text.len(),
+                "isError":output.is_error,
+            }),
+        );
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Agent unavailable")?;
         let message = active
@@ -1011,6 +1081,13 @@ impl Service {
             .await
             .context("Cannot save tool result")?;
         self.changed();
+        log(
+            Level::Info,
+            "Tool result checkpoint saved",
+            json!({
+                "sessionId":active.session.id,"callId":call.id,"messageIndex":message_index,
+            }),
+        );
         Ok(())
     }
     fn tool_checks(
