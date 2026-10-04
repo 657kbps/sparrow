@@ -177,6 +177,27 @@ fn wrapped_unicode_input_uses_visual_rows_for_up_and_down() {
 }
 
 #[test]
+fn recalled_long_messages_collapse_and_the_browsing_draft_keeps_its_paste() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    let long = (0..12)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.state.items = vec![item("user", &long)];
+    app.handle(Event::Paste(long.clone()), &tx);
+    assert_eq!(text(&app), "[paste #1 +12 lines]");
+    app.editor.move_cursor(CursorMove::Jump(0, 0));
+    press(&mut app, &tx, KeyCode::Up);
+    assert_eq!(text(&app), "[paste #2 +12 lines]");
+    // The saved draft still expands to the paste it was created from.
+    press(&mut app, &tx, KeyCode::Down);
+    assert_eq!(text(&app), "[paste #1 +12 lines]");
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(prompt) if prompt == long));
+}
+
+#[test]
 fn edits_pastes_and_copying_exit_history_browsing() {
     let (tx, _rx) = mpsc::channel(8);
     for event in [
@@ -216,7 +237,7 @@ fn only_acknowledged_messages_are_recalled_and_session_changes_reset_browsing() 
     press(&mut app, &tx, KeyCode::Enter);
     assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(_)));
     app.update(Update::Error(Some(Action::Prompt), "failed to send".into()));
-    app.editor = super::input::editor();
+    app.editor = super::input::draft();
     press(&mut app, &tx, KeyCode::Up);
     assert_eq!(text(&app), "");
     app.editor.insert_str("sent");

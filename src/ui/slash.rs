@@ -1,4 +1,4 @@
-use super::{App, Screen, input::editor, theme::Theme};
+use super::{App, Screen, input::draft as editor, theme::Theme};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,

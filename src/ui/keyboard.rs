@@ -144,7 +144,7 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
             if app.editor.screen_cursor().row == 0 {
                 if app.editor.cursor().1 == 0 || app.input_history.browsing() {
                     app.input_history
-                        .previous(&app.state.items, &mut app.editor);
+                        .previous(&app.state.items, &mut app.editor, &mut app.pastes);
                 } else {
                     app.editor.move_cursor(CursorMove::Head);
                 }
@@ -156,7 +156,8 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
             let before = app.editor.cursor();
             app.editor.input(key);
             if app.editor.cursor() == before && app.input_history.browsing() {
-                app.input_history.next(&app.state.items, &mut app.editor);
+                app.input_history
+                    .next(&app.state.items, &mut app.editor, &mut app.pastes);
             }
         }
         _ if !app.input_pending() && app.editor.input(key) => app.input_history.reset(),
@@ -165,7 +166,7 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
 }
 
 fn submit(app: &mut App, commands: &mpsc::Sender<Command>) {
-    let text = app.editor.lines().join("\n");
+    let text = app.editor.expanded_text();
     // /worktree is recognized by core only at the start of the original input.
     let action = super::slash::action(text.trim());
     if matches!(
@@ -186,7 +187,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>) {
         };
         if opened {
             // Consume only the submitted UI command; shortcuts continue to preserve drafts.
-            app.editor = super::input::editor();
+            app.editor = super::input::draft();
             app.input_history.reset();
             app.slash = super::slash::Menu::default();
         }

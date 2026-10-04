@@ -79,8 +79,9 @@ impl InputLayout {
 
     pub fn draw(&self, frame: &mut Frame, app: &mut App) -> Option<Position> {
         frame.render_widget(Block::default().style(Theme::panel()), self.panel);
-        configure_editor(&mut app.editor);
-        draw_editor(frame, &mut app.editor, self.editor, self.content_rows);
+        let editor = app.editor.area_mut();
+        configure_editor(editor);
+        draw_editor(frame, editor, self.editor, self.content_rows);
         let cursor = cursor_position(frame, self.editor);
         draw_edge(frame, self.edge);
         draw_status(frame, app, self.status);
@@ -98,6 +99,10 @@ impl InputLayout {
             self.directory,
         );
     }
+}
+
+pub(super) fn draft() -> super::pastes::Draft {
+    super::pastes::Draft::new(editor())
 }
 
 pub(super) fn editor() -> TextArea<'static> {

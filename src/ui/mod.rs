@@ -38,6 +38,7 @@ mod overlays;
 #[cfg(test)]
 mod panel_test;
 mod paste;
+mod pastes;
 mod permission;
 #[cfg(test)]
 mod permission_test;

@@ -454,6 +454,116 @@ fn clipboard_paste_inserts_paths_and_text_without_submitting_or_losing_failed_dr
     assert!(rx.try_recv().is_err());
 }
 
+fn long_text(lines: usize) -> String {
+    (0..lines)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn long_pastes_collapse_in_the_editor_and_expand_when_submitted() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    let text = long_text(12);
+    app.handle(Event::Paste(text.clone()), &tx);
+    assert_eq!(app.editor.lines().join("\n"), "[paste #1 +12 lines]");
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(prompt) if prompt == text));
+    // A rejected prompt keeps its marker and expands again on the next submission.
+    app.update(Update::Error(
+        Some(Action::Prompt),
+        "network unavailable".into(),
+    ));
+    assert_eq!(app.editor.lines().join("\n"), "[paste #1 +12 lines]");
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(prompt) if prompt == text));
+    app.update(Update::Applied(Action::Prompt, state()));
+    assert_eq!(app.editor.lines().join("\n"), "");
+    app.handle(Event::Paste(text), &tx);
+    assert_eq!(app.editor.lines().join("\n"), "[paste #2 +12 lines]");
+}
+
+#[test]
+fn clipboard_text_paste_collapses_and_copying_expands_the_marker() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    let text = long_text(12);
+    app.editor.insert_str("read ");
+    app.request_clipboard_paste();
+    app.finish_clipboard_paste(Ok(super::paste::Paste::Text(text.clone())));
+    assert_eq!(app.editor.lines().join("\n"), "read [paste #1 +12 lines]");
+    app.handle(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(app.clipboard, Some(format!("read {text}")));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn restored_long_drafts_collapse_and_resubmit_the_original_text() {
+    let text = long_text(12);
+    let mut restored = state();
+    restored.restored_input = Some(text.clone());
+    let mut app = App::new(restored.clone());
+    assert_eq!(app.editor.lines().join("\n"), "[paste #1 +12 lines]");
+    // An unchanged poll must neither re-collapse nor overwrite edits to the restored draft.
+    app.editor.insert_str(" tail");
+    app.update(Update::State(restored.clone()));
+    assert_eq!(app.editor.lines().join("\n"), "[paste #1 +12 lines] tail");
+    let (tx, mut rx) = mpsc::channel(8);
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(
+        matches!(rx.try_recv().unwrap(), Command::Prompt(prompt) if prompt == format!("{text} tail"))
+    );
+    // Resuming restores the same draft under a fresh marker.
+    app.update(Update::Applied(Action::Session, restored));
+    assert_eq!(app.editor.lines().join("\n"), "[paste #2 +12 lines]");
+}
+
+#[test]
+fn literal_paste_markers_are_preserved_in_copy_submission_and_new_sessions() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    let marker = "[paste #1 +12 lines]";
+    let hidden = long_text(12);
+    app.handle(Event::Paste(format!("quote {marker}: ")), &tx);
+    app.handle(Event::Paste(hidden.clone()), &tx);
+    app.handle(Event::Paste(format!("; literal {marker}")), &tx);
+    let expected = format!("quote {marker}: {hidden}; literal {marker}");
+    app.handle(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(app.clipboard.as_deref(), Some(expected.as_str()));
+    // A failed copy preserves the position metadata and the original draft.
+    app.finish_clipboard_copy(Err(std::io::Error::other("clipboard unavailable")));
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(prompt) if prompt == expected));
+    app.update(Update::Applied(Action::Prompt, state()));
+    app.handle(Event::Paste(marker.into()), &tx);
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(prompt) if prompt == marker));
+    app.update(Update::Applied(Action::Prompt, state()));
+    let mut next = state();
+    next.session_id = "another-session".into();
+    app.update(Update::Applied(Action::Session, next));
+    app.handle(Event::Paste(marker.into()), &tx);
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(prompt) if prompt == marker));
+}
+
+#[test]
+fn keyboard_undo_restores_paste_metadata_before_copying() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    let hidden = long_text(12);
+    app.handle(Event::Paste(hidden.clone()), &tx);
+    app.handle(key(KeyCode::Char('u'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(app.editor.lines().join("\n"), "");
+    assert!(app.editor.redo());
+    app.handle(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(app.clipboard.as_deref(), Some(hidden.as_str()));
+    app.finish_clipboard_copy(Ok(()));
+    assert_eq!(app.editor.lines().join("\n"), "");
+    assert!(!app.editor.undo());
+}
+
 #[test]
 fn clipboard_paste_is_ignored_on_overlays_and_while_waiting_for_acknowledgement() {
     let (tx, _rx) = mpsc::channel(8);

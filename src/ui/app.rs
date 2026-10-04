@@ -1,11 +1,14 @@
 use super::{
-    Action, Command, Update, input::editor, input_history::InputHistory, render::TranscriptCache,
+    Action, Command, Update,
+    input::draft as editor,
+    input_history::InputHistory,
+    pastes::{Draft, Pastes},
+    render::TranscriptCache,
     terminal_integration::Notification,
 };
 use crate::protocol::{AgentState, ConversationItem, ItemKind, SessionSummary};
 use crossterm::event::{Event, KeyEventKind};
 use ratatui::layout::Rect;
-use ratatui_textarea::TextArea;
 use std::collections::HashSet;
 use tokio::sync::mpsc;
 
@@ -38,8 +41,10 @@ struct Notice {
 
 pub struct App {
     pub state: AgentState,
-    pub editor: TextArea<'static>,
+    pub editor: Draft,
     pub(super) input_history: InputHistory,
+    /// Monotonic paste IDs; the editor owns the hidden content of its draft.
+    pub(super) pastes: Pastes,
     pub(super) slash: super::slash::Menu,
     pub(super) git_branch: Option<String>,
     pub scroll_from_bottom: usize,
@@ -70,6 +75,7 @@ impl App {
             state,
             editor: editor(),
             input_history: InputHistory::default(),
+            pastes: Pastes::default(),
             slash: super::slash::Menu::default(),
             git_branch: None,
             scroll_from_bottom: 0,
@@ -91,8 +97,8 @@ impl App {
             notice: None,
             notifications: Vec::new(),
         };
-        if let Some(input) = &app.state.restored_input {
-            app.editor.insert_str(input);
+        if let Some(input) = app.state.restored_input.clone() {
+            app.insert_paste(&input);
         }
         if let Some(request) = &app.state.permission_request {
             app.notifications.push(Notification::permission(request));
@@ -274,8 +280,7 @@ impl App {
             && let Some(input) = &state.restored_input
         {
             self.editor = editor();
-            self.editor.insert_str(input);
-            self.input_history.reset();
+            self.insert_paste(input);
         }
         self.state = state;
         self.cache.invalidate();
@@ -298,7 +303,7 @@ impl App {
         if !matches!(self.screen, Screen::Conversation) || self.input_pending() {
             return;
         }
-        let text = self.editor.lines().join("\n");
+        let text = self.editor.expanded_text();
         if !text.is_empty() {
             self.clipboard = Some(text);
             self.clipboard_copy_pending = true;
@@ -403,16 +408,20 @@ impl App {
         }
     }
 
+    /// Insert text that came from outside the editor, collapsing a long paste into a marker.
+    pub(super) fn insert_paste(&mut self, text: &str) {
+        self.input_history.reset();
+        self.pastes
+            .insert(&mut self.editor, &text.replace('\r', ""));
+    }
+
     pub(super) fn finish_clipboard_paste(&mut self, result: anyhow::Result<super::paste::Paste>) {
         self.clipboard_paste_pending = false;
         if !matches!(self.screen, Screen::Conversation) || self.input_pending() {
             return;
         }
         match result {
-            Ok(super::paste::Paste::Text(text)) => {
-                self.input_history.reset();
-                self.editor.insert_str(text.replace('\r', ""));
-            }
+            Ok(super::paste::Paste::Text(text)) => self.insert_paste(&text),
             Ok(super::paste::Paste::UnsupportedImage) => {
                 self.show_notice("Unsupported image format", std::time::Instant::now());
             }
@@ -440,8 +449,7 @@ impl App {
                     && self.state.permission_request.is_none()
                     && self.worktree_creation().is_none() =>
             {
-                self.input_history.reset();
-                self.editor.insert_str(text.replace('\r', ""));
+                self.insert_paste(&text);
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 return super::keyboard::handle(self, key, commands);

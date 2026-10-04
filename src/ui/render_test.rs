@@ -630,6 +630,29 @@ fn editor_has_full_row_padding_and_status_keeps_half_height_padding() {
 }
 
 #[test]
+fn collapsed_pastes_show_a_marker_on_a_single_editor_row() {
+    let mut app = app();
+    let pasted = (0..12)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.request_clipboard_paste();
+    app.finish_clipboard_paste(Ok(super::paste::Paste::Text(pasted)));
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = screen(&terminal);
+    assert!(text.contains("[paste #1 +12 lines]"));
+    assert!(!text.contains("line 11"));
+    // The marker keeps the editor one row high instead of growing it by the pasted lines.
+    assert_eq!(
+        app.message_area.height,
+        18 - super::logo::height(true, 80, 18)
+    );
+}
+
+#[test]
 fn sessions_are_fullscreen_and_hide_editor_without_losing_the_draft() {
     let mut app = app();
     app.editor.insert_str("Private draft");
