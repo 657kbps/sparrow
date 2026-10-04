@@ -11,6 +11,7 @@ mod diagnostic_test;
 mod display;
 #[cfg(test)]
 mod editor_scroll_test;
+mod git;
 #[cfg(test)]
 mod half_padding_test;
 mod input;

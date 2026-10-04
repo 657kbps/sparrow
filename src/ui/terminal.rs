@@ -146,7 +146,17 @@ async fn run_terminal(
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let mut paste_task = None;
     let mut paste_session = None;
+    let mut git_tick = tokio::time::interval(Duration::from_secs(2));
+    git_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut git_cwd = app.state.cwd.clone();
+    let mut git_task = Some(Box::pin(super::git::branch(git_cwd.clone())));
     loop {
+        if git_cwd != app.state.cwd {
+            git_cwd = app.state.cwd.clone();
+            app.git_branch = None;
+            // Dropping the old future kills its child process, if still running.
+            git_task = Some(Box::pin(super::git::branch(git_cwd.clone())));
+        }
         sync_title(&mut guard.integration, &app.state.session_title);
         for notification in std::mem::take(&mut app.notifications) {
             notify(&guard.integration, &notification);
@@ -185,6 +195,22 @@ async fn run_terminal(
                     app.finish_clipboard_paste(result);
                 } else {
                     app.clipboard_paste_pending = false;
+                }
+            },
+            branch = async {
+                match git_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                git_task = None;
+                if git_cwd == app.state.cwd {
+                    app.git_branch = branch;
+                }
+            },
+            _ = git_tick.tick() => {
+                if git_task.is_none() {
+                    git_task = Some(Box::pin(super::git::branch(git_cwd.clone())));
                 }
             },
             _ = tick.tick() => {},

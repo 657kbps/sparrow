@@ -43,6 +43,7 @@ pub struct App {
     pub state: AgentState,
     pub editor: TextArea<'static>,
     pub(super) input_history: InputHistory,
+    pub(super) git_branch: Option<String>,
     pub scroll_from_bottom: usize,
     pub(super) diagnostics: Vec<Diagnostic>,
     connection_error: Option<String>,
@@ -70,6 +71,7 @@ impl App {
             state,
             editor: editor(),
             input_history: InputHistory::default(),
+            git_branch: None,
             scroll_from_bottom: 0,
             diagnostics: Vec::new(),
             connection_error: None,
@@ -248,6 +250,9 @@ impl App {
             for diagnostic in &mut self.diagnostics {
                 diagnostic.after = diagnostic.after.min(state.items.len());
             }
+        }
+        if self.state.cwd != state.cwd {
+            self.git_branch = None;
         }
         self.state = state;
         self.cache.invalidate();

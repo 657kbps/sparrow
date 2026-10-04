@@ -79,7 +79,10 @@ impl InputLayout {
     }
 
     pub(super) fn draw_directory(&self, frame: &mut Frame, app: &App) {
-        let path = display::home_path(&app.state.cwd, dirs::home_dir().as_deref());
+        let mut path = display::home_path(&app.state.cwd, dirs::home_dir().as_deref());
+        if let Some(branch) = &app.git_branch {
+            path.push_str(&format!(" ({branch})"));
+        }
         frame.render_widget(
             Paragraph::new(markdown::sanitize(&path)).style(Theme::style(Role::Path)),
             self.directory,
