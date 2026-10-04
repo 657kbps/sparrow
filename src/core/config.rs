@@ -349,7 +349,7 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
     }
     let mut config: Config =
         document(&directory.join("config.json"), &Config::default(), !reload).await?;
-    let defaults: Models = serde_json::from_str(include_str!("../../docs/models.example.json"))?;
+    let defaults: Models = serde_json::from_str(include_str!("../../assets/models.example.json"))?;
     let models: Models = document(&directory.join("models.json"), &defaults, !reload).await?;
     ensure!(
         (1..=600_000).contains(&config.agent.request_timeout_ms),

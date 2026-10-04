@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn summary_requests_share_compatibility_thinking_and_token_limits() {
         let models: super::super::config::Models =
-            serde_json::from_str(include_str!("../../docs/models.example.json")).unwrap();
+            serde_json::from_str(include_str!("../../assets/models.example.json")).unwrap();
         let mut provider = models.providers["deepseek"].clone();
         provider.compat.supports_developer_role = Some(true);
         provider.compat.supports_store = Some(true);
@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn title_requests_honor_provider_compatibility_without_tools_or_reasoning_history() {
         let models: super::super::config::Models =
-            serde_json::from_str(include_str!("../../docs/models.example.json")).unwrap();
+            serde_json::from_str(include_str!("../../assets/models.example.json")).unwrap();
         let provider = &models.providers["deepseek"];
         let mut selection = Selection {
             provider: "deepseek".into(),

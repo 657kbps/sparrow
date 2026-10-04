@@ -316,7 +316,7 @@ async fn response_bodies_can_outlive_initial_timeout_and_remain_cancellable() {
 #[tokio::test]
 async fn titles_require_a_normal_finish_reason_for_both_transports() {
     let models: crate::core::config::Models =
-        serde_json::from_str(include_str!("../../docs/models.example.json")).unwrap();
+        serde_json::from_str(include_str!("../../assets/models.example.json")).unwrap();
     let selection = Selection {
         provider: "deepseek".into(),
         model: models.providers["deepseek"].models[0].clone(),

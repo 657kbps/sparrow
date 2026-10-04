@@ -11,7 +11,8 @@ Sparrow is a terminal-oriented AI coding assistant implemented as one native Rus
 ## Document Scope
 
 - This file covers the project overview and development guidelines, not specific functions, business logic, interface behavior, or implementation progress.
-- Place business descriptions and design documents in `docs/`. Code and tests are the source of truth for implementation details.
+- There is no `docs/` directory: keep this file as the only project document.
+- Place example config templates in `assets/` (`config.example.json`, `models.example.json`). They are embedded into the binary at build time, so update them together with the code that reads them. Code and tests are the source of truth for implementation details.
 
 ## Change Guidelines
 

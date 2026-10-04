@@ -18,12 +18,12 @@ impl Core {
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(
             config.join("config.json"),
-            include_bytes!("../docs/config.example.json"),
+            include_bytes!("../assets/config.example.json"),
         )
         .unwrap();
         std::fs::write(
             config.join("models.json"),
-            include_bytes!("../docs/models.example.json"),
+            include_bytes!("../assets/models.example.json"),
         )
         .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_sparrow"))
