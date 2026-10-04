@@ -32,6 +32,8 @@ vte = "0.15.0"
 rand = "0.10"
 clipboard-rs = { version = "0.3.5", default-features = false, features = ["wayland"] }
 infer = { version = "0.22.0", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jsonschema = { version = "0.37.4", default-features = false }
 pulldown-cmark = { version = "0.13.4", default-features = false }
 regex = { version = "1.12", default-features = false, features = ["std", "unicode"] }
 syntect = { version = "5.3.0", default-features = false, features = ["default-onig"] }
@@ -44,6 +46,7 @@ tree-sitter = "0.27"
 tree-sitter-bash = "0.25"
 tempfile = "3"
 rmcp = { version = "3.5", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
+async-openai = { version = "0.42.1", default-features = false, features = ["response-types", "chat-completion-types"] }
 
 [profile.release]
 strip = true
