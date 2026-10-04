@@ -17,6 +17,19 @@
 
 保持原有的底部跟随、向上滚动时的内容位置、思考展开点击区域和文本选择行为。
 
+## 滚轮事件
+
+Crossterm 将滚轮报告转换为方向事件，但一个实际滚轮刻度或触控板手势可能产生多个报告。将每个报告都乘以 6 会进一步放大终端或系统已有的滚动量。
+
+`mouse.rs` 采用与 pi 全屏默认模式相同的小步长：每个纵向滚轮报告移动 1 行，不额外加速，不根据短时间内的事件数再次放大，也不丢弃反向事件。连续滚动自然累积；位置仍限制在可见内容范围内。PageUp/PageDown 独立保持 6 行，窄权限弹窗的翻页不超过可见详情范围；会话列表的滚轮每次选择一项。
+
+参考实现：
+
+- [pi 全屏滚轮入口](https://github.com/earendil-works/pi/blob/main/packages/tui/src/tui-alt-screen.ts) 默认步长为 1；[滚轮策略](https://github.com/earendil-works/pi/blob/main/packages/tui/src/wheel-scroll.ts) 对密集突发和系统已加速事件保持小步长。
+- [OpenCode 滚轮配置](https://github.com/anomalyco/opencode/blob/dev/packages/tui/src/util/scroll.ts) 区分固定步长与可选加速，默认固定步长为 3；Sparrow 为减少高分辨率输入的放大，选用 1，不启用额外加速。
+
+测试覆盖同方向突发、快速反向、区域边界和真实 Ratatui 缓冲区中可见正文的移动量，避免只检查滚动计数而遗漏布局上的跳动。
+
 ## 换行兼容性
 
 Ratatui 没有公开换行后的文本行接口，因此空白、长单词和样式的处理复用其 `Wrap { trim: false }` 规则，代码注明来源并保留 MIT 许可。字形拆分、终端列宽和样式仍使用 Ratatui 的公开 API。

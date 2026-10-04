@@ -1,0 +1,410 @@
+use super::{
+    Action, Command, Update, input::editor, input_history::InputHistory, render::TranscriptCache,
+    terminal_integration::Notification,
+};
+use crate::protocol::{AgentState, ConversationItem, ItemKind, SessionSummary};
+use crossterm::event::{Event, KeyEventKind};
+use ratatui::layout::Rect;
+use ratatui_textarea::TextArea;
+use std::collections::HashSet;
+use tokio::sync::mpsc;
+
+pub enum Screen {
+    Conversation,
+    Help {
+        scroll: u16,
+    },
+    Mcp {
+        selected: usize,
+        expanded: HashSet<String>,
+        scroll: usize,
+        follow_selection: bool,
+    },
+    Sessions {
+        entries: Vec<SessionSummary>,
+        selected: usize,
+        loading: bool,
+    },
+}
+
+/// TUI-only diagnostics, anchored after the items visible when the error occurred.
+/// These never enter AgentState or any RPC request.
+pub(super) struct Diagnostic {
+    pub after: usize,
+    pub item: ConversationItem,
+}
+
+struct Notice {
+    text: &'static str,
+    until: std::time::Instant,
+}
+
+pub struct App {
+    pub state: AgentState,
+    pub editor: TextArea<'static>,
+    pub(super) input_history: InputHistory,
+    pub scroll_from_bottom: usize,
+    pub(super) diagnostics: Vec<Diagnostic>,
+    connection_error: Option<String>,
+    /// A prompt or manual compaction is waiting for its submission acknowledgement.
+    pub pending_prompt: bool,
+    pub(super) pending_reload: bool,
+    pub(super) mcp_pending: bool,
+    pub(super) permission: super::permission::Dialog,
+    pending_reset: bool,
+    pub screen: Screen,
+    pub message_area: Rect,
+    pub(super) cache: TranscriptCache,
+    pub selection: super::selection::Selection,
+    pub clipboard: Option<String>,
+    clipboard_copy_pending: bool,
+    pub(super) clipboard_paste_pending: bool,
+    notice: Option<Notice>,
+    pub(super) notifications: Vec<Notification>,
+}
+
+impl App {
+    pub fn new(state: AgentState) -> Self {
+        let initial_error = state.error.clone();
+        let mut app = Self {
+            state,
+            editor: editor(),
+            input_history: InputHistory::default(),
+            scroll_from_bottom: 0,
+            diagnostics: Vec::new(),
+            connection_error: None,
+            pending_prompt: false,
+            pending_reload: false,
+            mcp_pending: false,
+            permission: super::permission::Dialog::default(),
+            pending_reset: false,
+            screen: Screen::Conversation,
+            message_area: Rect::default(),
+            cache: TranscriptCache::default(),
+            selection: super::selection::Selection::default(),
+            clipboard: None,
+            clipboard_copy_pending: false,
+            clipboard_paste_pending: false,
+            notice: None,
+            notifications: Vec::new(),
+        };
+        if let Some(request) = &app.state.permission_request {
+            app.notifications.push(Notification::permission(request));
+        }
+        if let Some(error) = initial_error {
+            app.record_error(error);
+        }
+        app
+    }
+
+    pub fn update(&mut self, update: Update) {
+        match update {
+            Update::State(state) => {
+                self.connection_error = None;
+                self.set_state(state, false);
+            }
+            Update::Applied(action, state) => self.apply_action(action, state),
+            Update::Sessions(entries) => self.show_sessions(entries),
+            Update::Error(action, error) => self.operation_failed(action, error),
+        }
+    }
+
+    fn apply_action(&mut self, action: Action, state: AgentState) {
+        match action {
+            Action::Prompt | Action::Compact => {
+                self.pending_prompt = false;
+                self.editor = editor();
+                self.input_history.reset();
+            }
+            Action::Reload => {
+                self.pending_reload = false;
+                self.editor = editor();
+                self.input_history.reset();
+                self.show_notice("Configuration reloaded", std::time::Instant::now());
+            }
+            Action::Mcp => self.mcp_pending = false,
+            Action::Session => {
+                self.pending_reset = false;
+                self.editor = editor();
+                self.input_history.reset();
+                self.scroll_from_bottom = 0;
+                self.screen = Screen::Conversation;
+            }
+            _ => {}
+        }
+        self.set_state(state, matches!(action, Action::Prompt | Action::Compact));
+        self.connection_error = None;
+    }
+
+    fn show_sessions(&mut self, entries: Vec<SessionSummary>) {
+        self.connection_error = None;
+        if let Screen::Sessions {
+            entries: previous,
+            selected,
+            loading,
+        } = &self.screen
+        {
+            let preferred = if *loading {
+                None
+            } else {
+                previous.get(*selected).map(|entry| &entry.id)
+            }
+            .unwrap_or(&self.state.session_id);
+            let selected = entries
+                .iter()
+                .position(|entry| &entry.id == preferred)
+                .unwrap_or(0);
+            self.screen = Screen::Sessions {
+                entries,
+                selected,
+                loading: false,
+            };
+        }
+    }
+
+    fn operation_failed(&mut self, action: Option<Action>, error: String) {
+        match action {
+            Some(Action::Prompt | Action::Compact) => self.pending_prompt = false,
+            Some(Action::Session) => self.pending_reset = false,
+            Some(Action::Reload) => self.pending_reload = false,
+            Some(Action::Permission) => self.permission.pending = false,
+            Some(Action::Mcp) => self.mcp_pending = false,
+            _ => {}
+        }
+        if let Screen::Sessions { loading, .. } = &mut self.screen {
+            *loading = false;
+        }
+        if action.is_none() {
+            if self.connection_error.as_ref() == Some(&error) {
+                return;
+            }
+            self.connection_error = Some(error.clone());
+        }
+        self.record_error(error);
+    }
+
+    fn set_state(&mut self, state: AgentState, prompt_accepted: bool) {
+        let new_session = state.session_id != self.state.session_id;
+        if let Some(request) = &state.permission_request
+            && (new_session
+                || state.permission_request.as_ref().map(|request| &request.id)
+                    != self
+                        .state
+                        .permission_request
+                        .as_ref()
+                        .map(|request| &request.id))
+        {
+            self.notifications.push(Notification::permission(request));
+        }
+        // The prompt acknowledgement may already be idle for a very fast response.
+        // Polls alone must not interpret startup/session restoration as completion.
+        if !new_session
+            && (self.state.busy || prompt_accepted)
+            && !state.busy
+            && state.error.is_none()
+            && state.permission_request.is_none()
+            && !state.items.last().is_some_and(|item| {
+                item.kind == ItemKind::Notice && item.status.as_deref() == Some("compactionError")
+            })
+        {
+            self.notifications.push(Notification::completed(&state));
+        }
+        if state.permission_request.as_ref().map(|request| &request.id)
+            != self
+                .state
+                .permission_request
+                .as_ref()
+                .map(|request| &request.id)
+        {
+            self.permission = super::permission::Dialog::default();
+            self.selection.clear();
+        }
+        if state.mcp_servers != self.state.mcp_servers && matches!(self.screen, Screen::Mcp { .. })
+        {
+            self.selection.clear();
+        }
+        if let Screen::Mcp {
+            selected, expanded, ..
+        } = &mut self.screen
+        {
+            *selected = (*selected).min(state.mcp_servers.len().saturating_sub(1));
+            expanded.retain(|name| state.mcp_servers.iter().any(|server| &server.name == name));
+        }
+        let new_error = state.error.clone().filter(|error| {
+            new_session || prompt_accepted || self.state.error.as_ref() != Some(error)
+        });
+        if new_session {
+            self.input_history.reset();
+            self.mcp_pending = false;
+            if matches!(self.screen, Screen::Mcp { .. }) {
+                self.screen = Screen::Conversation;
+            }
+            self.selection.clear();
+            self.diagnostics.clear();
+            self.connection_error = None;
+        } else {
+            // A streamed/temporary item can disappear in a later snapshot.
+            // Keep existing diagnostics in order, before any future items.
+            for diagnostic in &mut self.diagnostics {
+                diagnostic.after = diagnostic.after.min(state.items.len());
+            }
+        }
+        self.state = state;
+        self.cache.invalidate();
+        if let Some(error) = new_error {
+            self.record_error(error);
+        }
+    }
+
+    pub fn copied(&mut self, now: std::time::Instant) {
+        if self.clipboard_copy_pending {
+            self.clipboard_copy_pending = false;
+            self.editor = editor();
+            self.input_history.reset();
+        }
+        self.show_notice("Copied", now);
+    }
+
+    pub(super) fn request_input_copy(&mut self) {
+        if !matches!(self.screen, Screen::Conversation) || self.input_pending() {
+            return;
+        }
+        let text = self.editor.lines().join("\n");
+        if !text.is_empty() {
+            self.clipboard = Some(text);
+            self.clipboard_copy_pending = true;
+        }
+    }
+
+    pub(super) fn finish_clipboard_copy(&mut self, result: std::io::Result<()>) {
+        match result {
+            Ok(()) => self.copied(std::time::Instant::now()),
+            Err(error) => {
+                self.clipboard_copy_pending = false;
+                self.record_error(format!("Cannot copy to clipboard: {error}"));
+            }
+        }
+    }
+
+    pub(super) fn show_notice(&mut self, text: &'static str, now: std::time::Instant) {
+        self.notice = Some(Notice {
+            text,
+            until: now + std::time::Duration::from_secs(1),
+        });
+    }
+
+    pub(super) fn notice(&mut self, now: std::time::Instant) -> Option<&'static str> {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| now >= notice.until)
+        {
+            self.notice = None;
+        }
+        self.notice.as_ref().map(|notice| notice.text)
+    }
+
+    pub(super) fn record_error(&mut self, error: String) {
+        self.notifications.push(Notification::error(&error));
+        self.diagnostics.push(Diagnostic {
+            after: self.state.items.len(),
+            item: ConversationItem {
+                kind: ItemKind::Notice,
+                text: error,
+                tool_name: None,
+                command: None,
+                output: None,
+                status: None,
+                started_at: None,
+                finished_at: None,
+            },
+        });
+        self.cache.invalidate();
+        self.selection.clear();
+        self.scroll_from_bottom = 0;
+        self.screen = Screen::Conversation;
+    }
+
+    pub(super) fn input_pending(&self) -> bool {
+        self.pending_prompt
+            || self.pending_reload
+            || self.pending_reset
+            || self.clipboard_paste_pending
+            || self.clipboard_copy_pending
+    }
+
+    pub fn busy(&self) -> bool {
+        self.state.busy || self.input_pending()
+    }
+
+    pub(super) fn request_clipboard_paste(&mut self) {
+        if matches!(self.screen, Screen::Conversation) && !self.input_pending() {
+            self.clipboard_paste_pending = true;
+        }
+    }
+
+    pub(super) fn finish_clipboard_paste(&mut self, result: anyhow::Result<super::paste::Paste>) {
+        self.clipboard_paste_pending = false;
+        if !matches!(self.screen, Screen::Conversation) || self.input_pending() {
+            return;
+        }
+        match result {
+            Ok(super::paste::Paste::Text(text)) => {
+                self.input_history.reset();
+                self.editor.insert_str(text.replace('\r', ""));
+            }
+            Ok(super::paste::Paste::UnsupportedImage) => {
+                self.show_notice("Unsupported image format", std::time::Instant::now());
+            }
+            Err(error) => self.record_error(format!("Cannot paste clipboard: {error:#}")),
+        }
+    }
+
+    pub fn handle(&mut self, event: Event, commands: &mpsc::Sender<Command>) -> bool {
+        if matches!(event, Event::Key(_) | Event::Paste(_) | Event::Resize(_, _)) {
+            self.selection.clear();
+        }
+        match event {
+            Event::Mouse(mouse) => super::mouse::handle(self, mouse),
+            Event::Paste(text)
+                if self.state.permission_request.is_some() && !self.permission.pending =>
+            {
+                if let Some(reason) = &mut self.permission.reason {
+                    reason.insert_str(text.replace('\r', ""));
+                    self.permission.reason_error = false;
+                }
+            }
+            Event::Paste(text)
+                if matches!(self.screen, Screen::Conversation)
+                    && !self.input_pending()
+                    && self.state.permission_request.is_none() =>
+            {
+                self.input_history.reset();
+                self.editor.insert_str(text.replace('\r', ""));
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                return super::keyboard::handle(self, key, commands);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub(super) fn request_session(&mut self, commands: &mpsc::Sender<Command>, command: Command) {
+        if self.busy() {
+            self.record_error("Wait for the current operation or cancel generation first.".into());
+        } else if self.send(commands, command) {
+            self.pending_reset = true;
+        }
+    }
+
+    pub(super) fn send(&mut self, commands: &mpsc::Sender<Command>, command: Command) -> bool {
+        match commands.try_send(command) {
+            Ok(()) => true,
+            Err(error) => {
+                self.record_error(format!("Cannot send command: {error}"));
+                false
+            }
+        }
+    }
+}

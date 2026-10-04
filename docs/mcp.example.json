@@ -2,8 +2,8 @@
   "mcpServers": {
     "filesystem": {
       "type": "stdio",
-      "command": "node",
-      "args": ["/path/to/mcp-server.mjs", "/path/to/project"],
+      "command": "/path/to/mcp-filesystem-server",
+      "args": ["/path/to/project"],
       "env": {
         "EXAMPLE": "value"
       },

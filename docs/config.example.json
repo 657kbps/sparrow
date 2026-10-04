@@ -1,8 +1,8 @@
 {
-  "version": 1,
   "defaultProvider": "deepseek",
   "defaultModel": "deepseek-flash",
   "defaultThinkingLevel": "off",
+  "auxiliaryModel": null,
   "modelThinkingLevels": {
     "deepseek/deepseek-flash": "max",
     "xiaomi/mimo-v2.6-pro": "high"
@@ -15,6 +15,7 @@
     "reserveTokens": 16384,
     "keepRecentTokens": 20000
   },
+  "permissionTimeoutMs": 180000,
   "permission": {
     "*": "ask",
     "read": {
@@ -37,9 +38,9 @@
       "git status": "allow",
       "git diff *": "allow",
       "rm *": "deny",
-      "npm *": {
+      "cargo publish *": {
         "action": "deny",
-        "reason": "请使用 pnpm"
+        "reason": "发布操作需由用户手动执行"
       }
     },
     "path": {

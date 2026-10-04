@@ -1,0 +1,375 @@
+use super::*;
+use axum::{Router, body::Body, http::StatusCode, routing::post};
+
+async fn response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: String,
+) -> (Provider, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = Provider {
+        api: "openai-completions".into(),
+        base_url: format!("http://{}", listener.local_addr().unwrap()),
+        api_key: None,
+        compat: Default::default(),
+        models: vec![],
+    };
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let body = body.clone();
+            async move { (status, [("content-type", content_type)], body) }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (provider, server)
+}
+
+async fn consume(provider: &Provider) -> Result<String> {
+    stream(
+        &reqwest::Client::new(),
+        provider,
+        json!({}),
+        Duration::from_secs(2),
+        &CancellationToken::new(),
+        |_| async { Ok(()) },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn transport_errors_are_reported_without_echoing_provider_secrets() {
+    for (status, kind, body, expected) in [
+        (
+            StatusCode::UNAUTHORIZED,
+            "application/json",
+            r#"{"error":"secret-token"}"#,
+            "HTTP 401",
+        ),
+        (
+            StatusCode::OK,
+            "application/json",
+            r#"{"error":"secret-token"}"#,
+            "API returned an error",
+        ),
+        (
+            StatusCode::OK,
+            "text/event-stream",
+            "data: {\"error\":\"secret-token\"}\n\n",
+            "stream error",
+        ),
+        (
+            StatusCode::OK,
+            "application/json",
+            "{secret-token",
+            "Invalid model response",
+        ),
+        (
+            StatusCode::OK,
+            "text/event-stream",
+            "data: {secret-token\n\n",
+            "Invalid JSON",
+        ),
+        (
+            StatusCode::OK,
+            "application/json",
+            "{\"choices\":[]}",
+            "no assistant message",
+        ),
+        (
+            StatusCode::OK,
+            "text/event-stream",
+            "data: [DONE]\n\n",
+            "before completion",
+        ),
+    ] {
+        let (provider, server) = response(status, kind, body.into()).await;
+        let error = consume(&provider).await.unwrap_err();
+        server.abort();
+        let _ = server.await;
+        let details = format!("{error:#}");
+        assert!(details.contains(expected), "{details}");
+        assert!(!details.contains("secret-token"), "{details}");
+    }
+}
+
+#[tokio::test]
+async fn parser_bounds_unterminated_events_and_nonstream_responses() {
+    for (kind, body, expected) in [
+        (
+            "text/event-stream",
+            format!("data: {}", "x".repeat(EVENT_LIMIT + 1)),
+            "event exceeds",
+        ),
+        (
+            "application/json",
+            " ".repeat(RESPONSE_LIMIT + 1),
+            "response too large",
+        ),
+    ] {
+        let (provider, server) = response(StatusCode::OK, kind, body).await;
+        let error = consume(&provider).await.unwrap_err();
+        server.abort();
+        let _ = server.await;
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
+}
+
+#[tokio::test]
+async fn usage_after_finish_and_interleaved_tool_fragments_are_preserved() {
+    let chunks = [
+        json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"first","function":{"name":"read","arguments":"{\"path\":"}},
+            {"index":1,"id":"second","function":{"name":"bash","arguments":"{\"command\":"}}
+        ]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[
+            {"index":1,"function":{"arguments":"\"pwd\"}"}},
+            {"index":0,"function":{"arguments":"\"file\"}"}}
+        ]},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":7}}),
+    ];
+    let body = chunks
+        .iter()
+        .map(|v| format!("data: {v}\n\n"))
+        .collect::<String>()
+        + "data: [DONE]\n\n";
+    let (provider, server) = response(StatusCode::OK, "text/event-stream", body).await;
+    let message = Arc::new(Mutex::new(Message::assistant()));
+    let result = stream(
+        &reqwest::Client::new(),
+        &provider,
+        json!({}),
+        Duration::from_secs(2),
+        &CancellationToken::new(),
+        |chunk| {
+            let message = message.clone();
+            async move { apply_chunk(&mut *message.lock().await, &chunk) }
+        },
+    )
+    .await;
+    server.abort();
+    let _ = server.await;
+    assert_eq!(result.unwrap(), "tool_calls");
+    let message = message.lock().await;
+    assert_eq!(message.tokens, Some(27));
+    assert_eq!(message.calls.len(), 2);
+    assert_eq!(message.calls[0].id, "first");
+    assert_eq!(message.calls[0].arguments, r#"{"path":"file"}"#);
+    assert_eq!(message.calls[1].id, "second");
+    assert_eq!(message.calls[1].arguments, r#"{"command":"pwd"}"#);
+}
+
+#[tokio::test]
+async fn waiting_for_response_headers_obeys_deadline_and_cancellation() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = Provider {
+        api: "openai-completions".into(),
+        base_url: format!("http://{}", listener.local_addr().unwrap()),
+        api_key: None,
+        compat: Default::default(),
+        models: vec![],
+    };
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let sent = sent.clone();
+            async move {
+                sent.send(()).unwrap();
+                std::future::pending::<()>().await;
+                "unreachable"
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for cancellation in [false, true] {
+        let cancel = CancellationToken::new();
+        let client = reqwest::Client::new();
+        let operation = stream(
+            &client,
+            &provider,
+            json!({}),
+            if cancellation {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(100)
+            },
+            &cancel,
+            |_| async { Ok(()) },
+        );
+        let controller = async {
+            received.recv().await.unwrap();
+            if cancellation {
+                cancel.cancel();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(operation, controller)
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains(if cancellation {
+                "cancelled"
+            } else {
+                "timed out"
+            }),
+            "{error}"
+        );
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn response_bodies_can_outlive_initial_timeout_and_remain_cancellable() {
+    for streaming in [false, true] {
+        for cancel_body in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider = Provider {
+                api: "openai-completions".into(),
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                api_key: None,
+                compat: Default::default(),
+                models: vec![],
+            };
+            let (release, receive) = tokio::sync::oneshot::channel::<()>();
+            let receive = Arc::new(Mutex::new(Some(receive)));
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move || {
+                    let receive = receive.clone();
+                    async move {
+                        let receive = receive.lock().await.take().unwrap();
+                        let body = futures_util::stream::once(async move {
+                            let _ = receive.await;
+                            let message = json!({"content":"delayed reply"});
+                            let body = if streaming {
+                                format!(
+                                    "data: {}\n\ndata: [DONE]\n\n",
+                                    json!({"choices":[{"delta":message,"finish_reason":"stop"}]})
+                                )
+                            } else {
+                                json!({"choices":[{"message":message,"finish_reason":"stop"}]})
+                                    .to_string()
+                            };
+                            Ok::<_, std::io::Error>(body)
+                        });
+                        (
+                            [(
+                                "content-type",
+                                if streaming {
+                                    "text/event-stream"
+                                } else {
+                                    "application/json"
+                                },
+                            )],
+                            Body::from_stream(body),
+                        )
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let cancel = CancellationToken::new();
+            let client = reqwest::Client::new();
+            let message = Arc::new(Mutex::new(Message::assistant()));
+            let operation = stream(
+                &client,
+                &provider,
+                json!({}),
+                Duration::from_millis(500),
+                &cancel,
+                |chunk| {
+                    let message = message.clone();
+                    async move { apply_chunk(&mut *message.lock().await, &chunk) }
+                },
+            );
+            tokio::pin!(operation);
+            // No body bytes (not even an SSE heartbeat) arrive before the
+            // initial deadline. Headers alone must disarm that deadline.
+            tokio::select! {
+                result = &mut operation => panic!("body ended prematurely: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(750)) => {}
+            }
+            if cancel_body {
+                cancel.cancel();
+            } else {
+                release.send(()).unwrap();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(2), &mut operation)
+                .await
+                .unwrap();
+            server.abort();
+            let _ = server.await;
+            if cancel_body {
+                assert!(result.unwrap_err().to_string().contains("cancelled"));
+                assert!(message.lock().await.text.is_empty());
+            } else {
+                assert_eq!(result.unwrap(), "stop");
+                assert_eq!(message.lock().await.text, "delayed reply");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn titles_require_a_normal_finish_reason_for_both_transports() {
+    let models: crate::core::config::Models =
+        serde_json::from_str(include_str!("../../docs/models.example.json")).unwrap();
+    let selection = Selection {
+        provider: "deepseek".into(),
+        model: models.providers["deepseek"].models[0].clone(),
+        thinking: "off".into(),
+    };
+    for streaming in [false, true] {
+        for reason in ["unexpected", "error", "length", "content_filter", "stop"] {
+            let (kind, body) = if streaming {
+                (
+                    "text/event-stream",
+                    format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"delta":{"content":"Candidate title"},"finish_reason":reason}]})
+                    ),
+                )
+            } else {
+                ("application/json", json!({"choices":[{"message":{"content":"Candidate title"},"finish_reason":reason}]}).to_string())
+            };
+            let (provider, server) = response(StatusCode::OK, kind, body).await;
+            let result = crate::core::title::generate(
+                &reqwest::Client::new(),
+                &provider,
+                &selection,
+                "goal",
+                "reply",
+                Duration::from_secs(2),
+                &CancellationToken::new(),
+            )
+            .await;
+            server.abort();
+            let _ = server.await;
+            if reason == "stop" {
+                assert_eq!(result.unwrap(), "Candidate title");
+            } else {
+                assert!(result.is_err(), "accepted {reason} (streaming={streaming})");
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_tool_indices_and_oversized_arguments_are_rejected() {
+    for call in [
+        json!({"index":128}),
+        json!({"index":0,"function":{"arguments":"x".repeat(EVENT_LIMIT + 1)}}),
+    ] {
+        let mut message = Message::assistant();
+        assert!(
+            apply_chunk(
+                &mut message,
+                &json!({"choices":[{"delta":{"tool_calls":[call]}}]})
+            )
+            .is_err()
+        );
+    }
+}

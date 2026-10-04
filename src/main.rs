@@ -1,0 +1,86 @@
+mod core;
+mod logging;
+mod protocol;
+mod rpc;
+mod runtime;
+#[cfg(test)]
+mod testing;
+mod ui;
+
+use logging::{Level, log};
+use serde_json::json;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(4)
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Cannot start Sparrow runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(run());
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    code
+}
+
+async fn run() -> ExitCode {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from(ui::CLIPBOARD_HELPER_ARG)])
+    {
+        return ui::run_clipboard_helper();
+    }
+    if let Err(error) = logging::initialize() {
+        eprintln!("Cannot initialize Sparrow logging: {error:#}");
+        return ExitCode::FAILURE;
+    }
+    std::panic::set_hook(Box::new(|info| {
+        log(
+            Level::Error,
+            "Sparrow panic",
+            json!({"error": info.to_string()}),
+        );
+    }));
+    log(Level::Info, "Sparrow starting", json!({}));
+    let result = runtime::run().await;
+    let code = match result {
+        Ok(()) => {
+            log(Level::Info, "Sparrow stopped", json!({}));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            if let Some(cli) = error.downcast_ref::<clap::Error>() {
+                log(
+                    if cli.use_stderr() {
+                        Level::Warn
+                    } else {
+                        Level::Info
+                    },
+                    "CLI finished",
+                    json!({"kind": format!("{:?}", cli.kind()), "exitCode": cli.exit_code()}),
+                );
+                let _ = cli.print();
+                ExitCode::from(cli.exit_code() as u8)
+            } else {
+                log(
+                    Level::Error,
+                    "Sparrow failed",
+                    json!({"error": format!("{error:#}")}),
+                );
+                // Terminal restoration has already finished. This is a user diagnostic, not a log sink.
+                eprintln!("Sparrow: {error:#}");
+                ExitCode::FAILURE
+            }
+        }
+    };
+    if let Err(error) = logging::finish() {
+        eprintln!("{error:#}");
+        return ExitCode::FAILURE;
+    }
+    code
+}

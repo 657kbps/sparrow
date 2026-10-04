@@ -1,0 +1,809 @@
+use super::tools::ToolOutput;
+use crate::protocol::{McpServerState, McpStatus};
+use anyhow::{Context, Result, bail, ensure};
+use rmcp::{
+    RoleClient, ServiceExt,
+    model::{CallToolRequestParams, Tool},
+    service::RunningService,
+    transport::{
+        StreamableHttpClientTransport, TokioChildProcess,
+        streamable_http_client::StreamableHttpClientTransportConfig,
+    },
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    process::Command,
+    sync::{Mutex as AsyncMutex, watch},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct Definition {
+    command: Option<String>,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    inherit_env: bool,
+    cwd: Option<String>,
+    url: Option<String>,
+    #[serde(rename = "type")]
+    transport: Option<String>,
+    headers: BTreeMap<String, String>,
+    disabled: bool,
+}
+impl Default for Definition {
+    fn default() -> Self {
+        Self {
+            command: None,
+            args: vec![],
+            env: BTreeMap::new(),
+            inherit_env: true,
+            cwd: None,
+            url: None,
+            transport: None,
+            headers: BTreeMap::new(),
+            disabled: false,
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct Settings {
+    timeout_ms: u64,
+    idle_timeout_ms: u64,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            timeout_ms: 60000,
+            idle_timeout_ms: 600000,
+        }
+    }
+}
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct Config {
+    mcp_servers: BTreeMap<String, Definition>,
+    settings: Settings,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    server: Option<String>,
+    connect: Option<String>,
+    search: Option<String>,
+    describe: Option<String>,
+    tool: Option<String>,
+    args: Option<serde_json::Map<String, Value>>,
+    limit: Option<usize>,
+}
+pub fn validate_args(args: &Value) -> Result<()> {
+    let args: Args = serde_json::from_value(args.clone())?;
+    ensure!(
+        [&args.connect, &args.search, &args.describe, &args.tool]
+            .into_iter()
+            .filter(|v| v.is_some())
+            .count()
+            <= 1,
+        "Specify only one MCP action"
+    );
+    ensure!(
+        args.limit.is_none_or(|limit| (1..=100).contains(&limit)),
+        "Invalid MCP limit"
+    );
+    if let Some(target) = args.tool.as_ref().or(args.describe.as_ref()) {
+        if let Some((server, tool)) = target.split_once(':') {
+            ensure!(
+                !server.is_empty()
+                    && !tool.is_empty()
+                    && args.server.as_ref().is_none_or(|s| s == server),
+                "Invalid or conflicting MCP target"
+            );
+        } else {
+            ensure!(
+                args.server.is_some(),
+                "Use server:tool or provide an explicit server"
+            );
+        }
+    }
+    ensure!(
+        [
+            &args.server,
+            &args.connect,
+            &args.search,
+            &args.describe,
+            &args.tool
+        ]
+        .into_iter()
+        .all(|v| v.as_ref().is_none_or(|v| !v.is_empty())),
+        "Empty MCP target"
+    );
+    Ok(())
+}
+struct Entry {
+    definition: Definition,
+    enabled: AtomicBool,
+    snapshot: Mutex<McpServerState>,
+    connection: AsyncMutex<Option<RunningService<RoleClient, ()>>>,
+    tools: Mutex<Vec<Tool>>,
+    last_used: Mutex<Instant>,
+    cancel: Mutex<CancellationToken>,
+    idle_cancel: Mutex<CancellationToken>,
+}
+pub struct Manager {
+    entries: BTreeMap<String, Arc<Entry>>,
+    cwd: PathBuf,
+    timeout: Duration,
+    idle: Duration,
+    changes: watch::Sender<u64>,
+    closing: CancellationToken,
+}
+pub fn changed(changes: &watch::Sender<u64>) {
+    changes.send_modify(|revision| *revision += 1);
+}
+impl Manager {
+    pub async fn load(home: &Path, cwd: &Path, changes: watch::Sender<u64>) -> Result<Arc<Self>> {
+        let config: Config = match tokio::fs::read(home.join(".config/sparrow/mcp.json")).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("Invalid MCP configuration")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            (1..=600000).contains(&config.settings.timeout_ms),
+            "Invalid MCP timeout"
+        );
+        let mut entries = BTreeMap::new();
+        for (name, definition) in config.mcp_servers {
+            ensure!(
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "Invalid MCP server name"
+            );
+            ensure!(
+                definition.command.is_some() != definition.url.is_some(),
+                "MCP server requires exactly one command or URL"
+            );
+            if let Some(url) = &definition.url {
+                ensure!(
+                    matches!(reqwest::Url::parse(url)?.scheme(), "http" | "https"),
+                    "Invalid MCP URL scheme"
+                );
+            }
+            // The maintained Rust SDK implements Streamable HTTP, not deprecated SSE.
+            ensure!(
+                definition.transport.as_deref() != Some("sse") || definition.disabled,
+                "Legacy MCP SSE is unsupported; migrate this server to Streamable HTTP"
+            );
+            ensure!(
+                definition
+                    .transport
+                    .as_deref()
+                    .is_none_or(|t| matches!(t, "stdio" | "http" | "sse")),
+                "Unknown MCP transport"
+            );
+            ensure!(
+                definition.transport.as_deref() != Some("stdio") || definition.command.is_some(),
+                "MCP transport mismatch"
+            );
+            ensure!(
+                !matches!(definition.transport.as_deref(), Some("http" | "sse"))
+                    || definition.url.is_some(),
+                "MCP transport mismatch"
+            );
+            let snapshot = McpServerState {
+                name: name.clone(),
+                enabled: !definition.disabled,
+                status: if definition.disabled {
+                    McpStatus::Disabled
+                } else {
+                    McpStatus::NotConnected
+                },
+                tools_known: false,
+                tools: vec![],
+            };
+            entries.insert(
+                name,
+                Arc::new(Entry {
+                    enabled: AtomicBool::new(!definition.disabled),
+                    definition,
+                    snapshot: Mutex::new(snapshot),
+                    connection: AsyncMutex::new(None),
+                    tools: Mutex::new(vec![]),
+                    last_used: Mutex::new(Instant::now()),
+                    cancel: Mutex::new(CancellationToken::new()),
+                    idle_cancel: Mutex::new(CancellationToken::new()),
+                }),
+            );
+        }
+        Ok(Arc::new(Self {
+            entries,
+            cwd: cwd.to_owned(),
+            timeout: Duration::from_millis(config.settings.timeout_ms),
+            idle: Duration::from_millis(config.settings.idle_timeout_ms),
+            changes,
+            closing: CancellationToken::new(),
+        }))
+    }
+    pub fn snapshots(&self) -> Vec<McpServerState> {
+        self.entries
+            .values()
+            .map(|e| e.snapshot.lock().unwrap().clone())
+            .collect()
+    }
+    fn entry(&self, name: &str) -> Result<Arc<Entry>> {
+        ensure!(!self.closing.is_cancelled(), "MCP manager is closed");
+        let entry = self
+            .entries
+            .get(name)
+            .context("Unknown MCP server")?
+            .clone();
+        ensure!(
+            entry.enabled.load(Ordering::Relaxed),
+            "MCP server is disabled"
+        );
+        Ok(entry)
+    }
+    fn status(&self, entry: &Entry, status: McpStatus) {
+        let mut snapshot = entry.snapshot.lock().unwrap();
+        snapshot.status = if entry.enabled.load(Ordering::Relaxed) {
+            status
+        } else {
+            McpStatus::Disabled
+        };
+        snapshot.enabled = entry.enabled.load(Ordering::Relaxed);
+        drop(snapshot);
+        changed(&self.changes);
+    }
+    pub async fn set_enabled(self: &Arc<Self>, name: &str, enabled: bool) -> Result<()> {
+        let entry = self
+            .entries
+            .get(name)
+            .context("Unknown MCP server")?
+            .clone();
+        if enabled == entry.enabled.swap(enabled, Ordering::Relaxed) {
+            return Ok(());
+        }
+        entry.cancel.lock().unwrap().cancel();
+        entry.idle_cancel.lock().unwrap().cancel();
+        self.status(&entry, McpStatus::NotConnected);
+        let mut connection = entry.connection.lock().await;
+        if let Some(mut client) = connection.take() {
+            let _ = client.close().await;
+        }
+        if enabled {
+            *entry.cancel.lock().unwrap() = CancellationToken::new();
+        }
+        self.status(&entry, McpStatus::NotConnected);
+        Ok(())
+    }
+    pub fn discover(self: &Arc<Self>, name: &str) -> Result<()> {
+        let entry = self.entry(name)?;
+        if entry.snapshot.lock().unwrap().status == McpStatus::Connecting {
+            return Ok(());
+        }
+        self.status(&entry, McpStatus::Connecting);
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let _ = manager.ensure_connected(&entry, &manager.closing).await;
+        });
+        Ok(())
+    }
+    async fn connect(&self, entry: &Entry) -> Result<RunningService<RoleClient, ()>> {
+        let definition = &entry.definition;
+        if let Some(command) = &definition.command {
+            let mut process = Command::new(command);
+            process
+                .args(&definition.args)
+                .current_dir(self.cwd.join(definition.cwd.as_deref().unwrap_or(".")))
+                .kill_on_drop(true);
+            if !definition.inherit_env {
+                process.env_clear();
+            }
+            process.envs(&definition.env);
+            // The SDK overrides Command stdio; its default stderr inherits the TUI terminal.
+            // Configure the transport builder so server/package-manager diagnostics stay off-screen.
+            let (transport, _) = TokioChildProcess::builder(process)
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            Ok(().serve(transport).await?)
+        } else {
+            ensure!(
+                definition.transport.as_deref() != Some("sse"),
+                "Legacy SSE transport is unsupported"
+            );
+            let mut headers = std::collections::HashMap::new();
+            for (name, value) in &definition.headers {
+                crate::logging::register_secret(value);
+                headers.insert(name.parse()?, value.parse()?);
+            }
+            let config = StreamableHttpClientTransportConfig::with_uri(
+                definition.url.clone().context("Missing MCP URL")?,
+            )
+            .custom_headers(headers)
+            .max_concurrent_requests(1)
+            .reinit_on_expired_session(false)
+            .max_sse_event_size(2 * 1024 * 1024);
+            let transport = StreamableHttpClientTransport::with_client(
+                reqwest::Client::builder().no_proxy().build()?,
+                config,
+            );
+            Ok(().serve(transport).await?)
+        }
+    }
+    async fn ensure_connected(
+        self: &Arc<Self>,
+        entry: &Arc<Entry>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let disabled = entry.cancel.lock().unwrap().clone();
+        let mut connection = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("MCP operation cancelled"),
+            _ = self.closing.cancelled() => bail!("MCP manager is closed"),
+            _ = disabled.cancelled() => bail!("MCP server disabled"),
+            connection = entry.connection.lock() => connection,
+        };
+        ensure!(!self.closing.is_cancelled(), "MCP manager is closed");
+        ensure!(
+            entry.enabled.load(Ordering::Relaxed),
+            "MCP server is disabled"
+        );
+        if connection.is_some() {
+            *entry.last_used.lock().unwrap() = Instant::now();
+            return Ok(());
+        }
+        self.status(entry, McpStatus::Connecting);
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let result = async {
+            let mut client = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("MCP operation cancelled"),
+                _ = self.closing.cancelled() => bail!("MCP closed"),
+                _ = disabled.cancelled() => bail!("MCP disabled"),
+                result = tokio::time::timeout_at(deadline, self.connect(entry)) => result.context("MCP discovery timed out")??,
+            };
+            let tools = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(anyhow::anyhow!("MCP operation cancelled")),
+                _ = self.closing.cancelled() => Err(anyhow::anyhow!("MCP closed")),
+                _ = disabled.cancelled() => Err(anyhow::anyhow!("MCP disabled")),
+                result = tokio::time::timeout_at(deadline, client.list_all_tools()) => result.context("MCP discovery timed out").and_then(|r| r.map_err(Into::into)),
+            };
+            match tools {
+                Ok(tools) => Ok((client, tools)),
+                Err(error) => {
+                    // Keep the initialized client owned here so cancellation waits
+                    // for transport/child cleanup instead of detaching its task.
+                    let _ = client.close().await;
+                    Err(error)
+                }
+            }
+        }.await;
+        match result {
+            Ok((client, tools)) => {
+                {
+                    let mut snapshot = entry.snapshot.lock().unwrap();
+                    snapshot.tools = tools.iter().map(|t| t.name.to_string()).collect();
+                    snapshot.tools_known = true;
+                }
+                *entry.tools.lock().unwrap() = tools;
+                *connection = Some(client);
+                *entry.last_used.lock().unwrap() = Instant::now();
+                self.status(entry, McpStatus::Connected);
+                if !self.idle.is_zero() {
+                    let idle_cancel = CancellationToken::new();
+                    {
+                        let mut previous = entry.idle_cancel.lock().unwrap();
+                        previous.cancel();
+                        *previous = idle_cancel.clone();
+                    }
+                    let manager = self.clone();
+                    let entry = entry.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::select! { _ = manager.closing.cancelled() => break, _ = idle_cancel.cancelled() => break, _ = tokio::time::sleep(manager.idle) => {} }
+                            let mut connection = entry.connection.lock().await;
+                            if connection.is_none() {
+                                break;
+                            }
+                            if entry.last_used.lock().unwrap().elapsed() >= manager.idle {
+                                if let Some(mut client) = connection.take() {
+                                    let _ = client.close().await;
+                                }
+                                manager.status(&entry, McpStatus::NotConnected);
+                                break;
+                            }
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Err(_) => {
+                self.status(entry, McpStatus::Failed);
+                bail!("MCP connection or discovery failed");
+            }
+        }
+    }
+    pub async fn execute(
+        self: &Arc<Self>,
+        input: Value,
+        cancel: &CancellationToken,
+    ) -> Result<ToolOutput> {
+        validate_args(&input)?;
+        let args: Args = serde_json::from_value(input)?;
+        if let Some(name) = args.connect {
+            let entry = self.entry(&name)?;
+            self.ensure_connected(&entry, cancel).await?;
+            return Ok(ToolOutput::text(format!("Connected to {name}")));
+        }
+        if args.search.is_none()
+            && args.describe.is_none()
+            && args.tool.is_none()
+            && args.server.is_none()
+        {
+            return Ok(ToolOutput::text(serde_json::to_string(&self.snapshots())?));
+        }
+        let target = args.describe.as_ref().or(args.tool.as_ref());
+        let qualified = target.and_then(|t| t.split_once(':'));
+        let server = qualified.map(|(s, _)| s).or(args.server.as_deref());
+        let names: Vec<_> = if let Some(server) = server {
+            vec![server.to_owned()]
+        } else {
+            self.entries
+                .iter()
+                .filter(|(_, e)| e.enabled.load(Ordering::Relaxed))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        let tool_name = qualified.map(|(_, t)| t).or(target.map(String::as_str));
+        let mut found = vec![];
+        for name in names {
+            let entry = self.entry(&name)?;
+            self.ensure_connected(&entry, cancel).await?;
+            let tools = entry.tools.lock().unwrap();
+            for tool in tools.iter() {
+                let matches = if let Some(query) = &args.search {
+                    format!(
+                        "{} {}",
+                        tool.name,
+                        tool.description.as_deref().unwrap_or("")
+                    )
+                    .to_lowercase()
+                    .contains(&query.to_lowercase())
+                } else {
+                    tool_name.is_none_or(|t| t == tool.name)
+                };
+                if matches {
+                    found.push((name.clone(), tool.clone()));
+                }
+            }
+        }
+        if args.tool.is_some() {
+            ensure!(
+                found.len() == 1,
+                "MCP tool not found or ambiguous; use server:tool"
+            );
+            let (name, tool) = found.pop().unwrap();
+            let entry = self.entry(&name)?;
+            let disabled = entry.cancel.lock().unwrap().clone();
+            let mut connection = entry.connection.lock().await;
+            let request = CallToolRequestParams::new(tool.name.to_string())
+                .with_arguments(args.args.unwrap_or_default());
+            let result = tokio::select! {
+                _ = cancel.cancelled() => Err(anyhow::anyhow!("MCP call cancelled")),
+                _ = disabled.cancelled() => Err(anyhow::anyhow!("MCP server disabled")),
+                result = tokio::time::timeout(self.timeout,connection.as_ref().context("MCP disconnected")?.call_tool(request)) => result.context("MCP call timed out").and_then(|r| r.map_err(Into::into)),
+            };
+            *entry.last_used.lock().unwrap() = Instant::now();
+            match result {
+                Ok(result) => {
+                    let mut text = String::new();
+                    let mut images = vec![];
+                    for content in &result.content {
+                        let part = serde_json::to_value(content)?;
+                        match part["type"].as_str() {
+                            Some("text") => { if !text.is_empty() { text.push('\n'); } text.push_str(part["text"].as_str().unwrap_or("")); },
+                            Some("image") => images.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",part["mimeType"].as_str().unwrap_or("image/png"),part["data"].as_str().unwrap_or(""))}})),
+                            _ => { text.push_str(&part.to_string()); }
+                        }
+                    }
+                    if let Some(content) = result.structured_content {
+                        text.push_str(&content.to_string());
+                    }
+                    Ok(ToolOutput {
+                        text: super::tools::truncate(text),
+                        images,
+                        is_error: result.is_error.unwrap_or(false),
+                    })
+                }
+                Err(_) => {
+                    if let Some(mut client) = connection.take() {
+                        let _ = client.close().await;
+                    }
+                    self.status(&entry, McpStatus::Failed);
+                    bail!("MCP call failed or was cancelled; do not retry automatically")
+                }
+            }
+        } else if args.describe.is_some() {
+            ensure!(
+                found.len() == 1,
+                "MCP tool not found or ambiguous; use server:tool"
+            );
+            Ok(ToolOutput::text(super::tools::truncate(
+                serde_json::to_string(&found[0].1)?,
+            )))
+        } else {
+            let results:Vec<_> = found.into_iter().take(args.limit.unwrap_or(20)).map(|(server,tool)| json!({"name":format!("{server}:{}",tool.name),"description":tool.description})).collect();
+            Ok(ToolOutput::text(super::tools::truncate(
+                serde_json::to_string(&results)?,
+            )))
+        }
+    }
+    pub async fn close(&self) {
+        self.closing.cancel();
+        for entry in self.entries.values() {
+            entry.cancel.lock().unwrap().cancel();
+        }
+        for entry in self.entries.values() {
+            if let Some(mut connection) = entry.connection.lock().await.take() {
+                let _ = connection.close().await;
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    async fn mock_http(axum::Json(request): axum::Json<Value>) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let result = match request["method"].as_str() {
+            Some("initialize") => {
+                json!({"protocolVersion":request["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}})
+            }
+            Some("tools/list") => {
+                json!({"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]})
+            }
+            Some("tools/call") => {
+                json!({"content":[{"type":"text","text":request["params"]["arguments"]["text"]}],"isError":false})
+            }
+            _ => return axum::http::StatusCode::NO_CONTENT.into_response(),
+        };
+        axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
+    }
+    #[tokio::test]
+    async fn streamable_http_discovery_call_and_idle_disconnect() {
+        let home = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let app = axum::Router::new().route("/mcp", axum::routing::post(mock_http));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        tokio::fs::write(home.path().join(".config/sparrow/mcp.json"),serde_json::to_vec(&json!({"mcpServers":{"test":{"url":url}},"settings":{"timeoutMs":2000,"idleTimeoutMs":50}})).unwrap()).await.unwrap();
+        let manager = Manager::load(home.path(), home.path(), watch::channel(0).0)
+            .await
+            .unwrap();
+        assert_eq!(manager.snapshots()[0].status, McpStatus::NotConnected);
+        let output = manager
+            .execute(
+                json!({"tool":"test:echo","args":{"text":"hello"}}),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.text, "hello");
+        assert_eq!(manager.snapshots()[0].tools, vec!["echo"]);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(manager.snapshots()[0].status, McpStatus::NotConnected);
+        let output = manager
+            .execute(json!({"describe":"test:echo"}), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(output.text.contains("inputSchema"));
+        manager.close().await;
+        server.abort();
+        let _ = server.await;
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_discovery_call_and_child_cleanup() {
+        let home = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
+            .await
+            .unwrap();
+        let script = r#"
+printf '%s' "$$" > child.pid
+printf 'MCP startup diagnostic\n' >&2
+while IFS= read -r request; do
+    id_pattern='"id":([0-9]+|"[^"]+")'
+    [[ $request =~ $id_pattern ]] || continue
+    id=${BASH_REMATCH[1]}
+    if [[ $request == *'"method":"initialize"'* ]]; then
+        version_pattern='"protocolVersion":"([^"]+)"'
+        [[ $request =~ $version_pattern ]] || exit 1
+        result='{"protocolVersion":"'${BASH_REMATCH[1]}'","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}'
+    elif [[ $request == *'"method":"tools/list"'* ]]; then
+        result='{"tools":[{"name":"hello","inputSchema":{"type":"object"}}]}'
+    elif [[ $request == *'"method":"tools/call"'* ]]; then
+        printf 'MCP tool diagnostic\n' >&2
+        result='{"content":[{"type":"text","text":"hello"}],"isError":false}'
+    else
+        continue
+    fi
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+        tokio::fs::write(home.path().join(".config/sparrow/mcp.json"),serde_json::to_vec(&json!({"mcpServers":{"local":{"command":"bash","args":["-c",script]}},"settings":{"timeoutMs":2000}})).unwrap()).await.unwrap();
+        let manager = Manager::load(home.path(), home.path(), watch::channel(0).0)
+            .await
+            .unwrap();
+        let output = manager
+            .execute(json!({"tool":"local:hello"}), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(output.text, "hello");
+        let pid: i32 = tokio::fs::read_to_string(home.path().join("child.pid"))
+            .await
+            .unwrap()
+            .parse()
+            .unwrap();
+        manager.close().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("MCP child was not cleaned up");
+    }
+    #[tokio::test]
+    async fn connect_can_be_cancelled_while_waiting_for_the_connection_lock() {
+        let home = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            home.path().join(".config/sparrow/mcp.json"),
+            br#"{"mcpServers":{"slow":{"command":"definitely-missing"}}}"#,
+        )
+        .await
+        .unwrap();
+        let manager = Manager::load(home.path(), home.path(), watch::channel(0).0)
+            .await
+            .unwrap();
+        let entry = manager.entry("slow").unwrap();
+        let locked = entry.connection.lock().await;
+        let cancel = CancellationToken::new();
+        let mut operation = Box::pin(manager.execute(json!({"connect":"slow"}), &cancel));
+        assert!(futures_util::poll!(operation.as_mut()).is_pending());
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut operation).await;
+        drop(operation);
+        drop(locked);
+        manager.close().await;
+        assert!(result.unwrap().is_err());
+        assert_eq!(manager.snapshots()[0].status, McpStatus::NotConnected);
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_cancellation_and_shutdown_clean_up_stalled_children_promptly() {
+        let script = r#"
+printf '%s' "$$" > child.pid
+while IFS= read -r request; do
+    id_pattern='"id":([0-9]+|"[^"]+")'
+    [[ $request =~ $id_pattern ]] || continue
+    id=${BASH_REMATCH[1]}
+    if [[ $request == *'"method":"initialize"'* ]]; then
+        if [[ $STALL_INITIALIZE == 1 ]]; then
+            printf ready > stage
+            continue
+        fi
+        version_pattern='"protocolVersion":"([^"]+)"'
+        [[ $request =~ $version_pattern ]] || exit 1
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"%s","capabilities":{"tools":{}},"serverInfo":{"name":"stalled","version":"1"}}}\n' "$id" "${BASH_REMATCH[1]}"
+    elif [[ $request == *'"method":"tools/list"'* ]]; then
+        printf ready > stage
+    fi
+done
+"#;
+        for stall_initialize in [true, false] {
+            for shutdown in [false, true] {
+                let home = tempfile::tempdir().unwrap();
+                tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
+                    .await
+                    .unwrap();
+                tokio::fs::write(
+                    home.path().join(".config/sparrow/mcp.json"),
+                    serde_json::to_vec(&json!({"mcpServers":{"slow":{"command":"bash","args":["-c",script],"env":{"STALL_INITIALIZE":if stall_initialize { "1" } else { "0" }}}},"settings":{"timeoutMs":60000}})).unwrap(),
+                ).await.unwrap();
+                let manager = Manager::load(home.path(), home.path(), watch::channel(0).0)
+                    .await
+                    .unwrap();
+                let cancel = CancellationToken::new();
+                let mut operation = Box::pin(manager.execute(json!({"connect":"slow"}), &cancel));
+                tokio::select! {
+                    result = &mut operation => panic!("Unexpected connect result: {:?}", result.err()),
+                    ready = tokio::time::timeout(Duration::from_secs(3), async {
+                        while !home.path().join("stage").exists() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }) => ready.unwrap(),
+                }
+                let pid: i32 = tokio::fs::read_to_string(home.path().join("child.pid"))
+                    .await
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let close = if shutdown {
+                    let manager = manager.clone();
+                    Some(tokio::spawn(async move { manager.close().await }))
+                } else {
+                    cancel.cancel();
+                    None
+                };
+                let result = tokio::time::timeout(Duration::from_secs(1), &mut operation).await;
+                drop(operation);
+                if let Some(close) = close {
+                    tokio::time::timeout(Duration::from_secs(1), close)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while unsafe { libc::kill(pid, 0) } == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("Cancelled MCP child was not cleaned up");
+                if !shutdown {
+                    assert_eq!(manager.snapshots()[0].status, McpStatus::Failed);
+                    assert!(manager.snapshots()[0].enabled);
+                }
+                manager.close().await;
+                assert!(
+                    result.is_ok(),
+                    "connect waited for timeout: init={stall_initialize}, shutdown={shutdown}"
+                );
+                assert!(result.unwrap().is_err());
+            }
+        }
+    }
+    #[tokio::test]
+    async fn status_is_lazy_and_toggles_are_session_local() {
+        let home = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            home.path().join(".config/sparrow/mcp.json"),
+            br#"{"mcpServers":{"local":{"command":"definitely-missing"}}}"#,
+        )
+        .await
+        .unwrap();
+        let manager = Manager::load(home.path(), home.path(), watch::channel(0).0)
+            .await
+            .unwrap();
+        assert_eq!(manager.snapshots()[0].status, McpStatus::NotConnected);
+        manager.set_enabled("local", false).await.unwrap();
+        assert_eq!(manager.snapshots()[0].status, McpStatus::Disabled);
+        assert!(manager.discover("local").is_err());
+        assert!(manager.set_enabled("missing", true).await.is_err());
+        manager.close().await;
+    }
+}

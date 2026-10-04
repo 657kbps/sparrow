@@ -1,0 +1,1149 @@
+use super::{Response, Service};
+use serde_json::{Value, json};
+#[path = "completion_test.rs"]
+mod completion_test;
+#[path = "persistence_test.rs"]
+mod persistence_test;
+#[path = "reload_test.rs"]
+mod reload_test;
+async fn state(service: &Service) -> crate::protocol::AgentState {
+    service.state().await.unwrap()
+}
+async fn initialize(service: &Service) {
+    service
+        .call("agent.initialize", json!({"resume":false}))
+        .await
+        .unwrap();
+}
+async fn wait_permission(service: &Service) -> crate::protocol::PermissionRequest {
+    let mut changes = service.subscribe();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(request) = state(service).await.permission_request {
+                break request;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap()
+}
+async fn wait_idle(service: &Service) {
+    let mut changes = service.subscribe();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if !state(service).await.busy {
+                break;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn lazy_credentials_and_session_lifecycle() {
+    let home = tempfile::tempdir().unwrap();
+    let (_, mut models) = super::config::load(home.path()).await.unwrap();
+    for provider in models.providers.values_mut() {
+        provider.api_key = Some("$SPARROW_DEFINITELY_MISSING_KEY_TEST".into());
+    }
+    tokio::fs::write(
+        home.path().join(".config/sparrow/models.json"),
+        serde_json::to_vec(&models).unwrap(),
+    )
+    .await
+    .unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    assert!(service.state().await.is_err());
+    initialize(&service).await;
+    assert!(service.call("agent.initialize", json!({})).await.is_err());
+    let original = state(&service).await.session_id;
+    let prompted_at = super::session::now();
+    service
+        .call("agent.prompt", json!({"text":"hello"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    assert!(state(&service).await.error.is_some());
+    let saved = super::session::Store::new(home.path(), home.path())
+        .load(None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.last_activity_at() >= prompted_at);
+    assert!(saved.messages.last().unwrap().finished_at.is_some());
+    let activity = saved.last_activity_at() as f64;
+    service.call("session.new", json!({})).await.unwrap();
+    assert_ne!(state(&service).await.session_id, original);
+    service
+        .call("session.resume", json!({"id":original}))
+        .await
+        .unwrap();
+    assert_eq!(state(&service).await.items[0].text, "hello");
+    if let Response::Sessions(sessions) = service.call("session.list", json!({})).await.unwrap() {
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].updated_at, activity);
+    } else {
+        panic!();
+    }
+    service.close().await.unwrap();
+}
+
+struct MockState {
+    count: std::sync::atomic::AtomicUsize,
+    requests: tokio::sync::Mutex<Vec<Value>>,
+    mode: &'static str,
+}
+async fn mock(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<MockState>>,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let summary = body.get("tools").is_none();
+    let mode = state.mode.strip_prefix("json-").unwrap_or(state.mode);
+    // Long-loop tests only need the count; do not retain hundreds of full transcripts.
+    if !matches!(state.mode, "many-tools" | "endless-tools") {
+        state.requests.lock().await.push(body);
+    }
+    let count = state
+        .count
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut data = if (matches!(
+        mode,
+        "tool"
+            | "mcp-connect"
+            | "tool-length"
+            | "tool-filtered"
+            | "tool-missing-finish"
+            | "tool-invalid-finish"
+            | "tool-checkpoint"
+            | "tool-error-checkpoint"
+            | "running-tool-checkpoint"
+    ) && count == 0)
+        || (state.mode == "repeated-tool" && count % 2 == 0)
+        || (state.mode == "tool-after-compaction" && count == 2 && !summary)
+        || (state.mode == "many-tools" && count < 260)
+        || state.mode == "endless-tools"
+    {
+        json!({"choices":[{"delta":{"reasoning_content":"checking","tool_calls":[{"index":0,"id":"test-call","function":{"name":"write","arguments":"{\"path\":\"created.txt\",\"content\":\"hello\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}})
+    } else if summary && state.mode == "summary-error" && count >= 3 {
+        json!({"error":{"message":"mock summary failure"}})
+    } else if state.mode == "error-after-compaction" && count == 2 && !summary {
+        json!({"error":{"message":"mock ordinary request failure"}})
+    } else if state.mode == "slow"
+        || (summary && state.mode == "slow-summary")
+        || (state.mode == "compaction-slow-next" && count >= 2 && !summary)
+        || (matches!(mode, "tool-checkpoint" | "tool-error-checkpoint") && count >= 1)
+    {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        json!({})
+    } else {
+        json!({"choices":[{"delta":{"content":if summary && state.mode == "empty-summary" { "" } else if summary { "summary" } else { "done" }},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":10,"total_tokens":40}})
+    };
+    if state.mode == "mcp-connect" && count == 0 {
+        data["choices"][0]["delta"]["tool_calls"][0]["function"] =
+            json!({"name":"mcp","arguments":"{\"connect\":\"slow\"}"});
+    }
+    if mode == "running-tool-checkpoint" && count == 0 {
+        data["choices"][0]["delta"]["tool_calls"][0]["function"] = json!({
+            "name":"bash",
+            "arguments":"{\"command\":\"printf started > started.txt; sleep 30\"}"
+        });
+    }
+    if mode == "tool-error-checkpoint" && count == 0 {
+        data["choices"][0]["delta"]["tool_calls"][0]["function"] = json!({
+            "name":"read","arguments":"{\"path\":\"missing.txt\"}"
+        });
+    }
+    if !summary {
+        match mode {
+            "tool-length" | "text-length" => data["choices"][0]["finish_reason"] = json!("length"),
+            "tool-filtered" | "text-filtered" => {
+                data["choices"][0]["finish_reason"] = json!("content_filter");
+            }
+            "tool-missing-finish" | "text-missing-finish" => {
+                data["choices"][0]["finish_reason"] = Value::Null;
+            }
+            "tool-invalid-finish" | "text-invalid-finish" => {
+                data["choices"][0]["finish_reason"] = json!("unexpected");
+            }
+            _ => {}
+        }
+    }
+    if state.mode == "missing-usage-after-compaction" && count == 2 && !summary {
+        data.as_object_mut().unwrap().remove("usage");
+    }
+    if summary {
+        match state.mode.strip_prefix("json-").unwrap_or(state.mode) {
+            "summary-length" => data["choices"][0]["finish_reason"] = json!("length"),
+            "summary-filtered" => data["choices"][0]["finish_reason"] = json!("content_filter"),
+            "summary-tool" => {
+                data["choices"][0]["delta"]["tool_calls"] = json!([{"index":0,"id":"summary-call","function":{"name":"write","arguments":"{\"path\":\"should-not-exist\",\"content\":\"bad\"}"}}]);
+                data["choices"][0]["finish_reason"] = json!("tool_calls");
+            }
+            "summary-legacy-tool" => {
+                data["choices"][0]["delta"]["function_call"] =
+                    json!({"name":"write","arguments":"{}"});
+            }
+            "summary-missing-finish" => data["choices"][0]["finish_reason"] = Value::Null,
+            _ => {}
+        }
+    }
+    if state.mode.starts_with("json-") {
+        let delta = data["choices"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("delta")
+            .unwrap();
+        data["choices"][0]["message"] = delta;
+        return axum::Json(data).into_response();
+    }
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+        format!("data: {data}\n\ndata: [DONE]\n\n"),
+    )
+        .into_response()
+}
+async fn fixture(
+    mode: &'static str,
+    permission: Value,
+) -> (
+    tempfile::TempDir,
+    Service,
+    std::sync::Arc<MockState>,
+    tokio::task::JoinHandle<()>,
+) {
+    fixture_with_permission_timeout(mode, permission, 180_000).await
+}
+
+async fn fixture_with_permission_timeout(
+    mode: &'static str,
+    permission: Value,
+    timeout_ms: u64,
+) -> (
+    tempfile::TempDir,
+    Service,
+    std::sync::Arc<MockState>,
+    tokio::task::JoinHandle<()>,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let mock_state = std::sync::Arc::new(MockState {
+        count: std::sync::atomic::AtomicUsize::new(0),
+        requests: tokio::sync::Mutex::new(vec![]),
+        mode,
+    });
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(mock))
+        .with_state(mock_state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
+        .await
+        .unwrap();
+    tokio::fs::write(home.path().join(".config/sparrow/config.json"),serde_json::to_vec(&json!({"defaultProvider":"test","defaultModel":"model","permission":permission,"permissionTimeoutMs":timeout_ms,"compaction":{"reserveTokens":1024,"keepRecentTokens":512}})).unwrap()).await.unwrap();
+    tokio::fs::write(home.path().join(".config/sparrow/models.json"),serde_json::to_vec(&json!({"providers":{"test":{"api":"openai-completions","baseUrl":url,"models":[{"id":"model","name":"Mock","reasoning":true,"contextWindow":if matches!(mode, "compaction" | "compaction-slow-next") { 12000 } else { 100000 },"maxTokens":4096}]}}})).unwrap()).await.unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    (home, service, mock_state, server)
+}
+#[tokio::test]
+async fn streamed_tool_loop_usage_and_saved_recovery() {
+    let (home, service, mock, server) = fixture("tool", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"create file"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let state = state(&service).await;
+    assert_eq!(state.error, None);
+    assert_eq!(state.context_tokens, Some(40));
+    assert_eq!(
+        tokio::fs::read_to_string(home.path().join("created.txt"))
+            .await
+            .unwrap(),
+        "hello"
+    );
+    assert!(
+        state
+            .items
+            .iter()
+            .any(|i| i.tool_name.as_deref() == Some("write")
+                && i.status.as_deref() == Some("success"))
+    );
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool")
+    );
+    drop(requests);
+    service.close().await.unwrap();
+    let restored = Service::new(home.path().into(), home.path().into()).unwrap();
+    restored
+        .call("agent.initialize", json!({"resume":true}))
+        .await
+        .unwrap();
+    assert_eq!(restored.state().await.unwrap().items, state.items);
+    restored.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+#[tokio::test]
+async fn permissions_wait_deny_and_cancel() {
+    let (home, service, _, server) = fixture("tool", json!({"*":"ask"})).await;
+    service
+        .call("agent.prompt", json!({"text":"create file"}))
+        .await
+        .unwrap();
+    let mut changes = service.subscribe();
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let state = state(&service).await;
+            if let Some(request) = state.permission_request {
+                break request;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!home.path().join("created.txt").exists());
+    assert!(
+        service
+            .call(
+                "permission.respond",
+                json!({"id":"wrong","decision":"allow_once"})
+            )
+            .await
+            .is_err()
+    );
+    service
+        .call(
+            "permission.respond",
+            json!({"id":pending.id,"decision":"deny","reason":"do not modify"}),
+        )
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    assert!(!home.path().join("created.txt").exists());
+    assert!(state(&service).await.items.iter().any(|i| {
+        i.output
+            .as_deref()
+            .is_some_and(|t| t.contains("do not modify"))
+    }));
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+#[tokio::test]
+async fn unanswered_permissions_time_out_and_continue_without_executing_the_tool() {
+    let (home, service, mock, server) =
+        fixture_with_permission_timeout("repeated-tool", json!({"*":"ask"}), 150).await;
+    for prompt in ["first", "second"] {
+        service
+            .call("agent.prompt", json!({"text":prompt}))
+            .await
+            .unwrap();
+        let pending = wait_permission(&service).await;
+        assert!(state(&service).await.busy);
+        wait_idle(&service).await;
+        let snapshot = state(&service).await;
+        assert_eq!(snapshot.error, None);
+        assert!(snapshot.permission_request.is_none());
+        assert_eq!(snapshot.items.last().unwrap().text, "done");
+        assert!(
+            snapshot
+                .items
+                .iter()
+                .any(|item| item.output.as_deref().is_some_and(|output| {
+                    output.contains("timed out after 150 ms")
+                        && output.contains("automatically denied")
+                }))
+        );
+        assert!(!home.path().join("created.txt").exists());
+        assert!(
+            service
+                .call(
+                    "permission.respond",
+                    json!({"id":pending.id,"decision":"allow_session"})
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 4);
+    let requests = mock.requests.lock().await;
+    assert!(
+        requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "tool"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("automatically denied"))
+            })
+    );
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn permission_reply_before_deadline_wins_and_cancellation_does_not_wait_for_timeout() {
+    let (home, service, _, server) =
+        fixture_with_permission_timeout("repeated-tool", json!({"*":"ask"}), 1000).await;
+    service
+        .call("agent.prompt", json!({"text":"approve"}))
+        .await
+        .unwrap();
+    let pending = wait_permission(&service).await;
+    service
+        .call(
+            "permission.respond",
+            json!({"id":pending.id,"decision":"allow_once"}),
+        )
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    assert_eq!(state(&service).await.error, None);
+    assert!(home.path().join("created.txt").exists());
+    service
+        .call("agent.prompt", json!({"text":"cancel"}))
+        .await
+        .unwrap();
+    let pending = wait_permission(&service).await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        service.call("agent.cancel", json!({})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!state(&service).await.busy);
+    assert!(state(&service).await.permission_request.is_none());
+    assert!(
+        service
+            .call(
+                "permission.respond",
+                json!({"id":pending.id,"decision":"allow_once"})
+            )
+            .await
+            .is_err()
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn session_grants_and_fixed_turn_selection() {
+    let (home, service, mock, server) = fixture("repeated-tool", json!({"*":"ask"})).await;
+    service
+        .call("agent.prompt", json!({"text":"create"}))
+        .await
+        .unwrap();
+    let pending = wait_permission(&service).await;
+    service.call("thinking.cycle", json!({})).await.unwrap();
+    service
+        .call(
+            "permission.respond",
+            json!({"id":pending.id,"decision":"allow_session"}),
+        )
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests[0]["reasoning_effort"], "none");
+    assert_eq!(requests[1]["reasoning_effort"], "none");
+    drop(requests);
+    service
+        .call("agent.prompt", json!({"text":"again"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    assert_eq!(mock.requests.lock().await[2]["reasoning_effort"], "minimal");
+    assert_eq!(
+        tokio::fs::read_to_string(home.path().join("created.txt"))
+            .await
+            .unwrap(),
+        "hello"
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+#[tokio::test]
+async fn cancellation_unblocks_permission_waits() {
+    let (home, service, _, server) = fixture("tool", json!({"*":"ask"})).await;
+    service
+        .call("agent.prompt", json!({"text":"create"}))
+        .await
+        .unwrap();
+    let _ = wait_permission(&service).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        service.call("agent.cancel", json!({})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!state(&service).await.busy);
+    assert!(state(&service).await.permission_request.is_none());
+    assert!(!home.path().join("created.txt").exists());
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn service_cancel_and_shutdown_do_not_wait_for_mcp_connect_timeout() {
+    for shutdown in [false, true] {
+        let (home, service, _, server) = fixture("mcp-connect", json!({"*":"allow"})).await;
+        tokio::fs::write(
+            home.path().join(".config/sparrow/mcp.json"),
+            serde_json::to_vec(&json!({"mcpServers":{"slow":{"command":"bash","args":["-c","printf '%s' \"$$\" > child.pid; while IFS= read -r request; do :; done"]}},"settings":{"timeoutMs":60000}})).unwrap(),
+        ).await.unwrap();
+        service.call("agent.reload", json!({})).await.unwrap();
+        service
+            .call("agent.prompt", json!({"text":"connect"}))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !home.path().join("child.pid").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let pid: i32 = tokio::fs::read_to_string(home.path().join("child.pid"))
+            .await
+            .unwrap()
+            .parse()
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            if shutdown {
+                service.close().await
+            } else {
+                service.call("agent.cancel", json!({})).await.map(|_| ())
+            }
+        })
+        .await;
+        // Also close after cancellation or a failed deadline, so the fixture does not leak.
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+        assert!(result.unwrap().is_ok());
+        let snapshot = state(&service).await;
+        assert!(!snapshot.busy);
+        assert_eq!(snapshot.error, None);
+        assert!(snapshot.permission_request.is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("MCP child survived cancellation or shutdown");
+    }
+}
+
+#[tokio::test]
+async fn compaction_keeps_transcript_and_sends_summary_without_tools() {
+    let (_home, service, mock, server) = fixture("compaction", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"a".repeat(9000)}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    service
+        .call("agent.prompt", json!({"text":"b".repeat(22000)}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let state = state(&service).await;
+    assert_eq!(state.error, None);
+    assert!(
+        state
+            .items
+            .iter()
+            .any(|i| i.status.as_deref() == Some("compacted"))
+    );
+    assert_eq!(state.items[0].text.len(), 9000);
+    assert_eq!(state.context_tokens, Some(40));
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].get("tools").is_none());
+    assert!(requests[2]["messages"].as_array().unwrap().iter().any(|m| {
+        m["content"]
+            .as_str()
+            .is_some_and(|s| s.contains("Previous conversation summary"))
+    }));
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+async fn prompt_and_wait(service: &Service, text: &str) {
+    service
+        .call("agent.prompt", json!({"text":text}))
+        .await
+        .unwrap();
+    wait_idle(service).await;
+    assert_eq!(state(service).await.error, None);
+}
+
+async fn wait_requests(mock: &MockState, count: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while mock.count.load(std::sync::atomic::Ordering::Relaxed) < count {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tool_continuation_can_finish_after_more_than_256_rounds() {
+    let (_home, service, mock, server) = fixture("many-tools", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"continue until done"}))
+        .await
+        .unwrap();
+    wait_requests(&mock, 261).await;
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert_eq!(snapshot.error, None);
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 261);
+    assert_eq!(snapshot.items.last().unwrap().text, "done");
+    assert_eq!(
+        snapshot
+            .items
+            .iter()
+            .filter(|i| i.tool_name.is_some())
+            .count(),
+        260
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn unlimited_tool_continuation_remains_cancellable() {
+    let (_home, service, mock, server) = fixture("endless-tools", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"keep working"}))
+        .await
+        .unwrap();
+    wait_requests(&mock, 270).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        service.call("agent.cancel", json!({})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let snapshot = state(&service).await;
+    assert!(!snapshot.busy);
+    assert_eq!(snapshot.error, None);
+    assert!(snapshot.permission_request.is_none());
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn manual_compaction_ignores_automatic_settings_and_preserves_saved_history() {
+    let (home, service, mock, server) = fixture("normal", json!({"*":"allow"})).await;
+    let file = home.path().join(".config/sparrow/config.json");
+    let mut config: Value = serde_json::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
+    config["compaction"]["enabled"] = json!(false);
+    tokio::fs::write(&file, serde_json::to_vec(&config).unwrap())
+        .await
+        .unwrap();
+    // Configuration is read at initialization, not hot-reloaded.
+    service.close().await.unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    prompt_and_wait(&service, "first goal").await;
+    prompt_and_wait(&service, "next step").await;
+    let before = state(&service).await;
+    assert!(
+        before
+            .items
+            .iter()
+            .all(|i| i.kind != crate::protocol::ItemKind::Notice)
+    );
+    crate::rpc::dispatch(&service, "agent.compact", None)
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let after = state(&service).await;
+    assert_eq!(after.error, None);
+    assert_eq!(after.session_id, before.session_id);
+    assert_eq!(before.context_tokens, Some(40));
+    assert_eq!(after.context_tokens, None);
+    assert_eq!(
+        serde_json::to_value(&after).unwrap()["contextTokens"],
+        Value::Null
+    );
+    assert_eq!(&after.items[..before.items.len()], before.items.as_slice());
+    assert_eq!(
+        after.items.last().unwrap().status.as_deref(),
+        Some("compacted")
+    );
+    let store = super::session::Store::new(home.path(), home.path());
+    let saved = store.load(None).await.unwrap().unwrap();
+    assert_eq!(saved.messages.len(), 4);
+    assert_eq!(saved.summary, "summary");
+    assert!(saved.first_kept > 0);
+    assert_ne!(saved.messages[saved.first_kept].role, "tool");
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].get("tools").is_none());
+    assert!(
+        requests[2]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("first goal")
+    );
+    assert!(requests.iter().all(|r| !r.to_string().contains("/compact")));
+    drop(requests);
+    service.close().await.unwrap();
+    let restored = Service::new(home.path().into(), home.path().into()).unwrap();
+    restored
+        .call("agent.initialize", json!({"resume":true}))
+        .await
+        .unwrap();
+    assert_eq!(state(&restored).await.items, after.items);
+    assert_eq!(state(&restored).await.context_tokens, None);
+    restored.call("agent.reload", json!({})).await.unwrap();
+    assert_eq!(state(&restored).await.context_tokens, None);
+    prompt_and_wait(&restored, "continue").await;
+    assert_eq!(state(&restored).await.context_tokens, Some(40));
+    assert!(
+        mock.requests.lock().await[3]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Previous conversation summary"))
+            })
+    );
+    restored.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn post_compaction_usage_stays_unknown_on_missing_usage_or_failure_until_a_measured_reply() {
+    for mode in ["missing-usage-after-compaction", "error-after-compaction"] {
+        let (_home, service, _, server) = fixture(mode, json!({"*":"allow"})).await;
+        prompt_and_wait(&service, "first").await;
+        assert_eq!(state(&service).await.context_tokens, Some(40));
+        service.call("agent.compact", json!({})).await.unwrap();
+        wait_idle(&service).await;
+        assert_eq!(state(&service).await.context_tokens, None);
+        service
+            .call("agent.prompt", json!({"text":"unmeasured request"}))
+            .await
+            .unwrap();
+        wait_idle(&service).await;
+        assert_eq!(state(&service).await.context_tokens, None);
+        assert_eq!(
+            state(&service).await.error.is_some(),
+            mode == "error-after-compaction"
+        );
+        prompt_and_wait(&service, "measured request").await;
+        assert_eq!(state(&service).await.context_tokens, Some(40));
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn post_compaction_tool_reply_restores_usage_before_permission_wait_and_turn_completion() {
+    let (_home, service, _, server) = fixture("tool-after-compaction", json!({"*":"ask"})).await;
+    prompt_and_wait(&service, "first").await;
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    assert_eq!(state(&service).await.context_tokens, None);
+    service
+        .call("agent.prompt", json!({"text":"next"}))
+        .await
+        .unwrap();
+    let pending = wait_permission(&service).await;
+    assert!(state(&service).await.busy);
+    assert_eq!(state(&service).await.context_tokens, Some(25));
+    service
+        .call(
+            "permission.respond",
+            json!({"id":pending.id,"decision":"deny"}),
+        )
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    assert_eq!(state(&service).await.context_tokens, Some(40));
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn automatic_compaction_shows_unknown_while_the_next_request_is_pending_or_cancelled() {
+    let (_home, service, mock, server) =
+        fixture("compaction-slow-next", json!({"*":"allow"})).await;
+    prompt_and_wait(&service, &"a".repeat(9000)).await;
+    assert_eq!(state(&service).await.context_tokens, Some(40));
+    service
+        .call("agent.prompt", json!({"text":"b".repeat(22000)}))
+        .await
+        .unwrap();
+    wait_requests(&mock, 3).await;
+    let snapshot = state(&service).await;
+    assert!(snapshot.busy);
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .any(|item| item.status.as_deref() == Some("compacted"))
+    );
+    assert_eq!(snapshot.context_tokens, None);
+    service.call("agent.cancel", json!({})).await.unwrap();
+    assert_eq!(state(&service).await.context_tokens, None);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn manual_compaction_rejects_an_empty_session_and_busy_generation() {
+    let (_home, service, mock, server) = fixture("slow", json!({"*":"allow"})).await;
+    assert!(
+        service
+            .call("agent.compact", json!({}))
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("No conversation")
+    );
+    assert!(state(&service).await.items.is_empty());
+    assert!(!state(&service).await.busy);
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 0);
+    service
+        .call("agent.prompt", json!({"text":"wait"}))
+        .await
+        .unwrap();
+    assert!(service.call("agent.compact", json!({})).await.is_err());
+    assert_eq!(
+        state(&service)
+            .await
+            .items
+            .iter()
+            .filter(|i| i.kind == crate::protocol::ItemKind::User)
+            .count(),
+        1
+    );
+    service.call("agent.cancel", json!({})).await.unwrap();
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn failed_manual_compaction_keeps_the_previous_summary_and_boundary() {
+    let (home, service, mock, server) = fixture("summary-error", json!({"*":"allow"})).await;
+    prompt_and_wait(&service, "first").await;
+    prompt_and_wait(&service, "second").await;
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    assert_eq!(state(&service).await.error, None);
+    prompt_and_wait(&service, "third").await;
+    let store = super::session::Store::new(home.path(), home.path());
+    let before = store.load(None).await.unwrap().unwrap();
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert!(snapshot.error.is_some());
+    assert_eq!(
+        snapshot.items.last().unwrap().status.as_deref(),
+        Some("compactionError")
+    );
+    let after = store.load(None).await.unwrap().unwrap();
+    assert_eq!(after.summary, before.summary);
+    assert_eq!(after.first_kept, before.first_kept);
+    assert_eq!(after.messages.len(), before.messages.len());
+    assert_eq!(snapshot.context_tokens, Some(40));
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 5);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn incomplete_summaries_preserve_previous_context_images_and_usage() {
+    for mode in [
+        "summary-length",
+        "json-summary-length",
+        "summary-filtered",
+        "json-summary-filtered",
+        "summary-tool",
+        "json-summary-tool",
+        "summary-legacy-tool",
+        "json-summary-legacy-tool",
+        "summary-missing-finish",
+        "json-summary-missing-finish",
+    ] {
+        let (home, service, _, server) = fixture(mode, json!({"*":"allow"})).await;
+        let (config, models) = super::config::load(home.path()).await.unwrap();
+        let selection = models.default_selection(&config).unwrap();
+        let mut before = super::session::Session::new(home.path(), &selection, String::new());
+        for text in ["first", "second"] {
+            before
+                .messages
+                .push(super::session::Message::user(text.into()));
+            before.messages.push(super::session::Message {
+                text: "complete reply".into(),
+                finished_at: Some(super::session::now()),
+                tokens: Some(40),
+                ..super::session::Message::assistant()
+            });
+        }
+        before.summary = "previous complete summary".into();
+        before.first_kept = 1;
+        before.messages[1].images = vec![
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,cHJpdmF0ZQ=="}}),
+        ];
+        let store = super::session::Store::new(home.path(), home.path());
+        store.save(&before).await.unwrap();
+        service
+            .call("session.resume", json!({"id":before.id}))
+            .await
+            .unwrap();
+        service.call("agent.compact", json!({})).await.unwrap();
+        wait_idle(&service).await;
+        let snapshot = state(&service).await;
+        let after = store.load(None).await.unwrap().unwrap();
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+        assert!(snapshot.error.is_some(), "{mode}");
+        assert_eq!(
+            snapshot.items.last().unwrap().status.as_deref(),
+            Some("compactionError"),
+            "{mode}"
+        );
+        assert_eq!(after.summary, before.summary, "{mode}");
+        assert_eq!(after.first_kept, before.first_kept, "{mode}");
+        assert_eq!(
+            serde_json::to_value(&after.messages).unwrap(),
+            serde_json::to_value(&before.messages).unwrap(),
+            "{mode}"
+        );
+        assert_eq!(snapshot.context_tokens, Some(40), "{mode}");
+        assert!(!home.path().join("should-not-exist").exists());
+    }
+}
+
+#[tokio::test]
+async fn complete_nonstream_summary_is_committed_without_an_extra_reply() {
+    let (home, service, mock, server) = fixture("json-summary-success", json!({"*":"allow"})).await;
+    prompt_and_wait(&service, "first").await;
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    let saved = super::session::Store::new(home.path(), home.path())
+        .load(None)
+        .await
+        .unwrap()
+        .unwrap();
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+    assert_eq!(snapshot.error, None);
+    assert_eq!(snapshot.context_tokens, None);
+    assert_eq!(
+        snapshot.items.last().unwrap().status.as_deref(),
+        Some("compacted")
+    );
+    assert_eq!(saved.summary, "summary");
+    assert_eq!(saved.first_kept, 1);
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn manual_summary_honors_compatibility_and_fixed_thinking_selection() {
+    let (home, service, mock, server) = fixture("slow-summary", json!({"*":"allow"})).await;
+    prompt_and_wait(&service, "first").await;
+    let (_, mut models) = super::config::load(home.path()).await.unwrap();
+    let model = &mut models.providers.get_mut("test").unwrap().models[0];
+    model.compat.supports_developer_role = Some(true);
+    model.compat.supports_usage_in_streaming = Some(false);
+    model.compat.supports_store = Some(false);
+    model.compat.max_tokens_field = Some("max_tokens".into());
+    model.compat.thinking_format = Some("qwen".into());
+    tokio::fs::write(
+        home.path().join(".config/sparrow/models.json"),
+        serde_json::to_vec(&models).unwrap(),
+    )
+    .await
+    .unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_requests(&mock, 2).await;
+    service.call("thinking.cycle", json!({})).await.unwrap();
+    let request = mock.requests.lock().await[1].clone();
+    service.call("agent.cancel", json!({})).await.unwrap();
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+    assert_eq!(request["messages"][0]["role"], "developer");
+    assert_eq!(request["enable_thinking"], false);
+    assert_eq!(request["max_tokens"], 4096);
+    for field in ["tools", "max_completion_tokens", "stream_options", "store"] {
+        assert!(request.get(field).is_none(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn empty_manual_summary_is_an_error_and_does_not_discard_messages() {
+    let (home, service, mock, server) = fixture("empty-summary", json!({"*":"allow"})).await;
+    prompt_and_wait(&service, "first").await;
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    assert!(
+        state(&service)
+            .await
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("empty summary")
+    );
+    let store = super::session::Store::new(home.path(), home.path());
+    let saved = store.load(None).await.unwrap().unwrap();
+    assert_eq!(saved.first_kept, 0);
+    assert!(saved.summary.is_empty());
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 2);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn manual_compaction_is_cancellable_and_does_not_continue_generation() {
+    let (home, service, mock, server) = fixture("slow-summary", json!({"*":"allow"})).await;
+    prompt_and_wait(&service, "first").await;
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_requests(&mock, 2).await;
+    assert_eq!(
+        state(&service)
+            .await
+            .items
+            .last()
+            .unwrap()
+            .status
+            .as_deref(),
+        Some("compacting")
+    );
+    assert!(service.call("session.new", json!({})).await.is_err());
+    assert!(
+        service
+            .call("agent.prompt", json!({"text":"not submitted"}))
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        service.call("agent.cancel", json!({})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let snapshot = state(&service).await;
+    assert!(!snapshot.busy);
+    assert_eq!(snapshot.error, None);
+    assert_eq!(snapshot.context_tokens, Some(40));
+    assert_eq!(
+        snapshot.items.last().unwrap().status.as_deref(),
+        Some("compactionError")
+    );
+    assert!(snapshot.items.last().unwrap().finished_at.is_some());
+    let saved = super::session::Store::new(home.path(), home.path())
+        .load(None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.first_kept, 0);
+    assert!(saved.summary.is_empty());
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 2);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn dropped_cancel_request_does_not_detach_generation_from_shutdown() {
+    let (_home, service, _, server) = fixture("slow", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"wait"}))
+        .await
+        .unwrap();
+    {
+        let mut cancellation = Box::pin(service.call("agent.cancel", json!({})));
+        assert!(futures_util::poll!(cancellation.as_mut()).is_pending());
+        // Simulate an HTTP client or TUI disappearing while cancellation is pending.
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), service.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!state(&service).await.busy);
+    assert!(state(&service).await.permission_request.is_none());
+    server.abort();
+    let _ = server.await;
+}
+#[tokio::test]
+async fn cancels_hanging_model_without_waiting_for_http_timeout() {
+    let (_home, service, _, server) = fixture("slow", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"wait"}))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let cancelled_at = super::session::now();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        service.call("agent.cancel", json!({})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!state(&service).await.busy);
+    assert_eq!(state(&service).await.error, None);
+    if let Response::Sessions(sessions) = service.call("session.list", json!({})).await.unwrap() {
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].updated_at >= cancelled_at as f64);
+    } else {
+        panic!("Expected session summaries");
+    }
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}

@@ -1,0 +1,63 @@
+pub(super) const HORIZONTAL_PADDING: u16 = 2;
+
+mod app;
+#[cfg(test)]
+mod app_test;
+mod clipboard;
+mod commands;
+mod compaction;
+#[cfg(test)]
+mod diagnostic_test;
+mod display;
+#[cfg(test)]
+mod editor_scroll_test;
+#[cfg(test)]
+mod half_padding_test;
+mod input;
+mod input_history;
+#[cfg(test)]
+mod interaction_test;
+mod keyboard;
+#[cfg(test)]
+mod keyboard_test;
+mod markdown;
+mod markdown_emphasis;
+mod mcp;
+#[cfg(test)]
+mod mcp_test;
+mod message;
+mod message_layout;
+mod message_view;
+mod mouse;
+mod overlays;
+#[cfg(test)]
+mod panel_test;
+mod paste;
+mod permission;
+#[cfg(test)]
+mod permission_test;
+mod render;
+#[cfg(test)]
+mod render_test;
+mod selection;
+mod terminal;
+mod terminal_integration;
+#[cfg(test)]
+mod terminal_integration_test;
+#[cfg(test)]
+mod terminal_test;
+mod theme;
+mod thinking;
+#[cfg(test)]
+mod thinking_layout_test;
+mod tool;
+#[cfg(test)]
+mod tool_layout_test;
+mod transcript;
+
+const SCROLL_LINES: u16 = 6;
+
+pub(crate) use app::{App, Screen};
+pub(crate) use commands::{Action, Command, Update};
+pub(crate) use paste::{CLIPBOARD_HELPER_ARG, run_clipboard_helper};
+pub(crate) use terminal::run;

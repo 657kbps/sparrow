@@ -1,0 +1,583 @@
+use super::*;
+use axum::{
+    body::{Body, Bytes},
+    extract::State,
+    http::{HeaderMap, Uri},
+    response::Response as HttpResponse,
+};
+use std::{convert::Infallible, sync::atomic::AtomicUsize};
+
+struct Mock {
+    requests: Mutex<Vec<(String, String, Value)>>,
+    main_calls: AtomicUsize,
+    auxiliary_calls: AtomicUsize,
+    waiting: AtomicUsize,
+    cancelled: AtomicUsize,
+    permits: tokio::sync::Semaphore,
+    outcome: AtomicUsize,
+    tool_first: bool,
+    fail_main: AtomicBool,
+}
+struct StreamGuard {
+    mock: Arc<Mock>,
+    complete: bool,
+}
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.mock.cancelled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+async fn model_mock(
+    State(mock): State<Arc<Mock>>,
+    uri: Uri,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> HttpResponse {
+    mock.requests.lock().await.push((
+        uri.path().into(),
+        headers
+            .get("authorization")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into(),
+        body.clone(),
+    ));
+    if body["model"] == "title" {
+        mock.auxiliary_calls.fetch_add(1, Ordering::Relaxed);
+        let guard = StreamGuard {
+            mock,
+            complete: false,
+        };
+        let stream = futures_util::stream::unfold((guard, 0), |(mut guard, phase)| async move {
+            let chunk = match phase {
+                0 => {
+                    let data = json!({"choices":[{"delta":{
+                        "reasoning_content":"auxiliary private reasoning",
+                        "content":if guard.mock.outcome.load(Ordering::Relaxed) == 5 { "partial title must be discarded" } else { "" }
+                    }}]});
+                    format!("data: {data}\n\n")
+                }
+                1 => {
+                    guard.mock.waiting.fetch_add(1, Ordering::Relaxed);
+                    guard.mock.permits.acquire().await.unwrap().forget();
+                    let data = match guard.mock.outcome.load(Ordering::Relaxed) {
+                        1 => json!({"choices":[{"delta":{"content":"  "},"finish_reason":"stop"}]}),
+                        2 => json!({"error":{"message":"provider failure"}}),
+                        3 => {
+                            json!({"choices":[{"delta":{"tool_calls":[{"function":{"name":"write","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})
+                        }
+                        4 => {
+                            json!({"choices":[{"delta":{"content":"unfinished"},"finish_reason":"length"}]})
+                        }
+                        _ => {
+                            json!({"choices":[{"delta":{"content":"\"修复首轮请求问题\""},"finish_reason":"stop"}],"usage":{"total_tokens":999}})
+                        }
+                    };
+                    guard.complete = true;
+                    format!("data: {data}\n\ndata: [DONE]\n\n")
+                }
+                _ => return None,
+            };
+            Some((Ok::<_, Infallible>(Bytes::from(chunk)), (guard, phase + 1)))
+        });
+        return HttpResponse::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(stream))
+            .unwrap();
+    }
+    let count = mock.main_calls.fetch_add(1, Ordering::Relaxed);
+    if mock.fail_main.load(Ordering::Relaxed) {
+        return HttpResponse::builder()
+            .status(503)
+            .body(Body::empty())
+            .unwrap();
+    }
+    let message = if mock.tool_first && count == 0 {
+        json!({"reasoning_content":"hidden main reasoning", "content":"intermediate planning text", "tool_calls":[{"id":"call-1","type":"function","function":{"name":"write","arguments":"{\"path\":\"created.txt\",\"content\":\"private tool output\"}"}}]})
+    } else {
+        json!({"content":"首轮最终回复", "reasoning_content":"hidden main reasoning"})
+    };
+    HttpResponse::builder().header("content-type", "application/json").body(Body::from(json!({"choices":[{"message":message,"finish_reason":if mock.tool_first && count == 0 { "tool_calls" } else { "stop" }}],"usage":{"total_tokens":40}}).to_string())).unwrap()
+}
+struct Fixture {
+    home: tempfile::TempDir,
+    service: Service,
+    mock: Arc<Mock>,
+    server: tokio::task::JoinHandle<()>,
+}
+impl Fixture {
+    async fn new(auxiliary: Option<&str>, tool_first: bool, permits: usize) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mock = Arc::new(Mock {
+            requests: Mutex::new(vec![]),
+            main_calls: AtomicUsize::new(0),
+            auxiliary_calls: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
+            cancelled: AtomicUsize::new(0),
+            permits: tokio::sync::Semaphore::new(permits),
+            outcome: AtomicUsize::new(0),
+            tool_first,
+            fail_main: AtomicBool::new(false),
+        });
+        let app = axum::Router::new()
+            .route("/main/v1/chat/completions", axum::routing::post(model_mock))
+            .route("/aux/v1/chat/completions", axum::routing::post(model_mock))
+            .with_state(mock.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let directory = home.path().join(".config/sparrow");
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        tokio::fs::write(directory.join("config.json"), serde_json::to_vec(&json!({
+            "defaultProvider":"main", "defaultModel":"agent", "defaultThinkingLevel":"high",
+            "auxiliaryModel":auxiliary, "modelThinkingLevels":{"aux/title":"max"}, "permission":{"*":"allow"},
+            "compaction":{"enabled":false}
+        })).unwrap()).await.unwrap();
+        tokio::fs::write(directory.join("models.json"), serde_json::to_vec(&json!({"providers":{
+            "main":{"api":"openai-completions", "baseUrl":format!("{url}/main/v1"), "apiKey":"main-test-key",
+                "models":[{"id":"agent","name":"Main", "reasoning":true,"contextWindow":100000,"maxTokens":4096}]},
+            "aux":{"api":"openai-completions", "baseUrl":format!("{url}/aux/v1"), "apiKey":"aux-test-key",
+                "models":[{"id":"title","name":"Title display name", "reasoning":true,"contextWindow":100000,"maxTokens":4096}]}
+        }})).unwrap()).await.unwrap();
+        tokio::fs::write(directory.join("AGENTS.md"), "private project instructions")
+            .await
+            .unwrap();
+        let service = Service::new(home.path().into(), home.path().into()).unwrap();
+        service.call("agent.initialize", json!({})).await.unwrap();
+        Self {
+            home,
+            service,
+            mock,
+            server,
+        }
+    }
+    async fn prompt(&self, text: &str) {
+        self.service
+            .call("agent.prompt", json!({"text":text}))
+            .await
+            .unwrap();
+        let mut changes = self.service.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while self.service.state().await.unwrap().busy {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+    async fn wait_count(&self, counter: &AtomicUsize, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while counter.load(Ordering::Relaxed) < expected {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    async fn finished_titles(&self) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !self.service.shared.title_jobs.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    async fn saved(&self, id: Option<&str>) -> Session {
+        Store::new(self.home.path(), self.home.path())
+            .load(id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    async fn stop(self) {
+        self.service.close().await.unwrap();
+        self.server.abort();
+        let _ = self.server.await;
+    }
+}
+fn quoted_pair(body: &Value) -> Value {
+    serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn title_uses_only_first_user_and_final_reply_with_a_separate_tool_free_model() {
+    let f = Fixture::new(Some("aux/title"), true, 0).await;
+    let mut catalog = f.service.subscribe_catalog();
+    f.prompt("请修复请求问题").await;
+    f.wait_count(&f.mock.waiting, 1).await;
+    let before = f.service.state().await.unwrap();
+    let activity = f.saved(None).await.last_activity_at();
+    assert!(f.saved(None).await.first_reply_complete);
+    assert_eq!(f.saved(None).await.title, None);
+    assert!(!before.busy);
+    let requests = f.mock.requests.lock().await;
+    let (path, auth, body) = requests
+        .iter()
+        .find(|(_, _, body)| body["model"] == "title")
+        .unwrap();
+    assert_eq!(path, "/aux/v1/chat/completions");
+    assert_eq!(auth, "Bearer aux-test-key");
+    assert_eq!(body["reasoning_effort"], "none");
+    assert_eq!(body["max_completion_tokens"], 256);
+    assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        quoted_pair(body),
+        json!([{"role":"user","content":"请修复请求问题"},{"role":"assistant","content":"首轮最终回复"}])
+    );
+    let wire = body.to_string();
+    for excluded in [
+        "hidden main reasoning",
+        "intermediate planning text",
+        "private tool output",
+        "private project instructions",
+        "tool_calls",
+        "reasoning_content",
+    ] {
+        assert!(
+            !wire.contains(excluded),
+            "{excluded} leaked into title input"
+        );
+    }
+    drop(requests);
+    f.service.call("agent.cancel", json!({})).await.unwrap();
+    assert_eq!(f.service.shared.title_jobs.lock().await.len(), 1);
+    f.mock.permits.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), catalog.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    f.finished_titles().await;
+    let saved = f.saved(None).await;
+    assert_eq!(saved.title.as_deref(), Some("修复首轮请求问题"));
+    assert_eq!(saved.last_activity_at(), activity);
+    let after = f.service.state().await.unwrap();
+    assert_eq!(after.items, before.items);
+    assert_eq!(after.context_tokens, Some(40));
+    assert_eq!(after.model_name, "Main");
+    assert_eq!(after.thinking_level, "high");
+    f.prompt("第二轮不需要新标题").await;
+    assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        f.saved(None).await.title.as_deref(),
+        Some("修复首轮请求问题")
+    );
+    let id = saved.id;
+    f.service.close().await.unwrap();
+    let resumed = Service::new(f.home.path().into(), f.home.path().into()).unwrap();
+    resumed
+        .call("agent.initialize", json!({"resume":true}))
+        .await
+        .unwrap();
+    assert_eq!(resumed.state().await.unwrap().session_id, id);
+    assert!(resumed.shared.title_jobs.lock().await.is_empty());
+    resumed.close().await.unwrap();
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn auxiliary_title_usage_does_not_make_compacted_context_known() {
+    let f = Fixture::new(Some("aux/title"), false, 0).await;
+    f.prompt("first user").await;
+    f.wait_count(&f.mock.waiting, 1).await;
+    f.service.call("agent.compact", json!({})).await.unwrap();
+    let mut changes = f.service.subscribe();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while f.service.state().await.unwrap().busy {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.service.state().await.unwrap().context_tokens, None);
+    f.mock.permits.add_permits(1);
+    f.finished_titles().await;
+    assert_eq!(f.service.state().await.unwrap().context_tokens, None);
+    assert!(f.saved(None).await.title.is_some());
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn switching_sessions_does_not_cancel_old_titles_or_change_latest_pointer() {
+    let f = Fixture::new(Some("aux/title/medium"), false, 0).await;
+    f.prompt("old session").await;
+    f.wait_count(&f.mock.waiting, 1).await;
+    let old = f.service.state().await.unwrap().session_id;
+    f.service.call("session.new", json!({})).await.unwrap();
+    f.prompt("new session").await;
+    f.wait_count(&f.mock.waiting, 2).await;
+    let new = f.service.state().await.unwrap().session_id;
+    f.service
+        .call("session.resume", json!({"id":old}))
+        .await
+        .unwrap();
+    f.service
+        .call("session.resume", json!({"id":new}))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.mock.auxiliary_calls.load(Ordering::Relaxed),
+        2,
+        "resuming an in-flight title must not duplicate it"
+    );
+    f.prompt("keep this newer history").await;
+    f.mock.permits.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while f.saved(Some(&old)).await.title.is_none() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        f.saved(None).await.id,
+        new,
+        "old title must not become latest session"
+    );
+    assert_eq!(f.service.state().await.unwrap().session_id, new);
+    let requests = f.mock.requests.lock().await;
+    for (_, _, body) in requests
+        .iter()
+        .filter(|(_, _, body)| body["model"] == "title")
+    {
+        assert_eq!(body["reasoning_effort"], "medium");
+        assert_eq!(body["max_completion_tokens"], 1024);
+    }
+    drop(requests);
+    f.mock.permits.add_permits(1);
+    f.finished_titles().await;
+    let saved = f.saved(None).await;
+    assert_eq!(saved.id, new);
+    assert_eq!(saved.title.as_deref(), Some("修复首轮请求问题"));
+    assert!(
+        saved
+            .messages
+            .iter()
+            .any(|m| m.text == "keep this newer history")
+    );
+    if let Response::Sessions(sessions) = f.service.call("session.list", json!({})).await.unwrap() {
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().all(|s| s.title == "修复首轮请求问题"));
+    } else {
+        panic!("Expected sessions");
+    }
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn exit_interrupts_titles_and_resume_retries_only_the_original_first_pair() {
+    let f = Fixture::new(Some("aux/title"), false, 0).await;
+    f.mock.outcome.store(5, Ordering::Relaxed);
+    f.prompt("original user message").await;
+    f.wait_count(&f.mock.waiting, 1).await;
+    let id = f.service.state().await.unwrap().session_id;
+    f.prompt("later user message must not enter title").await;
+    tokio::time::timeout(Duration::from_millis(500), f.service.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.service.shared.title_jobs.lock().await.is_empty());
+    assert_eq!(f.saved(Some(&id)).await.title, None);
+    f.wait_count(&f.mock.cancelled, 1).await;
+    f.mock.outcome.store(0, Ordering::Relaxed);
+    let resumed = Service::new(f.home.path().into(), f.home.path().into()).unwrap();
+    resumed
+        .call("agent.initialize", json!({"resume":true}))
+        .await
+        .unwrap();
+    f.wait_count(&f.mock.waiting, 2).await;
+    assert_eq!(resumed.state().await.unwrap().session_id, id);
+    assert!(!resumed.state().await.unwrap().busy);
+    let requests = f.mock.requests.lock().await;
+    let bodies: Vec<_> = requests
+        .iter()
+        .filter(|(_, _, b)| b["model"] == "title")
+        .collect();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(quoted_pair(&bodies[0].2), quoted_pair(&bodies[1].2));
+    assert!(!bodies[1].2.to_string().contains("later user message"));
+    drop(requests);
+    f.mock.permits.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !resumed.shared.title_jobs.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        f.saved(Some(&id)).await.title.as_deref(),
+        Some("修复首轮请求问题")
+    );
+    resumed.close().await.unwrap();
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn reload_keeps_an_inflight_title_on_its_original_provider_even_if_removed_from_catalog() {
+    let f = Fixture::new(Some("aux/title"), false, 0).await;
+    f.prompt("first user").await;
+    f.wait_count(&f.mock.waiting, 1).await;
+    let before = f.service.state().await.unwrap();
+    let path = f.home.path().join(".config/sparrow/models.json");
+    let mut models: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    models["providers"]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("aux");
+    tokio::fs::write(&path, serde_json::to_vec(&models).unwrap())
+        .await
+        .unwrap();
+    f.service.call("agent.reload", json!({})).await.unwrap();
+    assert_eq!(
+        f.service.state().await.unwrap().session_id,
+        before.session_id
+    );
+    assert_eq!(f.service.shared.title_jobs.lock().await.len(), 1);
+    assert_eq!(f.mock.cancelled.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        f.service
+            .shared
+            .data
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .config
+            .auxiliary_model,
+        None
+    );
+    f.mock.permits.add_permits(1);
+    f.finished_titles().await;
+    assert_eq!(
+        f.saved(None).await.title.as_deref(),
+        Some("修复首轮请求问题")
+    );
+    assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 1);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_cancels_titles_for_both_active_and_inactive_sessions() {
+    let f = Fixture::new(Some("aux/title"), false, 0).await;
+    f.prompt("first session").await;
+    f.wait_count(&f.mock.waiting, 1).await;
+    let old = f.service.state().await.unwrap().session_id;
+    f.service.call("session.new", json!({})).await.unwrap();
+    f.prompt("second session").await;
+    f.wait_count(&f.mock.waiting, 2).await;
+    assert_eq!(f.service.shared.title_jobs.lock().await.len(), 2);
+    tokio::time::timeout(Duration::from_millis(500), f.service.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.service.shared.title_jobs.lock().await.is_empty());
+    f.wait_count(&f.mock.cancelled, 2).await;
+    assert_eq!(f.saved(Some(&old)).await.title, None);
+    assert_eq!(f.saved(None).await.title, None);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn failed_first_reply_is_not_mistaken_for_a_completed_turn_on_resume() {
+    let f = Fixture::new(Some("aux/title"), false, 0).await;
+    f.mock.fail_main.store(true, Ordering::Relaxed);
+    f.prompt("failed first user").await;
+    assert!(f.service.state().await.unwrap().error.is_some());
+    assert!(!f.saved(None).await.first_reply_complete);
+    assert!(f.service.shared.title_jobs.lock().await.is_empty());
+    let id = f.service.state().await.unwrap().session_id;
+    f.service.call("session.new", json!({})).await.unwrap();
+    f.service
+        .call("session.resume", json!({"id":id}))
+        .await
+        .unwrap();
+    assert!(f.service.shared.title_jobs.lock().await.is_empty());
+    assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 0);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn title_completion_refreshes_the_tui_catalog_without_another_list_command() {
+    use crate::ui::{Command, Update};
+    let f = Fixture::new(Some("aux/title"), false, 0).await;
+    let (commands, rx) = tokio::sync::mpsc::channel(8);
+    let (updates, mut events) = tokio::sync::mpsc::channel(16);
+    let worker = tokio::spawn(crate::rpc::run_worker(f.service.clone(), rx, updates));
+    commands.send(Command::ListSessions).await.unwrap();
+    assert!(
+        matches!(events.recv().await.unwrap(), Update::Sessions(entries) if entries.is_empty())
+    );
+    f.prompt("first message").await;
+    f.wait_count(&f.mock.waiting, 1).await;
+    f.mock.permits.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Update::Sessions(entries) = events.recv().await.unwrap()
+                && entries
+                    .iter()
+                    .any(|entry| entry.title == "修复首轮请求问题")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    commands.send(Command::Exit).await.unwrap();
+    worker.await.unwrap();
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn disabled_auxiliary_model_does_not_send_requests() {
+    for auxiliary in [None, Some("")] {
+        let f = Fixture::new(auxiliary, false, 0).await;
+        f.prompt("fallback title").await;
+        assert!(f.service.shared.title_jobs.lock().await.is_empty());
+        assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(f.saved(None).await.title(), "fallback title");
+        f.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn title_failures_do_not_fail_the_conversation_and_retry_on_resume() {
+    for outcome in 1..=4 {
+        let f = Fixture::new(Some("aux/title"), false, 0).await;
+        f.mock.outcome.store(outcome, Ordering::Relaxed);
+        f.prompt("first user").await;
+        f.wait_count(&f.mock.waiting, 1).await;
+        f.mock.permits.add_permits(1);
+        f.finished_titles().await;
+        assert_eq!(f.service.state().await.unwrap().error, None);
+        assert_eq!(f.saved(None).await.title, None);
+        assert_eq!(f.saved(None).await.title(), "first user");
+        f.mock.outcome.store(0, Ordering::Relaxed);
+        let id = f.service.state().await.unwrap().session_id;
+        f.service.call("session.new", json!({})).await.unwrap();
+        f.service
+            .call("session.resume", json!({"id":id}))
+            .await
+            .unwrap();
+        f.wait_count(&f.mock.waiting, 2).await;
+        f.mock.permits.add_permits(1);
+        f.finished_titles().await;
+        assert_eq!(
+            f.saved(Some(&id)).await.title.as_deref(),
+            Some("修复首轮请求问题")
+        );
+        assert_eq!(
+            f.mock.main_calls.load(Ordering::Relaxed),
+            1,
+            "retry must not regenerate the conversation"
+        );
+        f.stop().await;
+    }
+}

@@ -1,0 +1,59 @@
+use super::{App, Screen};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+pub fn handle(app: &mut App, mouse: MouseEvent) {
+    let position = (mouse.column, mouse.row).into();
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => app.selection.start(position),
+        MouseEventKind::Drag(MouseButton::Left) => app.selection.drag(position),
+        MouseEventKind::Up(MouseButton::Left) => {
+            let dragged = app.selection.is_dragging();
+            app.clipboard = app.selection.finish(position);
+            if !dragged && app.clipboard.is_none() && matches!(app.screen, Screen::Conversation) {
+                app.cache.toggle_expansion(position);
+            }
+        }
+        _ => {}
+    }
+    // One physical wheel movement may produce several terminal reports. Like pi's
+    // fullscreen viewport, move one line per report without multiplying or accelerating.
+    let delta: i16 = match mouse.kind {
+        MouseEventKind::ScrollUp => 1,
+        MouseEventKind::ScrollDown => -1,
+        _ => 0,
+    };
+    if delta == 0 {
+        return;
+    }
+    app.selection.clear();
+    if app.state.permission_request.is_some() {
+        if app.permission.area.contains(position) {
+            app.permission.scroll = app.permission.scroll.saturating_add_signed(-delta);
+        } else if app.message_area.contains(position) {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(delta.into());
+        }
+        return;
+    }
+    match &mut app.screen {
+        Screen::Conversation if app.message_area.contains(position) => {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(delta.into());
+        }
+        Screen::Help { scroll } => *scroll = scroll.saturating_add_signed(-delta),
+        Screen::Mcp {
+            scroll,
+            follow_selection,
+            ..
+        } => {
+            *scroll = scroll.saturating_add_signed((-delta).into());
+            *follow_selection = false;
+        }
+        Screen::Sessions {
+            entries, selected, ..
+        } => {
+            *selected = selected
+                .saturating_add_signed(if delta > 0 { -1 } else { 1 })
+                .min(entries.len().saturating_sub(1))
+        }
+        _ => {}
+    }
+}

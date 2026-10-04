@@ -1,0 +1,133 @@
+{
+  "algorithm": "weighted-rgb-lightness-v1",
+  "colors": {
+    "surface": {
+      "foreground": { "base": "terminal.foreground", "lightness": 0 },
+      "background": { "base": "terminal.background", "lightness": 0 }
+    },
+    "user": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "terminal.background", "lightness": 0.05 }
+    },
+    "assistant": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "thinking": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "thinkingBorder": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "compaction": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "tool": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "toolName": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "toolCommand": {
+      "foreground": { "base": "ansi.8", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "input": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "terminal.background", "lightness": 0.1 }
+    },
+    "context": {
+      "foreground": { "base": "terminal.foreground", "lightness": -0.3 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "model": {
+      "foreground": { "base": "terminal.foreground", "lightness": -0.3 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "path": {
+      "foreground": { "base": "terminal.foreground", "lightness": -0.5 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "notice": {
+      "foreground": { "base": "ansi.1", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownHeading": {
+      "foreground": { "base": "ansi.12", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownStrong": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownEmphasis": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownListMarker": {
+      "foreground": { "base": "ansi.5", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownInlineCode": {
+      "foreground": { "base": "ansi.2", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownLink": {
+      "foreground": { "base": "ansi.6", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownQuote": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownTableHeader": {
+      "foreground": { "base": "ansi.3", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownTableBorder": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownRule": {
+      "foreground": { "base": "terminal.foreground", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownCodeFence": {
+      "foreground": { "base": "ansi.8", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "code": {
+      "foreground": { "base": "ansi.15", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "keyword": {
+      "foreground": { "base": "ansi.13", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "function": {
+      "foreground": { "base": "ansi.12", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "string": {
+      "foreground": { "base": "ansi.2", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "number": {
+      "foreground": { "base": "ansi.15", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "type": {
+      "foreground": { "base": "ansi.3", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "comment": {
+      "foreground": { "base": "ansi.8", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    }
+  }
+}

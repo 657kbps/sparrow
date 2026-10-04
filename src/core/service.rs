@@ -1,0 +1,1295 @@
+use super::{
+    config::{self, Config, Models, Selection},
+    mcp::{self, Manager},
+    model, permissions,
+    session::{Message, Session, Store, ToolCall, item, now, repair_calls},
+    title,
+    tools::{self, ToolOutput},
+};
+use crate::{
+    logging::{self, Level, log},
+    protocol::{AgentState, ItemKind, PermissionRequest, PermissionScope},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+enum Job {
+    Prompt(String),
+    Compact,
+}
+
+struct PermissionReply {
+    decision: String,
+    reason: Option<String>,
+}
+struct PendingPermission {
+    request: PermissionRequest,
+    reply: oneshot::Sender<PermissionReply>,
+}
+struct Active {
+    config: Config,
+    models: Models,
+    selection: Selection,
+    session: Session,
+    store: Store,
+    mcp: Arc<Manager>,
+    busy: bool,
+    error: Option<String>,
+    permission: Option<PendingPermission>,
+    grants: HashSet<String>,
+    cancel: CancellationToken,
+    job: Option<tokio::task::JoinHandle<()>>,
+    job_done: watch::Receiver<bool>,
+}
+struct TitleJob {
+    id: String,
+    store: Store,
+    selection: Selection,
+    provider: config::Provider,
+    user: String,
+    assistant: String,
+    timeout: Duration,
+}
+
+struct Shared {
+    home: PathBuf,
+    cwd: PathBuf,
+    data: Mutex<Option<Active>>,
+    operations: Arc<Mutex<()>>,
+    changes: watch::Sender<u64>,
+    catalog_changes: watch::Sender<u64>,
+    closing: AtomicBool,
+    title_cancel: CancellationToken,
+    title_jobs: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    client: reqwest::Client,
+}
+#[derive(Clone)]
+pub struct Service {
+    shared: Arc<Shared>,
+}
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum Response {
+    State(Box<AgentState>),
+    Sessions(Vec<crate::protocol::SessionSummary>),
+}
+impl Service {
+    pub fn new(home: PathBuf, cwd: PathBuf) -> Result<Self> {
+        let cwd = std::fs::canonicalize(cwd).context("Cannot resolve project directory")?;
+        let (changes, _) = watch::channel(0);
+        Ok(Self {
+            shared: Arc::new(Shared {
+                home,
+                cwd,
+                data: Mutex::new(None),
+                operations: Arc::new(Mutex::new(())),
+                changes,
+                catalog_changes: watch::channel(0).0,
+                closing: AtomicBool::new(false),
+                title_cancel: CancellationToken::new(),
+                title_jobs: Mutex::new(HashMap::new()),
+                client: reqwest::Client::builder()
+                    .no_proxy()
+                    .pool_max_idle_per_host(1)
+                    .connect_timeout(Duration::from_secs(15))
+                    .build()?,
+            }),
+        })
+    }
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.shared.changes.subscribe()
+    }
+    pub fn subscribe_catalog(&self) -> watch::Receiver<u64> {
+        self.shared.catalog_changes.subscribe()
+    }
+    fn changed(&self) {
+        mcp::changed(&self.shared.changes);
+    }
+    pub async fn state(&self) -> Result<AgentState> {
+        let data = self.shared.data.lock().await;
+        let active = data.as_ref().context("Initialize the agent first")?;
+        Ok(AgentState {
+            session_id: active.session.id.clone(),
+            cwd: active.session.cwd.clone(),
+            revision: *self.shared.changes.borrow(),
+            busy: active.busy,
+            items: active.session.items(),
+            model_name: active.selection.model.name.clone(),
+            thinking_level: active.selection.thinking.clone(),
+            context_window: active.selection.model.context_window,
+            context_tokens: active.session.tokens(),
+            error: active.error.clone(),
+            permission_request: active.permission.as_ref().map(|p| p.request.clone()),
+            mcp_servers: active.mcp.snapshots(),
+        })
+    }
+    // The same command boundary is used by in-process TUI and authenticated RPC.
+    pub async fn call(&self, method: &str, params: Value) -> Result<Response> {
+        ensure!(
+            !self.shared.closing.load(Ordering::Relaxed),
+            "Core is shutting down"
+        );
+        if method == "agent.state" {
+            return Ok(Response::State(Box::new(self.state().await?)));
+        }
+        if method == "session.list" {
+            let store = self
+                .shared
+                .data
+                .lock()
+                .await
+                .as_ref()
+                .context("Initialize the agent first")?
+                .store
+                .clone();
+            return Ok(Response::Sessions(store.list().await?));
+        }
+        if method == "agent.reload" {
+            let operation = self
+                .shared
+                .operations
+                .clone()
+                .try_lock_owned()
+                .context("Wait for the active operation to finish")?;
+            let service = self.clone();
+            // The commit owns the operation lock even if an RPC client disconnects.
+            // Shutdown waits for it; dropping the caller cannot leave MCP half replaced.
+            return tokio::spawn(async move {
+                let _operation = operation;
+                service.reload().await?;
+                Ok(Response::State(Box::new(service.state().await?)))
+            })
+            .await
+            .context("Configuration reload task failed")?;
+        }
+        let _operation = self
+            .shared
+            .operations
+            .try_lock()
+            .context("Wait for the active operation to finish")?;
+        match method {
+            "agent.initialize" => {
+                self.initialize(params["resume"].as_bool().unwrap_or(false))
+                    .await?
+            }
+            "agent.prompt" => {
+                self.start_job(Job::Prompt(
+                    params["text"]
+                        .as_str()
+                        .context("Missing prompt text")?
+                        .into(),
+                ))
+                .await?
+            }
+            "agent.compact" => self.start_job(Job::Compact).await?,
+            "agent.cancel" => self.cancel().await?,
+            "session.new" => self.replace(None).await?,
+            "session.resume" => {
+                self.replace(Some(params["id"].as_str().context("Missing session ID")?))
+                    .await?
+            }
+            "model.cycle" => self.cycle_model().await?,
+            "thinking.cycle" => self.cycle_thinking().await?,
+            "permission.respond" => self.respond(&params).await?,
+            "mcp.setEnabled" => {
+                let data = self.shared.data.lock().await;
+                data.as_ref()
+                    .context("Initialize the agent first")?
+                    .mcp
+                    .set_enabled(
+                        params["server"].as_str().context("Missing MCP server")?,
+                        params["enabled"]
+                            .as_bool()
+                            .context("Missing enabled flag")?,
+                    )
+                    .await?;
+            }
+            "mcp.discover" => {
+                let data = self.shared.data.lock().await;
+                data.as_ref()
+                    .context("Initialize the agent first")?
+                    .mcp
+                    .discover(params["server"].as_str().context("Missing MCP server")?)?;
+            }
+            _ => bail!("Unknown method"),
+        }
+        Ok(Response::State(Box::new(self.state().await?)))
+    }
+    async fn initialize(&self, resume: bool) -> Result<()> {
+        ensure!(
+            self.shared.data.lock().await.is_none(),
+            "Agent is already initialized"
+        );
+        let (config, models) = config::load(&self.shared.home).await?;
+        let mut selection = models.default_selection(&config)?;
+        let store = Store::new(&self.shared.home, &self.shared.cwd);
+        let instructions = instructions(&self.shared.home, &self.shared.cwd).await?;
+        let mut session = if resume {
+            store.load(None).await?
+        } else {
+            None
+        }
+        .unwrap_or_else(|| Session::new(&self.shared.cwd, &selection, instructions));
+        selection = restored_selection(&config, &models, &session)?;
+        session.select(&selection);
+        let mcp = Manager::load(
+            &self.shared.home,
+            &self.shared.cwd,
+            self.shared.changes.clone(),
+        )
+        .await?;
+        if resume {
+            store.save(&session).await?;
+        }
+        let mut data = self.shared.data.lock().await;
+        *data = Some(Active {
+            config,
+            models,
+            selection,
+            session,
+            store,
+            mcp,
+            busy: false,
+            error: None,
+            permission: None,
+            grants: HashSet::new(),
+            cancel: CancellationToken::new(),
+            job: None,
+            job_done: watch::channel(true).1,
+        });
+        if resume {
+            self.schedule_title(data.as_ref().unwrap()).await;
+        }
+        self.changed();
+        log(Level::Info, "Agent initialized", json!({"resume":resume}));
+        Ok(())
+    }
+    async fn start_job(&self, job: Job) -> Result<()> {
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Initialize the agent first")?;
+        ensure!(!active.busy, "Wait for the active operation to finish");
+        let manual_compaction = matches!(job, Job::Compact);
+        match job {
+            Job::Prompt(text) => {
+                ensure!(!text.trim().is_empty(), "Prompt text is empty");
+                active.session.messages.push(Message::user(text));
+            }
+            Job::Compact => ensure!(
+                active
+                    .session
+                    .messages
+                    .len()
+                    .saturating_sub(active.session.first_kept)
+                    > 1,
+                "No conversation to compact"
+            ),
+        }
+        active.session.select(&active.selection);
+        // Acknowledging a prompt must not depend on the whole tool turn finishing.
+        if let Err(error) = active.store.save(&active.session).await {
+            if !manual_compaction {
+                active.session.messages.pop();
+            }
+            return Err(error).context("Cannot save session before starting generation");
+        }
+        active.busy = true;
+        active.error = None;
+        active.cancel = CancellationToken::new();
+        let selection = active.selection.clone();
+        let service = self.clone();
+        let cancel = active.cancel.clone();
+        let (done, completion) = watch::channel(false);
+        active.job_done = completion;
+        let job = tokio::spawn(async move {
+            let started = Instant::now();
+            use futures_util::FutureExt;
+            let result = std::panic::AssertUnwindSafe(service.run_job(
+                selection,
+                manual_compaction,
+                &cancel,
+            ))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Generation task panicked")));
+            // A cancellation arriving after a complete reply must not erase retry
+            // eligibility (especially when shutdown races with this final save).
+            let successful_reply = result.is_ok() && !manual_compaction;
+            let mut data = service.shared.data.lock().await;
+            if let Some(active) = data.as_mut() {
+                let first_reply = successful_reply
+                    && active
+                        .session
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == "user")
+                        .count()
+                        == 1;
+                if first_reply {
+                    active.session.first_reply_complete = true;
+                }
+                if let Err(error) = result
+                    && !cancel.is_cancelled()
+                {
+                    active.error = Some(logging::redact(&error.to_string()));
+                }
+                active.permission = None;
+                let finished_at = now();
+                // A failure before creating an assistant message still has an end time.
+                if !manual_compaction
+                    && let Some(message) = active.session.messages.last_mut()
+                    && message.role == "user"
+                {
+                    message.finished_at = Some(finished_at);
+                }
+                for message in &mut active.session.messages {
+                    if message.role != "user" && message.finished_at.is_none() {
+                        message.tokens = None;
+                        message.finished_at = Some(finished_at);
+                        if message.role == "tool" {
+                            message.text = "Tool execution interrupted".into();
+                            message.is_error = true;
+                        }
+                    }
+                }
+                repair_calls(&mut active.session, finished_at);
+                for (_, notice) in &mut active.session.notices {
+                    if notice.status.as_deref() == Some("compacting") {
+                        notice.status = Some("compactionError".into());
+                        notice.text = "Context compaction interrupted".into();
+                        notice.finished_at = Some(finished_at);
+                    }
+                }
+                active.session.select(&active.selection);
+                if let Err(error) = active.store.save(&active.session).await {
+                    active.error = Some(format!("Cannot save session: {error}"));
+                } else if first_reply {
+                    // Persist retry eligibility before starting this independent background task.
+                    service.schedule_title(active).await;
+                }
+                active.busy = false;
+            }
+            service.changed();
+            log(
+                Level::Info,
+                "Generation finished",
+                json!({"durationMs":started.elapsed().as_millis(),"cancelled":cancel.is_cancelled(),"manualCompaction":manual_compaction}),
+            );
+            let _ = done.send(true);
+        });
+        active.job = Some(job);
+        self.changed();
+        Ok(())
+    }
+    // Called with data locked: session saves, replacements and title commits share
+    // that lock, so neither a stale snapshot nor another session can be overwritten.
+    async fn schedule_title(&self, active: &Active) {
+        if self.shared.closing.load(Ordering::Relaxed) || active.session.title.is_some() {
+            return;
+        }
+        let Some((user, assistant)) = active.session.first_reply() else {
+            return;
+        };
+        let selection = match active.models.auxiliary_selection(&active.config) {
+            Ok(Some(selection)) => selection,
+            Ok(None) => return,
+            Err(error) => {
+                log(
+                    Level::Warn,
+                    "Cannot select title model",
+                    json!({"error":error.to_string()}),
+                );
+                return;
+            }
+        };
+        let mut jobs = self.shared.title_jobs.lock().await;
+        if jobs.contains_key(&active.session.id) || self.shared.closing.load(Ordering::Relaxed) {
+            return;
+        }
+        let work = TitleJob {
+            id: active.session.id.clone(),
+            store: active.store.clone(),
+            provider: active.models.providers[&selection.provider].clone(),
+            selection,
+            user: user.into(),
+            assistant: assistant.into(),
+            timeout: Duration::from_millis(active.config.agent.request_timeout_ms),
+        };
+        let service = self.clone();
+        let id = work.id.clone();
+        let handle = tokio::spawn(async move {
+            use futures_util::FutureExt;
+            let result = std::panic::AssertUnwindSafe(service.run_title(work))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Title generation task panicked")));
+            if let Err(error) = result
+                && !service.shared.title_cancel.is_cancelled()
+            {
+                log(
+                    Level::Warn,
+                    "Session title generation failed",
+                    json!({"sessionId":id,"error":error.to_string()}),
+                );
+            }
+            service.shared.title_jobs.lock().await.remove(&id);
+        });
+        jobs.insert(active.session.id.clone(), handle);
+    }
+    async fn run_title(&self, work: TitleJob) -> Result<()> {
+        let title = title::generate(
+            &self.shared.client,
+            &work.provider,
+            &work.selection,
+            &work.user,
+            &work.assistant,
+            work.timeout,
+            &self.shared.title_cancel,
+        )
+        .await?;
+        let mut data = self.shared.data.lock().await;
+        ensure!(
+            !self.shared.title_cancel.is_cancelled(),
+            "Title generation cancelled"
+        );
+        let active = data.as_mut().context("Agent unavailable")?;
+        if active.session.id == work.id {
+            if active.session.title.is_none() {
+                active.session.title = Some(title);
+                if let Err(error) = active.store.save(&active.session).await {
+                    active.session.title = None;
+                    return Err(error);
+                }
+            }
+        } else {
+            work.store.set_title(&work.id, title).await?;
+        }
+        self.changed();
+        mcp::changed(&self.shared.catalog_changes);
+        Ok(())
+    }
+
+    async fn run_job(
+        &self,
+        selection: Selection,
+        manual_compaction: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        // Fixed for this entire turn, including tools and compaction; live selection may change.
+        let (provider, config, manager) = {
+            let data = self.shared.data.lock().await;
+            let active = data.as_ref().context("Agent unavailable")?;
+            (
+                active.models.providers[&selection.provider].clone(),
+                active.config.clone(),
+                active.mcp.clone(),
+            )
+        };
+        if manual_compaction {
+            return self
+                .compact(&selection, &provider, &config, cancel, true)
+                .await;
+        }
+        loop {
+            ensure!(!cancel.is_cancelled(), "Generation cancelled");
+            self.compact(&selection, &provider, &config, cancel, false)
+                .await?;
+            let body = {
+                let mut data = self.shared.data.lock().await;
+                let active = data.as_mut().context("Agent unavailable")?;
+                ensure!(
+                    model::estimate(&active.session) < selection.model.context_window,
+                    "Context is full; start a new session or enable compaction"
+                );
+                let body = model::request(&active.session, &selection, &provider);
+                active.session.messages.push(Message::assistant());
+                body
+            };
+            let mut last_update = Instant::now();
+            let finish_reason = model::stream(
+                &self.shared.client,
+                &provider,
+                body,
+                Duration::from_millis(config.agent.request_timeout_ms),
+                cancel,
+                |chunk| {
+                    let service = self.clone();
+                    let refresh = last_update.elapsed() >= Duration::from_millis(33);
+                    if refresh {
+                        last_update = Instant::now();
+                    }
+                    async move {
+                        let mut data = service.shared.data.lock().await;
+                        let active = data.as_mut().context("Agent unavailable")?;
+                        model::apply_chunk(
+                            active
+                                .session
+                                .messages
+                                .last_mut()
+                                .context("Missing assistant message")?,
+                            &chunk,
+                        )?;
+                        if refresh {
+                            service.changed();
+                        }
+                        Ok(())
+                    }
+                },
+            )
+            .await?;
+            match finish_reason.as_str() {
+                "stop" | "tool_calls" => {}
+                "length" => bail!(
+                    "Model response reached the output token limit; tool calls were not executed"
+                ),
+                "content_filter" => bail!(
+                    "Model response was blocked by content filtering; tool calls were not executed"
+                ),
+                _ => {
+                    bail!("Model response did not complete normally; tool calls were not executed")
+                }
+            }
+            let calls = {
+                let mut data = self.shared.data.lock().await;
+                let active = data.as_mut().context("Agent unavailable")?;
+                let message = active
+                    .session
+                    .messages
+                    .last_mut()
+                    .context("Missing assistant message")?;
+                message.finished_at = Some(now());
+                let calls = message.calls.clone();
+                // Persist every tool intention before permission waits or side effects.
+                active.session.select(&active.selection);
+                active
+                    .store
+                    .save(&active.session)
+                    .await
+                    .context("Cannot save model response before executing tools")?;
+                self.changed();
+                calls
+            };
+            if calls.is_empty() {
+                return Ok(());
+            }
+            for call in calls {
+                if cancel.is_cancelled() {
+                    bail!("Generation cancelled");
+                }
+                self.execute_tool(
+                    call,
+                    &config,
+                    &manager,
+                    cancel,
+                    selection.model.input.iter().any(|v| v == "image"),
+                )
+                .await?;
+            }
+        }
+    }
+    async fn execute_tool(
+        &self,
+        call: ToolCall,
+        config: &Config,
+        manager: &Arc<Manager>,
+        cancel: &CancellationToken,
+        images: bool,
+    ) -> Result<()> {
+        let result = async {
+            let args: Value =
+                serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
+            tools::validate(&call.name, &args)?;
+            let mut approved = HashSet::new();
+            for attempt in 0..16 {
+                let checks = self.tool_checks(config, manager, &call.name, &args)?;
+                // Denials take precedence over every approval, including session grants.
+                if let Some(check) = checks.iter().find(|c| c.action == "deny") {
+                    bail!(
+                        "Permission denied: {}{}",
+                        check.rule,
+                        check
+                            .reason
+                            .as_ref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default()
+                    );
+                }
+                let path = args["path"]
+                    .as_str()
+                    .or_else(|| args["args"]["path"].as_str());
+                let target = path
+                    .map(|path| {
+                        permissions::canonical(&permissions::resolve(
+                            path,
+                            &self.shared.cwd,
+                            &self.shared.home,
+                        ))
+                    })
+                    .transpose()?
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut confirmed = false;
+                for check in checks.into_iter().filter(|c| c.action == "ask") {
+                    let key = format!(
+                        "{}:{}:{}:{target}",
+                        check.surface,
+                        check.rule,
+                        check.command.as_deref().unwrap_or("")
+                    );
+                    if approved.contains(&key) {
+                        continue;
+                    }
+                    self.authorize(&call, &args, check, cancel).await?;
+                    approved.insert(key);
+                    confirmed = true;
+                }
+                // Re-evaluate after waiting: the target or its symlinks may have changed.
+                if !confirmed {
+                    break;
+                }
+                ensure!(attempt < 15, "Permission targets kept changing; try again");
+            }
+            ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
+            Ok(args)
+        }
+        .await;
+        let result = match result {
+            Ok(args) => {
+                {
+                    let mut data = self.shared.data.lock().await;
+                    let active = data.as_mut().context("Agent unavailable")?;
+                    active.session.messages.push(Message {
+                        role: "tool".into(),
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        started_at: now(),
+                        ..Message::default()
+                    });
+                    active.session.select(&active.selection);
+                    // Save failures abort the turn, rather than becoming a tool error
+                    // that could allow later tools to run without durable records.
+                    active
+                        .store
+                        .save(&active.session)
+                        .await
+                        .context("Cannot save session before executing tool")?;
+                    self.changed();
+                }
+                ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
+                if call.name == "mcp" {
+                    manager.execute(args, cancel).await
+                } else {
+                    tools::execute(
+                        &call.name,
+                        args,
+                        &self.shared.cwd,
+                        &self.shared.home,
+                        cancel,
+                        images,
+                    )
+                    .await
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => ToolOutput {
+                text: logging::redact(&error.to_string()),
+                is_error: true,
+                images: vec![],
+            },
+        };
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Agent unavailable")?;
+        let message = if active
+            .session
+            .messages
+            .last()
+            .is_some_and(|m| m.role == "tool" && m.tool_call_id == call.id)
+        {
+            active.session.messages.last_mut().unwrap()
+        } else {
+            active.session.messages.push(Message {
+                role: "tool".into(),
+                tool_call_id: call.id,
+                tool_name: call.name,
+                started_at: now(),
+                ..Message::default()
+            });
+            active.session.messages.last_mut().unwrap()
+        };
+        message.text = if message.tool_name == "bash" {
+            output.text
+        } else {
+            tools::truncate(output.text)
+        };
+        message.images = if images { output.images } else { vec![] };
+        message.is_error = output.is_error;
+        message.finished_at = Some(now());
+        active.session.select(&active.selection);
+        active
+            .store
+            .save(&active.session)
+            .await
+            .context("Cannot save tool result")?;
+        self.changed();
+        Ok(())
+    }
+    fn tool_checks(
+        &self,
+        config: &Config,
+        manager: &Manager,
+        tool: &str,
+        args: &Value,
+    ) -> Result<Vec<permissions::Check>> {
+        if tool != "mcp" {
+            return permissions::evaluate(
+                &config.permission,
+                tool,
+                args,
+                &self.shared.cwd,
+                &self.shared.home,
+            );
+        }
+        let qualified = args["tool"]
+            .as_str()
+            .or_else(|| args["describe"].as_str())
+            .and_then(|t| t.split_once(':'))
+            .map(|(s, _)| s);
+        let server = qualified
+            .or_else(|| args["server"].as_str())
+            .or_else(|| args["connect"].as_str());
+        let servers = match server {
+            Some(server) => vec![server.to_owned()],
+            None if args.get("search").is_some() => manager
+                .snapshots()
+                .into_iter()
+                .filter(|s| s.enabled)
+                .map(|s| s.name)
+                .collect(),
+            None => vec![],
+        };
+        if servers.is_empty() {
+            return permissions::evaluate(
+                &config.permission,
+                tool,
+                args,
+                &self.shared.cwd,
+                &self.shared.home,
+            );
+        }
+        let mut checks = vec![];
+        for server in servers {
+            let mut normalized = args.clone();
+            normalized["server"] = json!(server);
+            checks.extend(permissions::evaluate(
+                &config.permission,
+                tool,
+                &normalized,
+                &self.shared.cwd,
+                &self.shared.home,
+            )?);
+        }
+        Ok(checks)
+    }
+    async fn authorize(
+        &self,
+        call: &ToolCall,
+        args: &Value,
+        check: permissions::Check,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let grant = format!(
+            "{}:{}:{}:{}",
+            call.name,
+            check.surface,
+            check.rule,
+            if check.request_only {
+                // Keep only an exact-request digest, not another resident command/argument copy.
+                use sha2::Digest;
+                format!("{:x}", sha2::Sha256::digest(args.to_string().as_bytes()))
+            } else {
+                String::new()
+            }
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        let (send, mut receive) = oneshot::channel();
+        let timeout_ms = {
+            let mut data = self.shared.data.lock().await;
+            let active = data.as_mut().context("Agent unavailable")?;
+            if active.grants.contains(&grant) {
+                return Ok(());
+            }
+            active.permission = Some(PendingPermission {
+                request: PermissionRequest {
+                    id: id.clone(),
+                    tool: call.name.clone(),
+                    input: args.to_string(),
+                    rules: vec![check.rule],
+                    surface: Some(check.surface),
+                    command: check.command,
+                    full_command: args["command"].as_str().map(String::from),
+                    session_scope: if check.request_only {
+                        PermissionScope::Request
+                    } else {
+                        PermissionScope::Rules
+                    },
+                },
+                reply: send,
+            });
+            self.changed();
+            active.config.permission_timeout_ms
+        };
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Permission confirmation cancelled"),
+            reply = &mut receive => reply.context("Permission confirmation interrupted")?,
+            _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
+                let mut data = self.shared.data.lock().await;
+                let active = data.as_mut().context("Agent unavailable")?;
+                if active.permission.as_ref().is_some_and(|pending| pending.request.id == id) {
+                    active.permission = None;
+                    self.changed();
+                    log(Level::Warn, "Permission confirmation timed out", json!({"id":id,"tool":call.name,"timeoutMs":timeout_ms}));
+                    bail!("Permission confirmation timed out after {timeout_ms} ms; automatically denied");
+                }
+                // A reply may have won the lock while this deadline was being polled.
+                // Respect that reply rather than discarding a submitted approval.
+                drop(data);
+                receive.await.context("Permission confirmation interrupted")?
+            },
+        };
+        if response.decision == "deny" {
+            bail!(
+                "Permission denied by user{}",
+                response
+                    .reason
+                    .map(|r| format!(": {r}"))
+                    .unwrap_or_default()
+            );
+        }
+        if response.decision == "allow_session" {
+            self.shared
+                .data
+                .lock()
+                .await
+                .as_mut()
+                .context("Agent unavailable")?
+                .grants
+                .insert(grant);
+        }
+        Ok(())
+    }
+    async fn respond(&self, params: &Value) -> Result<()> {
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Initialize the agent first")?;
+        ensure!(
+            active
+                .permission
+                .as_ref()
+                .is_some_and(|p| p.request.id == params["id"].as_str().unwrap_or("")),
+            "Permission request is no longer active"
+        );
+        let pending = active.permission.take().unwrap();
+        pending
+            .reply
+            .send(PermissionReply {
+                decision: params["decision"]
+                    .as_str()
+                    .context("Missing decision")?
+                    .into(),
+                reason: params["reason"].as_str().map(|r| r.trim().to_owned()),
+            })
+            .map_err(|_| anyhow::anyhow!("Permission request is no longer active"))?;
+        self.changed();
+        Ok(())
+    }
+    async fn cancel(&self) -> Result<()> {
+        let mut completion = {
+            let mut data = self.shared.data.lock().await;
+            let active = data.as_mut().context("Initialize the agent first")?;
+            active.cancel.cancel();
+            active.permission = None;
+            active.job_done.clone()
+        };
+        // Keep the join handle owned by core while waiting. Dropping an HTTP/UI
+        // cancellation future must not detach the task before shutdown can await it.
+        let _ = completion.wait_for(|done| *done).await;
+        let job = self
+            .shared
+            .data
+            .lock()
+            .await
+            .as_mut()
+            .context("Agent unavailable")?
+            .job
+            .take();
+        if let Some(job) = job {
+            job.await.context("Generation task failed")?;
+        }
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Agent unavailable")?;
+        active.session.select(&active.selection);
+        active.store.save(&active.session).await?;
+        self.changed();
+        Ok(())
+    }
+    async fn replace(&self, id: Option<&str>) -> Result<()> {
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Initialize the agent first")?;
+        ensure!(!active.busy, "Wait for the active operation to finish");
+        active.session.select(&active.selection);
+        active.store.save(&active.session).await?;
+        let instructions = instructions(&self.shared.home, &self.shared.cwd).await?;
+        let mut next = match id {
+            Some(id) => active
+                .store
+                .load(Some(id))
+                .await?
+                .context("Session does not exist")?,
+            None => Session::new(&self.shared.cwd, &active.selection, instructions),
+        };
+        let selection = if id.is_some() {
+            restored_selection(&active.config, &active.models, &next)?
+        } else {
+            active.selection.clone()
+        };
+        next.select(&selection);
+        let manager = Manager::load(
+            &self.shared.home,
+            &self.shared.cwd,
+            self.shared.changes.clone(),
+        )
+        .await?;
+        if id.is_some() {
+            active.store.save(&next).await?;
+        }
+        active.mcp.close().await;
+        active.mcp = manager;
+        active.session = next;
+        active.selection = selection;
+        active.grants.clear();
+        active.error = None;
+        active.permission = None;
+        if id.is_some() {
+            self.schedule_title(active).await;
+        }
+        self.changed();
+        Ok(())
+    }
+    async fn reload(&self) -> Result<()> {
+        {
+            let data = self.shared.data.lock().await;
+            ensure!(
+                !data.as_ref().context("Initialize the agent first")?.busy,
+                "Wait for the active operation to finish"
+            );
+        }
+        // Prepare everything before touching the current manager, settings or history.
+        let (config, models) = config::reload(&self.shared.home).await?;
+        let instructions = instructions(&self.shared.home, &self.shared.cwd).await?;
+        let manager = Manager::load(
+            &self.shared.home,
+            &self.shared.cwd,
+            self.shared.changes.clone(),
+        )
+        .await?;
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Initialize the agent first")?;
+        ensure!(
+            !self.shared.closing.load(Ordering::Relaxed),
+            "Core is shutting down"
+        );
+        let selection = models.fallback_selection(&config, Some(&active.selection))?;
+        let model_fallback = selection.provider != active.selection.provider
+            || selection.model.id != active.selection.model.id;
+        let thinking_fallback = selection.thinking != active.selection.thinking;
+        let previous = (
+            active.session.provider.clone(),
+            active.session.model.clone(),
+            active.session.thinking_level.clone(),
+        );
+        let previous_instructions =
+            std::mem::replace(&mut active.session.instructions, instructions);
+        active.session.select(&selection);
+        if let Err(error) = active.store.save(&active.session).await {
+            (
+                active.session.provider,
+                active.session.model,
+                active.session.thinking_level,
+            ) = previous;
+            active.session.instructions = previous_instructions;
+            return Err(error).context("Cannot save reloaded session configuration");
+        }
+        active.mcp.close().await;
+        active.config = config;
+        active.models = models;
+        active.selection = selection;
+        active.mcp = manager;
+        active.grants.clear();
+        self.changed();
+        log(
+            Level::Info,
+            "Configuration reloaded",
+            json!({"modelFallback":model_fallback,"thinkingFallback":thinking_fallback}),
+        );
+        Ok(())
+    }
+
+    async fn cycle_model(&self) -> Result<()> {
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Initialize the agent first")?;
+        let choices: Vec<_> = active
+            .models
+            .providers
+            .iter()
+            .flat_map(|(provider, p)| {
+                p.models
+                    .iter()
+                    .map(move |m| (provider.as_str(), m.id.as_str()))
+            })
+            .collect();
+        let index = choices
+            .iter()
+            .position(|(p, m)| *p == active.selection.provider && *m == active.selection.model.id)
+            .unwrap_or(0);
+        let (provider, model) = choices[(index + 1) % choices.len()];
+        active.selection = active
+            .models
+            .select(&active.config, provider, model, None)?;
+        self.changed();
+        Ok(())
+    }
+    async fn cycle_thinking(&self) -> Result<()> {
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Initialize the agent first")?;
+        let levels = active.selection.model.levels();
+        let index = levels
+            .iter()
+            .position(|v| *v == active.selection.thinking)
+            .unwrap_or(0);
+        active.selection.thinking = levels[(index + 1) % levels.len()].clone();
+        self.changed();
+        Ok(())
+    }
+    async fn compact(
+        &self,
+        selection: &Selection,
+        provider: &config::Provider,
+        config: &Config,
+        cancel: &CancellationToken,
+        force: bool,
+    ) -> Result<()> {
+        if !force && !config.compaction.enabled {
+            return Ok(());
+        }
+        let (body, cut, notice_index) = {
+            let mut data = self.shared.data.lock().await;
+            let active = data.as_mut().context("Agent unavailable")?;
+            let estimated = model::estimate(&active.session);
+            let reserve = config
+                .compaction
+                .reserve_tokens
+                .min(selection.model.context_window / 4);
+            if !force && estimated < selection.model.context_window.saturating_sub(reserve) {
+                return Ok(());
+            }
+            let keep = config
+                .compaction
+                .keep_recent_tokens
+                .min(selection.model.context_window / 3);
+            let mut recent = 0;
+            let mut cut = active.session.first_kept;
+            for (index, message) in active.session.messages.iter().enumerate().rev() {
+                recent += (message.text.len()
+                    + message.reasoning.len()
+                    + message
+                        .calls
+                        .iter()
+                        .map(|c| c.arguments.len())
+                        .sum::<usize>()) as u64
+                    / 3
+                    + 32;
+                if message.role == "user" {
+                    cut = index;
+                    if recent >= keep {
+                        break;
+                    }
+                }
+            }
+            if cut <= active.session.first_kept {
+                // A long single tool turn may be split before an assistant call, never a result.
+                recent = 0;
+                for (index, message) in active.session.messages.iter().enumerate().rev() {
+                    recent += (message.text.len()
+                        + message.reasoning.len()
+                        + message
+                            .calls
+                            .iter()
+                            .map(|c| c.arguments.len())
+                            .sum::<usize>()) as u64
+                        / 3
+                        + 32;
+                    if message.role != "tool" && index > active.session.first_kept {
+                        cut = index;
+                        if recent >= keep {
+                            break;
+                        }
+                    }
+                }
+            }
+            if cut <= active.session.first_kept {
+                ensure!(!force, "No conversation to compact");
+                return Ok(());
+            }
+            let transcript = active.session.messages[active.session.first_kept..cut]
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{}: {}\n{}\n{}",
+                        m.role,
+                        m.text,
+                        m.reasoning,
+                        m.calls
+                            .iter()
+                            .map(|c| format!("{} {}", c.name, c.arguments))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let body =
+                model::summary_request(&active.session.summary, &transcript, selection, provider);
+            let mut notice = item(ItemKind::Notice, "Compacting context".into());
+            notice.status = Some("compacting".into());
+            notice.started_at = Some(now());
+            let at = active.session.messages.len();
+            active.session.notices.push((at, notice));
+            active.session.select(&active.selection);
+            active
+                .store
+                .save(&active.session)
+                .await
+                .context("Cannot save session before compacting context")?;
+            self.changed();
+            (body, cut, active.session.notices.len() - 1)
+        };
+        let result = model::summarize(
+            &self.shared.client,
+            provider,
+            body,
+            Duration::from_millis(config.agent.request_timeout_ms),
+            cancel,
+        )
+        .await;
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Agent unavailable")?;
+        let notice = &mut active.session.notices[notice_index].1;
+        notice.finished_at = Some(now());
+        match result {
+            Ok(summary) if !cancel.is_cancelled() => {
+                active.session.summary = summary;
+                active.session.first_kept = cut;
+                notice.status = Some("compacted".into());
+                notice.text = "Context compacted".into();
+                // Old image payloads are no longer model context; retain text but free attachment memory.
+                for message in &mut active.session.messages[..cut] {
+                    message.images.clear();
+                }
+            }
+            result => {
+                notice.status = Some("compactionError".into());
+                notice.text = if cancel.is_cancelled() {
+                    "Context compaction cancelled"
+                } else {
+                    "Context compaction failed"
+                }
+                .into();
+                self.changed();
+                result?;
+                bail!("Compaction cancelled");
+            }
+        }
+        active.session.select(&active.selection);
+        active
+            .store
+            .save(&active.session)
+            .await
+            .context("Cannot save compacted context")?;
+        self.changed();
+        Ok(())
+    }
+    pub async fn close(&self) -> Result<()> {
+        self.shared.closing.store(true, Ordering::Relaxed);
+        self.shared.title_cancel.cancel();
+        let _operation = self.shared.operations.lock().await;
+        let result = if self.shared.data.lock().await.is_some() {
+            let result = self.cancel().await;
+            let manager = self.shared.data.lock().await.as_ref().unwrap().mcp.clone();
+            manager.close().await;
+            result
+        } else {
+            Ok(())
+        };
+        let jobs: Vec<_> = self
+            .shared
+            .title_jobs
+            .lock()
+            .await
+            .drain()
+            .map(|(_, job)| job)
+            .collect();
+        for job in jobs {
+            job.await.context("Title generation task failed")?;
+        }
+        result
+    }
+}
+#[cfg(test)]
+#[path = "title_test.rs"]
+mod title_test;
+
+fn restored_selection(config: &Config, models: &Models, session: &Session) -> Result<Selection> {
+    if models.find(&session.provider, &session.model).is_some() {
+        models.select(
+            config,
+            &session.provider,
+            &session.model,
+            Some(&session.thinking_level),
+        )
+    } else {
+        models.default_selection(config)
+    }
+}
+async fn instructions(home: &Path, cwd: &Path) -> Result<String> {
+    let mut sections = vec![];
+    for file in [
+        home.join(".config/sparrow/AGENTS.md"),
+        cwd.join("AGENTS.md"),
+    ] {
+        match tokio::fs::read_to_string(&file).await {
+            Ok(text) if !text.trim().is_empty() => {
+                sections.push(format!("Instructions from {}:\n{text}", file.display()))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Cannot read instructions: {}", file.display()));
+            }
+        }
+    }
+    Ok(sections.join("\n\n"))
+}
