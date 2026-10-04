@@ -219,13 +219,31 @@ pub(crate) fn finish() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::TestDirectory;
     use serde_json::json;
 
     #[test]
+    fn temporary_log_home_is_cleaned_up_on_drop_and_panic() {
+        for panic in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().to_path_buf();
+            let result = std::panic::catch_unwind(move || {
+                let logger =
+                    FileLogger::new(home.path(), "cleanup-test".into(), LevelFilter::Info).unwrap();
+                logger.write(Level::Info, "temporary log", json!({}));
+                assert!(logger.file.is_file());
+                if panic {
+                    panic!("test cleanup during unwinding");
+                }
+            });
+            assert_eq!(result.is_err(), panic);
+            assert!(!path.exists(), "temporary log home was not cleaned up");
+        }
+    }
+
+    #[test]
     fn filters_levels_and_external_library_logs() {
-        let home = TestDirectory::new();
-        let logger = FileLogger::new(&home.0, "filter-test".into(), LevelFilter::Info).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let logger = FileLogger::new(home.path(), "filter-test".into(), LevelFilter::Info).unwrap();
         assert!(
             !logger.enabled(
                 &Metadata::builder()
@@ -254,8 +272,9 @@ mod tests {
 
     #[test]
     fn remembers_write_failure_without_panicking_in_ui_logic() {
-        let home = TestDirectory::new();
-        let logger = FileLogger::new(&home.0, "write-failure".into(), LevelFilter::Info).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let logger =
+            FileLogger::new(home.path(), "write-failure".into(), LevelFilter::Info).unwrap();
         logger.state.lock().unwrap().file = File::open(&logger.file).unwrap();
         logger.write(Level::Info, "will fail", json!({}));
         assert!(logger.state.lock().unwrap().failure.is_some());
@@ -263,8 +282,9 @@ mod tests {
 
     #[test]
     fn accepts_standard_log_records_and_escapes_record_injection() {
-        let home = TestDirectory::new();
-        let logger = FileLogger::new(&home.0, "plain-record".into(), LevelFilter::Info).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let logger =
+            FileLogger::new(home.path(), "plain-record".into(), LevelFilter::Info).unwrap();
         logger.log(
             &Record::builder()
                 .target("sparrow::core")
@@ -294,8 +314,8 @@ mod tests {
     }
     #[test]
     fn writes_private_plain_text_logs_with_redaction() {
-        let home = TestDirectory::new();
-        let logger = FileLogger::new(&home.0, "test-run".into(), LevelFilter::Debug).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let logger = FileLogger::new(home.path(), "test-run".into(), LevelFilter::Debug).unwrap();
         logger
             .state
             .lock()

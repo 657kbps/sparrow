@@ -154,7 +154,6 @@ pub(crate) async fn run_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::TestDirectory;
 
     fn state(id: &str, revision: u64) -> AgentState {
         serde_json::from_value(json!({
@@ -265,8 +264,8 @@ mod tests {
 
     #[tokio::test]
     async fn stops_when_ui_disconnects_without_exit_command() {
-        let home = TestDirectory::new();
-        let service = Service::new(home.0.clone(), home.0.clone()).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let service = Service::new(home.path().to_path_buf(), home.path().to_path_buf()).unwrap();
         dispatch(
             &service,
             "agent.initialize",

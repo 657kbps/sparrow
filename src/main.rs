@@ -3,8 +3,6 @@ mod logging;
 mod protocol;
 mod rpc;
 mod runtime;
-#[cfg(test)]
-mod testing;
 mod ui;
 
 use logging::{Level, log};

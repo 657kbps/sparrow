@@ -257,7 +257,6 @@ fn save_image(bytes: &[u8], extension: &str, directory: &Path) -> Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::TestDirectory;
 
     fn text(result: Result<Paste>) -> String {
         match result.unwrap() {
@@ -268,7 +267,7 @@ mod tests {
 
     #[test]
     fn supported_images_keep_original_bytes_and_format_with_random_names() {
-        let directory = TestDirectory::new();
+        let directory = tempfile::tempdir().unwrap();
         // Representative encoded headers plus an opaque payload: no decoder or
         // encoder should touch any byte (including metadata and animation data).
         for (format, extension, header) in [
@@ -288,9 +287,9 @@ mod tests {
                         Ok(bytes.clone())
                     },
                     || panic!("image takes priority"),
-                    &directory.0,
+                    directory.path(),
                 )));
-                assert_eq!(path.parent(), Some(directory.0.as_path()));
+                assert_eq!(path.parent(), Some(directory.path()));
                 assert_eq!(path.extension().unwrap(), extension);
                 let name = path
                     .file_stem()
@@ -315,7 +314,7 @@ mod tests {
 
     #[test]
     fn unsupported_images_never_fall_back_to_text_or_create_files() {
-        let directory = TestDirectory::new();
+        let directory = tempfile::tempdir().unwrap();
         for format in [
             "image/tiff",
             "image/svg+xml",
@@ -330,7 +329,7 @@ mod tests {
                     &[format.into(), "text/plain".into()],
                     |_| panic!("do not fetch unsupported formats"),
                     || panic!("do not paste alternate text"),
-                    &directory.0
+                    directory.path()
                 )
                 .unwrap(),
                 Paste::UnsupportedImage
@@ -346,25 +345,25 @@ mod tests {
                     &["image/png".into()],
                     |_| Ok(bytes.to_vec()),
                     || panic!("do not paste alternate text"),
-                    &directory.0
+                    directory.path()
                 )
                 .unwrap(),
                 Paste::UnsupportedImage
             ));
         }
-        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn macos_uti_formats_and_mislabeled_buffers_keep_actual_encoding() {
-        let directory = TestDirectory::new();
+        let directory = tempfile::tempdir().unwrap();
         for format in ["public.jpeg", "image/png"] {
             let bytes = b"\xff\xd8\xff\xdboriginal JPEG bytes";
             let path = text(contents(
                 &[format.into()],
                 |_| Ok(bytes.to_vec()),
                 || panic!("image takes priority"),
-                &directory.0,
+                directory.path(),
             ));
             assert_eq!(Path::new(&path).extension().unwrap(), "jpg");
             assert_eq!(std::fs::read(path).unwrap(), bytes);
@@ -373,13 +372,13 @@ mod tests {
 
     #[test]
     fn text_fallback_and_clipboard_or_write_failures() {
-        let directory = TestDirectory::new();
+        let directory = tempfile::tempdir().unwrap();
         assert_eq!(
             text(contents(
                 &["text/plain".into()],
                 |_| panic!("not an image"),
                 || Ok("hello\nworld".into()),
-                &directory.0
+                directory.path()
             )),
             "hello\nworld"
         );
@@ -388,7 +387,7 @@ mod tests {
                 &[],
                 |_| panic!("not an image"),
                 || Err(anyhow::anyhow!("empty")),
-                &directory.0
+                directory.path()
             )
             .is_err()
         );
@@ -397,12 +396,12 @@ mod tests {
                 &["image/png".into()],
                 |_| Err(anyhow::anyhow!("clipboard unavailable")),
                 || panic!("do not hide image failures"),
-                &directory.0
+                directory.path()
             )
             .is_err()
         );
-        assert!(save_image(b"data", "png", &directory.0.join("missing")).is_err());
-        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+        assert!(save_image(b"data", "png", &directory.path().join("missing")).is_err());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
@@ -536,9 +535,9 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("helper failed"));
-            let directory = TestDirectory::new();
+            let directory = tempfile::tempdir().unwrap();
             let error = read_command(
-                Command::new(directory.0.join("missing-helper")),
+                Command::new(directory.path().join("missing-helper")),
                 Duration::from_secs(2),
             )
             .await
@@ -548,8 +547,8 @@ mod tests {
 
         #[tokio::test]
         async fn timeout_kills_and_reaps_a_stalled_helper() {
-            let directory = TestDirectory::new();
-            let pid_file = directory.0.join("pid");
+            let directory = tempfile::tempdir().unwrap();
+            let pid_file = directory.path().join("pid");
             let error = read_command(blocked_command(&pid_file), Duration::from_millis(500))
                 .await
                 .unwrap_err();
@@ -573,8 +572,8 @@ mod tests {
 
         #[tokio::test]
         async fn dropping_the_read_future_kills_and_reaps_the_helper_on_exit() {
-            let directory = TestDirectory::new();
-            let pid_file = directory.0.join("pid");
+            let directory = tempfile::tempdir().unwrap();
+            let pid_file = directory.path().join("pid");
             let mut read = Box::pin(read_command(
                 blocked_command(&pid_file),
                 Duration::from_secs(30),
