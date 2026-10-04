@@ -101,7 +101,7 @@ async fn rpc_only_mode_falls_back_from_occupied_port_and_exits_on_eof() {
     models["providers"]
         .as_object_mut()
         .unwrap()
-        .shift_remove("deepseek");
+        .retain(|name, _| name == "xiaomi");
     std::fs::write(&models_path, serde_json::to_vec(&models).unwrap()).unwrap();
     let reloaded: Value = reqwest::Client::builder()
         .no_proxy()
