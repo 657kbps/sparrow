@@ -6,6 +6,8 @@ pub(crate) const PROTOCOL_VERSION: u32 = 5;
 #[serde(rename_all = "camelCase")]
 pub struct AgentState {
     pub session_id: String,
+    #[serde(default)]
+    pub session_title: String,
     pub cwd: String,
     pub revision: u64,
     pub busy: bool,

@@ -80,34 +80,41 @@ impl Notification {
     }
 
     fn new<'a>(title: &'static str, parts: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut preview = Preview::default();
-        let mut remaining = MAX_INPUT_BYTES;
-        for part in parts {
-            preview.space = !preview.text.is_empty();
-            let length = part.len().min(remaining);
-            // vte removes complete ANSI/OSC/DCS sequences, not just the ESC byte.
-            // Its UTF-8 parser also safely handles an input limit inside a character.
-            vte::Parser::new().advance(&mut preview, &part.as_bytes()[..length]);
-            remaining -= length;
-            if length < part.len() {
-                preview.truncated = true;
-            }
-            if preview.truncated {
-                break;
-            }
-        }
-        if preview.truncated {
-            while preview.text.len() + '…'.len_utf8() > MAX_BODY_BYTES {
-                preview.text.pop();
-            }
-            preview.text.truncate(preview.text.trim_end().len());
-            preview.text.push('…');
-        }
         Self {
             title,
-            body: preview.text,
+            body: preview(parts, true),
         }
     }
+}
+
+fn preview<'a>(parts: impl IntoIterator<Item = &'a str>, escape_semicolons: bool) -> String {
+    let mut preview = Preview {
+        escape_semicolons,
+        ..Preview::default()
+    };
+    let mut remaining = MAX_INPUT_BYTES;
+    for part in parts {
+        preview.space = !preview.text.is_empty();
+        let length = part.len().min(remaining);
+        // vte removes complete ANSI/OSC/DCS sequences, not just the ESC byte.
+        // Its UTF-8 parser also safely handles an input limit inside a character.
+        vte::Parser::new().advance(&mut preview, &part.as_bytes()[..length]);
+        remaining -= length;
+        if length < part.len() {
+            preview.truncated = true;
+        }
+        if preview.truncated {
+            break;
+        }
+    }
+    if preview.truncated {
+        while preview.text.len() + '…'.len_utf8() > MAX_BODY_BYTES {
+            preview.text.pop();
+        }
+        preview.text.truncate(preview.text.trim_end().len());
+        preview.text.push('…');
+    }
+    preview.text
 }
 
 #[derive(Default)]
@@ -115,6 +122,7 @@ struct Preview {
     text: String,
     space: bool,
     truncated: bool,
+    escape_semicolons: bool,
 }
 
 impl vte::Perform for Preview {
@@ -135,7 +143,11 @@ impl vte::Perform for Preview {
             return;
         }
         // OSC 777 uses semicolons as field separators, including inside the body.
-        let character = if character == ';' { '；' } else { character };
+        let character = if self.escape_semicolons && character == ';' {
+            '；'
+        } else {
+            character
+        };
         if self.text.len() + usize::from(self.space) + character.len_utf8() > MAX_BODY_BYTES {
             self.truncated = true;
             return;
@@ -216,6 +228,7 @@ pub(super) struct Integration {
     protocol: Protocol,
     tmux: bool,
     title_saved: bool,
+    current_title: Option<String>,
     focused: bool,
 }
 
@@ -229,6 +242,7 @@ impl Integration {
             ),
             tmux: std::env::var_os("TMUX").is_some(),
             title_saved: false,
+            current_title: None,
             // Until the terminal reports otherwise, avoid foreground/startup notifications.
             focused: true,
         }
@@ -242,19 +256,34 @@ impl Integration {
         }
     }
 
-    pub fn set_title(&mut self, output: &mut impl Write) -> io::Result<()> {
-        // Xterm title stack: restore the original instead of guessing a shell title.
-        let mut sequence = String::from("\x1b[22;0t");
-        SetTitle("Sparrow")
+    pub fn set_title(&mut self, output: &mut impl Write, session_title: &str) -> io::Result<()> {
+        let session_title = preview([session_title], false);
+        let title = if session_title.is_empty() {
+            "Sparrow".into()
+        } else {
+            format!("Sparrow - {session_title}")
+        };
+        if self.current_title.as_ref() == Some(&title) {
+            return Ok(());
+        }
+        // Save the original only once, not on each session switch or title update.
+        if !self.title_saved {
+            write_sequence(output, "\x1b[22;0t", self.tmux)?;
+            self.title_saved = true;
+        }
+        let mut sequence = String::new();
+        SetTitle(&title)
             .write_ansi(&mut sequence)
             .map_err(io::Error::other)?;
-        self.title_saved = true;
-        write_sequence(output, &sequence, self.tmux)
+        write_sequence(output, &sequence, self.tmux)?;
+        self.current_title = Some(title);
+        Ok(())
     }
 
     pub fn restore_title(&mut self, output: &mut impl Write) -> io::Result<()> {
         if self.title_saved {
             self.title_saved = false;
+            self.current_title = None;
             write_sequence(output, "\x1b[23;0t", self.tmux)?;
         }
         Ok(())
@@ -579,15 +608,145 @@ mod tests {
             protocol: Protocol::Osc9,
             tmux: false,
             title_saved: false,
+            current_title: None,
             focused: true,
         };
         let mut output = Vec::new();
         integration.restore_title(&mut output).unwrap();
         assert!(output.is_empty());
-        integration.set_title(&mut output).unwrap();
+        integration.set_title(&mut output, "").unwrap();
         integration.restore_title(&mut output).unwrap();
         integration.restore_title(&mut output).unwrap();
         assert_eq!(output, b"\x1b[22;0t\x1b]0;Sparrow\x07\x1b[23;0t");
+    }
+
+    #[test]
+    fn session_titles_follow_background_updates_and_switches_without_repeated_writes() {
+        use crate::ui::{Action, Update, render_test::app};
+        let mut app = app();
+        app.state.session_title = "New session".into();
+        let mut integration = Integration {
+            tmux: false,
+            ..Integration::new()
+        };
+        let mut output = Vec::new();
+        integration
+            .set_title(&mut output, &app.state.session_title)
+            .unwrap();
+        assert_eq!(output, b"\x1b[22;0t\x1b]0;Sparrow - New session\x07");
+        output.clear();
+
+        let mut state = app.state.clone();
+        state.session_title = "首条用户消息".into();
+        app.update(Update::State(state.clone()));
+        integration
+            .set_title(&mut output, &app.state.session_title)
+            .unwrap();
+        assert_eq!(output, "\x1b]0;Sparrow - 首条用户消息\x07".as_bytes());
+        output.clear();
+        // The title can arrive independently of a prompt or session switch.
+        state.session_title = "自动生成的标题".into();
+        app.update(Update::State(state.clone()));
+        integration
+            .set_title(&mut output, &app.state.session_title)
+            .unwrap();
+        assert_eq!(output, "\x1b]0;Sparrow - 自动生成的标题\x07".as_bytes());
+        output.clear();
+        for _ in 0..10 {
+            integration
+                .set_title(&mut output, &app.state.session_title)
+                .unwrap();
+        }
+        assert!(output.is_empty());
+
+        state.session_id = "another-session".into();
+        state.session_title = "另一个会话".into();
+        app.update(Update::Applied(Action::Session, state));
+        integration
+            .set_title(&mut output, &app.state.session_title)
+            .unwrap();
+        assert_eq!(output, "\x1b]0;Sparrow - 另一个会话\x07".as_bytes());
+        output.clear();
+        integration.restore_title(&mut output).unwrap();
+        integration.restore_title(&mut output).unwrap();
+        assert_eq!(output, b"\x1b[23;0t");
+    }
+
+    #[test]
+    fn session_titles_strip_control_sequences_and_bound_unicode_without_changing_semicolons() {
+        let mut integration = Integration {
+            tmux: false,
+            ..Integration::new()
+        };
+        let mut output = Vec::new();
+        integration
+            .set_title(
+                &mut output,
+                " \x1b[31m修复\x1b[0m\n 标题;测试\x07\x1b]52;c;cGF5bG9hZA==\x1b\\\u{202e} ",
+            )
+            .unwrap();
+        assert_eq!(
+            output,
+            "\x1b[22;0t\x1b]0;Sparrow - 修复 标题;测试\x07".as_bytes()
+        );
+        output.clear();
+        integration.set_title(&mut output, "\r\n\t\x07").unwrap();
+        assert_eq!(output, b"\x1b]0;Sparrow\x07");
+        output.clear();
+        integration
+            .set_title(&mut output, &"中".repeat(MAX_INPUT_BYTES))
+            .unwrap();
+        let title = integration.current_title.as_ref().unwrap();
+        assert!(title.starts_with("Sparrow - 中"));
+        assert!(title.ends_with('…'));
+        assert!(title.len() <= "Sparrow - ".len() + MAX_BODY_BYTES);
+        assert_eq!(output, format!("\x1b]0;{title}\x07").as_bytes());
+    }
+
+    #[test]
+    fn session_titles_use_tmux_passthrough_for_updates_and_restoration() {
+        let mut integration = Integration {
+            tmux: true,
+            ..Integration::new()
+        };
+        let mut output = Vec::new();
+        integration.set_title(&mut output, "first").unwrap();
+        output.clear();
+        integration.set_title(&mut output, "second").unwrap();
+        assert_eq!(output, b"\x1bPtmux;\x1b\x1b]0;Sparrow - second\x07\x1b\\");
+        output.clear();
+        integration.restore_title(&mut output).unwrap();
+        assert_eq!(output, b"\x1bPtmux;\x1b\x1b[23;0t\x1b\\");
+    }
+
+    #[test]
+    fn failed_title_update_can_be_retried_without_saving_the_title_again() {
+        struct FailedWriter;
+        impl Write for FailedWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("unavailable"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut integration = Integration {
+            tmux: false,
+            ..Integration::new()
+        };
+        let mut output = Vec::new();
+        assert!(integration.set_title(&mut FailedWriter, "first").is_err());
+        assert!(!integration.title_saved);
+        assert_eq!(integration.current_title, None);
+        integration.set_title(&mut output, "first").unwrap();
+        assert!(integration.set_title(&mut FailedWriter, "second").is_err());
+        assert_eq!(
+            integration.current_title.as_deref(),
+            Some("Sparrow - first")
+        );
+        output.clear();
+        integration.set_title(&mut output, "second").unwrap();
+        assert_eq!(output, b"\x1b]0;Sparrow - second\x07");
     }
 
     #[test]
@@ -602,6 +761,7 @@ mod tests {
                 protocol,
                 tmux: false,
                 title_saved: false,
+                current_title: None,
                 focused: true,
             };
             let notification = Notification::error("Connection lost");

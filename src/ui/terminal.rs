@@ -102,6 +102,16 @@ fn notify(integration: &Integration, notification: &Notification) {
     }
 }
 
+fn sync_title(integration: &mut Integration, session_title: &str) {
+    if let Err(error) = integration.set_title(&mut std::io::stdout().lock(), session_title) {
+        log(
+            Level::Warn,
+            "Cannot set terminal title",
+            json!({"error": error.to_string()}),
+        );
+    }
+}
+
 async fn run_terminal(
     app: &mut App,
     commands: &mpsc::Sender<Command>,
@@ -109,13 +119,7 @@ async fn run_terminal(
     guard: &mut TerminalGuard,
 ) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
-    if let Err(error) = guard.integration.set_title(&mut std::io::stdout().lock()) {
-        log(
-            Level::Warn,
-            "Cannot set terminal title",
-            json!({"error": error.to_string()}),
-        );
-    }
+    sync_title(&mut guard.integration, &app.state.session_title);
     execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
     match super::theme::initialize() {
         Ok(pending) => {
@@ -143,6 +147,7 @@ async fn run_terminal(
     let mut paste_task = None;
     let mut paste_session = None;
     loop {
+        sync_title(&mut guard.integration, &app.state.session_title);
         for notification in std::mem::take(&mut app.notifications) {
             notify(&guard.integration, &notification);
         }

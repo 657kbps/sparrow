@@ -7,6 +7,7 @@ use crate::protocol::AgentState;
 fn state() -> AgentState {
     AgentState {
         session_id: "test".into(),
+        session_title: "New session".into(),
         cwd: "/project".into(),
         revision: 0,
         busy: false,

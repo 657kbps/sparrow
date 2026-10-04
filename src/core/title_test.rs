@@ -259,6 +259,8 @@ async fn title_uses_only_first_user_and_final_reply_with_a_separate_tool_free_mo
     assert_eq!(saved.last_activity_at(), activity);
     let after = f.service.state().await.unwrap();
     assert_eq!(after.items, before.items);
+    assert_eq!(after.session_title, "修复首轮请求问题");
+    assert_ne!(after.revision, before.revision);
     assert_eq!(after.context_tokens, Some(40));
     assert_eq!(after.model_name, "Main");
     assert_eq!(after.thinking_level, "high");
@@ -276,6 +278,10 @@ async fn title_uses_only_first_user_and_final_reply_with_a_separate_tool_free_mo
         .await
         .unwrap();
     assert_eq!(resumed.state().await.unwrap().session_id, id);
+    assert_eq!(
+        resumed.state().await.unwrap().session_title,
+        "修复首轮请求问题"
+    );
     assert!(resumed.shared.title_jobs.lock().await.is_empty());
     resumed.close().await.unwrap();
     f.stop().await;
@@ -420,6 +426,108 @@ async fn exit_interrupts_titles_and_resume_retries_only_the_original_first_pair(
 }
 
 #[tokio::test]
+async fn reload_enabling_auxiliary_model_generates_missing_title_from_the_first_pair_once() {
+    for auxiliary in [None, Some("")] {
+        let f = Fixture::new(auxiliary, false, 0).await;
+        f.prompt("original first user").await;
+        f.prompt("later user must not enter title").await;
+        assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 0);
+        let before = f.service.state().await.unwrap();
+        let saved = f.saved(None).await;
+        assert!(saved.first_reply_complete);
+        assert_eq!(saved.title, None);
+        let path = f.home.path().join(".config/sparrow/config.json");
+        let mut config: Value =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        config["auxiliaryModel"] = json!("aux/title");
+        tokio::fs::write(&path, serde_json::to_vec(&config).unwrap())
+            .await
+            .unwrap();
+
+        f.service.call("agent.reload", json!({})).await.unwrap();
+        f.wait_count(&f.mock.waiting, 1).await;
+        let after = f.service.state().await.unwrap();
+        assert_eq!(after.session_id, before.session_id);
+        assert!(!after.busy);
+        assert_eq!(after.error, None);
+        // Reloading again while the title is in flight must not duplicate it.
+        f.service.call("agent.reload", json!({})).await.unwrap();
+        assert_eq!(f.service.shared.title_jobs.lock().await.len(), 1);
+        assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 1);
+        let requests = f.mock.requests.lock().await;
+        let body = &requests
+            .iter()
+            .find(|(_, _, body)| body["model"] == "title")
+            .unwrap()
+            .2;
+        assert_eq!(
+            quoted_pair(body),
+            json!([
+                {"role":"user", "content":"original first user"},
+                {"role":"assistant", "content":"首轮最终回复"}
+            ])
+        );
+        drop(requests);
+
+        f.mock.permits.add_permits(1);
+        f.finished_titles().await;
+        let after = f.saved(None).await;
+        assert_eq!(after.title.as_deref(), Some("修复首轮请求问题"));
+        assert_eq!(
+            serde_json::to_value(&after.messages).unwrap(),
+            serde_json::to_value(&saved.messages).unwrap()
+        );
+        // An existing title must remain untouched by subsequent reloads.
+        f.service.call("agent.reload", json!({})).await.unwrap();
+        assert!(f.service.shared.title_jobs.lock().await.is_empty());
+        assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(f.mock.main_calls.load(Ordering::Relaxed), 2);
+        f.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn reload_does_not_generate_titles_without_a_completed_first_reply_or_auxiliary_model() {
+    for auxiliary in [None, Some(""), Some("aux/title")] {
+        let f = Fixture::new(auxiliary, false, 0).await;
+        f.service.call("agent.reload", json!({})).await.unwrap();
+        assert!(f.service.shared.title_jobs.lock().await.is_empty());
+        if auxiliary == Some("aux/title") {
+            f.mock.fail_main.store(true, Ordering::Relaxed);
+        }
+        f.prompt("first user").await;
+        f.service.call("agent.reload", json!({})).await.unwrap();
+        assert!(f.service.shared.title_jobs.lock().await.is_empty());
+        assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(f.saved(None).await.title, None);
+        f.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn reload_retries_a_failed_title_without_regenerating_the_conversation() {
+    let f = Fixture::new(Some("aux/title"), false, 1).await;
+    f.mock.outcome.store(2, Ordering::Relaxed);
+    f.prompt("first user").await;
+    f.finished_titles().await;
+    assert_eq!(f.saved(None).await.title, None);
+    assert_eq!(f.service.state().await.unwrap().error, None);
+
+    f.mock.outcome.store(0, Ordering::Relaxed);
+    f.service.call("agent.reload", json!({})).await.unwrap();
+    f.wait_count(&f.mock.waiting, 2).await;
+    f.mock.permits.add_permits(1);
+    f.finished_titles().await;
+    assert_eq!(
+        f.saved(None).await.title.as_deref(),
+        Some("修复首轮请求问题")
+    );
+    assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(f.mock.main_calls.load(Ordering::Relaxed), 1);
+    f.stop().await;
+}
+
+#[tokio::test]
 async fn reload_keeps_an_inflight_title_on_its_original_provider_even_if_removed_from_catalog() {
     let f = Fixture::new(Some("aux/title"), false, 0).await;
     f.prompt("first user").await;
@@ -532,6 +640,42 @@ async fn title_completion_refreshes_the_tui_catalog_without_another_list_command
     .unwrap();
     commands.send(Command::Exit).await.unwrap();
     worker.await.unwrap();
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn state_titles_follow_fallbacks_and_session_switches() {
+    let f = Fixture::new(None, false, 0).await;
+    assert_eq!(
+        f.service.state().await.unwrap().session_title,
+        "New session"
+    );
+    f.prompt("first session fallback").await;
+    let first = f.service.state().await.unwrap();
+    assert_eq!(first.session_title, "first session fallback");
+    assert_eq!(
+        serde_json::to_value(&first).unwrap()["sessionTitle"],
+        "first session fallback"
+    );
+
+    f.service.call("session.new", json!({})).await.unwrap();
+    assert_eq!(
+        f.service.state().await.unwrap().session_title,
+        "New session"
+    );
+    f.prompt("second session fallback").await;
+    assert_eq!(
+        f.service.state().await.unwrap().session_title,
+        "second session fallback"
+    );
+    f.service
+        .call("session.resume", json!({"id":first.session_id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.service.state().await.unwrap().session_title,
+        "first session fallback"
+    );
     f.stop().await;
 }
 

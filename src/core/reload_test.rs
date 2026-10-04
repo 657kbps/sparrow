@@ -211,23 +211,32 @@ async fn reload_thinking_falls_back_through_per_model_default_global_default_off
 }
 
 #[tokio::test]
-async fn reload_enabling_auxiliary_model_only_updates_settings_without_starting_generation() {
+async fn reload_enabling_auxiliary_model_generates_title_without_starting_a_conversation_turn() {
     let (home, service, mock, server) = fixture("plain", json!({"*":"allow"})).await;
     prompt_and_wait(&service, "first user").await;
+    let before = state(&service).await;
     let mut cfg = read(home.path(), "config.json").await;
     cfg["auxiliaryModel"] = json!("test/model");
     write(home.path(), "config.json", &cfg).await;
     reload(&service).await;
-    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert_eq!(
-        Store::new(home.path(), home.path())
-            .load(None)
-            .await
-            .unwrap()
-            .unwrap()
-            .title,
-        None
-    );
+    let store = Store::new(home.path(), home.path());
+    let title = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(title) = store.load(None).await.unwrap().unwrap().title {
+                break title;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The shared mock returns "summary" for any tool-free request, including titles.
+    assert_eq!(title, "summary");
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 2);
+    let after = state(&service).await;
+    assert_eq!(after.session_id, before.session_id);
+    assert_eq!(after.items, before.items);
+    assert!(!after.busy);
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;

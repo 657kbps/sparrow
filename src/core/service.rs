@@ -121,6 +121,7 @@ impl Service {
         let active = data.as_ref().context("Initialize the agent first")?;
         Ok(AgentState {
             session_id: active.session.id.clone(),
+            session_title: active.session.title(),
             cwd: active.session.cwd.clone(),
             revision: *self.shared.changes.borrow(),
             busy: active.busy,
@@ -1038,6 +1039,8 @@ impl Service {
         active.selection = selection;
         active.mcp = manager;
         active.grants.clear();
+        // A newly enabled auxiliary model can title an already completed first turn.
+        self.schedule_title(active).await;
         self.changed();
         log(
             Level::Info,
