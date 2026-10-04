@@ -105,13 +105,24 @@ fn copied_notice_is_top_right_expires_after_one_second_and_preserves_the_editor(
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(
-        screen(&terminal)
-            .lines()
-            .next()
-            .unwrap()
-            .ends_with(" Copied ")
+    let text = screen(&terminal);
+    let mut lines = text.lines();
+    assert!(lines.next().unwrap().ends_with(&"▄".repeat(10)));
+    assert!(lines.next().unwrap().ends_with("  Copied  "));
+    assert!(lines.next().unwrap().ends_with(&"▀".repeat(10)));
+    let (bright, dark) = (
+        ratatui::style::Color::Rgb(224, 224, 224),
+        ratatui::style::Color::Rgb(32, 32, 32),
     );
+    let surface = super::theme::Theme::text().bg.unwrap();
+    let buffer = terminal.backend().buffer();
+    for x in 70..80 {
+        assert_eq!(buffer[(x, 0)].symbol(), "▄");
+        assert_eq!((buffer[(x, 0)].fg, buffer[(x, 0)].bg), (bright, surface));
+        assert_eq!((buffer[(x, 1)].fg, buffer[(x, 1)].bg), (dark, bright));
+        assert_eq!(buffer[(x, 2)].symbol(), "▀");
+        assert_eq!((buffer[(x, 2)].fg, buffer[(x, 2)].bg), (bright, surface));
+    }
     terminal.backend_mut().assert_cursor_position((7, 19));
     assert_eq!(app.notice(now + Duration::from_millis(999)), Some("Copied"));
     assert_eq!(app.notice(now + Duration::from_secs(1)), None);
@@ -133,7 +144,7 @@ fn unsupported_image_notice_reuses_copied_style_without_changing_draft_or_transc
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    let copied_style = terminal.backend().buffer()[(79, 0)].style();
+    let copied_style = terminal.backend().buffer()[(79, 1)].style();
     app.clipboard_paste_pending = true;
     let before = Instant::now();
     app.finish_clipboard_paste(Ok(super::paste::Paste::UnsupportedImage));
@@ -144,12 +155,14 @@ fn unsupported_image_notice_reuses_copied_style_without_changing_draft_or_transc
     assert!(
         screen(&terminal)
             .lines()
-            .next()
+            .nth(1)
             .unwrap()
-            .ends_with(" Unsupported image format ")
+            .ends_with("  Unsupported image format  ")
     );
-    for x in 54..80 {
-        assert_eq!(terminal.backend().buffer()[(x, 0)].style(), copied_style);
+    for x in 52..80 {
+        assert_eq!(terminal.backend().buffer()[(x, 0)].symbol(), "▄");
+        assert_eq!(terminal.backend().buffer()[(x, 1)].style(), copied_style);
+        assert_eq!(terminal.backend().buffer()[(x, 2)].symbol(), "▀");
     }
     terminal.backend_mut().assert_cursor_position((7, 19));
     assert_eq!(app.editor.lines().join("\n"), "draft");
@@ -176,12 +189,18 @@ fn notices_replace_each_other_and_remain_safe_in_narrow_terminals() {
     app.copied(now);
     assert_eq!(app.notice(now), Some("Copied"));
     app.show_notice("Unsupported image format", now);
+    let label = "  Unsupported image format  ";
     for width in [1, 4, 10, 26] {
         let mut terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
         terminal
             .draw(|frame| render::render(frame, &mut app))
             .unwrap();
-        assert!(screen(&terminal).lines().next().unwrap().starts_with(" "));
+        let text = screen(&terminal);
+        let mut rows = text.lines();
+        let width = usize::from(width);
+        assert_eq!(rows.next().unwrap(), "▄".repeat(width));
+        assert_eq!(rows.next().unwrap(), &label[..width]);
+        assert_eq!(rows.next().unwrap(), "▀".repeat(width));
     }
 }
 
@@ -326,4 +345,22 @@ fn thinking_lifecycle_and_tool_titles_follow_the_confirmed_design() {
         terminal.backend().buffer()[(1, 0)].bg,
         terminal.backend().buffer()[(1, 1)].bg
     );
+}
+
+#[test]
+fn tiny_terminals_keep_the_toast_label_on_the_first_row_without_halves() {
+    let mut app = app();
+    app.copied(std::time::Instant::now());
+    for height in [1_u16, 2] {
+        let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let text = screen(&terminal);
+        assert!(!text.contains('▄') && !text.contains('▀'));
+        assert!(text.lines().next().unwrap().ends_with("  Copied  "));
+        let label = &terminal.backend().buffer()[(39, 0)];
+        assert_eq!(label.bg, ratatui::style::Color::Rgb(224, 224, 224));
+        assert_eq!(label.fg, ratatui::style::Color::Rgb(32, 32, 32));
+    }
 }

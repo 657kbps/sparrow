@@ -11,6 +11,7 @@ use super::{
 use ratatui::{
     Frame,
     layout::{Position, Rect},
+    style::{Color, Style},
     widgets::{Block, Paragraph},
 };
 
@@ -84,19 +85,41 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     (layout.draw(frame, app), layout.selectable())
 }
 
+/// Blank columns added on each side of the toast label.
+const NOTICE_PADDING: usize = 2;
+
+/// The toast is a bright band with dark text at the top right, like a selected menu row.
+///
+/// The label keeps the middle row; the rows above and below stay blank but for half blocks
+/// painted in the toast background, so the band reads as two rows tall around the text.
 fn draw_notice(frame: &mut Frame, app: &mut App) {
     let Some(text) = app.notice(std::time::Instant::now()) else {
         return;
     };
     let area = frame.area();
-    let width = usize::from(area.width).min(unicode_width::UnicodeWidthStr::width(text) + 2) as u16;
-    frame.render_widget(
-        Paragraph::new(format!(" {text} ")).style(Theme::panel()),
-        Rect::new(
-            area.right().saturating_sub(width),
-            area.y,
-            width,
-            area.height.min(1),
-        ),
-    );
+    let label_width = unicode_width::UnicodeWidthStr::width(text) + NOTICE_PADDING * 2;
+    let width = usize::from(area.width).min(label_width) as u16;
+    let x = area.right().saturating_sub(width);
+    let padding = " ".repeat(NOTICE_PADDING);
+    let style = Style::default()
+        .bg(Color::Rgb(224, 224, 224))
+        .fg(Color::Rgb(32, 32, 32));
+    let label = Paragraph::new(format!("{padding}{text}{padding}")).style(style);
+    if area.height < 3 {
+        // A terminal without the room for the half rows keeps the label on the first row.
+        frame.render_widget(label, Rect::new(x, area.y, width, 1));
+        return;
+    }
+    let bright = style.bg.expect("toast background must be defined");
+    let surface = Theme::text()
+        .bg
+        .expect("surface background must be defined");
+    let half = Style::default().fg(bright).bg(surface);
+    for (offset, symbol) in [(0, "▄"), (2, "▀")] {
+        frame.render_widget(
+            Paragraph::new(symbol.repeat(usize::from(width))).style(half),
+            Rect::new(x, area.y + offset, width, 1),
+        );
+    }
+    frame.render_widget(label, Rect::new(x, area.y + 1, width, 1));
 }
