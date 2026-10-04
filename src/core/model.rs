@@ -171,6 +171,13 @@ where
     .await
 }
 pub fn apply_event(message: &mut Message, event: &StreamEvent) -> Result<()> {
+    if (matches!(event, StreamEvent::Text(text) if !text.is_empty())
+        || matches!(event, StreamEvent::ToolCall { .. } | StreamEvent::Finish(_)))
+        && !message.reasoning.is_empty()
+        && message.reasoning_finished_at.is_none()
+    {
+        message.reasoning_finished_at = Some(now());
+    }
     match event {
         StreamEvent::State(state) => message.provider_state = Some(state.clone()),
         StreamEvent::Usage(usage) => {
@@ -186,12 +193,7 @@ pub fn apply_event(message: &mut Message, event: &StreamEvent) -> Result<()> {
             }
         }
         StreamEvent::Reasoning(text) => message.reasoning.push_str(text),
-        StreamEvent::Text(text) => {
-            if !message.reasoning.is_empty() && message.reasoning_finished_at.is_none() {
-                message.reasoning_finished_at = Some(now());
-            }
-            message.text.push_str(text);
-        }
+        StreamEvent::Text(text) => message.text.push_str(text),
         StreamEvent::ToolCall {
             index,
             id,

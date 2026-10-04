@@ -222,6 +222,30 @@ async fn compatibility_and_off_thinking_are_explicit() {
     );
 }
 #[test]
+fn thinking_finishes_when_tool_arguments_start_or_generation_finishes() {
+    for event in [
+        StreamEvent::ToolCall {
+            index: 0,
+            id: "call".into(),
+            name: "edit".into(),
+            arguments: "{\"path\":".into(),
+        },
+        StreamEvent::Finish(FinishReason::Stop),
+    ] {
+        let mut message = Message::assistant();
+        apply_event(&mut message, &StreamEvent::Reasoning("thinking".into())).unwrap();
+        // Empty completion snapshots must not end an ongoing reasoning phase.
+        apply_event(&mut message, &StreamEvent::Text(String::new())).unwrap();
+        assert!(message.reasoning_finished_at.is_none());
+        apply_event(&mut message, &event).unwrap();
+        let finished = message.reasoning_finished_at.unwrap();
+        apply_event(&mut message, &event).unwrap();
+        assert_eq!(message.reasoning_finished_at, Some(finished));
+        assert!(message.finished_at.is_none());
+    }
+}
+
+#[test]
 fn merges_fragmented_tools_and_preserves_usage() {
     let mut message = Message::assistant();
     apply_chat_payload(&mut message,&json!({"choices":[{"delta":{"reasoning_content":"think","tool_calls":[{"index":0,"id":"call","function":{"name":"bash","arguments":"{\"command\":"}}]}}]})).unwrap();
