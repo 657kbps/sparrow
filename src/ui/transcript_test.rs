@@ -12,6 +12,45 @@ fn item(kind: &str, text: &str) -> ConversationItem {
 }
 
 #[test]
+fn hidden_worktree_notices_preserve_local_message_order_and_core_history() {
+    let mut creating = item("notice", "Creating worktree");
+    creating.status = Some("creatingWorktree".into());
+    let mut created = item("notice", "Worktree created (title-style)");
+    created.status = Some("worktreeCreated".into());
+    let mut failed = item("notice", "Worktree creation failed");
+    failed.status = Some("worktreeError".into());
+    let items = vec![
+        creating,
+        created,
+        item("user", "/worktree title task"),
+        failed,
+        item("assistant", "done"),
+    ];
+    let diagnostics = vec![LocalMessage {
+        after: 2,
+        item: item("notice", "local error"),
+    }];
+    let help = LocalMessage {
+        after: 4,
+        item: item("notice", "help"),
+    };
+    let display = display_items(&items, &diagnostics, Some(&help));
+    let texts: Vec<_> = display.iter().map(|item| item.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "local error",
+            "/worktree title task",
+            "Worktree creation failed",
+            "help",
+            "done"
+        ]
+    );
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[1].status.as_deref(), Some("worktreeCreated"));
+}
+
+#[test]
 fn binary_search_matches_linear_visibility_and_ignores_large_offscreen_histories() {
     let mut state = app().state;
     state.items = (0..10_000).map(|_| item("user", "short")).collect();

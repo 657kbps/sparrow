@@ -35,7 +35,8 @@ impl MessageBlock {
             && (item.kind == ItemKind::Thinking || (tool::is_tool(item) && tool::finished(item)));
         let heading = heading(item, expanded, width, now);
         let body_width = width.saturating_sub(body_inset(item)).max(1);
-        let body = if heading.is_some() && !expanded {
+        let worktree_error = item.status.as_deref() == Some("worktreeError");
+        let body = if heading.is_some() && !expanded && !worktree_error {
             MessageLayout::default()
         } else {
             MessageLayout::new(message_content(item, body_width, expanded), body_width)
@@ -123,6 +124,9 @@ fn item_style(item: &ConversationItem) -> ratatui::style::Style {
 
 fn message_content(item: &ConversationItem, width: u16, expanded: bool) -> Text<'static> {
     match item.kind {
+        ItemKind::Notice if item.status.as_deref() == Some("worktreeError") => {
+            Text::from(markdown::sanitize(item.output.as_deref().unwrap_or("")))
+        }
         ItemKind::Notice if help::is_help(item) => help::content(width),
         ItemKind::User | ItemKind::Notice => Text::from(markdown::sanitize(&item.text)),
         ItemKind::Assistant => markdown::render(&item.text, width),

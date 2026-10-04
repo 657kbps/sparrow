@@ -91,6 +91,9 @@ impl App {
             notice: None,
             notifications: Vec::new(),
         };
+        if let Some(input) = &app.state.restored_input {
+            app.editor.insert_str(input);
+        }
         if let Some(request) = &app.state.permission_request {
             app.notifications.push(Notification::permission(request));
         }
@@ -104,7 +107,7 @@ impl App {
         match update {
             Update::State(state) => {
                 self.connection_error = None;
-                self.set_state(state, false);
+                self.set_state(state, None);
             }
             Update::Applied(action, state) => self.apply_action(action, state),
             Update::Sessions(entries) => self.show_sessions(entries),
@@ -141,7 +144,7 @@ impl App {
             }
             _ => {}
         }
-        self.set_state(state, matches!(action, Action::Prompt | Action::Compact));
+        self.set_state(state, Some(action));
         self.connection_error = None;
     }
 
@@ -192,7 +195,8 @@ impl App {
         self.record_error(error);
     }
 
-    fn set_state(&mut self, state: AgentState, prompt_accepted: bool) {
+    fn set_state(&mut self, state: AgentState, action: Option<Action>) {
+        let prompt_accepted = matches!(action, Some(Action::Prompt | Action::Compact));
         let new_session = state.session_id != self.state.session_id;
         if let Some(request) = &state.permission_request
             && (new_session
@@ -262,6 +266,16 @@ impl App {
         }
         if self.state.cwd != state.cwd {
             self.git_branch = None;
+        }
+        if (new_session
+            || action == Some(Action::Session)
+            || prompt_accepted
+            || state.restored_input != self.state.restored_input)
+            && let Some(input) = &state.restored_input
+        {
+            self.editor = editor();
+            self.editor.insert_str(input);
+            self.input_history.reset();
         }
         self.state = state;
         self.cache.invalidate();
@@ -374,6 +388,15 @@ impl App {
             && !self.pending_reset
     }
 
+    pub(super) fn worktree_creation(&self) -> Option<&ConversationItem> {
+        if !self.state.busy {
+            return None;
+        }
+        self.state.items.iter().rev().find(|item| {
+            item.kind == ItemKind::Notice && item.status.as_deref() == Some("creatingWorktree")
+        })
+    }
+
     pub(super) fn request_clipboard_paste(&mut self) {
         if matches!(self.screen, Screen::Conversation) && !self.input_pending() {
             self.clipboard_paste_pending = true;
@@ -414,7 +437,8 @@ impl App {
             Event::Paste(text)
                 if matches!(self.screen, Screen::Conversation)
                     && !self.input_pending()
-                    && self.state.permission_request.is_none() =>
+                    && self.state.permission_request.is_none()
+                    && self.worktree_creation().is_none() =>
             {
                 self.input_history.reset();
                 self.editor.insert_str(text.replace('\r', ""));

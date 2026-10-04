@@ -4,6 +4,12 @@ use ratatui_textarea::CursorMove;
 use tokio::sync::mpsc;
 
 pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> bool {
+    if app.worktree_creation().is_some() {
+        if key.code == KeyCode::Esc {
+            app.send(commands, Command::Cancel);
+        }
+        return key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL);
+    }
     if app.state.permission_request.is_some() {
         if key.kind == KeyEventKind::Repeat && app.permission.reason.is_none() {
             return false;
@@ -160,6 +166,7 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
 
 fn submit(app: &mut App, commands: &mpsc::Sender<Command>) {
     let text = app.editor.lines().join("\n");
+    // /worktree is recognized by core only at the start of the original input.
     let action = super::slash::action(text.trim());
     if matches!(
         action,

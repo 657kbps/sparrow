@@ -1,4 +1,66 @@
 use super::*;
+
+#[test]
+fn worktree_context_survives_protocol_fallbacks_and_instruction_updates() {
+    let models: super::super::config::Models =
+        serde_json::from_str(include_str!("../../assets/models.example.json")).unwrap();
+    let mut provider = models.providers["deepseek"].clone();
+    let mut selection = Selection {
+        provider: "deepseek".into(),
+        model: provider.models[0].clone(),
+        thinking: "off".into(),
+    };
+    provider.compat = Default::default();
+    selection.model.compat = Default::default();
+    let mut session = Session::new(
+        std::path::Path::new("/original"),
+        &selection,
+        "old rules".into(),
+    );
+    session.messages.push(Message::user("first task".into()));
+    session.cwd = "/task-worktree".into();
+    session.git_branch = Some("modify-title-style".into());
+    session
+        .workspace_changes
+        .push(super::super::session::WorkspaceChange {
+            at: session.messages.len(),
+            from: "/original".into(),
+            to: session.cwd.clone(),
+            baseline: "baseline-commit".into(),
+        });
+    session.sync_instructions("worktree rules".into());
+    session.messages.push(Message::user("second task".into()));
+    session.sync_instructions("reloaded rules".into());
+    for api in ["openai-completions", "openai-responses"] {
+        provider.api = api.into();
+        for mid in [false, true] {
+            selection.model.compat.supports_mid_convo_system_messages = Some(mid);
+            let request = request(&session, &selection, &provider);
+            let latest = request.instructions();
+            for required in [
+                "You are Sparrow",
+                "reloaded rules",
+                "Do not assume",
+                "baseline-commit",
+                "modify-title-style",
+                "/task-worktree",
+            ] {
+                assert!(latest.contains(required), "{api}, mid={mid}: {required}");
+            }
+            let body = protocol::prepare(&provider, &request).unwrap().request.body;
+            let encoded = body.to_string();
+            assert!(encoded.contains("reloaded rules"));
+            assert!(encoded.contains("Do not assume"));
+            assert!(encoded.contains("baseline-commit"));
+            let branch = branch_request("quoted task", &selection, &provider);
+            assert!(branch.tools.is_empty());
+            let body = protocol::prepare(&provider, &branch).unwrap().request.body;
+            assert!(body.to_string().contains("Generate a git branch name"));
+            assert!(!body.to_string().contains("worktree rules"));
+        }
+    }
+}
+
 #[test]
 fn summary_requests_share_compatibility_thinking_and_token_limits() {
     let models: super::super::config::Models =

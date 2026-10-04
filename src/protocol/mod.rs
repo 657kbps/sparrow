@@ -9,6 +9,8 @@ pub struct AgentState {
     #[serde(default)]
     pub session_title: String,
     pub cwd: String,
+    #[serde(default)]
+    pub restored_input: Option<String>,
     pub revision: u64,
     pub busy: bool,
     pub items: Vec<ConversationItem>,

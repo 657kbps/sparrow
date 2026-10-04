@@ -10,6 +10,7 @@ use ratatui::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
+    Worktree,
     New,
     Compact,
     Reload,
@@ -26,6 +27,12 @@ pub(super) struct SlashCommand {
 }
 
 const COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        name: "/worktree",
+        description: "Create a worktree for a task",
+        shortcut: None,
+        action: Action::Worktree,
+    },
     SlashCommand {
         name: "/help",
         description: "Show keyboard shortcuts",

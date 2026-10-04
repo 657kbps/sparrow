@@ -405,6 +405,7 @@ async fn restoring_an_interrupted_reply_discards_its_input_measurement() {
     let home = tempfile::tempdir().unwrap();
     let (mut session, selection, provider) = fixture();
     session.cwd = home.path().to_string_lossy().into_owned();
+    session.owner.clone_from(&session.cwd);
     session.messages.push(Message::user("code".repeat(25_000)));
     measured_reply(&mut session, &selection, &provider);
     session.messages.last_mut().unwrap().finished_at = None;

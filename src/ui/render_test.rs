@@ -37,6 +37,131 @@ pub(super) fn screen(terminal: &Terminal<TestBackend>) -> String {
         .join("\n")
 }
 #[test]
+fn worktree_creation_replaces_everything_with_a_centered_spinner() {
+    let mut app = app();
+    app.state.items = vec![item("user", "previous history")];
+    app.editor.insert_str("/");
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    app.record_error("old error".into());
+    app.show_help();
+    app.copied(std::time::Instant::now());
+    app.screen = Screen::Sessions {
+        entries: vec![],
+        selected: 0,
+        loading: true,
+    };
+    let mut creating = item("notice", "Creating worktree");
+    creating.status = Some("creatingWorktree".into());
+    creating.started_at = Some(super::display::now_ms());
+    app.state.items.push(creating);
+    app.state.busy = true;
+    app.selection.start((2, 0).into());
+    app.selection.drag((5, 0).into());
+    assert!(app.selection.frozen().is_some());
+    terminal
+        .draw(|frame| {
+            assert_eq!(render::render_frame(frame, &mut app), None);
+        })
+        .unwrap();
+
+    let text = screen(&terminal);
+    let rows: Vec<_> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, row)| !row.trim().is_empty())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, 12);
+    let label = rows[0].1.trim();
+    let spinner = label.strip_suffix(" Creating worktree").unwrap();
+    assert!((0..10).any(|index| super::thinking::spinner(index * 80) == spinner));
+    let left = rows[0].1.chars().take_while(|c| *c == ' ').count();
+    let right = 80 - left - unicode_width::UnicodeWidthStr::width(label);
+    assert!(left.abs_diff(right) <= 1);
+    assert!(!terminal.backend().cursor_visible());
+    assert!(app.message_area.is_empty());
+    assert!(app.selection.frozen().is_none());
+    assert_eq!(app.editor.lines(), &["/"]);
+}
+
+#[test]
+fn worktree_creation_handles_tiny_terminals_and_returns_to_normal_generation() {
+    let mut app = app();
+    let mut notice = item("notice", "Creating worktree");
+    notice.status = Some("creatingWorktree".into());
+    app.state.items.push(notice);
+    app.state.busy = true;
+    for (width, height) in [(1, 1), (10, 2), (80, 24), (81, 25)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let text = screen(&terminal);
+        assert_eq!(text.lines().filter(|row| !row.trim().is_empty()).count(), 1);
+        assert!(!terminal.backend().cursor_visible());
+    }
+
+    app.state.items[0].status = Some("worktreeCreated".into());
+    app.state.items[0].text = "Worktree created (title-style)".into();
+    app.state.items.push(item("user", "/worktree title task"));
+    app.state
+        .items
+        .push(item("assistant", "working on the title"));
+    app.editor.insert_str("next draft");
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = screen(&terminal);
+    assert!(!text.contains("Creating worktree"));
+    assert!(!text.contains("Worktree created"));
+    for visible in [
+        "/worktree title task",
+        "working on the title",
+        "next draft",
+        "Core Model",
+        "/core/project",
+    ] {
+        assert!(text.contains(visible), "missing {visible}: {text}");
+    }
+    assert_eq!(
+        app.state.items[0].status.as_deref(),
+        Some("worktreeCreated")
+    );
+    app.state.busy = false;
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(!screen(&terminal).contains("Worktree created"));
+}
+
+#[test]
+fn failed_worktree_creation_restores_the_normal_view_and_error_details() {
+    let mut app = app();
+    let mut notice = item("notice", "Worktree creation cancelled");
+    notice.status = Some("worktreeError".into());
+    notice.output = Some("retained branch and worktree".into());
+    app.state.items.push(notice);
+    app.editor.insert_str("/worktree retry task");
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = screen(&terminal);
+    for visible in [
+        "Worktree creation cancelled",
+        "retained branch and worktree",
+        "/worktree retry task",
+        "Core Model",
+    ] {
+        assert!(text.contains(visible), "missing {visible}: {text}");
+    }
+}
+
+#[test]
 fn wheel_bursts_move_the_visible_transcript_by_the_report_count_not_six_times_that_count() {
     use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
     let mut app = app();

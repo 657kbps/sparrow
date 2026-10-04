@@ -2,11 +2,10 @@ use super::{config::Selection, registry::Target};
 use crate::protocol::{ConversationItem, ItemKind, SessionSummary};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -32,6 +31,7 @@ pub struct ContextUsage {
 pub struct Message {
     pub role: String,
     pub text: String,
+    pub display_text: Option<String>,
     pub reasoning: String,
     pub calls: Vec<ToolCall>,
     pub tool_call_id: String,
@@ -66,10 +66,49 @@ impl Message {
         }
     }
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct WorktreeAttempt {
+    pub input: String,
+    pub original_cwd: String,
+    pub baseline: Option<String>,
+    pub branch: Option<String>,
+    pub path: Option<String>,
+    pub notice_index: usize,
+}
+impl WorktreeAttempt {
+    pub fn residuals(&self) -> String {
+        match (&self.branch, &self.path) {
+            (Some(branch), Some(path)) => format!(
+                "Possible retained branch: {branch}; worktree: {path}. Nothing is automatically cleaned up."
+            ),
+            _ => "Residual branch/worktree status is unknown. Nothing is automatically cleaned up."
+                .into(),
+        }
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WorkspaceChange {
+    pub at: usize,
+    pub from: String,
+    pub to: String,
+    pub baseline: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Session {
     pub id: String,
     pub cwd: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub worktree_identity: Option<String>,
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub workspace_changes: Vec<WorkspaceChange>,
+    #[serde(default)]
+    pub worktree_attempt: Option<WorktreeAttempt>,
+    #[serde(default)]
+    pub restored_input: Option<String>,
     pub provider: String,
     pub model: String,
     #[serde(rename = "thinkingLevel")]
@@ -99,6 +138,12 @@ impl Session {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             cwd: cwd.to_string_lossy().into_owned(),
+            owner: cwd.to_string_lossy().into_owned(),
+            worktree_identity: None,
+            git_branch: None,
+            workspace_changes: vec![],
+            worktree_attempt: None,
+            restored_input: None,
             provider: selection.provider.clone(),
             model: selection.model.id.clone(),
             thinking_level: selection.thinking.clone(),
@@ -113,6 +158,33 @@ impl Session {
             first_kept: 0,
             notices: vec![],
         }
+    }
+    pub fn cwd_at(&self, index: usize) -> &str {
+        self.workspace_changes
+            .iter()
+            .rev()
+            .find(|change| change.at <= index)
+            .map(|change| change.to.as_str())
+            .or_else(|| {
+                self.workspace_changes
+                    .first()
+                    .map(|change| change.from.as_str())
+            })
+            .unwrap_or(&self.cwd)
+    }
+    pub fn workspace_context(&self) -> String {
+        if self.workspace_changes.is_empty() {
+            return String::new();
+        }
+        let changes = self.workspace_changes.iter().map(|change| format!(
+            "Before message {}: working directory changed from {} to {}; baseline commit {}.",
+            change.at, change.from, change.to, change.baseline
+        )).collect::<Vec<_>>().join("\n");
+        format!(
+            "Workspace history (original stored message indices are zero-based; retained transcript starts at message {} in {}):\n{changes}\nEarlier file contents, tool output, uncommitted changes and workspace state in summaries belong to their working directories at the time. Do not assume they describe the current workspace; inspect it again.",
+            self.first_kept,
+            self.cwd_at(self.first_kept)
+        )
     }
     pub fn select(&mut self, selection: &Selection) {
         self.provider.clone_from(&selection.provider);
@@ -194,7 +266,14 @@ impl Session {
                 items.push(notice.clone());
             }
             match message.role.as_str() {
-                "user" => items.push(item(ItemKind::User, message.text.clone())),
+                "user" => items.push(item(
+                    ItemKind::User,
+                    message
+                        .display_text
+                        .as_ref()
+                        .unwrap_or(&message.text)
+                        .clone(),
+                )),
                 "assistant" => {
                     if !message.reasoning.is_empty() {
                         let mut thinking = item(ItemKind::Thinking, message.reasoning.clone());
@@ -314,12 +393,26 @@ impl Store {
         }
     }
     pub async fn save(&self, session: &Session) -> Result<()> {
-        if !session.messages.iter().any(|m| m.role == "user") {
+        self.save_inner(session, None).await
+    }
+    pub async fn save_cancellable(
+        &self,
+        session: &Session,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.save_inner(session, Some(cancel)).await
+    }
+    async fn save_inner(
+        &self,
+        session: &Session,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<()> {
+        if !session.messages.iter().any(|m| m.role == "user") && session.notices.is_empty() {
             return Ok(());
         }
         ensure!(
-            session.cwd == self.cwd,
-            "Session working directory mismatch"
+            session.owner == self.cwd || (session.owner.is_empty() && session.cwd == self.cwd),
+            "Session ownership directory mismatch"
         );
         tokio::fs::create_dir_all(&self.directory).await?;
         #[cfg(unix)]
@@ -328,12 +421,23 @@ impl Store {
             tokio::fs::set_permissions(&self.directory, std::fs::Permissions::from_mode(0o700))
                 .await?;
         }
-        atomic_json(
+        let pointer = self.directory.join("latest.json");
+        if cancel.is_some() {
+            // A worktree switch uses the snapshot as its commit point: no fallible
+            // pointer write may follow it. Its pending snapshot already exists.
+            atomic_json(&pointer, &session.id).await?;
+        }
+        atomic_json_guarded(
             &self.directory.join(format!("{}.json", session.id)),
             session,
+            cancel,
         )
         .await?;
-        atomic_json(&self.directory.join("latest.json"), &session.id).await
+        if cancel.is_none() {
+            // Preserve the existing pointer on ordinary snapshot-write failures.
+            atomic_json(&pointer, &session.id).await?;
+        }
+        Ok(())
     }
     // Caller serializes this with active-session saves. Updating an inactive session
     // must preserve its current history and must not move the latest-session pointer.
@@ -378,6 +482,23 @@ impl Store {
                 notice.finished_at = Some(interrupted_at);
             }
         }
+        if let Some(attempt) = session.worktree_attempt.take() {
+            crate::logging::log(
+                crate::logging::Level::Warn,
+                "Worktree creation interrupted",
+                json!({
+                    "sessionId":session.id,"cwd":attempt.original_cwd,"baseline":attempt.baseline,"branch":attempt.branch,"path":attempt.path
+                }),
+            );
+            if let Some((_, notice)) = session.notices.get_mut(attempt.notice_index) {
+                notice.status = Some("worktreeError".into());
+                notice.text = "Worktree creation interrupted".into();
+                notice.output = Some(attempt.residuals());
+                notice.finished_at = Some(interrupted_at);
+            }
+            session.cwd = attempt.original_cwd;
+            session.restored_input = Some(attempt.input);
+        }
         repair_calls(&mut session, interrupted_at);
         Ok(Some(session))
     }
@@ -385,11 +506,14 @@ impl Store {
         uuid::Uuid::parse_str(id).context("Invalid session ID")?;
         let path = self.directory.join(format!("{id}.json"));
         // Keep one typed snapshot resident, without a full-file buffer or Value tree.
-        let session = tokio::task::spawn_blocking(move || read_snapshot(&path))
+        let mut session = tokio::task::spawn_blocking(move || read_snapshot(&path))
             .await
             .context("Session reader failed")??;
+        if session.owner.is_empty() {
+            session.owner.clone_from(&self.cwd);
+        }
         ensure!(
-            session.id == id && session.cwd == self.cwd,
+            session.id == id && session.owner == self.cwd,
             "Invalid session identity"
         );
         ensure!(
@@ -422,6 +546,28 @@ impl Store {
                     .all(|pair| pair[0].at <= pair[1].at),
             "Invalid context change position"
         );
+        ensure!(
+            session
+                .workspace_changes
+                .iter()
+                .all(|change| change.at <= session.messages.len())
+                && session
+                    .workspace_changes
+                    .windows(2)
+                    .all(|pair| pair[0].at <= pair[1].at),
+            "Invalid workspace history position"
+        );
+        if let Some(attempt) = &session.worktree_attempt {
+            ensure!(
+                attempt.original_cwd == session.cwd
+                    && session
+                        .notices
+                        .get(attempt.notice_index)
+                        .is_some_and(|(at, notice)| *at == session.messages.len()
+                            && notice.status.as_deref() == Some("creatingWorktree")),
+                "Invalid pending worktree state"
+            );
+        }
         ensure!(
             session
                 .messages
@@ -462,9 +608,21 @@ impl Store {
 }
 // Stream JSON straight into a private temporary file instead of allocating a second full snapshot.
 pub async fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    atomic_json_guarded(path, value, None).await
+}
+async fn atomic_json_guarded<T: Serialize>(
+    path: &Path,
+    value: &T,
+    cancel: Option<&CancellationToken>,
+) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
     serde_json::to_writer(&mut file, value)?;
     file.as_file().sync_all()?;
+    // A cancelled worktree operation must not rename a completed snapshot over its pending one.
+    ensure!(
+        cancel.is_none_or(|token| !token.is_cancelled()),
+        "Worktree creation cancelled before session commit"
+    );
     file.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -507,6 +665,11 @@ pub fn repair_calls(session: &mut Session, interrupted_at: u64) {
                     for (position, _) in &mut session.notices {
                         if *position >= insert {
                             *position += 1;
+                        }
+                    }
+                    for change in &mut session.workspace_changes {
+                        if change.at >= insert {
+                            change.at += 1;
                         }
                     }
                     insert += 1;

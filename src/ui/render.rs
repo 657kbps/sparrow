@@ -6,11 +6,12 @@ use super::{
     input::{InputLayout, editor_rows},
     overlays,
     permission::PermissionLayout,
-    theme::Theme,
+    theme::{Role, Theme},
+    thinking,
 };
 use ratatui::{
     Frame,
-    layout::{Position, Rect},
+    layout::{Alignment, Position, Rect},
     style::{Color, Style},
     widgets::{Block, Paragraph},
 };
@@ -25,6 +26,27 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) {
 }
 
 pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position> {
+    if let Some(notice) = app.worktree_creation() {
+        let now = super::display::now_ms();
+        let elapsed = now.saturating_sub(notice.started_at.unwrap_or(now));
+        let label = format!("{} Creating worktree", thinking::spinner(elapsed));
+        let area = frame.area();
+        frame.render_widget(Block::default().style(Theme::text()), area);
+        frame.render_widget(
+            Paragraph::new(label)
+                .style(Theme::style(Role::Compaction))
+                .alignment(Alignment::Center),
+            Rect::new(
+                area.x,
+                area.y + area.height / 2,
+                area.width,
+                area.height.min(1),
+            ),
+        );
+        app.message_area = Rect::default();
+        app.selection.clear();
+        return None;
+    }
     if let Some(frozen) = app.selection.frozen() {
         if frozen.area == frame.area() {
             *frame.buffer_mut() = frozen.clone();

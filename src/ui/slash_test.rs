@@ -41,7 +41,15 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
     press(&mut app, &tx, KeyCode::Char('/'));
     let mut terminal = draw(&mut app);
     let text = screen(&terminal);
-    for name in ["/new", "/compact", "/reload", "/mcp", "/resume", "/help"] {
+    for name in [
+        "/new",
+        "/compact",
+        "/reload",
+        "/mcp",
+        "/resume",
+        "/help",
+        "/worktree",
+    ] {
         assert!(text.contains(name));
     }
     let menu = super::slash::popup(&app);
@@ -53,7 +61,15 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
         .collect::<Vec<_>>();
     assert_eq!(
         names,
-        ["/compact", "/help", "/mcp", "/new", "/reload", "/resume"]
+        [
+            "/compact",
+            "/help",
+            "/mcp",
+            "/new",
+            "/reload",
+            "/resume",
+            "/worktree"
+        ]
     );
     let menu_row = text.lines().position(|line| line.contains("/new")).unwrap();
     // The wordmark of a new session keeps its own rows above the menu and the input.
@@ -84,7 +100,8 @@ fn arrows_wrap_tab_completes_without_sending_and_enter_executes_selection() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();
     app.editor.insert_str("/");
-    press(&mut app, &tx, KeyCode::Up); // Wrap to /resume, then navigate to /reload.
+    press(&mut app, &tx, KeyCode::Up); // Wrap to /worktree, then navigate to /reload.
+    press(&mut app, &tx, KeyCode::Up);
     press(&mut app, &tx, KeyCode::Up);
     press(&mut app, &tx, KeyCode::Tab);
     assert_eq!(app.editor.lines(), &["/reload"]);
@@ -237,18 +254,18 @@ fn menu_has_no_hint_footer_and_selection_uses_light_gray_with_dark_text() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = app();
     app.editor.insert_str("/");
-    for selected in 0..6 {
+    for selected in 0..7 {
         let terminal = draw(&mut app);
         let text = screen(&terminal);
         assert!(!text.contains("Tab complete"));
         assert!(!text.contains("Enter run"));
         assert!(!text.contains("Esc close"));
         let menu = app.slash.area(ratatui::layout::Rect::new(0, 0, 80, 18));
-        assert_eq!(menu.height, 7); // A half-block edge and six commands, no footer.
+        assert_eq!(menu.height, 8); // A half-block edge and seven commands, no footer.
         assert_eq!(menu.bottom(), app.message_area.bottom());
-        assert!(text.lines().nth(17).unwrap().contains("/resume"));
+        assert!(text.lines().nth(17).unwrap().contains("/worktree"));
         let buffer = terminal.backend().buffer();
-        for index in 0..6 {
+        for index in 0..7 {
             for x in 0..80 {
                 let cell = &buffer[(x, menu.y + 1 + index)];
                 if index == selected {
@@ -480,9 +497,9 @@ fn menu_layout_handles_tiny_terminals_and_scrolls_selection_into_view() {
                 .draw(|frame| render::render(frame, &mut app))
                 .unwrap();
             if width == 80 && height == 9 {
-                assert!(screen(&terminal).contains("/resume"));
+                assert!(screen(&terminal).contains("/worktree"));
                 assert!(!screen(&terminal).contains("/new"));
-                assert!(screen(&terminal).contains("/reload"));
+                assert!(screen(&terminal).contains("/resume"));
             }
         }
     }

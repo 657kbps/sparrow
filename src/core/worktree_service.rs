@@ -1,0 +1,254 @@
+use super::*;
+use crate::core::session::WorkspaceChange;
+
+impl Service {
+    pub(super) async fn prepare_environment(
+        &self,
+        session: &mut Session,
+    ) -> Result<(Arc<Manager>, Option<String>)> {
+        let directory = PathBuf::from(&session.cwd);
+        let cwd = directory.as_path();
+        let preparation = async {
+            if session.worktree_identity.is_none() {
+                session.worktree_identity =
+                    worktree::origin_identity(&self.shared.home, cwd).await?;
+            }
+            worktree::available(cwd, session.worktree_identity.as_deref()).await?;
+            if session.worktree_identity.is_some() {
+                session.git_branch = Some(worktree::branch(cwd, &CancellationToken::new()).await?);
+            }
+            let loaded_instructions = instructions(&self.shared.home, cwd).await?;
+            session.sync_instructions(loaded_instructions);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let error = preparation.err().map(|error| {
+            format!(
+                "Working directory unavailable ({}): {error:#}. Restore the directory or use /new.",
+                session.cwd
+            )
+        });
+        if let Some(error) = &error {
+            log(
+                Level::Warn,
+                "Session working directory unavailable",
+                json!({"sessionId":session.id,"cwd":session.cwd,"error":error}),
+            );
+        }
+        let manager = Manager::load(&self.shared.home, cwd, self.shared.changes.clone()).await?;
+        Ok((manager, error))
+    }
+
+    pub(super) fn fail_worktree(&self, active: &mut Active, result: &Result<()>, cancelled: bool) {
+        let attempt = active.session.worktree_attempt.take().unwrap();
+        let reason = result
+            .as_ref()
+            .err()
+            .map(|e| logging::redact(&format!("{e:#}")))
+            .unwrap_or_default();
+        let details = format!("{reason}\n{}", attempt.residuals());
+        let notice = &mut active.session.notices[attempt.notice_index].1;
+        notice.status = Some("worktreeError".into());
+        notice.text = if cancelled {
+            "Worktree creation cancelled"
+        } else {
+            "Worktree creation failed"
+        }
+        .into();
+        notice.finished_at = Some(now());
+        notice.output = Some(details.clone());
+        active.session.restored_input = Some(attempt.input);
+        active.error = Some(details);
+        log(
+            Level::Warn,
+            &notice.text,
+            json!({"sessionId":active.session.id,"cwd":attempt.original_cwd,"baseline":attempt.baseline,"branch":attempt.branch,"path":attempt.path,"cancelled":cancelled,"error":reason}),
+        );
+    }
+
+    async fn checkpoint_worktree(
+        &self,
+        baseline: &str,
+        target: Option<(&str, &Path)>,
+    ) -> Result<()> {
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Agent unavailable")?;
+        let attempt = active
+            .session
+            .worktree_attempt
+            .as_mut()
+            .context("Worktree operation is no longer active")?;
+        attempt.baseline = Some(baseline.into());
+        if let Some((branch, path)) = target {
+            attempt.branch = Some(branch.into());
+            attempt.path = Some(path.to_string_lossy().into_owned());
+        }
+        let fields = json!({"sessionId":active.session.id,"cwd":attempt.original_cwd,"baseline":baseline,"branch":attempt.branch,"path":attempt.path});
+        active
+            .store
+            .save(&active.session)
+            .await
+            .context("Cannot save worktree creation checkpoint")?;
+        log(Level::Info, "Worktree creation checkpoint", fields);
+        Ok(())
+    }
+
+    pub(super) async fn create_worktree(
+        &self,
+        input: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let requirement = worktree::requirement(input).context("Invalid worktree command")?;
+        let (cwd, selection, provider, timeout, owner, expected_identity) = {
+            let data = self.shared.data.lock().await;
+            let active = data.as_ref().context("Agent unavailable")?;
+            let selection = active
+                .models
+                .auxiliary_selection(&active.config)?
+                .unwrap_or_else(|| active.selection.clone());
+            (
+                PathBuf::from(&active.session.cwd),
+                selection.clone(),
+                active.models.providers[&selection.provider].clone(),
+                Duration::from_millis(active.config.agent.request_timeout_ms),
+                active.session.owner.clone(),
+                active.session.worktree_identity.clone(),
+            )
+        };
+        // The pending notice and original input have already been saved before any git or filesystem operation.
+        worktree::available(&cwd, None).await?;
+        if let Some(expected) = expected_identity {
+            ensure!(
+                worktree::identity(&cwd, cancel).await? == expected,
+                "Working directory is not the original associated worktree"
+            );
+        }
+        let repo = worktree::preflight(&self.shared.home, &cwd, cancel).await?;
+        self.checkpoint_worktree(&repo.baseline, None).await?;
+        let base = worktree::generate(
+            &self.shared.client,
+            &provider,
+            &selection,
+            requirement,
+            timeout,
+            cancel,
+        )
+        .await?;
+        let mut branch = base.clone();
+        let (branch, path) = loop {
+            ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
+            let path = repo.base.join(&branch);
+            if worktree::occupied(&cwd, &branch, &path, cancel).await? {
+                branch = worktree::candidate(&base)?;
+                continue;
+            }
+            let format =
+                worktree::git(&cwd, &["check-ref-format", "--branch", &branch], cancel).await?;
+            ensure!(
+                format.status.success(),
+                "Invalid git branch name: {}",
+                format.error
+            );
+            worktree::outside_workspaces(&cwd, &path, cancel).await?;
+            self.checkpoint_worktree(&repo.baseline, Some((&branch, &path)))
+                .await?;
+            let output = worktree::git(
+                &cwd,
+                &[
+                    "worktree",
+                    "add",
+                    "--no-track",
+                    "-b",
+                    &branch,
+                    path.to_str().context("Worktree path is not UTF-8")?,
+                    &repo.baseline,
+                ],
+                cancel,
+            )
+            .await?;
+            if output.status.success() {
+                break (branch, path);
+            }
+            // Retry only a confirmed naming race, not permissions, hooks, disk or other git failures.
+            let naming_error = worktree::naming_conflict(&output.error, &branch, &path);
+            if naming_error && worktree::occupied(&cwd, &branch, &path, cancel).await? {
+                branch = worktree::candidate(&base)?;
+                continue;
+            }
+            bail!("Git worktree creation failed: {}", output.error);
+        };
+        ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
+        let actual = worktree::git(&path, &["symbolic-ref", "--short", "HEAD"], cancel).await?;
+        ensure!(
+            actual.status.success() && actual.text.trim() == branch,
+            "Created worktree is not on the target branch"
+        );
+        let common = worktree::git(
+            &path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cancel,
+        )
+        .await?;
+        ensure!(
+            common.status.success()
+                && tokio::fs::canonicalize(common.text.trim()).await? == repo.common,
+            "Created worktree belongs to a different repository"
+        );
+        let identity = worktree::mark_identity(&path, cancel).await?;
+        ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
+        worktree::register(&self.shared.home, &path, &owner, &identity)
+            .await
+            .context("Cannot save worktree origin")?;
+        ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
+        let instructions = instructions(&self.shared.home, &path).await?;
+        ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
+        let manager = Manager::load(&self.shared.home, &path, self.shared.changes.clone()).await?;
+        let old_manager = {
+            let mut data = self.shared.data.lock().await;
+            let active = data.as_mut().context("Agent unavailable")?;
+            ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
+            let mut next = active.session.clone();
+            let attempt = next
+                .worktree_attempt
+                .take()
+                .context("Worktree operation is no longer active")?;
+            next.cwd = path.to_string_lossy().into_owned();
+            next.worktree_identity = Some(identity);
+            next.git_branch = Some(branch.clone());
+            next.sync_instructions(instructions);
+            next.sync_tools(available_tools(&active.config, &manager)?);
+            next.restored_input = None;
+            next.workspace_changes.push(WorkspaceChange {
+                at: next.messages.len(),
+                from: cwd.to_string_lossy().into_owned(),
+                to: next.cwd.clone(),
+                baseline: repo.baseline.clone(),
+            });
+            let notice = &mut next.notices[attempt.notice_index].1;
+            notice.status = Some("worktreeCreated".into());
+            notice.text = format!("Worktree created ({branch})");
+            notice.finished_at = Some(now());
+            let mut message = Message::user(requirement.into());
+            message.display_text = Some(input.into());
+            next.messages.push(message);
+            // This single snapshot commits directory, notice, model input and display text together.
+            active.store.save_cancellable(&next, cancel).await.context(
+                "Cannot save completed worktree state; working directory was not switched",
+            )?;
+            active.session = next;
+            active.grants.clear();
+            active.directory_error = None;
+            active.error = None;
+            std::mem::replace(&mut active.mcp, manager)
+        };
+        self.changed();
+        mcp::changed(&self.shared.catalog_changes);
+        log(
+            Level::Info,
+            "Worktree created",
+            json!({"sessionId":self.state().await?.session_id,"originalCwd":cwd,"cwd":path,"baseline":repo.baseline,"branch":branch}),
+        );
+        old_manager.close().await;
+        Ok(())
+    }
+}

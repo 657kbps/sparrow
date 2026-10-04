@@ -5,6 +5,7 @@ use super::{
     session::{Message, Session, Store, ToolCall, item, now, repair_calls},
     title,
     tools::{self, ToolOutput},
+    worktree,
 };
 use crate::{
     logging::{self, Level, log},
@@ -42,6 +43,7 @@ enum PreparedToolCall {
 }
 
 struct PreparedTool {
+    cwd: PathBuf,
     name: String,
     args: Value,
     permission: ToolPermission,
@@ -102,6 +104,7 @@ struct Active {
     cancel: CancellationToken,
     job: Option<tokio::task::JoinHandle<()>>,
     job_done: watch::Receiver<bool>,
+    directory_error: Option<String>,
 }
 struct TitleJob {
     id: String,
@@ -122,6 +125,7 @@ struct Shared {
     catalog_changes: watch::Sender<u64>,
     closing: AtomicBool,
     title_cancel: CancellationToken,
+    job_cancel: std::sync::Mutex<CancellationToken>,
     title_jobs: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     client: reqwest::Client,
 }
@@ -149,6 +153,7 @@ impl Service {
                 catalog_changes: watch::channel(0).0,
                 closing: AtomicBool::new(false),
                 title_cancel: CancellationToken::new(),
+                job_cancel: std::sync::Mutex::new(CancellationToken::new()),
                 title_jobs: Mutex::new(HashMap::new()),
                 client: reqwest::Client::builder()
                     .no_proxy()
@@ -174,6 +179,7 @@ impl Service {
             session_id: active.session.id.clone(),
             session_title: active.session.title(),
             cwd: active.session.cwd.clone(),
+            restored_input: active.session.restored_input.clone(),
             revision: *self.shared.changes.borrow(),
             busy: active.busy,
             items: active.session.items(),
@@ -181,7 +187,10 @@ impl Service {
             thinking_level: active.selection.thinking.clone(),
             context_window: active.selection.model.context_window,
             context_tokens: active.session.tokens(),
-            error: active.error.clone(),
+            error: active
+                .error
+                .clone()
+                .or_else(|| active.directory_error.clone()),
             permission_request: active.permission.as_ref().map(|p| p.request.clone()),
             mcp_servers: active.mcp.snapshots(),
         })
@@ -256,8 +265,16 @@ impl Service {
             "permission.respond" => self.respond(&params).await?,
             "mcp.setEnabled" => {
                 let data = self.shared.data.lock().await;
-                data.as_ref()
-                    .context("Initialize the agent first")?
+                let active = data.as_ref().context("Initialize the agent first")?;
+                ensure!(
+                    active.session.worktree_attempt.is_none(),
+                    "Wait for worktree creation to finish"
+                );
+                ensure!(
+                    active.directory_error.is_none(),
+                    "Working directory is unavailable"
+                );
+                active
                     .mcp
                     .set_enabled(
                         params["server"].as_str().context("Missing MCP server")?,
@@ -269,8 +286,16 @@ impl Service {
             }
             "mcp.discover" => {
                 let data = self.shared.data.lock().await;
-                data.as_ref()
-                    .context("Initialize the agent first")?
+                let active = data.as_ref().context("Initialize the agent first")?;
+                ensure!(
+                    active.session.worktree_attempt.is_none(),
+                    "Wait for worktree creation to finish"
+                );
+                ensure!(
+                    active.directory_error.is_none(),
+                    "Working directory is unavailable"
+                );
+                active
                     .mcp
                     .discover(params["server"].as_str().context("Missing MCP server")?)?;
             }
@@ -285,22 +310,18 @@ impl Service {
         );
         let (config, models) = config::load(&self.shared.home).await?;
         let mut selection = models.default_selection(&config)?;
-        let store = Store::new(&self.shared.home, &self.shared.cwd);
-        let instructions = instructions(&self.shared.home, &self.shared.cwd).await?;
+        let owner = worktree::owner(&self.shared.home, &self.shared.cwd).await?;
+        let store = Store::new(&self.shared.home, &owner);
         let mut session = if resume {
             store.load(None).await?
         } else {
             None
         }
-        .unwrap_or_else(|| Session::new(&self.shared.cwd, &selection, instructions));
+        .unwrap_or_else(|| Session::new(&self.shared.cwd, &selection, String::new()));
+        session.owner = owner.to_string_lossy().into_owned();
         selection = restored_selection(&config, &models, &session)?;
         session.select(&selection);
-        let mcp = Manager::load(
-            &self.shared.home,
-            &self.shared.cwd,
-            self.shared.changes.clone(),
-        )
-        .await?;
+        let (mcp, directory_error) = self.prepare_environment(&mut session).await?;
         mcp.restore_declarations(&session.current_tools())?;
         session.sync_tools(available_tools(&config, &mcp)?);
         if resume {
@@ -321,6 +342,7 @@ impl Service {
             cancel: CancellationToken::new(),
             job: None,
             job_done: watch::channel(true).1,
+            directory_error,
         });
         if resume {
             self.schedule_title(data.as_ref().unwrap()).await;
@@ -333,11 +355,59 @@ impl Service {
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
         ensure!(!active.busy, "Wait for the active operation to finish");
+        ensure!(
+            active.directory_error.is_none(),
+            "Working directory is unavailable; restore it or start a new session"
+        );
         let manual_compaction = matches!(job, Job::Compact);
+        let worktree_input = match &job {
+            Job::Prompt(text) if worktree::requirement(text).is_some() => {
+                ensure!(
+                    !worktree::requirement(text).unwrap().trim().is_empty(),
+                    "Missing requirement description after /worktree"
+                );
+                Some(text.clone())
+            }
+            _ => None,
+        };
+        if worktree_input.is_none() {
+            worktree::available(
+                Path::new(&active.session.cwd),
+                active.session.worktree_identity.as_deref(),
+            )
+            .await?;
+            if active.session.worktree_identity.is_some() {
+                active.session.git_branch = Some(
+                    worktree::branch(Path::new(&active.session.cwd), &CancellationToken::new())
+                        .await?,
+                );
+            }
+        }
+        let previous_input = active.session.restored_input.clone();
+        if !manual_compaction {
+            active.session.restored_input = None;
+        }
         match job {
             Job::Prompt(text) => {
                 ensure!(!text.trim().is_empty(), "Prompt text is empty");
-                active.session.messages.push(Message::user(text));
+                if worktree_input.is_some() {
+                    let mut notice = item(ItemKind::Notice, "Creating worktree".into());
+                    notice.status = Some("creatingWorktree".into());
+                    notice.started_at = Some(now());
+                    let notice_index = active.session.notices.len();
+                    active
+                        .session
+                        .notices
+                        .push((active.session.messages.len(), notice));
+                    active.session.worktree_attempt = Some(super::session::WorktreeAttempt {
+                        input: text,
+                        original_cwd: active.session.cwd.clone(),
+                        notice_index,
+                        ..Default::default()
+                    });
+                } else {
+                    active.session.messages.push(Message::user(text));
+                }
             }
             Job::Compact => ensure!(
                 active
@@ -352,14 +422,19 @@ impl Service {
         active.session.select(&active.selection);
         // Acknowledging a prompt must not depend on the whole tool turn finishing.
         if let Err(error) = active.store.save(&active.session).await {
-            if !manual_compaction {
+            if worktree_input.is_some() {
+                active.session.notices.pop();
+                active.session.worktree_attempt = None;
+            } else if !manual_compaction {
                 active.session.messages.pop();
             }
+            active.session.restored_input = previous_input;
             return Err(error).context("Cannot save session before starting generation");
         }
         active.busy = true;
         active.error = None;
         active.cancel = CancellationToken::new();
+        *self.shared.job_cancel.lock().unwrap() = active.cancel.clone();
         let selection = active.selection.clone();
         let service = self.clone();
         let cancel = active.cancel.clone();
@@ -368,11 +443,12 @@ impl Service {
         let job = tokio::spawn(async move {
             let started = Instant::now();
             use futures_util::FutureExt;
-            let result = std::panic::AssertUnwindSafe(service.run_job(
-                selection,
-                manual_compaction,
-                &cancel,
-            ))
+            let result = std::panic::AssertUnwindSafe(async {
+                if let Some(input) = worktree_input {
+                    service.create_worktree(&input, &cancel).await?;
+                }
+                service.run_job(selection, manual_compaction, &cancel).await
+            })
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Generation task panicked")));
@@ -381,6 +457,10 @@ impl Service {
             let successful_reply = result.is_ok() && !manual_compaction;
             let mut data = service.shared.data.lock().await;
             if let Some(active) = data.as_mut() {
+                let worktree_failed = active.session.worktree_attempt.is_some();
+                if worktree_failed {
+                    service.fail_worktree(active, &result, cancel.is_cancelled());
+                }
                 let first_reply = successful_reply
                     && active
                         .session
@@ -394,6 +474,7 @@ impl Service {
                 }
                 if let Err(error) = result
                     && !cancel.is_cancelled()
+                    && !worktree_failed
                 {
                     active.error = Some(logging::redact(&error.to_string()));
                 }
@@ -401,6 +482,7 @@ impl Service {
                 let finished_at = now();
                 // A failure before creating an assistant message still has an end time.
                 if !manual_compaction
+                    && !worktree_failed
                     && let Some(message) = active.session.messages.last_mut()
                     && message.role == "user"
                 {
@@ -826,6 +908,17 @@ impl Service {
             }),
         );
         let result = async {
+            let cwd = PathBuf::from(
+                self.shared
+                    .data
+                    .lock()
+                    .await
+                    .as_ref()
+                    .context("Agent unavailable")?
+                    .session
+                    .cwd
+                    .clone(),
+            );
             let original: Value =
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
             let (name, args, declaration) = if matches!(
@@ -844,7 +937,8 @@ impl Service {
             tools::validate(&name, &args)?;
             let mut approved = HashSet::new();
             for attempt in 0..16 {
-                let permission = self.tool_permission(&execution_call, &args, config, manager)?;
+                let permission =
+                    self.tool_permission(&execution_call, &args, config, manager, &cwd)?;
                 // Denials take precedence over every approval, including session grants.
                 if let Some(check) = permission.checks.iter().find(|c| c.action == "deny") {
                     bail!(
@@ -882,6 +976,7 @@ impl Service {
                 if !confirmed {
                     ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
                     return Ok(PreparedTool {
+                        cwd,
                         name,
                         args,
                         permission,
@@ -918,20 +1013,15 @@ impl Service {
         args: &Value,
         config: &Config,
         manager: &Manager,
+        cwd: &Path,
     ) -> Result<ToolPermission> {
         let target = args["path"]
             .as_str()
             .or_else(|| args["args"]["path"].as_str())
-            .map(|path| {
-                permissions::canonical(&permissions::resolve(
-                    path,
-                    &self.shared.cwd,
-                    &self.shared.home,
-                ))
-            })
+            .map(|path| permissions::canonical(&permissions::resolve(path, cwd, &self.shared.home)))
             .transpose()?;
         Ok(ToolPermission {
-            checks: self.tool_checks(config, manager, &call.name, args)?,
+            checks: self.tool_checks(config, manager, &call.name, args, cwd)?,
             // MCP may affect more than its optional path argument; it stays opaque
             // for scheduling, but the path is still part of permission verification.
             target,
@@ -954,6 +1044,9 @@ impl Service {
             json!({"callId":call.id,"toolName":call.name}),
         );
         let result = async {
+            // The session directory is fixed for this prepared call. Do not acquire
+            // the coordinator's data lock inside concurrently polled tool futures.
+            let cwd = &prepared.cwd;
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
             let _file_guard = match prepared.file_target() {
                 Some(path) => Some(tools::lock_file(path, cancel).await?),
@@ -974,7 +1067,7 @@ impl Service {
                 );
             }
             ensure!(
-                self.tool_permission(&execution_call, &prepared.args, config, manager)?
+                self.tool_permission(&execution_call, &prepared.args, config, manager, cwd)?
                     == prepared.permission,
                 "Permission target or rules changed before execution; submit a new call"
             );
@@ -999,7 +1092,7 @@ impl Service {
                 tools::execute(
                     &prepared.name,
                     prepared.args,
-                    &self.shared.cwd,
+                    cwd,
                     &self.shared.home,
                     cancel,
                     images,
@@ -1009,7 +1102,7 @@ impl Service {
                 tools::execute_unlocked(
                     &prepared.name,
                     prepared.args,
-                    &self.shared.cwd,
+                    cwd,
                     &self.shared.home,
                     cancel,
                     images,
@@ -1096,15 +1189,10 @@ impl Service {
         manager: &Manager,
         tool: &str,
         args: &Value,
+        cwd: &Path,
     ) -> Result<Vec<permissions::Check>> {
         if tool != "mcp" {
-            return permissions::evaluate(
-                &config.permission,
-                tool,
-                args,
-                &self.shared.cwd,
-                &self.shared.home,
-            );
+            return permissions::evaluate(&config.permission, tool, args, cwd, &self.shared.home);
         }
         let qualified = args["tool"]
             .as_str()
@@ -1125,13 +1213,7 @@ impl Service {
             None => vec![],
         };
         if servers.is_empty() {
-            return permissions::evaluate(
-                &config.permission,
-                tool,
-                args,
-                &self.shared.cwd,
-                &self.shared.home,
-            );
+            return permissions::evaluate(&config.permission, tool, args, cwd, &self.shared.home);
         }
         let mut checks = vec![];
         for server in servers {
@@ -1141,7 +1223,7 @@ impl Service {
                 &config.permission,
                 tool,
                 &normalized,
-                &self.shared.cwd,
+                cwd,
                 &self.shared.home,
             )?);
         }
@@ -1260,6 +1342,8 @@ impl Service {
         Ok(())
     }
     async fn cancel(&self) -> Result<()> {
+        // Signal immediately, even while the job holds the session lock to save a checkpoint.
+        self.shared.job_cancel.lock().unwrap().cancel();
         let mut completion = {
             let mut data = self.shared.data.lock().await;
             let active = data.as_mut().context("Initialize the agent first")?;
@@ -1295,14 +1379,20 @@ impl Service {
         ensure!(!active.busy, "Wait for the active operation to finish");
         active.session.select(&active.selection);
         active.store.save(&active.session).await?;
-        let instructions = instructions(&self.shared.home, &self.shared.cwd).await?;
+        if id.is_none() {
+            worktree::available(&self.shared.cwd, None).await?;
+        }
         let mut next = match id {
             Some(id) => active
                 .store
                 .load(Some(id))
                 .await?
                 .context("Session does not exist")?,
-            None => Session::new(&self.shared.cwd, &active.selection, instructions),
+            None => {
+                let mut session = Session::new(&self.shared.cwd, &active.selection, String::new());
+                session.owner.clone_from(&active.session.owner);
+                session
+            }
         };
         let selection = if id.is_some() {
             restored_selection(&active.config, &active.models, &next)?
@@ -1310,12 +1400,7 @@ impl Service {
             active.selection.clone()
         };
         next.select(&selection);
-        let manager = Manager::load(
-            &self.shared.home,
-            &self.shared.cwd,
-            self.shared.changes.clone(),
-        )
-        .await?;
+        let (manager, directory_error) = self.prepare_environment(&mut next).await?;
         manager.restore_declarations(&next.current_tools())?;
         next.sync_tools(available_tools(&active.config, &manager)?);
         if id.is_some() {
@@ -1327,6 +1412,7 @@ impl Service {
         active.selection = selection;
         active.grants.clear();
         active.error = None;
+        active.directory_error = directory_error;
         active.permission = None;
         if id.is_some() {
             self.schedule_title(active).await;
@@ -1344,13 +1430,20 @@ impl Service {
         }
         // Prepare everything before touching the current manager, settings or history.
         let (config, models) = config::reload(&self.shared.home).await?;
-        let instructions = instructions(&self.shared.home, &self.shared.cwd).await?;
-        let manager = Manager::load(
-            &self.shared.home,
-            &self.shared.cwd,
-            self.shared.changes.clone(),
-        )
-        .await?;
+        let cwd = PathBuf::from(
+            self.shared
+                .data
+                .lock()
+                .await
+                .as_ref()
+                .context("Initialize the agent first")?
+                .session
+                .cwd
+                .clone(),
+        );
+        worktree::available(&cwd, None).await?;
+        let instructions = instructions(&self.shared.home, &cwd).await?;
+        let manager = Manager::load(&self.shared.home, &cwd, self.shared.changes.clone()).await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
         ensure!(
@@ -1410,6 +1503,10 @@ impl Service {
     async fn cycle_model(&self) -> Result<()> {
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
+        ensure!(
+            active.session.worktree_attempt.is_none(),
+            "Wait for worktree creation to finish"
+        );
         let choices: Vec<_> = active
             .models
             .providers
@@ -1434,6 +1531,10 @@ impl Service {
     async fn cycle_thinking(&self) -> Result<()> {
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
+        ensure!(
+            active.session.worktree_attempt.is_none(),
+            "Wait for worktree creation to finish"
+        );
         let levels = active.selection.model.levels();
         let index = levels
             .iter()
@@ -1506,9 +1607,19 @@ impl Service {
             }
             let transcript = active.session.messages[active.session.first_kept..cut]
                 .iter()
-                .map(|m| {
+                .enumerate()
+                .map(|(offset, m)| {
+                    let location = if active.session.workspace_changes.is_empty() {
+                        String::new()
+                    } else {
+                        let index = active.session.first_kept + offset;
+                        format!(
+                            "Message {index}, working directory {}: ",
+                            active.session.cwd_at(index)
+                        )
+                    };
                     format!(
-                        "{}: {}\n{}\n{}",
+                        "{location}{}: {}\n{}\n{}",
                         m.role,
                         m.text,
                         m.reasoning,
@@ -1521,8 +1632,12 @@ impl Service {
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let body =
-                model::summary_request(&active.session.summary, &transcript, selection, provider);
+            let body = model::summary_request(
+                &active.session.summary,
+                &format!("{}\n\n{transcript}", active.session.workspace_context()),
+                selection,
+                provider,
+            );
             let mut notice = item(ItemKind::Notice, "Compacting context".into());
             notice.status = Some("compacting".into());
             notice.started_at = Some(now());
@@ -1613,6 +1728,8 @@ fn available_tools(config: &Config, manager: &Manager) -> Result<Vec<registry::D
     declarations.extend(manager.declarations());
     registry::configured(declarations, config)
 }
+#[path = "worktree_service.rs"]
+mod worktree_service;
 
 fn restored_selection(config: &Config, models: &Models, session: &Session) -> Result<Selection> {
     if models.find(&session.provider, &session.model).is_some() {

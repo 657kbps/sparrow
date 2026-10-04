@@ -122,7 +122,11 @@ impl TranscriptCache {
                     item.kind,
                     ItemKind::Thinking | ItemKind::ToolCall | ItemKind::ToolResult
                 ))
-                || (compaction::is_compaction(item) && item.status.as_deref() == Some("compacting"))
+                || (compaction::is_compaction(item)
+                    && matches!(
+                        item.status.as_deref(),
+                        Some("compacting" | "creatingWorktree")
+                    ))
             {
                 self.active.push(index);
             }
@@ -213,5 +217,14 @@ fn display_items<'a>(
         start = end;
     }
     display.extend(&items[start..]);
+    // Creation has a dedicated fullscreen view; successful notices remain stored,
+    // but neither status belongs in the visible conversation.
+    display.retain(|item| {
+        item.kind != ItemKind::Notice
+            || !matches!(
+                item.status.as_deref(),
+                Some("creatingWorktree" | "worktreeCreated")
+            )
+    });
     display
 }

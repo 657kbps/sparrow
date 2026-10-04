@@ -2,6 +2,9 @@ use super::{App, Screen};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 pub fn handle(app: &mut App, mouse: MouseEvent) {
+    if app.worktree_creation().is_some() {
+        return;
+    }
     let position = (mouse.column, mouse.row).into();
     let over_menu = super::slash::popup(app).contains(position);
     match mouse.kind {

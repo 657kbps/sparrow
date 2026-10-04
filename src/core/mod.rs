@@ -11,4 +11,5 @@ pub(crate) mod session;
 mod tests;
 mod title;
 pub(crate) mod tools;
+mod worktree;
 pub(crate) use service::{Response, Service};

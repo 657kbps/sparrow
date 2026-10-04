@@ -9,14 +9,23 @@ pub fn is_compaction(item: &ConversationItem) -> bool {
     item.kind == ItemKind::Notice
         && matches!(
             item.status.as_deref(),
-            Some("compacting" | "compacted" | "compactionError")
+            Some(
+                "compacting"
+                    | "compacted"
+                    | "compactionError"
+                    | "creatingWorktree"
+                    | "worktreeCreated"
+                    | "worktreeError"
+            )
         )
 }
 
 pub fn heading(item: &ConversationItem, width: u16, now: u64) -> Line<'static> {
     let symbol = match item.status.as_deref() {
-        Some("compacting") => thinking::spinner(now.saturating_sub(item.started_at.unwrap_or(now))),
-        Some("compacted") => "⌘",
+        Some("compacting" | "creatingWorktree") => {
+            thinking::spinner(now.saturating_sub(item.started_at.unwrap_or(now)))
+        }
+        Some("compacted" | "worktreeCreated") => "⌘",
         _ => "!",
     };
     let style = Theme::style(Role::Compaction);
@@ -81,6 +90,34 @@ mod tests {
             heading(&completed, 35, 100).to_string(),
             "――――――  ⌘ Context compacted  ――――――"
         );
+    }
+
+    #[test]
+    fn worktree_notices_share_symbols_colors_and_spinner_with_compaction() {
+        for (worktree, compaction, label) in [
+            ("creatingWorktree", "compacting", "Creating worktree"),
+            (
+                "worktreeCreated",
+                "compacted",
+                "Worktree created (modify-title-style)",
+            ),
+            (
+                "worktreeError",
+                "compactionError",
+                "Worktree creation cancelled",
+            ),
+        ] {
+            let notice = item(worktree, label);
+            assert!(is_compaction(&notice));
+            for width in [1, 10, 40, 80] {
+                for now in [100, 180, 420] {
+                    assert_eq!(
+                        heading(&notice, width, now),
+                        heading(&item(compaction, label), width, now)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

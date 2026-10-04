@@ -14,6 +14,8 @@ mod reload_test;
 mod responses_test;
 #[path = "tool_batch_test.rs"]
 mod tool_batch_test;
+#[path = "worktree_test.rs"]
+mod worktree_test;
 async fn state(service: &Service) -> crate::protocol::AgentState {
     service.state().await.unwrap()
 }
@@ -117,6 +119,20 @@ async fn mock(
     let count = state
         .count
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if summary && state.mode == "worktree-stalled-stream" {
+        use futures_util::StreamExt;
+        let first = futures_util::stream::once(async {
+            Ok::<_, std::convert::Infallible>(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"modify-title-style\"}}]}\n\n"
+                    .to_owned(),
+            )
+        });
+        let body = axum::body::Body::from_stream(first.chain(futures_util::stream::pending()));
+        return axum::response::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(body)
+            .unwrap();
+    }
     let mut data = if (matches!(
         mode,
         "tool"
@@ -136,11 +152,16 @@ async fn mock(
         || (state.mode == "tool-after-compaction" && count == 2 && !summary)
         || (state.mode == "many-tools" && count < 260)
         || state.mode == "endless-tools"
+        || (state.mode == "worktree-tool" && !summary && count == 1)
+        || (state.mode == "worktree-permission" && !summary && matches!(count, 0 | 3))
     {
         json!({"choices":[{"delta":{"reasoning_content":"checking","tool_calls":[{"index":0,"id":"test-call","function":{"name":"write","arguments":"{\"path\":\"created.txt\",\"content\":\"hello\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}})
     } else if summary && state.mode == "summary-error" && count >= 3 {
         json!({"error":{"message":"mock summary failure"}})
-    } else if state.mode == "error-after-compaction" && count == 2 && !summary {
+    } else if !summary
+        && ((state.mode == "error-after-compaction" && count == 2)
+            || state.mode == "worktree-main-error")
+    {
         json!({"error":{"message":"mock ordinary request failure"}})
     } else if state.mode == "slow"
         || (summary && state.mode == "slow-summary")
@@ -152,6 +173,16 @@ async fn mock(
     } else {
         json!({"choices":[{"delta":{"content":if summary && state.mode == "empty-summary" { "" } else if summary { "summary" } else { "done" }},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":10,"total_tokens":40}})
     };
+    if summary && state.mode.starts_with("worktree") {
+        if state.mode == "worktree-delayed" {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        data["choices"][0]["delta"]["content"] = json!(if state.mode == "worktree-invalid" {
+            "Here is a branch name that describes your requirement"
+        } else {
+            "  \"Modify_Title@@Style\"  "
+        });
+    }
     if state.mode == "mcp-connect" && count == 0 {
         data["choices"][0]["delta"]["tool_calls"][0]["function"] =
             json!({"name":"mcp","arguments":"{\"connect\":\"slow\"}"});

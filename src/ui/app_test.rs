@@ -9,6 +9,7 @@ fn state() -> AgentState {
         session_id: "test".into(),
         session_title: "New session".into(),
         cwd: "/project".into(),
+        restored_input: None,
         revision: 0,
         busy: false,
         items: vec![],
@@ -21,6 +22,114 @@ fn state() -> AgentState {
         mcp_servers: vec![],
     }
 }
+#[test]
+fn worktree_drafts_restore_after_failure_restart_and_fast_acknowledgement() {
+    let input = "/worktree title task\nsecond line";
+    let mut initial = state();
+    initial.restored_input = Some(input.into());
+    let mut app = App::new(initial.clone());
+    assert_eq!(app.editor.lines().join("\n"), input);
+    // An unchanged poll must not overwrite edits to the restored draft.
+    app.editor.insert_str(" edited");
+    let edited = app.editor.lines().join("\n");
+    app.update(Update::State(initial.clone()));
+    assert_eq!(app.editor.lines().join("\n"), edited);
+    // Even if creation failed before its acknowledgement, the original draft survives.
+    app.update(Update::Applied(Action::Prompt, initial));
+    assert_eq!(app.editor.lines().join("\n"), input);
+    let mut running = state();
+    running.busy = true;
+    app.update(Update::Applied(Action::Prompt, running));
+    assert!(app.editor.lines().join("\n").is_empty());
+    let mut failed = state();
+    failed.restored_input = Some(input.into());
+    app.update(Update::State(failed));
+    assert_eq!(app.editor.lines().join("\n"), input);
+}
+
+#[test]
+fn resuming_the_current_session_restores_worktree_input_without_overwriting_poll_edits() {
+    let input = "/worktree title task\nsecond line";
+    let mut restored = state();
+    restored.restored_input = Some(input.into());
+    let mut app = App::new(restored.clone());
+    app.editor.insert_str(" edited");
+
+    app.update(Update::Applied(Action::Session, restored.clone()));
+    assert_eq!(app.editor.lines().join("\n"), input);
+
+    app.editor.insert_str(" edited again");
+    let edited = app.editor.lines().join("\n");
+    app.update(Update::State(restored.clone()));
+    assert_eq!(app.editor.lines().join("\n"), edited);
+
+    app.update(Update::Applied(Action::Session, restored));
+    assert_eq!(app.editor.lines().join("\n"), input);
+    app.update(Update::Applied(Action::Session, state()));
+    assert!(app.editor.lines().join("\n").is_empty());
+}
+
+#[test]
+fn worktree_creation_keeps_cancel_and_exit_but_disables_hidden_controls() {
+    use crate::protocol::{ConversationItem, ItemKind};
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    app.state.busy = true;
+    app.state.items.push(ConversationItem {
+        kind: ItemKind::Notice,
+        text: "Creating worktree".into(),
+        status: Some("creatingWorktree".into()),
+        started_at: Some(100),
+        finished_at: None,
+        tool_name: None,
+        command: None,
+        output: None,
+    });
+    app.editor.insert_str("/");
+    app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        &tx,
+    );
+    assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
+    app.screen = Screen::Sessions {
+        entries: vec![],
+        selected: 0,
+        loading: false,
+    };
+    app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        &tx,
+    );
+    assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
+    app.screen = Screen::Conversation;
+    for (code, modifiers) in [
+        (KeyCode::Char('x'), KeyModifiers::NONE),
+        (KeyCode::Enter, KeyModifiers::NONE),
+        (KeyCode::Char('r'), KeyModifiers::CONTROL),
+        (KeyCode::Char('`'), KeyModifiers::CONTROL),
+        (KeyCode::Char('p'), KeyModifiers::CONTROL),
+        (KeyCode::BackTab, KeyModifiers::SHIFT),
+    ] {
+        assert!(!app.handle(Event::Key(KeyEvent::new(code, modifiers)), &tx));
+    }
+    app.handle(Event::Paste("hidden paste".into()), &tx);
+    app.message_area = ratatui::layout::Rect::new(0, 0, 80, 20);
+    app.handle(
+        Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &tx,
+    );
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.editor.lines(), &["/"]);
+    assert!(matches!(app.screen, Screen::Conversation));
+    assert_eq!(app.scroll_from_bottom, 0);
+    assert!(app.handle(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
+}
+
 #[test]
 fn shortcuts_route_to_core_and_overlays_keep_the_draft() {
     let (tx, mut rx) = mpsc::channel(8);

@@ -1,0 +1,1144 @@
+use super::*;
+use crate::core::{
+    session::{Session, Store},
+    worktree,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+fn repository(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    git(path, &["init", "-b", "main"]);
+    git(path, &["config", "user.name", "Test"]);
+    git(path, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(path.join("tracked.txt"), "baseline").unwrap();
+    std::fs::write(path.join("AGENTS.md"), "baseline instructions").unwrap();
+    git(path, &["add", "."]);
+    git(path, &["commit", "-m", "baseline"]);
+}
+async fn repo_fixture(
+    mode: &'static str,
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    Service,
+    std::sync::Arc<MockState>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (home, unused, mock, server) = fixture(mode, json!({"*":"allow"})).await;
+    unused.close().await.unwrap();
+    let repo = home.path().join("repo");
+    repository(&repo);
+    let service = Service::new(home.path().into(), repo.clone()).unwrap();
+    initialize(&service).await;
+    (home, repo, service, mock, server)
+}
+async fn prompt(service: &Service, text: &str) {
+    service
+        .call("agent.prompt", json!({"text":text}))
+        .await
+        .unwrap();
+    wait_idle(service).await;
+}
+async fn saved(home: &Path, owner: &Path) -> Session {
+    Store::new(home, owner).load(None).await.unwrap().unwrap()
+}
+async fn requested(mock: &MockState) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while mock.count.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+async fn exists(path: &Path) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn assert_random_branch(name: &str, base: &str) {
+    let suffix = name.strip_prefix(base).unwrap().strip_prefix('-').unwrap();
+    assert_eq!(suffix.len(), 8);
+    assert!(
+        suffix
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    );
+    assert!(name.len() <= 64);
+}
+
+#[test]
+fn command_boundaries_normalization_and_suffixes() {
+    for text in [
+        " /worktree task",
+        "body /worktree task",
+        "/worktree-extra task",
+        "/worktrees task",
+    ] {
+        assert_eq!(worktree::requirement(text), None);
+    }
+    assert_eq!(worktree::requirement("/worktree"), Some(""));
+    assert_eq!(
+        worktree::requirement("/worktree\t \nfirst\n  second"),
+        Some("first\n  second")
+    );
+    assert_eq!(
+        worktree::normalize("  \"MODIFY_Title@@Style\"  ").unwrap(),
+        "modify-title-style"
+    );
+    for invalid in [
+        "",
+        "a",
+        "one-two-three-four",
+        "This is an explanation of the suggested branch name",
+        "中文",
+    ] {
+        assert!(worktree::normalize(invalid).is_err(), "{invalid}");
+    }
+    let long = format!("{}-{}-{}", "a".repeat(20), "b".repeat(20), "c".repeat(22));
+    assert_eq!(long.len(), 64);
+    for _ in 0..16 {
+        let name = worktree::candidate(&long).unwrap();
+        assert!(name.len() <= 64);
+        let (shortened, suffix) = name.rsplit_once('-').unwrap();
+        assert_random_branch(&name, shortened);
+        assert_eq!(suffix.len(), 8);
+        assert_eq!(shortened.split('-').count(), 3);
+        for (original, word) in long.split('-').zip(shortened.split('-')) {
+            assert!(!word.is_empty());
+            assert!(original.starts_with(word));
+        }
+        assert_random_branch(&worktree::candidate("title-style").unwrap(), "title-style");
+    }
+}
+
+#[tokio::test]
+async fn descendant_branch_conflicts_use_suffixes_for_loose_and_packed_refs() {
+    for packed in [false, true] {
+        let (home, repo, service, _, server) = repo_fixture("worktree").await;
+        git(&repo, &["branch", "modify-title-style/topic"]);
+        git(&repo, &["branch", "modify-title-style-2-extra"]);
+        if packed {
+            git(&repo, &["pack-refs", "--all", "--prune"]);
+        }
+
+        prompt(&service, "/worktree title task").await;
+        let current = state(&service).await;
+        assert_eq!(current.error, None);
+        let target = PathBuf::from(&current.cwd);
+        let branch = target.file_name().unwrap().to_str().unwrap();
+        assert_random_branch(branch, "modify-title-style");
+        assert_eq!(git(&target, &["branch", "--show-current"]), branch);
+        assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
+        assert_eq!(saved(home.path(), &repo).await.cwd, current.cwd);
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn descendant_branch_races_are_confirmed_without_retrying_other_git_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo");
+    repository(&repo);
+    let cancel = CancellationToken::new();
+    let branch = "modify-title-style";
+    let path = home.path().join(branch);
+    git(&repo, &["branch", "modify-title-style-extra"]);
+    assert!(
+        !worktree::occupied(&repo, branch, &path, &cancel)
+            .await
+            .unwrap()
+    );
+
+    git(&repo, &["branch", "modify-title-style/topic"]);
+    let output = worktree::git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            path.to_str().unwrap(),
+            "HEAD",
+        ],
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        worktree::naming_conflict(&output.error, branch, &path),
+        "{}",
+        output.error
+    );
+    assert!(
+        worktree::occupied(&repo, branch, &path, &cancel)
+            .await
+            .unwrap()
+    );
+    for error in [
+        "fatal: cannot lock ref 'refs/heads/modify-title-style': Permission denied",
+        "fatal: cannot lock ref 'refs/heads/modify-title-style': Unable to create 'refs/heads/modify-title-style.lock': File exists.",
+        "fatal: cannot lock ref 'refs/heads/another-branch': 'refs/heads/another-branch/topic' exists; cannot create 'refs/heads/another-branch'",
+    ] {
+        assert!(!worktree::naming_conflict(error, branch, &path), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn successful_switch_preserves_dirty_original_and_uses_new_tools_and_history() {
+    let (home, repo, service, mock, server) = repo_fixture("worktree-tool").await;
+    let baseline = git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("tracked.txt"), "staged").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    std::fs::write(repo.join("tracked.txt"), "unstaged").unwrap();
+    std::fs::write(repo.join("untracked.txt"), "untracked").unwrap();
+    std::fs::write(repo.join("AGENTS.md"), "original uncommitted instructions").unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    let before = git(&repo, &["status", "--porcelain"]);
+    let id = state(&service).await.session_id;
+    let input = "/worktree   change the title\nkeep line breaks";
+    prompt(&service, input).await;
+    let state = state(&service).await;
+    assert_eq!(state.error, None);
+    assert_eq!(state.session_id, id);
+    let target = PathBuf::from(&state.cwd);
+    assert_ne!(target, repo);
+    assert!(target.starts_with(home.path().join(".local/share/sparrow/worktrees")));
+    assert_eq!(target.file_name().unwrap(), "modify-title-style");
+    assert_eq!(
+        git(&target, &["branch", "--show-current"]),
+        "modify-title-style"
+    );
+    assert_eq!(git(&target, &["rev-parse", "HEAD"]), baseline);
+    assert_eq!(
+        std::fs::read_to_string(target.join("tracked.txt")).unwrap(),
+        "baseline"
+    );
+    assert!(!target.join("untracked.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(target.join("created.txt")).unwrap(),
+        "hello"
+    );
+    assert!(!repo.join("created.txt").exists());
+    assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
+    assert_eq!(git(&repo, &["status", "--porcelain"]), before);
+    assert_eq!(state.items[0].text, "Worktree created (modify-title-style)");
+    assert_eq!(state.items[1].text, input);
+    let snapshot = saved(home.path(), &repo).await;
+    assert_eq!(snapshot.cwd, state.cwd);
+    assert_eq!(snapshot.owner, repo.to_string_lossy());
+    assert_eq!(
+        snapshot.messages[0].text,
+        "change the title\nkeep line breaks"
+    );
+    assert_eq!(snapshot.messages[0].display_text.as_deref(), Some(input));
+    assert!(!snapshot.instructions.contains("original uncommitted"));
+    let requests = mock.requests.lock().await;
+    assert!(requests[0].get("tools").is_none());
+    assert!(!requests[0].to_string().contains("baseline instructions"));
+    let system = requests[1]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains(&repo.to_string_lossy().to_string()));
+    assert!(system.contains(&state.cwd));
+    assert!(system.contains(&baseline));
+    assert!(system.contains("Do not assume"));
+    for request in requests.iter().skip(1) {
+        assert!(!request.to_string().contains("/worktree   "));
+    }
+    drop(requests);
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    let summary_request = mock.requests.lock().await.last().unwrap().clone();
+    assert!(summary_request.to_string().contains(&baseline));
+    assert!(!summary_request.to_string().contains("/worktree   "));
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn repeated_switches_share_one_store_resume_actual_branch_and_new_uses_startup() {
+    let (home, repo, service, _, server) = repo_fixture("worktree").await;
+    prompt(&service, "/worktree first task").await;
+    let first = PathBuf::from(state(&service).await.cwd);
+    let id = state(&service).await.session_id;
+    prompt(&service, "/worktree second task").await;
+    let second = PathBuf::from(state(&service).await.cwd);
+    assert_random_branch(
+        second.file_name().unwrap().to_str().unwrap(),
+        "modify-title-style",
+    );
+    assert_eq!(saved(home.path(), &repo).await.workspace_changes.len(), 2);
+    service.call("agent.reload", json!({})).await.unwrap();
+    assert_eq!(state(&service).await.cwd, second.to_string_lossy());
+    service.call("session.new", json!({})).await.unwrap();
+    assert_eq!(state(&service).await.cwd, repo.to_string_lossy());
+    service
+        .call("session.resume", json!({"id":id}))
+        .await
+        .unwrap();
+    assert_eq!(state(&service).await.cwd, second.to_string_lossy());
+    service.close().await.unwrap();
+    for startup in [&repo, &first, &second] {
+        let restarted = Service::new(home.path().into(), startup.into()).unwrap();
+        restarted
+            .call("agent.initialize", json!({"resume":true}))
+            .await
+            .unwrap();
+        assert_eq!(state(&restarted).await.cwd, second.to_string_lossy());
+        assert_eq!(state(&restarted).await.session_id, id);
+        if let Response::Sessions(list) = restarted.call("session.list", json!({})).await.unwrap() {
+            assert_eq!(list.iter().filter(|entry| entry.id == id).count(), 1);
+        } else {
+            panic!();
+        }
+        restarted.call("session.new", json!({})).await.unwrap();
+        assert_eq!(state(&restarted).await.cwd, startup.to_string_lossy());
+        if startup == &second {
+            prompt(&restarted, "a normal request").await;
+        }
+        assert_eq!(
+            saved(home.path(), &repo).await.owner,
+            repo.to_string_lossy()
+        );
+        restarted.close().await.unwrap();
+    }
+    let manual = home.path().join("manual");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "manual-branch",
+            manual.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(worktree::owner(home.path(), &manual).await.unwrap(), manual);
+    git(&second, &["switch", "-c", "changed-manually"]);
+    let restarted = Service::new(home.path().into(), repo.clone()).unwrap();
+    initialize(&restarted).await;
+    restarted
+        .call("session.resume", json!({"id":id}))
+        .await
+        .unwrap();
+    assert_eq!(state(&restarted).await.cwd, second.to_string_lossy());
+    assert_eq!(
+        git(&second, &["branch", "--show-current"]),
+        "changed-manually"
+    );
+    assert_eq!(
+        saved(home.path(), &repo).await.git_branch.as_deref(),
+        Some("changed-manually")
+    );
+    assert!(
+        state(&restarted).await.items[0]
+            .text
+            .contains("modify-title-style")
+    );
+    restarted.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn local_failures_and_empty_description_never_call_a_model_and_notice_only_sessions_restore()
+{
+    let (home, service, mock, server) = fixture("worktree", json!({"*":"allow"})).await;
+    for input in ["/worktree", "/worktree \n\t"] {
+        assert!(
+            service
+                .call("agent.prompt", json!({"text":input}))
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Missing requirement")
+        );
+    }
+    assert!(state(&service).await.items.is_empty());
+    let input = "/worktree change title";
+    prompt(&service, input).await;
+    assert_eq!(mock.count.load(Ordering::Relaxed), 0);
+    let failed = state(&service).await;
+    assert_eq!(failed.restored_input.as_deref(), Some(input));
+    assert_eq!(failed.items.len(), 1);
+    assert_eq!(failed.items[0].status.as_deref(), Some("worktreeError"));
+    assert!(saved(home.path(), home.path()).await.messages.is_empty());
+    service.close().await.unwrap();
+    let restored = Service::new(home.path().into(), home.path().into()).unwrap();
+    restored
+        .call("agent.initialize", json!({"resume":true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        state(&restored).await.restored_input.as_deref(),
+        Some(input)
+    );
+    assert_eq!(state(&restored).await.items, failed.items);
+    restored.close().await.unwrap();
+    // An empty repository also fails before branch generation.
+    let empty = home.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    git(&empty, &["init"]);
+    let service = Service::new(home.path().into(), empty.clone()).unwrap();
+    initialize(&service).await;
+    prompt(&service, input).await;
+    assert_eq!(mock.count.load(Ordering::Relaxed), 0);
+    assert_eq!(state(&service).await.cwd, empty.to_string_lossy());
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn invalid_name_and_main_model_failure_have_distinct_commit_boundaries() {
+    for mode in ["worktree-invalid", "worktree-main-error"] {
+        let (home, repo, service, mock, server) = repo_fixture(mode).await;
+        prompt(&service, "/worktree title task").await;
+        let snapshot = saved(home.path(), &repo).await;
+        assert!(state(&service).await.error.is_some());
+        if mode == "worktree-invalid" {
+            assert_eq!(snapshot.cwd, repo.to_string_lossy());
+            assert!(snapshot.messages.is_empty());
+            assert_eq!(
+                snapshot.notices[0].1.status.as_deref(),
+                Some("worktreeError")
+            );
+            assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+        } else {
+            assert_ne!(snapshot.cwd, repo.to_string_lossy());
+            assert_eq!(
+                snapshot.notices[0].1.status.as_deref(),
+                Some("worktreeCreated")
+            );
+            assert_eq!(snapshot.messages[0].text, "title task");
+        }
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn cancellation_and_interrupted_recovery_keep_input_without_user_history() {
+    let (home, repo, service, mock, server) = repo_fixture("slow").await;
+    let input = "/worktree title task";
+    service
+        .call("agent.prompt", json!({"text":input}))
+        .await
+        .unwrap();
+    requested(&mock).await;
+    for method in [
+        "session.new",
+        "session.resume",
+        "agent.reload",
+        "model.cycle",
+        "thinking.cycle",
+        "agent.compact",
+        "agent.prompt",
+    ] {
+        assert!(
+            service
+                .call(
+                    method,
+                    json!({"id":state(&service).await.session_id,"text":"blocked"})
+                )
+                .await
+                .is_err(),
+            "{method}"
+        );
+    }
+    let interrupted = saved(home.path(), &repo).await;
+    assert_eq!(interrupted.cwd, repo.to_string_lossy());
+    assert_eq!(interrupted.restored_input.as_deref(), Some(input));
+    assert_eq!(
+        interrupted.notices[0].1.text,
+        "Worktree creation interrupted"
+    );
+    assert!(interrupted.messages.is_empty());
+    let activity = interrupted.last_activity_at();
+    assert_eq!(activity, saved(home.path(), &repo).await.last_activity_at());
+    service.call("agent.cancel", json!({})).await.unwrap();
+    assert!(!state(&service).await.busy);
+    assert_eq!(
+        state(&service).await.items[0].text,
+        "Worktree creation cancelled"
+    );
+    assert_eq!(state(&service).await.restored_input.as_deref(), Some(input));
+    assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn filesystem_conflicts_use_random_suffixes_and_pin_head_in_subdirectory() {
+    let (home, repo, unused, mock, server) = repo_fixture("worktree-delayed").await;
+    unused.close().await.unwrap();
+    let subdir = repo.join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let service = Service::new(home.path().into(), subdir.clone()).unwrap();
+    initialize(&service).await;
+    let plan = worktree::preflight(home.path(), &subdir, &CancellationToken::new())
+        .await
+        .unwrap();
+    std::fs::write(plan.base.join("modify-title-style"), "do not overwrite").unwrap();
+    service
+        .call("agent.prompt", json!({"text":"/worktree title task"}))
+        .await
+        .unwrap();
+    requested(&mock).await;
+    std::fs::write(repo.join("tracked.txt"), "new HEAD").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    git(&repo, &["commit", "-m", "external change"]);
+    wait_idle(&service).await;
+    let target = PathBuf::from(state(&service).await.cwd);
+    assert_random_branch(
+        target.file_name().unwrap().to_str().unwrap(),
+        "modify-title-style",
+    );
+    assert_eq!(git(&target, &["rev-parse", "HEAD"]), plan.baseline);
+    assert_eq!(
+        saved(home.path(), &subdir).await.owner,
+        subdir.to_string_lossy()
+    );
+    assert_eq!(
+        std::fs::read_to_string(plan.base.join("modify-title-style")).unwrap(),
+        "do not overwrite"
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn destination_outside_workspaces_and_repository_identity_checks() {
+    let home = tempfile::tempdir().unwrap();
+    let first = home.path().join("one/repo");
+    let second = home.path().join("two/repo");
+    repository(&first);
+    repository(&second);
+    let cancel = CancellationToken::new();
+    let a = worktree::preflight(home.path(), &first, &cancel)
+        .await
+        .unwrap();
+    let b = worktree::preflight(home.path(), &second, &cancel)
+        .await
+        .unwrap();
+    assert_ne!(a.base, b.base);
+    assert!(
+        worktree::preflight(&first, &first, &cancel)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("inside a repository")
+    );
+    #[cfg(unix)]
+    {
+        let linked_home = home.path().join("linked");
+        std::fs::create_dir(&linked_home).unwrap();
+        std::os::unix::fs::symlink(&first, linked_home.join(".local")).unwrap();
+        assert!(
+            worktree::preflight(&linked_home, &second, &cancel)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("inside a repository")
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_or_replaced_worktree_preserves_history_blocks_tasks_and_allows_new() {
+    let (_home, repo, service, mock, server) = repo_fixture("worktree").await;
+    prompt(&service, "/worktree title task").await;
+    let state_before = state(&service).await;
+    let target = PathBuf::from(&state_before.cwd);
+    service.call("session.new", json!({})).await.unwrap();
+    // Move instead of deleting the workspace: its association is now unavailable.
+    std::fs::rename(&target, target.with_file_name("retained-backup")).unwrap();
+    service
+        .call("session.resume", json!({"id":state_before.session_id}))
+        .await
+        .unwrap();
+    assert_eq!(state(&service).await.cwd, state_before.cwd);
+    assert_eq!(state(&service).await.items, state_before.items);
+    assert!(state(&service).await.error.unwrap().contains("unavailable"));
+    let calls = mock.count.load(Ordering::Relaxed);
+    assert!(
+        service
+            .call("agent.prompt", json!({"text":"do not run"}))
+            .await
+            .is_err()
+    );
+    assert!(service.call("agent.compact", json!({})).await.is_err());
+    assert_eq!(mock.count.load(Ordering::Relaxed), calls);
+    service.call("session.new", json!({})).await.unwrap();
+    assert_eq!(state(&service).await.cwd, repo.to_string_lossy());
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[cfg(unix)]
+fn hook(repo: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = repo.join(".git/hooks/post-checkout");
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_git_kills_and_waits_for_hooks_and_retains_residuals() {
+    let (home, repo, service, _, server) = repo_fixture("worktree").await;
+    let started = home.path().join("hook-started");
+    let late = home.path().join("hook-late");
+    hook(
+        &repo,
+        &format!(
+            "touch '{}'; sleep 1; touch '{}'",
+            started.display(),
+            late.display()
+        ),
+    );
+    service
+        .call("agent.prompt", json!({"text":"/worktree title task"}))
+        .await
+        .unwrap();
+    exists(&started).await;
+    service.call("agent.cancel", json!({})).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!late.exists());
+    let state = state(&service).await;
+    assert_eq!(state.cwd, repo.to_string_lossy());
+    assert_eq!(state.items[0].text, "Worktree creation cancelled");
+    assert!(
+        state.items[0]
+            .output
+            .as_ref()
+            .unwrap()
+            .contains("modify-title-style")
+    );
+    assert!(saved(home.path(), &repo).await.messages.is_empty());
+    assert!(git(&repo, &["branch", "--list", "modify-title-style"]).contains("modify-title-style"));
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn final_save_failure_keeps_old_directory_and_retained_worktree() {
+    use sha2::{Digest, Sha256};
+    let (home, repo, service, mock, server) = repo_fixture("worktree").await;
+    let started = home.path().join("hook-started");
+    let release = home.path().join("hook-release");
+    hook(
+        &repo,
+        &format!(
+            "touch '{}'; while [ ! -f '{}' ]; do sleep 0.01; done",
+            started.display(),
+            release.display()
+        ),
+    );
+    service
+        .call("agent.prompt", json!({"text":"/worktree title task"}))
+        .await
+        .unwrap();
+    exists(&started).await;
+    let id = state(&service).await.session_id;
+    let hash = format!("{:x}", Sha256::digest(repo.to_string_lossy().as_bytes()));
+    let snapshot = home
+        .path()
+        .join(".local/share/sparrow/sessions")
+        .join(&hash[..24])
+        .join(format!("{id}.json"));
+    std::fs::rename(&snapshot, snapshot.with_extension("backup")).unwrap();
+    std::fs::create_dir(&snapshot).unwrap();
+    std::fs::write(&release, "release").unwrap();
+    wait_idle(&service).await;
+    let state = state(&service).await;
+    assert_eq!(state.cwd, repo.to_string_lossy());
+    assert_eq!(state.items.len(), 1);
+    assert_eq!(state.items[0].status.as_deref(), Some("worktreeError"));
+    assert!(
+        state.items[0]
+            .output
+            .as_ref()
+            .unwrap()
+            .contains("Cannot save completed worktree state")
+    );
+    assert!(state.error.unwrap().contains("Cannot save session"));
+    assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+    assert!(service.close().await.is_err());
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn concurrent_creations_use_distinct_names_and_share_the_catalog() {
+    let (home, repo, first, _, server) = repo_fixture("worktree-delayed").await;
+    let second = Service::new(home.path().into(), repo.clone()).unwrap();
+    initialize(&second).await;
+    let (a, b) = tokio::join!(
+        first.call("agent.prompt", json!({"text":"/worktree first task"})),
+        second.call("agent.prompt", json!({"text":"/worktree second task"}))
+    );
+    a.unwrap();
+    b.unwrap();
+    tokio::join!(wait_idle(&first), wait_idle(&second));
+    let a = state(&first).await;
+    let b = state(&second).await;
+    assert_eq!(a.error, None);
+    assert_eq!(b.error, None);
+    assert_ne!(a.cwd, b.cwd);
+    let mut names = [
+        PathBuf::from(&a.cwd)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        PathBuf::from(&b.cwd)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    names.sort();
+    assert_eq!(names[0], "modify-title-style");
+    assert_random_branch(&names[1], "modify-title-style");
+    assert_eq!(
+        Store::new(home.path(), &repo).list().await.unwrap().len(),
+        2
+    );
+    assert_eq!(
+        worktree::owner(home.path(), Path::new(&a.cwd))
+            .await
+            .unwrap(),
+        repo
+    );
+    assert_eq!(
+        worktree::owner(home.path(), Path::new(&b.cwd))
+            .await
+            .unwrap(),
+        repo
+    );
+    first.close().await.unwrap();
+    second.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn legacy_sessions_keep_ownership_activity_and_history_after_sharing() {
+    let (home, repo, service, _, server) = repo_fixture("worktree").await;
+    prompt(&service, "legacy task").await;
+    let old = saved(home.path(), &repo).await;
+    let timestamp = old.last_activity_at();
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(repo.to_string_lossy().as_bytes()));
+    let path = home
+        .path()
+        .join(".local/share/sparrow/sessions")
+        .join(&hash[..24])
+        .join(format!("{}.json", old.id));
+    let mut legacy = serde_json::to_value(&old).unwrap();
+    legacy.as_object_mut().unwrap().remove("owner");
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let restored = Store::new(home.path(), &repo)
+        .load(Some(&old.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.owner, repo.to_string_lossy());
+    assert_eq!(restored.items(), old.items());
+    assert_eq!(restored.last_activity_at(), timestamp);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        legacy
+    );
+    service.call("session.new", json!({})).await.unwrap();
+    prompt(&service, "/worktree new task").await;
+    let target = PathBuf::from(state(&service).await.cwd);
+    let derived = Service::new(home.path().into(), target).unwrap();
+    initialize(&derived).await;
+    derived
+        .call("session.resume", json!({"id":old.id}))
+        .await
+        .unwrap();
+    assert_eq!(state(&derived).await.cwd, repo.to_string_lossy());
+    assert_eq!(state(&derived).await.items, old.items());
+    assert_eq!(
+        Store::new(home.path(), &repo)
+            .load(Some(&old.id))
+            .await
+            .unwrap()
+            .unwrap()
+            .last_activity_at(),
+        timestamp
+    );
+    service.close().await.unwrap();
+    derived.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn changed_worktree_identity_remains_read_only_even_when_started_from_that_directory() {
+    let (home, repo, service, _, server) = repo_fixture("worktree").await;
+    prompt(&service, "/worktree title task").await;
+    let before = state(&service).await;
+    let target = PathBuf::from(&before.cwd);
+    let git_dir = git(&target, &["rev-parse", "--absolute-git-dir"]);
+    std::fs::write(
+        Path::new(&git_dir).join("sparrow-identity"),
+        uuid::Uuid::new_v4().to_string(),
+    )
+    .unwrap();
+    service.close().await.unwrap();
+    for startup in [&repo, &target] {
+        let restored = Service::new(home.path().into(), startup.into()).unwrap();
+        restored
+            .call("agent.initialize", json!({"resume":true}))
+            .await
+            .unwrap();
+        let current = state(&restored).await;
+        assert_eq!(current.items, before.items);
+        assert_eq!(current.cwd, before.cwd);
+        assert!(current.error.unwrap().contains("associated worktree"));
+        assert!(
+            restored
+                .call("agent.prompt", json!({"text":"blocked"}))
+                .await
+                .is_err()
+        );
+        restored.close().await.unwrap();
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cancelled_snapshot_commit_does_not_replace_the_original_session() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let mut original = Session::new(
+        home.path(),
+        &models.default_selection(&config).unwrap(),
+        String::new(),
+    );
+    original
+        .messages
+        .push(crate::core::session::Message::user("original task".into()));
+    let store = Store::new(home.path(), home.path());
+    store.save(&original).await.unwrap();
+    let mut switched = original.clone();
+    switched.cwd = home.path().join("other").to_string_lossy().into_owned();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(store.save_cancellable(&switched, &cancel).await.is_err());
+    assert_eq!(store.load(None).await.unwrap().unwrap().cwd, original.cwd);
+}
+
+#[tokio::test]
+async fn auxiliary_branch_model_does_not_change_main_selection_and_timeout_is_a_creation_failure() {
+    let (home, repo, service, mock, server) = repo_fixture("worktree").await;
+    let settings = home.path().join(".config/sparrow");
+    let mut models: Value =
+        serde_json::from_slice(&std::fs::read(settings.join("models.json")).unwrap()).unwrap();
+    let mut auxiliary = models["providers"]["test"]["models"][0].clone();
+    auxiliary["id"] = json!("auxiliary");
+    auxiliary["name"] = json!("Auxiliary");
+    models["providers"]["test"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(auxiliary);
+    std::fs::write(
+        settings.join("models.json"),
+        serde_json::to_vec(&models).unwrap(),
+    )
+    .unwrap();
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(settings.join("config.json")).unwrap()).unwrap();
+    config["auxiliaryModel"] = json!("test/auxiliary");
+    std::fs::write(
+        settings.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    prompt(&service, "/worktree title task").await;
+    assert_eq!(state(&service).await.model_name, "Mock");
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests[0]["model"], "auxiliary");
+    assert_eq!(requests[1]["model"], "model");
+    drop(requests);
+    assert_ne!(saved(home.path(), &repo).await.cwd, repo.to_string_lossy());
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+
+    for mode in ["slow", "worktree-stalled-stream"] {
+        let (home, repo, service, mock, server) = repo_fixture(mode).await;
+        let path = home.path().join(".config/sparrow/config.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["agent"] = json!({"requestTimeoutMs":30});
+        std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+        service.call("agent.reload", json!({})).await.unwrap();
+        prompt(&service, "/worktree title task").await;
+        assert_eq!(state(&service).await.cwd, repo.to_string_lossy());
+        assert_eq!(
+            state(&service).await.items[0].text,
+            "Worktree creation failed"
+        );
+        assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+        assert!(saved(home.path(), &repo).await.messages.is_empty());
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn environment_preparation_failure_does_not_commit_switch_and_initial_save_failure_does_not_start_git()
+ {
+    let (home, repo, service, mock, server) = repo_fixture("worktree").await;
+    // Commit invalid project instructions but keep usable instructions in the original working tree.
+    std::fs::rename(repo.join("AGENTS.md"), repo.join("original-agents.backup")).unwrap();
+    std::fs::create_dir(repo.join("AGENTS.md")).unwrap();
+    std::fs::write(repo.join("AGENTS.md/invalid"), "not a file").unwrap();
+    git(&repo, &["add", "AGENTS.md"]);
+    git(&repo, &["commit", "-m", "invalid new instructions"]);
+    std::fs::rename(repo.join("AGENTS.md"), repo.join("invalid-agents.backup")).unwrap();
+    std::fs::rename(repo.join("original-agents.backup"), repo.join("AGENTS.md")).unwrap();
+    prompt(&service, "/worktree title task").await;
+    let snapshot = saved(home.path(), &repo).await;
+    assert_eq!(snapshot.cwd, repo.to_string_lossy());
+    assert!(snapshot.messages.is_empty());
+    assert!(
+        snapshot.notices[0]
+            .1
+            .output
+            .as_ref()
+            .unwrap()
+            .contains("Cannot read instructions")
+    );
+    assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+    assert!(git(&repo, &["branch", "--list", "modify-title-style"]).contains("modify-title-style"));
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+
+    let (home, repo, service, mock, server) = repo_fixture("worktree").await;
+    let data = home.path().join(".local/share/sparrow");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("sessions"), "not a directory").unwrap();
+    assert!(
+        service
+            .call("agent.prompt", json!({"text":"/worktree title task"}))
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Cannot save session")
+    );
+    assert!(state(&service).await.items.is_empty());
+    assert_eq!(mock.count.load(Ordering::Relaxed), 0);
+    assert!(!home.path().join(".local/share/sparrow/worktrees").exists());
+    assert_eq!(git(&repo, &["branch", "--list"]), "* main");
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn temporary_permission_grants_are_cleared_on_switch() {
+    let (home, repo, service, _, server) = repo_fixture("worktree-permission").await;
+    let path = home.path().join(".config/sparrow/config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["permission"] = json!({"*":"ask"});
+    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    service
+        .call("agent.prompt", json!({"text":"establish grants"}))
+        .await
+        .unwrap();
+    loop {
+        let request = wait_permission(&service).await;
+        service
+            .call(
+                "permission.respond",
+                json!({"id":request.id,"decision":"allow_session"}),
+            )
+            .await
+            .unwrap();
+        // A write can require several permission surfaces. The completed model reply is fast.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if !state(&service).await.busy {
+            break;
+        }
+    }
+    assert!(repo.join("created.txt").exists());
+    service
+        .call("agent.prompt", json!({"text":"/worktree title task"}))
+        .await
+        .unwrap();
+    let request = wait_permission(&service).await;
+    let cwd = PathBuf::from(state(&service).await.cwd);
+    assert_ne!(cwd, repo);
+    assert!(!cwd.join("created.txt").exists());
+    service
+        .call(
+            "permission.respond",
+            json!({"id":request.id,"decision":"deny"}),
+        )
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    assert!(!cwd.join("created.txt").exists());
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn switching_replaces_stdio_mcp_connections_with_relative_and_absolute_cwds() {
+    use crate::protocol::McpStatus;
+    let (home, repo, service, _, server) = repo_fixture("worktree").await;
+    std::fs::create_dir(repo.join("environment")).unwrap();
+    std::fs::write(repo.join("environment/keep"), "tracked").unwrap();
+    git(&repo, &["add", "environment"]);
+    git(&repo, &["commit", "-m", "environment"]);
+    let absolute = home.path().join("absolute");
+    std::fs::create_dir(&absolute).unwrap();
+    let script = r#"
+printf '%s' "$$" > mcp.pid
+pwd > mcp.cwd
+while IFS= read -r request; do
+    id_pattern='"id":([0-9]+|"[^"]+")'
+    [[ $request =~ $id_pattern ]] || continue
+    id=${BASH_REMATCH[1]}
+    if [[ $request == *'"method":"initialize"'* ]]; then
+        version_pattern='"protocolVersion":"([^"]+)"'
+        [[ $request =~ $version_pattern ]] || exit 1
+        result='{"protocolVersion":"'${BASH_REMATCH[1]}'","capabilities":{"tools":{}},"serverInfo":{"name":"cwd-fixture","version":"1"}}'
+    elif [[ $request == *'"method":"tools/list"'* ]]; then
+        result='{"tools":[{"name":"cwd-tool","inputSchema":{"type":"object"}}]}'
+    else
+        continue
+    fi
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+    std::fs::write(
+        home.path().join(".config/sparrow/mcp.json"),
+        serde_json::to_vec(&json!({"mcpServers":{
+            "root":{"command":"bash","args":["-c",script]},
+            "relative":{"command":"bash","args":["-c",script],"cwd":"environment"},
+            "absolute":{"command":"bash","args":["-c",script],"cwd":absolute}
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    async fn connect(service: &Service) {
+        for name in ["root", "relative", "absolute"] {
+            service
+                .call("mcp.discover", json!({"server":name}))
+                .await
+                .unwrap();
+        }
+        let mut changes = service.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while state(service)
+                .await
+                .mcp_servers
+                .iter()
+                .any(|server| server.status != McpStatus::Connected)
+            {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+    fn pid(path: &Path) -> i32 {
+        std::fs::read_to_string(path.join("mcp.pid"))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    connect(&service).await;
+    let old = [pid(&repo), pid(&repo.join("environment")), pid(&absolute)];
+    prompt(&service, "/worktree title task").await;
+    let target = PathBuf::from(state(&service).await.cwd);
+    assert!(
+        state(&service)
+            .await
+            .mcp_servers
+            .iter()
+            .all(|server| !server.tools_known && server.status == McpStatus::NotConnected)
+    );
+    for id in old {
+        assert_ne!(unsafe { libc::kill(id, 0) }, 0);
+    }
+    connect(&service).await;
+    for path in [&target, &target.join("environment"), &absolute] {
+        assert_eq!(
+            std::fs::read_to_string(path.join("mcp.cwd"))
+                .unwrap()
+                .trim(),
+            path.to_string_lossy()
+        );
+    }
+    let switched = [
+        pid(&target),
+        pid(&target.join("environment")),
+        pid(&absolute),
+    ];
+    service.call("session.new", json!({})).await.unwrap();
+    for id in switched {
+        assert_ne!(unsafe { libc::kill(id, 0) }, 0);
+    }
+    assert_eq!(state(&service).await.cwd, repo.to_string_lossy());
+    connect(&service).await;
+    assert_eq!(
+        std::fs::read_to_string(repo.join("mcp.cwd"))
+            .unwrap()
+            .trim(),
+        repo.to_string_lossy()
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}

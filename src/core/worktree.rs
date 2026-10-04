@@ -1,0 +1,424 @@
+use super::{model, permissions, session::atomic_json};
+use anyhow::{Context, Result, ensure};
+use rand::distr::{Alphanumeric, SampleString};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt, process::Command};
+use tokio_util::sync::CancellationToken;
+
+pub(super) fn requirement(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("/worktree")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.trim_start_matches(char::is_whitespace))
+}
+
+pub(super) fn normalize(text: &str) -> Result<String> {
+    let text = text.trim().trim_matches(['\"', '\'', '`']).trim();
+    let mut name = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphabetic() {
+            name.push(c.to_ascii_lowercase());
+        } else if !name.is_empty() && !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    let name = name.trim_end_matches('-').to_owned();
+    let words = name.split('-').count();
+    ensure!(
+        (2..=3).contains(&words) && name.len() <= 64 && !name.is_empty(),
+        "Branch model must return 2–3 English words, at most 64 characters"
+    );
+    Ok(name)
+}
+
+pub(super) fn candidate(base: &str) -> Result<String> {
+    let suffix = format!(
+        "-{}",
+        Alphanumeric
+            .sample_string(&mut rand::rng(), 8)
+            .to_ascii_lowercase()
+    );
+    let mut words: Vec<String> = base.split('-').map(String::from).collect();
+    let budget = 64usize.saturating_sub(suffix.len());
+    while words.iter().map(String::len).sum::<usize>() + words.len() - 1 > budget {
+        let longest = words.iter_mut().max_by_key(|word| word.len()).unwrap();
+        ensure!(longest.len() > 1, "Branch suffix exceeds the length limit");
+        longest.pop();
+    }
+    Ok(format!("{}{suffix}", words.join("-")))
+}
+
+pub(super) struct GitOutput {
+    pub status: ExitStatus,
+    pub text: String,
+    pub error: String,
+}
+
+// Kill and reap the process (and its hooks on Unix) before acknowledging cancellation.
+pub(super) async fn git(
+    cwd: &Path,
+    args: &[&str],
+    cancel: &CancellationToken,
+) -> Result<GitOutput> {
+    ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
+    let mut command = Command::new("git");
+    command
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // Repository selection must follow cwd, not variables inherited from a git hook or shell.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ] {
+        command.env_remove(key);
+    }
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().context("Cannot start git")?;
+    #[cfg(unix)]
+    let process_group = child.id().context("Missing git process ID")?;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(anyhow::anyhow!("Worktree creation cancelled")),
+        _ = tokio::time::sleep(Duration::from_secs(30)) => Err(anyhow::anyhow!("Git operation timed out after 30 seconds")),
+        result = async { tokio::try_join!(child.wait(), stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)) } => result.map(|(status, _, _)| status).map_err(Into::into),
+    };
+    match result {
+        Ok(status) => Ok(GitOutput {
+            status,
+            text: String::from_utf8(out).context("Git output is not UTF-8")?,
+            error: String::from_utf8_lossy(&err).trim().into(),
+        }),
+        Err(error) => {
+            #[cfg(unix)]
+            // The process group was created exclusively for this command.
+            unsafe {
+                libc::kill(-(process_group as i32), libc::SIGKILL);
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(error)
+        }
+    }
+}
+async fn checked(cwd: &Path, args: &[&str], cancel: &CancellationToken) -> Result<String> {
+    let output = git(cwd, args, cancel).await?;
+    ensure!(output.status.success(), "Git failed: {}", output.error);
+    Ok(output.text.trim().into())
+}
+
+pub(super) struct Repository {
+    pub baseline: String,
+    pub common: PathBuf,
+    pub base: PathBuf,
+}
+
+async fn workspaces(cwd: &Path, cancel: &CancellationToken) -> Result<Vec<PathBuf>> {
+    let output = checked(cwd, &["worktree", "list", "--porcelain", "-z"], cancel).await?;
+    Ok(output
+        .split('\0')
+        .filter_map(|line| line.strip_prefix("worktree ").map(PathBuf::from))
+        .collect())
+}
+
+pub(super) async fn preflight(
+    home: &Path,
+    cwd: &Path,
+    cancel: &CancellationToken,
+) -> Result<Repository> {
+    checked(cwd, &["rev-parse", "--show-toplevel"], cancel).await?;
+    let baseline = checked(cwd, &["rev-parse", "--verify", "HEAD^{commit}"], cancel).await?;
+    let common = checked(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cancel,
+    )
+    .await?;
+    let common = tokio::fs::canonicalize(common).await?;
+    let workspaces = workspaces(cwd, cancel).await?;
+    let repo_name = workspaces
+        .first()
+        .and_then(|p| p.file_name())
+        .unwrap_or_default()
+        .to_string_lossy();
+    let name: String = repo_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let hash = format!("{:x}", Sha256::digest(common.to_string_lossy().as_bytes()));
+    let base = home
+        .join(".local/share/sparrow/worktrees")
+        .join(format!("{name}-{}", &hash[..24]));
+    outside_workspaces(cwd, &base, cancel).await?;
+    tokio::fs::create_dir_all(&base)
+        .await
+        .context("Cannot create worktree destination")?;
+    let base = tokio::fs::canonicalize(base).await?;
+    outside_workspaces(cwd, &base, cancel).await?;
+    // Probe permissions without leaving a file in the destination.
+    let _probe =
+        tempfile::NamedTempFile::new_in(&base).context("Worktree destination is not writable")?;
+    Ok(Repository {
+        baseline,
+        common,
+        base,
+    })
+}
+
+pub(super) async fn outside_workspaces(
+    cwd: &Path,
+    target: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let real = permissions::canonical(target)?;
+    for workspace in workspaces(cwd, cancel).await? {
+        let workspace = permissions::canonical(&workspace)?;
+        ensure!(
+            !real.starts_with(&workspace),
+            "Worktree destination is inside a repository workspace: {}",
+            workspace.display()
+        );
+    }
+    // Also reject a destination inside an unrelated repository.
+    let mut ancestor = real.as_path();
+    while !ancestor.exists() {
+        ancestor = ancestor
+            .parent()
+            .context("Cannot resolve worktree destination")?;
+    }
+    let enclosing = git(ancestor, &["rev-parse", "--show-toplevel"], cancel).await?;
+    ensure!(
+        !enclosing.status.success(),
+        "Worktree destination is inside a repository workspace: {}",
+        enclosing.text.trim()
+    );
+    ensure!(
+        enclosing.error.contains("not a git repository"),
+        "Cannot check worktree destination: {}",
+        enclosing.error
+    );
+    Ok(())
+}
+
+pub(super) fn naming_conflict(error: &str, branch: &str, path: &Path) -> bool {
+    let branch_exists = format!("fatal: a branch named '{branch}' already exists");
+    let reference = format!("refs/heads/{branch}");
+    let lock_error = format!("fatal: cannot lock ref '{reference}': ");
+    let descendant = format!("'{reference}/");
+    let cannot_create = format!("exists; cannot create '{reference}'");
+    error.lines().any(|line| {
+        line == branch_exists
+            || (line.starts_with(&lock_error)
+                && line.contains(&descendant)
+                && line.ends_with(&cannot_create))
+            || (line.starts_with("fatal: ")
+                && ((line.contains(&reference) && line.contains("reference already exists"))
+                    || (line.contains(path.to_string_lossy().as_ref())
+                        && [
+                            "already exists",
+                            "already registered",
+                            "already checked out",
+                        ]
+                        .iter()
+                        .any(|phrase| line.contains(phrase)))))
+    })
+}
+
+pub(super) async fn occupied(
+    cwd: &Path,
+    name: &str,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => return Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("Cannot check worktree directory conflict"),
+    }
+    let reference = format!("refs/heads/{name}");
+    let output = git(
+        cwd,
+        &["for-each-ref", "--format=%(refname)", &reference],
+        cancel,
+    )
+    .await?;
+    ensure!(
+        output.status.success(),
+        "Cannot check branch conflict: {}",
+        output.error
+    );
+    // A descendant ref also prevents Git from creating the candidate branch.
+    let prefix = format!("{reference}/");
+    if output
+        .text
+        .lines()
+        .any(|existing| existing == reference || existing.starts_with(&prefix))
+    {
+        return Ok(true);
+    }
+    Ok(workspaces(cwd, cancel)
+        .await?
+        .iter()
+        .any(|p| permissions::canonical(p).is_ok_and(|p| p == path)))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Origin {
+    path: String,
+    owner: String,
+    identity: String,
+}
+fn origin_path(home: &Path, cwd: &Path) -> PathBuf {
+    let hash = format!("{:x}", Sha256::digest(cwd.to_string_lossy().as_bytes()));
+    home.join(".local/share/sparrow/worktree-origins")
+        .join(format!("{hash}.json"))
+}
+pub(super) async fn branch(cwd: &Path, cancel: &CancellationToken) -> Result<String> {
+    let output = git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"], cancel).await?;
+    if output.status.success() {
+        return Ok(output.text.trim().into());
+    }
+    ensure!(
+        output.status.code() == Some(1),
+        "Cannot read worktree branch: {}",
+        output.error
+    );
+    Ok("HEAD (detached)".into())
+}
+async fn git_directory(cwd: &Path, cancel: &CancellationToken) -> Result<PathBuf> {
+    let path = checked(cwd, &["rev-parse", "--absolute-git-dir"], cancel).await?;
+    Ok(tokio::fs::canonicalize(path).await?)
+}
+pub(super) async fn identity(cwd: &Path, cancel: &CancellationToken) -> Result<String> {
+    let directory = git_directory(cwd, cancel).await?;
+    let marker = tokio::fs::read_to_string(directory.join("sparrow-identity"))
+        .await
+        .context("Missing Sparrow worktree identity")?;
+    uuid::Uuid::parse_str(marker.trim()).context("Invalid Sparrow worktree identity")?;
+    Ok(format!("{}:{}", directory.display(), marker.trim()))
+}
+pub(super) async fn mark_identity(cwd: &Path, cancel: &CancellationToken) -> Result<String> {
+    use tokio::io::AsyncWriteExt;
+    let directory = git_directory(cwd, cancel).await?;
+    let marker = directory.join("sparrow-identity");
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+        .await
+    {
+        Ok(mut file) => {
+            file.write_all(uuid::Uuid::new_v4().to_string().as_bytes())
+                .await?;
+            file.sync_all().await?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    identity(cwd, cancel).await
+}
+pub(super) async fn register(home: &Path, cwd: &Path, owner: &str, identity: &str) -> Result<()> {
+    let path = origin_path(home, cwd);
+    tokio::fs::create_dir_all(path.parent().unwrap()).await?;
+    atomic_json(
+        &path,
+        &Origin {
+            path: cwd.to_string_lossy().into_owned(),
+            owner: owner.into(),
+            identity: identity.into(),
+        },
+    )
+    .await
+}
+async fn origin(home: &Path, cwd: &Path) -> Result<Option<Origin>> {
+    let bytes = match tokio::fs::read(origin_path(home, cwd)).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let origin: Origin = serde_json::from_slice(&bytes).context("Invalid worktree origin")?;
+    ensure!(
+        origin.path == cwd.to_string_lossy(),
+        "Invalid worktree origin path"
+    );
+    Ok(Some(origin))
+}
+pub(super) async fn owner(home: &Path, cwd: &Path) -> Result<PathBuf> {
+    // Keep the catalog available even when the recorded association can no longer be used.
+    Ok(origin(home, cwd)
+        .await?
+        .map(|origin| PathBuf::from(origin.owner))
+        .unwrap_or_else(|| cwd.into()))
+}
+pub(super) async fn origin_identity(home: &Path, cwd: &Path) -> Result<Option<String>> {
+    Ok(origin(home, cwd).await?.map(|origin| origin.identity))
+}
+pub(super) async fn available(cwd: &Path, expected: Option<&str>) -> Result<()> {
+    ensure!(
+        tokio::fs::metadata(cwd).await?.is_dir(),
+        "Working directory is not a directory"
+    );
+    let _ = tokio::fs::read_dir(cwd)
+        .await
+        .context("Working directory is not accessible")?;
+    if let Some(expected) = expected {
+        ensure!(
+            identity(cwd, &CancellationToken::new()).await? == expected,
+            "Working directory is not the original associated worktree"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn generate(
+    client: &reqwest::Client,
+    provider: &super::config::Provider,
+    selection: &super::config::Selection,
+    requirement: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let timeout = timeout.min(Duration::from_secs(60));
+    // The normal conversation transport only bounds response headers. Branch naming
+    // needs a deadline for the entire response, including a stalled streaming body.
+    let output = tokio::time::timeout(
+        timeout,
+        model::complete_text(
+            client,
+            provider,
+            model::branch_request(requirement, selection, provider),
+            timeout,
+            cancel,
+            "Branch model",
+        ),
+    )
+    .await
+    .context("Branch name generation timed out")?
+    .context("Branch name generation failed")?;
+    normalize(&output)
+}
