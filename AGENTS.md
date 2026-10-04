@@ -5,7 +5,7 @@
 Sparrow is a terminal-oriented AI coding assistant implemented as one native Rust project under `src/`.
 
 - Core and terminal interface run in one process using Tokio, Ratatui, and Crossterm.
-- Model calls use reqwest and OpenAI-compatible Chat Completions; optional HTTP JSON-RPC uses Axum, and MCP uses rmcp.
+- Model calls use reqwest with OpenAI-compatible Chat Completions or standard OpenAI Responses, reusing async-openai protocol types; optional HTTP JSON-RPC uses Axum, and MCP uses rmcp.
 - Build, dependency management, tests, formatting, and linting use Cargo and the Rust toolchain.
 
 ## Document Scope
