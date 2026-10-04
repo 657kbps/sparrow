@@ -72,10 +72,14 @@ fn ctrl_c_and_history_do_not_modify_overlays_or_pending_input() {
     let mut app = history_app();
     app.editor.insert_str("draft");
     app.editor.move_cursor(CursorMove::Head);
-    app.screen = Screen::Help { scroll: 1 };
+    app.screen = Screen::Sessions {
+        entries: vec![],
+        selected: 0,
+        loading: false,
+    };
     copy(&mut app, &tx);
     press(&mut app, &tx, KeyCode::Up);
-    assert!(matches!(app.screen, Screen::Help { scroll: 0 }));
+    assert!(matches!(app.screen, Screen::Sessions { .. }));
     assert_eq!(text(&app), "draft");
     assert!(app.clipboard.is_none());
     app.screen = Screen::Conversation;

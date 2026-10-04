@@ -79,7 +79,11 @@ fn long_streaming_diffs_never_render_with_a_visible_hardware_cursor() {
         assert!(backend.inner.cursor_visible());
         terminal.backend_mut().inner.assert_cursor_position((2, 19));
     }
-    app.screen = super::Screen::Help { scroll: 0 };
+    app.screen = super::Screen::Sessions {
+        entries: vec![],
+        selected: 0,
+        loading: false,
+    };
     draw_frame(&mut terminal, &mut app).unwrap();
     assert!(!terminal.backend().inner.cursor_visible());
 }

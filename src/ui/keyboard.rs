@@ -1,4 +1,4 @@
-use super::{App, Command, SCROLL_LINES, Screen};
+use super::{App, Command, SCROLL_LINES, Screen, slash::Action as SlashAction};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui_textarea::CursorMove;
 use tokio::sync::mpsc;
@@ -42,26 +42,14 @@ fn shortcut(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> O
     match key.code {
         KeyCode::Char('d') => return Some(true),
         KeyCode::Char('v') => app.request_clipboard_paste(),
-        KeyCode::Char('h') => {
-            app.screen = if matches!(app.screen, Screen::Help { .. }) {
-                Screen::Conversation
-            } else {
-                Screen::Help { scroll: 0 }
-            }
-        }
+        // These removed shortcuts must not fall through to TextArea's own bindings.
+        KeyCode::Char('h' | 'n') => {}
         KeyCode::Char('`') if key.modifiers == KeyModifiers::CONTROL => super::mcp::toggle(app),
         KeyCode::Char('p') => {
             app.send(commands, Command::CycleModel);
         }
-        KeyCode::Char('n') => app.request_session(commands, Command::NewSession),
         KeyCode::Char('r') => {
-            if app.send(commands, Command::ListSessions) {
-                app.screen = Screen::Sessions {
-                    entries: vec![],
-                    selected: 0,
-                    loading: true,
-                };
-            }
+            list_sessions(app, commands);
         }
         KeyCode::Char('c') => app.request_input_copy(),
         _ => return None,
@@ -69,16 +57,20 @@ fn shortcut(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> O
     Some(false)
 }
 
+fn list_sessions(app: &mut App, commands: &mpsc::Sender<Command>) -> bool {
+    if !app.send(commands, Command::ListSessions) {
+        return false;
+    }
+    app.screen = Screen::Sessions {
+        entries: vec![],
+        selected: 0,
+        loading: true,
+    };
+    true
+}
+
 fn overlay(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> bool {
     match &mut app.screen {
-        Screen::Help { scroll } => match code {
-            KeyCode::Esc => app.screen = Screen::Conversation,
-            KeyCode::Up => *scroll = scroll.saturating_sub(1),
-            KeyCode::Down => *scroll = scroll.saturating_add(1),
-            KeyCode::PageUp => *scroll = scroll.saturating_sub(SCROLL_LINES),
-            KeyCode::PageDown => *scroll = scroll.saturating_add(SCROLL_LINES),
-            _ => {}
-        },
         Screen::Sessions {
             entries, selected, ..
         } => match code {
@@ -106,6 +98,9 @@ fn overlay(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> bo
 }
 
 fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) {
+    if super::slash::handle(app, key) {
+        return;
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Esc if app.busy() => {
@@ -165,15 +160,38 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
 
 fn submit(app: &mut App, commands: &mpsc::Sender<Command>) {
     let text = app.editor.lines().join("\n");
-    if text.trim() == "/new" {
+    let action = super::slash::action(text.trim());
+    if matches!(
+        action,
+        Some(SlashAction::Mcp | SlashAction::Resume | SlashAction::Help)
+    ) && !app.input_pending()
+    {
+        let opened = match action {
+            Some(SlashAction::Mcp) => {
+                super::mcp::toggle(app);
+                true
+            }
+            Some(SlashAction::Help) => {
+                app.show_help();
+                true
+            }
+            _ => list_sessions(app, commands),
+        };
+        if opened {
+            // Consume only the submitted UI command; shortcuts continue to preserve drafts.
+            app.editor = super::input::editor();
+            app.input_history.reset();
+            app.slash = super::slash::Menu::default();
+        }
+    } else if action == Some(SlashAction::New) {
         app.request_session(commands, Command::NewSession);
     } else if app.busy() {
         app.record_error("Generation is running. Wait or press Esc to cancel.".into());
     } else if !text.trim().is_empty() {
-        let reload = text.trim() == "/reload";
-        let command = match text.trim() {
-            "/compact" => Command::Compact,
-            "/reload" => Command::Reload,
+        let reload = action == Some(SlashAction::Reload);
+        let command = match action {
+            Some(SlashAction::Compact) => Command::Compact,
+            Some(SlashAction::Reload) => Command::Reload,
             _ => Command::Prompt(text),
         };
         if app.send(commands, command) {

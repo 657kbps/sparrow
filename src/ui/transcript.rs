@@ -1,5 +1,5 @@
 use super::{
-    HORIZONTAL_PADDING, app::Diagnostic, compaction, message::MessageBlock,
+    HORIZONTAL_PADDING, app::LocalMessage, compaction, message::MessageBlock,
     message_view::MessageView, tool,
 };
 use crate::protocol::{AgentState, ConversationItem, ItemKind};
@@ -35,25 +35,34 @@ impl TranscriptCache {
         self.dirty = true;
     }
 
-    pub fn update_with_diagnostics(
+    pub fn update_with_local_messages(
         &mut self,
         state: &AgentState,
-        diagnostics: &[Diagnostic],
+        diagnostics: &[LocalMessage],
+        help: Option<&LocalMessage>,
         area: Rect,
         scroll: &mut usize,
     ) {
-        self.update_content(state, diagnostics, area, scroll, super::display::now_ms());
+        self.update_content(
+            state,
+            diagnostics,
+            help,
+            area,
+            scroll,
+            super::display::now_ms(),
+        );
     }
 
     #[cfg(test)]
     fn update_at(&mut self, state: &AgentState, area: Rect, scroll: &mut usize, now: u64) {
-        self.update_content(state, &[], area, scroll, now);
+        self.update_content(state, &[], None, area, scroll, now);
     }
 
     fn update_content(
         &mut self,
         state: &AgentState,
-        diagnostics: &[Diagnostic],
+        diagnostics: &[LocalMessage],
+        help: Option<&LocalMessage>,
         area: Rect,
         scroll: &mut usize,
         now: u64,
@@ -69,7 +78,7 @@ impl TranscriptCache {
         let width = area.width.saturating_sub(HORIZONTAL_PADDING * 2).max(1);
         let mut first_changed = self.blocks.len();
         if self.dirty || !same || self.width != width {
-            let items = display_items(&state.items, diagnostics);
+            let items = display_items(&state.items, diagnostics, help);
             self.expanded.retain(|index| {
                 items.get(*index).is_some_and(|item| {
                     (item.kind == ItemKind::Thinking
@@ -187,17 +196,20 @@ impl TranscriptCache {
     }
 }
 
-/// Merge diagnostics for rendering only, without mutating the core snapshot.
+/// Merge temporary UI messages for rendering only, without mutating the core snapshot.
 fn display_items<'a>(
     items: &'a [ConversationItem],
-    diagnostics: &'a [Diagnostic],
+    diagnostics: &'a [LocalMessage],
+    help: Option<&'a LocalMessage>,
 ) -> Vec<&'a ConversationItem> {
-    let mut display = Vec::with_capacity(items.len() + diagnostics.len());
+    let mut messages: Vec<_> = diagnostics.iter().chain(help).collect();
+    messages.sort_by_key(|message| message.after);
+    let mut display = Vec::with_capacity(items.len() + messages.len());
     let mut start = 0;
-    for diagnostic in diagnostics {
-        let end = diagnostic.after.min(items.len());
+    for message in messages {
+        let end = message.after.min(items.len());
         display.extend(&items[start..end]);
-        display.push(&diagnostic.item);
+        display.push(&message.item);
         start = end;
     }
     display.extend(&items[start..]);

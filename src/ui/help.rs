@@ -1,0 +1,75 @@
+use super::theme::Theme;
+use crate::protocol::{ConversationItem, ItemKind};
+use ratatui::{
+    style::Modifier,
+    text::{Line, Span, Text},
+};
+use unicode_width::UnicodeWidthStr;
+
+const STATUS: &str = "uiHelp";
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Enter", "Send message"),
+    ("Shift+Enter / Ctrl+J", "New line"),
+    ("Ctrl+V", "Paste text or image"),
+    ("Ctrl+C", "Copy and clear input"),
+    ("↑ / ↓", "History at input edges"),
+    ("", ""),
+    ("Ctrl+P", "Switch model"),
+    ("Shift+Tab", "Switch thinking"),
+    ("Ctrl+R", "Session list"),
+    ("Ctrl +`", "MCP servers"),
+    ("", ""),
+    ("Esc", "Close popup / cancel generation"),
+    ("PageUp / PageDown", "Scroll messages"),
+    ("Ctrl+D", "Exit"),
+];
+
+pub(super) fn item() -> ConversationItem {
+    ConversationItem {
+        kind: ItemKind::Notice,
+        text: "Keyboard shortcuts".into(),
+        tool_name: None,
+        command: None,
+        output: None,
+        status: Some(STATUS.into()),
+        started_at: None,
+        finished_at: None,
+    }
+}
+
+pub(super) fn is_help(item: &ConversationItem) -> bool {
+    item.kind == ItemKind::Notice && item.status.as_deref() == Some(STATUS)
+}
+
+pub(super) fn content(width: u16) -> Text<'static> {
+    let key_width = SHORTCUTS
+        .iter()
+        .map(|(key, _)| key.width())
+        .max()
+        .unwrap_or(0);
+    let description_width = SHORTCUTS
+        .iter()
+        .map(|(_, text)| text.width())
+        .max()
+        .unwrap_or(0);
+    let columns = usize::from(width) >= key_width + 2 + description_width;
+    let key_style = Theme::text().add_modifier(Modifier::BOLD);
+    let mut lines = vec![
+        Line::styled("Keyboard shortcuts", key_style),
+        Line::from(""),
+    ];
+    for &(key, description) in SHORTCUTS {
+        if key.is_empty() {
+            lines.push(Line::from(""));
+        } else if columns {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{key:<key_width$}  "), key_style),
+                Span::styled(description, Theme::muted()),
+            ]));
+        } else {
+            lines.push(Line::styled(key, key_style));
+            lines.push(Line::styled(format!("  {description}"), Theme::muted()));
+        }
+    }
+    Text::from(lines)
+}

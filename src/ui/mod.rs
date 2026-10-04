@@ -14,6 +14,9 @@ mod editor_scroll_test;
 mod git;
 #[cfg(test)]
 mod half_padding_test;
+mod help;
+#[cfg(test)]
+mod help_test;
 mod input;
 mod input_history;
 #[cfg(test)]
@@ -41,6 +44,9 @@ mod render;
 #[cfg(test)]
 mod render_test;
 mod selection;
+mod slash;
+#[cfg(test)]
+mod slash_test;
 mod terminal;
 mod terminal_integration;
 #[cfg(test)]

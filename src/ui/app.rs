@@ -11,9 +11,6 @@ use tokio::sync::mpsc;
 
 pub enum Screen {
     Conversation,
-    Help {
-        scroll: u16,
-    },
     Mcp {
         selected: usize,
         expanded: HashSet<String>,
@@ -27,9 +24,9 @@ pub enum Screen {
     },
 }
 
-/// TUI-only diagnostics, anchored after the items visible when the error occurred.
+/// TUI-only messages, anchored after the core items visible when they were created.
 /// These never enter AgentState or any RPC request.
-pub(super) struct Diagnostic {
+pub(super) struct LocalMessage {
     pub after: usize,
     pub item: ConversationItem,
 }
@@ -43,9 +40,11 @@ pub struct App {
     pub state: AgentState,
     pub editor: TextArea<'static>,
     pub(super) input_history: InputHistory,
+    pub(super) slash: super::slash::Menu,
     pub(super) git_branch: Option<String>,
     pub scroll_from_bottom: usize,
-    pub(super) diagnostics: Vec<Diagnostic>,
+    pub(super) diagnostics: Vec<LocalMessage>,
+    pub(super) help: Option<LocalMessage>,
     connection_error: Option<String>,
     /// A prompt or manual compaction is waiting for its submission acknowledgement.
     pub pending_prompt: bool,
@@ -71,9 +70,11 @@ impl App {
             state,
             editor: editor(),
             input_history: InputHistory::default(),
+            slash: super::slash::Menu::default(),
             git_branch: None,
             scroll_from_bottom: 0,
             diagnostics: Vec::new(),
+            help: None,
             connection_error: None,
             pending_prompt: false,
             pending_reload: false,
@@ -112,6 +113,12 @@ impl App {
     }
 
     fn apply_action(&mut self, action: Action, state: AgentState) {
+        if matches!(
+            action,
+            Action::Prompt | Action::Compact | Action::Reload | Action::Session
+        ) {
+            self.slash = super::slash::Menu::default();
+        }
         match action {
             Action::Prompt | Action::Compact => {
                 self.pending_prompt = false;
@@ -236,6 +243,7 @@ impl App {
             new_session || prompt_accepted || self.state.error.as_ref() != Some(error)
         });
         if new_session {
+            self.slash = super::slash::Menu::default();
             self.input_history.reset();
             self.mcp_pending = false;
             if matches!(self.screen, Screen::Mcp { .. }) {
@@ -243,12 +251,13 @@ impl App {
             }
             self.selection.clear();
             self.diagnostics.clear();
+            self.help = None;
             self.connection_error = None;
         } else {
             // A streamed/temporary item can disappear in a later snapshot.
             // Keep existing diagnostics in order, before any future items.
-            for diagnostic in &mut self.diagnostics {
-                diagnostic.after = diagnostic.after.min(state.items.len());
+            for message in self.diagnostics.iter_mut().chain(self.help.iter_mut()) {
+                message.after = message.after.min(state.items.len());
             }
         }
         if self.state.cwd != state.cwd {
@@ -264,6 +273,7 @@ impl App {
     pub fn copied(&mut self, now: std::time::Instant) {
         if self.clipboard_copy_pending {
             self.clipboard_copy_pending = false;
+            self.slash = super::slash::Menu::default();
             self.editor = editor();
             self.input_history.reset();
         }
@@ -309,9 +319,20 @@ impl App {
         self.notice.as_ref().map(|notice| notice.text)
     }
 
+    pub(super) fn show_help(&mut self) {
+        // Refresh one temporary block instead of filling the transcript with duplicates.
+        self.help = Some(LocalMessage {
+            after: self.state.items.len(),
+            item: super::help::item(),
+        });
+        self.cache.invalidate();
+        self.selection.clear();
+        self.scroll_from_bottom = 0;
+    }
+
     pub(super) fn record_error(&mut self, error: String) {
         self.notifications.push(Notification::error(&error));
-        self.diagnostics.push(Diagnostic {
+        self.diagnostics.push(LocalMessage {
             after: self.state.items.len(),
             item: ConversationItem {
                 kind: ItemKind::Notice,

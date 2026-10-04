@@ -501,16 +501,20 @@ fn editor_has_full_row_padding_and_status_keeps_half_height_padding() {
 }
 
 #[test]
-fn help_is_fullscreen_and_hides_editor_without_losing_the_draft() {
+fn sessions_are_fullscreen_and_hide_editor_without_losing_the_draft() {
     let mut app = app();
     app.editor.insert_str("Private draft");
-    app.screen = Screen::Help { scroll: 0 };
+    app.screen = Screen::Sessions {
+        entries: vec![],
+        selected: 0,
+        loading: false,
+    };
     let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     let text = screen(&terminal);
-    assert!(text.contains("Help") && text.contains("Ctrl+P") && text.contains("Ctrl+D"));
+    assert!(text.contains("Sessions") && text.contains("Esc: return"));
     assert!(!text.contains("Private draft") && !text.contains("/core/project"));
     assert!(!terminal.backend().cursor_visible());
     assert_eq!(app.editor.lines().join("\n"), "Private draft");

@@ -22,7 +22,7 @@ fn state() -> AgentState {
     }
 }
 #[test]
-fn new_shortcuts_route_to_core_and_overlays_keep_the_draft() {
+fn shortcuts_route_to_core_and_overlays_keep_the_draft() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = App::new(state());
     app.editor.insert_str("draft");
@@ -31,20 +31,11 @@ fn new_shortcuts_route_to_core_and_overlays_keep_the_draft() {
     assert!(matches!(rx.try_recv().unwrap(), Command::CycleModel));
     app.handle(key(KeyCode::BackTab, KeyModifiers::SHIFT), &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::CycleThinking));
-    app.handle(key(KeyCode::Char('h'), KeyModifiers::CONTROL), &tx);
-    assert!(matches!(app.screen, Screen::Help { .. }));
+    app.handle(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Command::ListSessions));
+    assert!(matches!(app.screen, Screen::Sessions { .. }));
     app.handle(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
     assert_eq!(app.editor.lines().join("\n"), "draft");
-    app.handle(key(KeyCode::Char('n'), KeyModifiers::CONTROL), &tx);
-    assert!(rx.try_recv().is_err());
-    app.state.busy = false;
-    app.handle(key(KeyCode::Char('n'), KeyModifiers::CONTROL), &tx);
-    assert!(matches!(rx.try_recv().unwrap(), Command::NewSession));
-    assert_eq!(app.editor.lines().join("\n"), "draft");
-    app.update(Update::Error(Some(Action::Session), "cannot create".into()));
-    assert_eq!(app.editor.lines().join("\n"), "draft");
-    app.update(Update::Applied(Action::Session, state()));
-    assert_eq!(app.editor.lines().join("\n"), "");
 }
 #[test]
 fn session_picker_selects_resumes_and_does_not_resume_while_busy() {
@@ -162,7 +153,13 @@ fn wheel_event_bursts_are_not_multiplied_and_reversals_are_not_dropped() {
 
 #[test]
 fn removed_slash_commands_are_sent_as_normal_text() {
-    for text in ["/help", "/quit", "/compact later", "/Compact"] {
+    for text in [
+        "/quit",
+        "/compact later",
+        "/Compact",
+        "/help later",
+        "/Help",
+    ] {
         let (tx, mut rx) = mpsc::channel(8);
         let mut app = App::new(state());
         app.editor.insert_str(text);
@@ -270,35 +267,29 @@ fn reload_routes_without_submitting_a_prompt_or_resetting_the_view_and_preserves
 }
 
 #[test]
-fn help_pages_scroll_six_lines_and_wheel_reports_scroll_one_without_underflow() {
-    use crossterm::event::{MouseEvent, MouseEventKind};
-    let (tx, _rx) = mpsc::channel(8);
+fn removed_shortcuts_do_not_open_overlays_create_sessions_or_edit_the_draft() {
+    let (tx, mut rx) = mpsc::channel(8);
     let mut app = App::new(state());
-    app.screen = Screen::Help { scroll: 0 };
-    app.handle(key(KeyCode::PageDown, KeyModifiers::NONE), &tx);
-    assert!(matches!(app.screen, Screen::Help { scroll: 6 }));
-    app.handle(
-        Event::Mouse(MouseEvent {
-            kind: MouseEventKind::ScrollDown,
-            column: 2,
-            row: 2,
-            modifiers: KeyModifiers::NONE,
-        }),
-        &tx,
-    );
-    assert!(matches!(app.screen, Screen::Help { scroll: 7 }));
-    for _ in 0..3 {
-        app.handle(key(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+    app.editor.insert_str("original draft");
+    for busy in [false, true] {
+        app.state.busy = busy;
+        for letter in ['h', 'n'] {
+            app.handle(key(KeyCode::Char(letter), KeyModifiers::CONTROL), &tx);
+            assert!(rx.try_recv().is_err());
+            assert!(matches!(app.screen, Screen::Conversation));
+            assert_eq!(app.editor.lines().join("\n"), "original draft");
+            assert!(!app.input_pending());
+            assert!(app.diagnostics.is_empty());
+        }
     }
-    assert!(matches!(app.screen, Screen::Help { scroll: 0 }));
 }
 
 #[test]
 fn session_replacement_blocks_edits_until_acknowledged_and_preserves_failed_drafts() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = App::new(state());
-    app.editor.insert_str("original draft");
-    app.handle(key(KeyCode::Char('n'), KeyModifiers::CONTROL), &tx);
+    app.editor.insert_str("/new");
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::NewSession));
     for event in [
         Event::Paste("new text".into()),
@@ -311,14 +302,14 @@ fn session_replacement_blocks_edits_until_acknowledged_and_preserves_failed_draf
     ] {
         app.handle(event, &tx);
     }
-    assert_eq!(app.editor.lines().join("\n"), "original draft");
+    assert_eq!(app.editor.lines().join("\n"), "/new");
     assert!(app.clipboard.is_none());
     app.update(Update::Error(
         Some(Action::Session),
         "cannot replace".into(),
     ));
     app.handle(Event::Paste(" kept".into()), &tx);
-    assert_eq!(app.editor.lines().join("\n"), "original draft kept");
+    assert_eq!(app.editor.lines().join("\n"), "/new kept");
 }
 
 #[test]
@@ -358,7 +349,11 @@ fn clipboard_paste_inserts_paths_and_text_without_submitting_or_losing_failed_dr
 fn clipboard_paste_is_ignored_on_overlays_and_while_waiting_for_acknowledgement() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = App::new(state());
-    app.screen = Screen::Help { scroll: 0 };
+    app.screen = Screen::Sessions {
+        entries: vec![],
+        selected: 0,
+        loading: false,
+    };
     app.handle(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &tx);
     assert!(!app.clipboard_paste_pending);
     app.screen = Screen::Conversation;
@@ -369,7 +364,11 @@ fn clipboard_paste_is_ignored_on_overlays_and_while_waiting_for_acknowledgement(
     app.state.busy = true;
     app.handle(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &tx);
     assert!(app.clipboard_paste_pending);
-    app.screen = Screen::Help { scroll: 0 };
+    app.screen = Screen::Sessions {
+        entries: vec![],
+        selected: 0,
+        loading: false,
+    };
     app.finish_clipboard_paste(Ok(super::paste::Paste::Text("ignored".into())));
     assert_eq!(app.editor.lines().join("\n"), "");
     assert!(!app.clipboard_paste_pending);

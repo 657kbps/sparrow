@@ -1,5 +1,5 @@
 use super::{
-    compaction, markdown,
+    compaction, help, markdown,
     message_layout::MessageLayout,
     theme::{Role, Theme},
     thinking, tool,
@@ -115,6 +115,7 @@ fn item_style(item: &ConversationItem) -> ratatui::style::Style {
         ItemKind::Thinking => Theme::thinking(),
         ItemKind::ToolCall | ItemKind::ToolResult => Theme::tool(),
         ItemKind::Notice if compaction::is_compaction(item) => Theme::style(Role::Compaction),
+        ItemKind::Notice if help::is_help(item) => Theme::text(),
         ItemKind::Notice => Theme::error(),
         _ => Theme::style(Role::Assistant),
     }
@@ -122,6 +123,7 @@ fn item_style(item: &ConversationItem) -> ratatui::style::Style {
 
 fn message_content(item: &ConversationItem, width: u16, expanded: bool) -> Text<'static> {
     match item.kind {
+        ItemKind::Notice if help::is_help(item) => help::content(width),
         ItemKind::User | ItemKind::Notice => Text::from(markdown::sanitize(&item.text)),
         ItemKind::Assistant => markdown::render(&item.text, width),
         ItemKind::Thinking if expanded => Text::from(markdown::sanitize(&item.text)),

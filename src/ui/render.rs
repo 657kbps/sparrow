@@ -30,6 +30,7 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
             *frame.buffer_mut() = frozen.clone();
             app.selection.highlight(frame.buffer_mut());
             draw_notice(frame, app);
+            draw_menu(frame, app);
             return None;
         }
         app.selection.clear();
@@ -39,6 +40,7 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
     app.selection.capture(frame.buffer_mut(), selectable);
     app.selection.highlight(frame.buffer_mut());
     draw_notice(frame, app);
+    draw_menu(frame, app);
     cursor
 }
 
@@ -55,9 +57,10 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             popup.area.y.saturating_sub(area.y),
         );
         app.message_area = transcript;
-        app.cache.update_with_diagnostics(
+        app.cache.update_with_local_messages(
             &app.state,
             &app.diagnostics,
+            app.help.as_ref(),
             transcript,
             &mut app.scroll_from_bottom,
         );
@@ -73,16 +76,29 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     }
 
     let layout = InputLayout::new(area, editor_rows(&app.editor, area.width));
+    super::slash::sync(app);
     app.message_area = layout.transcript;
-    app.cache.update_with_diagnostics(
+    app.cache.update_with_local_messages(
         &app.state,
         &app.diagnostics,
+        app.help.as_ref(),
         layout.transcript,
         &mut app.scroll_from_bottom,
     );
     app.cache
         .draw(frame, layout.transcript, app.scroll_from_bottom);
-    (layout.draw(frame, app), layout.selectable())
+    let cursor = layout.draw(frame, app);
+    let mut selectable = layout.selectable();
+    // The popup covers messages without changing their viewport or scroll anchor.
+    selectable[0].height = selectable[0]
+        .height
+        .saturating_sub(super::slash::popup(app).height);
+    (cursor, selectable)
+}
+
+fn draw_menu(frame: &mut Frame, app: &App) {
+    // Draw last, above messages, selection highlights and notices.
+    app.slash.draw(frame, super::slash::popup(app));
 }
 
 /// Blank columns added on each side of the toast label.

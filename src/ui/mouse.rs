@@ -3,13 +3,19 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 pub fn handle(app: &mut App, mouse: MouseEvent) {
     let position = (mouse.column, mouse.row).into();
+    let over_menu = super::slash::popup(app).contains(position);
     match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) if over_menu => app.selection.clear(),
         MouseEventKind::Down(MouseButton::Left) => app.selection.start(position),
         MouseEventKind::Drag(MouseButton::Left) => app.selection.drag(position),
         MouseEventKind::Up(MouseButton::Left) => {
             let dragged = app.selection.is_dragging();
             app.clipboard = app.selection.finish(position);
-            if !dragged && app.clipboard.is_none() && matches!(app.screen, Screen::Conversation) {
+            if !dragged
+                && !over_menu
+                && app.clipboard.is_none()
+                && matches!(app.screen, Screen::Conversation)
+            {
                 app.cache.toggle_expansion(position);
             }
         }
@@ -26,6 +32,9 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
         return;
     }
     app.selection.clear();
+    if over_menu {
+        return;
+    }
     if app.state.permission_request.is_some() {
         if app.permission.area.contains(position) {
             app.permission.scroll = app.permission.scroll.saturating_add_signed(-delta);
@@ -38,7 +47,6 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
         Screen::Conversation if app.message_area.contains(position) => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(delta.into());
         }
-        Screen::Help { scroll } => *scroll = scroll.saturating_add_signed(-delta),
         Screen::Mcp {
             scroll,
             follow_selection,
