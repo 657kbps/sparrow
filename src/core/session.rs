@@ -18,6 +18,13 @@ pub struct ToolCall {
     pub name: String,
     pub arguments: String,
 }
+// The input measured by a main conversation request, not a title or summary request.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ContextUsage {
+    pub key: String,
+    pub input_bytes: u64,
+    pub prompt_tokens: u64,
+}
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Message {
@@ -33,6 +40,8 @@ pub struct Message {
     pub finished_at: Option<u64>,
     pub reasoning_finished_at: Option<u64>,
     pub tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsage>,
 }
 impl Message {
     pub fn user(text: String) -> Self {
@@ -344,6 +353,7 @@ impl Store {
         for message in &mut session.messages {
             if message.finished_at.is_none() && message.role != "user" {
                 message.tokens = None;
+                message.context_usage = None;
                 message.finished_at = Some(interrupted_at);
                 if message.role == "tool" {
                     message.is_error = true;

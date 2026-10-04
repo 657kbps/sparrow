@@ -1,12 +1,13 @@
 use super::{
     config::{Provider, Selection, credential},
-    session::{Message, Session, ToolCall, now},
+    session::{ContextUsage, Message, Session, ToolCall, now},
     tools,
 };
 use anyhow::{Context, Result, bail, ensure};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -18,19 +19,121 @@ pub fn system_prompt(cwd: &str, instructions: &str) -> String {
         "You are Sparrow, a coding assistant. Work in {cwd}.\n\nUse read to inspect files, bash to search and run commands, write only for new files or complete rewrites, and edit for unique non-overlapping exact replacements against the original file. Calls in one response may run concurrently: only batch independent bash/MCP calls, and put dependent host operations in separate turns. Built-in accesses to the same canonical file run in call order. Bash timeout is in seconds and defaults to 60; set timeout explicitly for longer commands. Use mcp to discover/describe configured tools before calling them. Do not automatically retry failed calls. Tools require host permission and are not sandboxed. Cancellation cannot undo filesystem changes; a file write already in progress is allowed to finish.\n\n{instructions}"
     )
 }
-pub fn estimate(session: &Session) -> u64 {
-    let bytes: usize = session.messages[session.first_kept..]
-        .iter()
-        .map(|m| {
-            m.text.len()
-                + m.reasoning.len()
-                + m.calls.iter().map(|c| c.arguments.len()).sum::<usize>()
-                + 64
-        })
-        .sum();
-    (bytes as u64).div_ceil(3)
-        + (session.instructions.len() + session.summary.len()) as u64 / 3
-        + 2048
+pub struct ContextEstimate {
+    measurement: ContextUsage,
+    reasoning_required: bool,
+    accepts_images: bool,
+    // Measured tokens / input bytes; without trustworthy usage, fall back to bytes / 3.
+    rate: (u64, u64),
+}
+impl ContextEstimate {
+    pub fn new(session: &Session, selection: &Selection, provider: &Provider) -> Self {
+        let compat = provider.compat.merged(&selection.model.compat);
+        let reasoning_required = compat
+            .requires_reasoning_content_on_assistant_messages
+            .unwrap_or(false);
+        let accepts_images = selection.model.input.iter().any(|input| input == "image");
+        let system = system_prompt(&session.cwd, &session.instructions);
+        let declarations = tools::declarations();
+        // Invalidate calibration when the model, request settings or compacted input changes.
+        // Do not include credentials in the saved fingerprint.
+        let key = format!(
+            "{:x}",
+            Sha256::digest(
+                json!({"provider":selection.provider,"api":provider.api,"url":provider.base_url,
+                    "model":selection.model.id,"thinking":selection.thinking,"compat":compat,
+                    "images":accepts_images,"system":system,"summary":session.summary,
+                    "first_kept":session.first_kept,"tools":declarations})
+                .to_string()
+            )
+        );
+        let mut estimate = Self {
+            measurement: ContextUsage {
+                key,
+                input_bytes: (system.len() + declarations.to_string().len() + 256) as u64,
+                prompt_tokens: 0,
+            },
+            reasoning_required,
+            accepts_images,
+            rate: (1, 3),
+        };
+        if !session.summary.is_empty() {
+            estimate.measurement.input_bytes +=
+                ("Previous conversation summary:\n".len() + session.summary.len() + 64) as u64;
+        }
+        estimate.measurement.input_bytes += session.messages[session.first_kept..]
+            .iter()
+            .map(|message| estimate.message_bytes(message))
+            .sum::<u64>();
+        let boundary = session.notices.iter().rev().find_map(|(index, notice)| {
+            (notice.status.as_deref() == Some("compacted")).then_some(*index)
+        });
+        // Legacy total_tokens has no original request fingerprint or input size.
+        // Session selection is mutable, so it cannot establish that old usage still applies.
+        let usage = session
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(index, message)| {
+                *index >= boundary.unwrap_or(session.first_kept)
+                    && message.role == "assistant"
+                    && message.finished_at.is_some()
+                    && !message.is_error
+            })
+            .find_map(|(_, message)| {
+                message
+                    .context_usage
+                    .as_ref()
+                    .filter(|usage| usage.prompt_tokens > 0)
+            });
+        if let Some(usage) = usage {
+            let tokens = usage.prompt_tokens;
+            let bytes = usage.input_bytes;
+            if usage.key == estimate.measurement.key
+                && bytes >= tokens
+                && bytes <= tokens.saturating_mul(8)
+                && bytes <= estimate.measurement.input_bytes
+            {
+                // Reject zero or implausible usage (including providers reporting only
+                // cached/marginal tokens). Never let such a sample remove the safety fallback.
+                estimate.rate = (tokens, bytes);
+            }
+        }
+        estimate
+    }
+    fn message_bytes(&self, message: &Message) -> u64 {
+        let mut bytes = message.wire(self.reasoning_required).to_string().len() as u64 + 32;
+        if self.accepts_images && !message.images.is_empty() {
+            // Vision tokenization is provider-specific; base64 is not tokenized as text.
+            // Use a bounded 1K–16K-token allowance per image until usage calibrates it.
+            bytes += message
+                .images
+                .iter()
+                .map(|image| {
+                    let size = image["image_url"]["url"]
+                        .as_str()
+                        .map_or_else(|| image.to_string().len(), str::len);
+                    size.clamp(3 * 1024, 3 * 16_384) as u64
+                })
+                .sum::<u64>()
+                + 96;
+        }
+        bytes
+    }
+    fn scale(&self, bytes: u64) -> u64 {
+        ((bytes as u128 * self.rate.0 as u128).div_ceil(self.rate.1 as u128)).min(u64::MAX as u128)
+            as u64
+    }
+    pub fn tokens(&self) -> u64 {
+        self.scale(self.measurement.input_bytes)
+    }
+    pub fn message_tokens(&self, message: &Message) -> u64 {
+        self.scale(self.message_bytes(message))
+    }
+    pub fn measurement(&self) -> ContextUsage {
+        self.measurement.clone()
+    }
 }
 pub fn request(session: &Session, selection: &Selection, provider: &Provider) -> Value {
     let compat = provider.compat.merged(&selection.model.compat);
@@ -60,7 +163,7 @@ pub fn request(session: &Session, selection: &Selection, provider: &Provider) ->
     let available = selection
         .model
         .context_window
-        .saturating_sub(estimate(session))
+        .saturating_sub(ContextEstimate::new(session, selection, provider).tokens())
         .max(1);
     let mut body = completion_request(
         selection,
@@ -358,6 +461,11 @@ pub fn apply_chunk(message: &mut Message, chunk: &Value) -> Result<()> {
         if total.is_some() {
             message.tokens = total;
         }
+        if let Some(tokens) = usage["prompt_tokens"].as_u64()
+            && let Some(context) = &mut message.context_usage
+        {
+            context.prompt_tokens = tokens;
+        }
     }
     let delta = &chunk["choices"][0]["delta"];
     if let Some(text) = delta["reasoning_content"]
@@ -397,6 +505,9 @@ pub fn apply_chunk(message: &mut Message, chunk: &Value) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+#[path = "context_estimate_test.rs"]
+mod context_estimate_tests;
 #[cfg(test)]
 #[path = "model_transport_test.rs"]
 mod transport_tests;

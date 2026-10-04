@@ -1,5 +1,7 @@
 use super::{Response, Service};
 use serde_json::{Value, json};
+#[path = "compaction_test.rs"]
+mod compaction_test;
 #[path = "completion_test.rs"]
 mod completion_test;
 #[path = "persistence_test.rs"]

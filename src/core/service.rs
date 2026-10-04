@@ -408,6 +408,7 @@ impl Service {
                 for message in &mut active.session.messages {
                     if message.role != "user" && message.finished_at.is_none() {
                         message.tokens = None;
+                        message.context_usage = None;
                         message.finished_at = Some(finished_at);
                         if message.role == "tool" {
                             message.text = "Tool execution interrupted".into();
@@ -560,12 +561,15 @@ impl Service {
             let body = {
                 let mut data = self.shared.data.lock().await;
                 let active = data.as_mut().context("Agent unavailable")?;
+                let estimate = model::ContextEstimate::new(&active.session, &selection, &provider);
                 ensure!(
-                    model::estimate(&active.session) < selection.model.context_window,
+                    estimate.tokens() < selection.model.context_window,
                     "Context is full; start a new session or enable compaction"
                 );
                 let body = model::request(&active.session, &selection, &provider);
-                active.session.messages.push(Message::assistant());
+                let mut message = Message::assistant();
+                message.context_usage = Some(estimate.measurement());
+                active.session.messages.push(message);
                 body
             };
             let mut last_update = Instant::now();
@@ -1296,12 +1300,13 @@ impl Service {
         let (body, cut, notice_index) = {
             let mut data = self.shared.data.lock().await;
             let active = data.as_mut().context("Agent unavailable")?;
-            let estimated = model::estimate(&active.session);
+            let estimate = model::ContextEstimate::new(&active.session, selection, provider);
             let reserve = config
                 .compaction
                 .reserve_tokens
                 .min(selection.model.context_window / 4);
-            if !force && estimated < selection.model.context_window.saturating_sub(reserve) {
+            if !force && estimate.tokens() < selection.model.context_window.saturating_sub(reserve)
+            {
                 return Ok(());
             }
             let keep = config
@@ -1311,15 +1316,10 @@ impl Service {
             let mut recent = 0;
             let mut cut = active.session.first_kept;
             for (index, message) in active.session.messages.iter().enumerate().rev() {
-                recent += (message.text.len()
-                    + message.reasoning.len()
-                    + message
-                        .calls
-                        .iter()
-                        .map(|c| c.arguments.len())
-                        .sum::<usize>()) as u64
-                    / 3
-                    + 32;
+                if index < active.session.first_kept {
+                    break;
+                }
+                recent += estimate.message_tokens(message);
                 if message.role == "user" {
                     cut = index;
                     if recent >= keep {
@@ -1331,15 +1331,10 @@ impl Service {
                 // A long single tool turn may be split before an assistant call, never a result.
                 recent = 0;
                 for (index, message) in active.session.messages.iter().enumerate().rev() {
-                    recent += (message.text.len()
-                        + message.reasoning.len()
-                        + message
-                            .calls
-                            .iter()
-                            .map(|c| c.arguments.len())
-                            .sum::<usize>()) as u64
-                        / 3
-                        + 32;
+                    if index < active.session.first_kept {
+                        break;
+                    }
+                    recent += estimate.message_tokens(message);
                     if message.role != "tool" && index > active.session.first_kept {
                         cut = index;
                         if recent >= keep {
