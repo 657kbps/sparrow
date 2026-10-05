@@ -64,6 +64,10 @@ impl PreparedTool {
 struct ToolPermission {
     checks: Vec<permissions::Check>,
     target: Option<PathBuf>,
+    /// The session approvals in force when the call was prepared. Carried here
+    /// so the execution-time recheck never acquires the coordinator's data lock,
+    /// which is held while tool futures are polled concurrently.
+    session: permissions::Ruleset,
 }
 
 // Opaque host tools may have arbitrary side effects. Keep them apart from file
@@ -90,7 +94,7 @@ struct PermissionReply {
 }
 struct PendingPermission {
     request: PermissionRequest,
-    grant: String,
+    rule: permissions::Rule,
     reply: oneshot::Sender<PermissionReply>,
 }
 struct Active {
@@ -106,7 +110,8 @@ struct Active {
     // Display-only notices: excluded from Session, saved history, and model inputs.
     retry_notices: Vec<(usize, crate::protocol::ConversationItem)>,
     permission: Option<PendingPermission>,
-    grants: HashSet<String>,
+    /// Session approvals, recorded as rules and appended after the config ones.
+    session_rules: permissions::Ruleset,
     cancel: CancellationToken,
     job: Option<tokio::task::JoinHandle<()>>,
     job_done: watch::Receiver<bool>,
@@ -359,7 +364,7 @@ impl Service {
             error: None,
             retry_notices: Vec::new(),
             permission: None,
-            grants: HashSet::new(),
+            session_rules: Vec::new(),
             cancel: CancellationToken::new(),
             job: None,
             job_done: watch::channel(true).1,
@@ -956,17 +961,14 @@ impl Service {
             }),
         );
         let result = async {
-            let cwd = PathBuf::from(
-                self.shared
-                    .data
-                    .lock()
-                    .await
-                    .as_ref()
-                    .context("Agent unavailable")?
-                    .session
-                    .cwd
-                    .clone(),
-            );
+            let (cwd, session) = {
+                let data = self.shared.data.lock().await;
+                let active = data.as_ref().context("Agent unavailable")?;
+                (
+                    PathBuf::from(active.session.cwd.clone()),
+                    active.session_rules.clone(),
+                )
+            };
             let original: Value =
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
             let (name, args, declaration) = if matches!(
@@ -985,40 +987,45 @@ impl Service {
             tools::validate(&name, &args)?;
             let mut approved = HashSet::new();
             for attempt in 0..16 {
-                let permission =
-                    self.tool_permission(&execution_call, &args, config, manager, &cwd)?;
-                // Denials take precedence over every approval, including session grants.
-                if let Some(check) = permission.checks.iter().find(|c| c.action == "deny") {
-                    bail!(
-                        "Permission denied: {}{}",
-                        check.rule,
-                        check
-                            .reason
-                            .as_ref()
-                            .map(|r| format!(" ({r})"))
-                            .unwrap_or_default()
-                    );
-                }
+                let permission = self
+                    .tool_permission(&execution_call, &args, config, manager, &cwd, &session)
+                    .await?;
+                // The gates arrive deny-first, and a denial outranks every
+                // approval, including a session grant.
                 let target = permission
                     .target
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let mut confirmed = false;
-                for check in permission.checks.iter().filter(|c| c.action == "ask") {
-                    let key = format!(
-                        "{}:{}:{}:{target}",
-                        check.surface,
-                        check.rule,
-                        check.command.as_deref().unwrap_or("")
-                    );
-                    if approved.contains(&key) {
-                        continue;
+                for check in &permission.checks {
+                    match check.state {
+                        permissions::State::Allow => {}
+                        permissions::State::Deny => bail!(
+                            "Permission denied: {}{}",
+                            check.rule,
+                            check
+                                .reason
+                                .as_ref()
+                                .map(|r| format!(" ({r})"))
+                                .unwrap_or_default()
+                        ),
+                        permissions::State::Ask => {
+                            let key = format!(
+                                "{}:{}:{}:{target}",
+                                check.surface,
+                                check.rule,
+                                check.command.as_deref().unwrap_or("")
+                            );
+                            if approved.contains(&key) {
+                                continue;
+                            }
+                            self.authorize(&execution_call, &args, check.clone(), cancel)
+                                .await?;
+                            approved.insert(key);
+                            confirmed = true;
+                        }
                     }
-                    self.authorize(&execution_call, &args, check.clone(), cancel)
-                        .await?;
-                    approved.insert(key);
-                    confirmed = true;
                 }
                 // Re-evaluate after waiting: the target or its symlinks may have changed.
                 if !confirmed {
@@ -1055,13 +1062,14 @@ impl Service {
             }),
         }
     }
-    fn tool_permission(
+    async fn tool_permission(
         &self,
         call: &ToolCall,
         args: &Value,
         config: &Config,
         manager: &Manager,
         cwd: &Path,
+        session: &permissions::Ruleset,
     ) -> Result<ToolPermission> {
         let target = args["path"]
             .as_str()
@@ -1069,10 +1077,11 @@ impl Service {
             .map(|path| permissions::canonical(&permissions::resolve(path, cwd, &self.shared.home)))
             .transpose()?;
         Ok(ToolPermission {
-            checks: self.tool_checks(config, manager, &call.name, args, cwd)?,
+            checks: self.tool_checks(config, manager, &call.name, args, cwd, session)?,
             // MCP may affect more than its optional path argument; it stays opaque
             // for scheduling, but the path is still part of permission verification.
             target,
+            session: session.to_vec(),
         })
     }
     /// Run one prepared call against the host.
@@ -1115,7 +1124,15 @@ impl Service {
                 );
             }
             ensure!(
-                self.tool_permission(&execution_call, &prepared.args, config, manager, cwd)?
+                self.tool_permission(
+                    &execution_call,
+                    &prepared.args,
+                    config,
+                    manager,
+                    cwd,
+                    &prepared.permission.session,
+                )
+                .await?
                     == prepared.permission,
                 "Permission target or rules changed before execution; submit a new call"
             );
@@ -1238,44 +1255,17 @@ impl Service {
         tool: &str,
         args: &Value,
         cwd: &Path,
+        session: &permissions::Ruleset,
     ) -> Result<Vec<permissions::Check>> {
-        if tool != "mcp" {
-            return permissions::evaluate(&config.permission, tool, args, cwd, &self.shared.home);
-        }
-        let qualified = args["tool"]
-            .as_str()
-            .or_else(|| args["describe"].as_str())
-            .and_then(|t| t.split_once(':'))
-            .map(|(s, _)| s);
-        let server = qualified
-            .or_else(|| args["server"].as_str())
-            .or_else(|| args["connect"].as_str());
-        let servers = match server {
-            Some(server) => vec![server.to_owned()],
-            None if args.get("search").is_some() => manager
-                .snapshots()
-                .into_iter()
-                .filter(|s| s.enabled)
-                .map(|s| s.name)
-                .collect(),
-            None => vec![],
-        };
-        if servers.is_empty() {
-            return permissions::evaluate(&config.permission, tool, args, cwd, &self.shared.home);
-        }
-        let mut checks = vec![];
-        for server in servers {
-            let mut normalized = args.clone();
-            normalized["server"] = json!(server);
-            checks.extend(permissions::evaluate(
-                &config.permission,
-                tool,
-                &normalized,
-                cwd,
-                &self.shared.home,
-            )?);
-        }
-        Ok(checks)
+        let servers: Vec<String> = manager
+            .snapshots()
+            .into_iter()
+            .filter(|server| server.enabled)
+            .map(|server| server.name)
+            .collect();
+        let policy = permissions::Policy::new(&config.permission, cwd, &self.shared.home, servers)?
+            .with_session(session.clone());
+        policy.gates(tool, args)
     }
     async fn authorize(
         &self,
@@ -1284,27 +1274,22 @@ impl Service {
         check: permissions::Check,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let grant = format!(
-            "{}:{}:{}:{}",
-            call.name,
-            check.surface,
-            check.rule,
-            if check.request_only {
-                // Keep only an exact-request digest, not another resident command/argument copy.
-                use sha2::Digest;
-                format!("{:x}", sha2::Sha256::digest(args.to_string().as_bytes()))
-            } else {
-                String::new()
-            }
-        );
+        let rule = {
+            let data = self.shared.data.lock().await;
+            let active = data.as_ref().context("Agent unavailable")?;
+            let policy = permissions::Policy::new(
+                &active.config.permission,
+                &PathBuf::from(active.session.cwd.clone()),
+                &self.shared.home,
+                Vec::new(),
+            )?;
+            policy.session_rule(&check)
+        };
         let id = uuid::Uuid::new_v4().to_string();
         let (send, mut receive) = oneshot::channel();
         let timeout_ms = {
             let mut data = self.shared.data.lock().await;
             let active = data.as_mut().context("Agent unavailable")?;
-            if active.grants.contains(&grant) {
-                return Ok(());
-            }
             active.permission = Some(PendingPermission {
                 request: PermissionRequest {
                     id: id.clone(),
@@ -1320,7 +1305,7 @@ impl Service {
                         PermissionScope::Rules
                     },
                 },
-                grant,
+                rule,
                 reply: send,
             });
             self.changed();
@@ -1375,10 +1360,10 @@ impl Service {
                 reason: params["reason"].as_str().map(|r| r.trim().to_owned()),
             })
             .map_err(|_| anyhow::anyhow!("Permission request is no longer active"))?;
-        // Commit the grant under the same lock as the reply, before any later
-        // authorization can publish another request for this rule.
+        // Commit the session rule under the same lock as the reply, before any
+        // later authorization can publish another request for this rule.
         if decision == "allow_session" {
-            active.grants.insert(pending.grant);
+            active.session_rules.push(pending.rule);
         }
         self.changed();
         Ok(())
@@ -1461,7 +1446,7 @@ impl Service {
         active.retry_notices.clear();
         active.prompts = prompts;
         active.selection = selection;
-        active.grants.clear();
+        active.session_rules.clear();
         active.error = None;
         active.directory_error = directory_error;
         active.permission = None;
@@ -1541,7 +1526,7 @@ impl Service {
         active.prompts = prompts;
         active.selection = selection;
         active.mcp = manager;
-        active.grants.clear();
+        active.session_rules.clear();
         // A newly enabled auxiliary model can title a session whose first user message is already saved.
         self.schedule_title(active).await;
         self.changed();
@@ -1840,19 +1825,17 @@ mod title_test;
 mod permission_grant_tests {
     use super::*;
 
-    fn check(request_only: bool) -> permissions::Check {
-        permissions::Check {
-            action: "ask".into(),
-            rule: "bash: git commit *".into(),
-            surface: "bash".into(),
-            command: Some("git commit -m first".into()),
-            request_only,
-            reason: None,
-        }
+    /// A config-rule-driven ask on the bash surface.
+    fn check(request_only: bool, command: &str) -> permissions::Check {
+        let rule = permissions::Rule::new("bash", "git commit *", permissions::State::Ask);
+        let mut check =
+            permissions::Check::from_rule("bash", "bash", &rule, Some(command.to_string()));
+        check.request_only = request_only;
+        check.with_command(Some(command.to_string()))
     }
 
     #[tokio::test]
-    async fn session_grants_are_available_before_the_confirmation_waiter_resumes() {
+    async fn session_grants_are_recorded_before_the_confirmation_waiter_resumes() {
         for request_only in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let service = Service::new(root.path().into(), root.path().into()).unwrap();
@@ -1867,8 +1850,12 @@ mod permission_grant_tests {
                 arguments: String::new(),
             };
             let first_args = json!({"command":"git commit -m first"});
-            let mut first =
-                Box::pin(service.authorize(&call, &first_args, check(request_only), &cancel));
+            let mut first = Box::pin(service.authorize(
+                &call,
+                &first_args,
+                check(request_only, "git commit -m first"),
+                &cancel,
+            ));
             assert!(futures_util::poll!(first.as_mut()).is_pending());
             let request = service.state().await.unwrap().permission_request.unwrap();
             service
@@ -1880,20 +1867,34 @@ mod permission_grant_tests {
                 .unwrap();
 
             // Do not poll the first waiter again: accepting the response must
-            // already make its grant visible to later authorization checks.
+            // already have recorded the session rule, so a policy rebuilt from
+            // the recorded rules resolves the next call without asking.
             let next_args = if request_only {
                 first_args.clone()
             } else {
                 json!({"command":"git commit -m second"})
             };
-            let mut next_check = check(request_only);
-            next_check.command = Some(next_args["command"].as_str().unwrap().into());
-            let mut next = Box::pin(service.authorize(&call, &next_args, next_check, &cancel));
-            assert!(matches!(
-                futures_util::poll!(next.as_mut()),
-                std::task::Poll::Ready(Ok(()))
-            ));
-            assert!(service.state().await.unwrap().permission_request.is_none());
+            let session = service
+                .shared
+                .data
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .session_rules
+                .clone();
+            assert_eq!(session.len(), 1);
+            let policy =
+                permissions::Policy::new(&json!({}), root.path(), &service.shared.home, Vec::new())
+                    .unwrap()
+                    .with_session(session);
+            let gates = policy.gates("bash", &next_args).unwrap();
+            assert!(
+                gates
+                    .iter()
+                    .all(|gate| gate.state == permissions::State::Allow),
+                "{gates:?}"
+            );
             assert!(first.await.is_ok());
             service.close().await.unwrap();
         }
@@ -1914,7 +1915,8 @@ mod permission_grant_tests {
             arguments: String::new(),
         };
         let args = json!({"command":"git commit -m first"});
-        let mut first = Box::pin(service.authorize(&call, &args, check(false), &cancel));
+        let mut first =
+            Box::pin(service.authorize(&call, &args, check(false, "git commit -m first"), &cancel));
         assert!(futures_util::poll!(first.as_mut()).is_pending());
         let request = service.state().await.unwrap().permission_request.unwrap();
         drop(first);
@@ -1935,7 +1937,7 @@ mod permission_grant_tests {
                 .await
                 .as_ref()
                 .unwrap()
-                .grants
+                .session_rules
                 .is_empty()
         );
         service.close().await.unwrap();
@@ -1961,8 +1963,12 @@ mod permission_grant_tests {
                 arguments: String::new(),
             };
             let first_args = json!({"command":"git commit -m first"});
-            let mut first =
-                Box::pin(service.authorize(&call, &first_args, check(request_only), &cancel));
+            let mut first = Box::pin(service.authorize(
+                &call,
+                &first_args,
+                check(request_only, "git commit -m first"),
+                &cancel,
+            ));
             assert!(futures_util::poll!(first.as_mut()).is_pending());
             let request = service.state().await.unwrap().permission_request.unwrap();
             service
@@ -1975,9 +1981,12 @@ mod permission_grant_tests {
             assert_eq!(first.await.is_err(), decision == "deny");
 
             let next_args = json!({"command":"git commit -m second"});
-            let mut next_check = check(request_only);
-            next_check.command = Some(next_args["command"].as_str().unwrap().into());
-            let mut next = Box::pin(service.authorize(&call, &next_args, next_check, &cancel));
+            let mut next = Box::pin(service.authorize(
+                &call,
+                &next_args,
+                check(request_only, "git commit -m second"),
+                &cancel,
+            ));
             assert!(futures_util::poll!(next.as_mut()).is_pending());
             let request = service.state().await.unwrap().permission_request.unwrap();
             service

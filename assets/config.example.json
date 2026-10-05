@@ -54,23 +54,14 @@
       "*.env": "deny",
       "*.env.example": "allow"
     },
-    "path_read": {
-      "*": "allow",
-      "*.env": "deny",
-      "*.env.example": "allow"
-    },
     "path_write": {
-      "*": "allow",
-      "*.env": "deny",
-      "*.env.example": "allow"
+      "*.env.example": "ask"
     },
     "external_directory": "ask",
     "external_directory_read": {
-      "*": "ask",
       "~/Documents/reference/*": "allow"
     },
     "external_directory_write": {
-      "*": "ask",
       "~/.ssh/*": "deny"
     },
     "mcp": {

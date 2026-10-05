@@ -1,0 +1,95 @@
+//! The surface vocabulary: path-bearing tools, the directional capability
+//! axis, and the family/member relation that lets a bare `path` or
+//! `external_directory` query fold over its two directions.
+//!
+//! Mirrors pi-permission-system's `src/access-intent/path-surfaces.ts`.
+
+/// File tools that only read - never write - the filesystem.
+pub const READ_ONLY_PATH_BEARING_TOOLS: [&str; 1] = ["read"];
+
+/// The two surface families that carry the read/write capability axis.
+const DIRECTIONAL_FAMILIES: [&str; 2] = ["path", "external_directory"];
+
+/// The capability suffixes, in pi-permission-system's normative order.
+pub const CAPABILITY_SUFFIXES: [&str; 2] = ["_read", "_write"];
+
+/// A filesystem effect an access can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Read,
+    Write,
+}
+
+/// An effect attribution, including the fail-closed base case.
+///
+/// `Unproven` is not a third effect: it is the absence of a proof, and it
+/// consults both directional surfaces, most-restrictive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttributedEffect {
+    Proven(Effect),
+    Unproven,
+}
+
+/// The narrowest surface in `family` that an attributed effect names.
+pub fn surface_for_effect(family: &str, effect: AttributedEffect) -> String {
+    match effect {
+        AttributedEffect::Proven(Effect::Read) => format!("{family}_read"),
+        AttributedEffect::Proven(Effect::Write) => format!("{family}_write"),
+        AttributedEffect::Unproven => family.to_string(),
+    }
+}
+
+/// The narrowest surface in `family` that a tool's identity proves.
+///
+/// A read-only file tool proves a read, `write` proves a write, and everything
+/// else - `edit` (which does both), an MCP tool, an extension tool - proves
+/// nothing and reaches the bare family, whose members fold most-restrictive.
+pub fn surface_for_tool(family: &str, tool: &str) -> String {
+    if READ_ONLY_PATH_BEARING_TOOLS.contains(&tool) {
+        return format!("{family}_read");
+    }
+    if tool == "write" {
+        return format!("{family}_write");
+    }
+    family.to_string()
+}
+
+/// A family name's directional members, or `None` when `surface` is not a
+/// family name (a directional member itself, or any non-path surface).
+pub fn family_members(surface: &str) -> Option<(String, String)> {
+    if !DIRECTIONAL_FAMILIES.contains(&surface) {
+        return None;
+    }
+    let [read, write] = CAPABILITY_SUFFIXES;
+    Some((format!("{surface}{read}"), format!("{surface}{write}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_identity_selects_the_narrowest_surface() {
+        assert_eq!(surface_for_tool("path", "read"), "path_read");
+        assert_eq!(surface_for_tool("path", "write"), "path_write");
+        assert_eq!(surface_for_tool("path", "edit"), "path");
+        assert_eq!(
+            surface_for_tool("external_directory", "read"),
+            "external_directory_read"
+        );
+        assert_eq!(
+            surface_for_tool("external_directory", "mcp"),
+            "external_directory"
+        );
+    }
+
+    #[test]
+    fn families_expand_into_directional_members() {
+        assert_eq!(
+            family_members("path"),
+            Some(("path_read".to_string(), "path_write".to_string()))
+        );
+        assert_eq!(family_members("read"), None);
+        assert_eq!(family_members("path_write"), None);
+    }
+}
