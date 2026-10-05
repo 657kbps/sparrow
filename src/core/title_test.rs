@@ -211,10 +211,7 @@ impl Fixture {
             .find(|(_, _, body)| body["model"] == "title")
             .unwrap()
             .2;
-        assert_eq!(
-            quoted_transcript(body),
-            json!([{"role":"user","content":"请修复请求问题"}])
-        );
+        assert_eq!(titled_input(body), "请修复请求问题");
     }
     async fn wait_count(&self, counter: &AtomicUsize, expected: usize) {
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -247,8 +244,13 @@ impl Fixture {
         let _ = self.server.await;
     }
 }
-fn quoted_transcript(body: &Value) -> Value {
-    serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap()
+fn titled_input(body: &Value) -> String {
+    let content = body["messages"][1]["content"].as_str().unwrap();
+    content
+        .strip_prefix("<user_message>\n")
+        .and_then(|text| text.strip_suffix("\n</user_message>"))
+        .unwrap_or_else(|| panic!("untagged title input: {content}"))
+        .to_string()
 }
 
 #[tokio::test]
@@ -325,9 +327,12 @@ async fn title_uses_only_the_first_user_message_with_a_separate_tool_free_model(
     assert_eq!(body["max_completion_tokens"], 256);
     assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
     assert_eq!(body["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        quoted_transcript(body),
-        json!([{"role":"user","content":"请修复请求问题"}])
+    assert_eq!(titled_input(body), "请修复请求问题");
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("automated session title generator")
     );
     let wire = body.to_string();
     for excluded in [
@@ -505,10 +510,7 @@ async fn exit_interrupts_titles_and_resume_retries_only_the_original_first_messa
         .filter(|(_, _, b)| b["model"] == "title")
         .collect();
     assert_eq!(bodies.len(), 2);
-    assert_eq!(
-        quoted_transcript(&bodies[0].2),
-        quoted_transcript(&bodies[1].2)
-    );
+    assert_eq!(titled_input(&bodies[0].2), titled_input(&bodies[1].2));
     assert!(!bodies[1].2.to_string().contains("later user message"));
     drop(requests);
     f.mock.permits.add_permits(1);
@@ -561,10 +563,7 @@ async fn reload_enabling_auxiliary_model_generates_missing_title_from_the_first_
             .find(|(_, _, body)| body["model"] == "title")
             .unwrap()
             .2;
-        assert_eq!(
-            quoted_transcript(body),
-            json!([{"role":"user", "content":"original first user"}])
-        );
+        assert_eq!(titled_input(body), "original first user");
         drop(requests);
 
         f.mock.permits.add_permits(1);
@@ -705,10 +704,7 @@ async fn failed_first_reply_still_titles_the_session_from_the_first_message() {
         .find(|(_, _, body)| body["model"] == "title")
         .unwrap()
         .2;
-    assert_eq!(
-        quoted_transcript(body),
-        json!([{"role":"user","content":"failed first user"}])
-    );
+    assert_eq!(titled_input(body), "failed first user");
     drop(requests);
     f.mock.permits.add_permits(1);
     f.finished_titles().await;

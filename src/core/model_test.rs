@@ -38,7 +38,7 @@ fn worktree_context_survives_protocol_fallbacks_and_instruction_updates() {
             let request = request(&session, &selection, &provider);
             let latest = request.instructions();
             for required in [
-                "You are Sparrow",
+                "You are a coding assistant",
                 "reloaded rules",
                 "Do not assume",
                 "baseline-commit",
@@ -55,8 +55,10 @@ fn worktree_context_survives_protocol_fallbacks_and_instruction_updates() {
             let branch = branch_request("quoted task", None, &selection, &provider);
             assert!(branch.tools.is_empty());
             let body = protocol::prepare(&provider, &branch).unwrap().request.body;
-            assert!(body.to_string().contains("Generate a git branch name"));
-            assert!(!body.to_string().contains("worktree rules"));
+            let encoded = body.to_string();
+            assert!(encoded.contains("Generate a git branch name"));
+            assert!(encoded.contains("<requirement>\\nquoted task\\n</requirement>"));
+            assert!(!encoded.contains("worktree rules"));
             let retry = branch_request(
                 "quoted task",
                 Some((
@@ -72,6 +74,9 @@ fn worktree_context_survives_protocol_fallbacks_and_instruction_updates() {
             assert!(encoded.contains("previous answer"));
             assert!(encoded.contains("2–3 English words"));
             assert!(encoded.contains("A previous answer was rejected"));
+            assert!(encoded.contains("<previous_output>"));
+            assert!(encoded.contains("<previous_output>\\nprevious answer\\n</previous_output>"));
+            assert!(encoded.contains("<rejection>"));
             assert!(!encoded.contains("worktree rules"));
         }
     }
@@ -181,6 +186,14 @@ fn title_requests_honor_provider_compatibility_without_tools_or_reasoning_histor
     assert!(!body.to_string().contains("reasoning_content"));
     assert_eq!(body["messages"][0]["role"], "system");
     assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    let title_instructions = body["messages"][0]["content"].as_str().unwrap();
+    assert!(title_instructions.starts_with("You are an automated session title generator."));
+    assert!(title_instructions.contains("Strictly between 2 and 15 words"));
+    assert!(title_instructions.contains("General Inquiry"));
+    assert_eq!(
+        body["messages"][1]["content"],
+        "<user_message>\nuser\n</user_message>"
+    );
     selection.thinking = "medium".into();
     let body = encoded_title_request("user", &selection, provider);
     assert_eq!(body["thinking"]["type"], "enabled");

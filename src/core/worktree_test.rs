@@ -557,7 +557,8 @@ async fn rejected_branch_names_are_retried_with_the_error_before_failing() {
     assert_eq!(state.items[0].status.as_deref(), Some("worktreeCreated"));
     let requests = mock.requests.lock().await;
     assert_eq!(requests.len(), 3);
-    assert!(!requests[0].to_string().contains("previousOutput"));
+    assert!(!requests[0].to_string().contains("<previous_output>"));
+    assert!(requests[0].to_string().contains("<requirement>"));
     let retry = requests[1].to_string();
     assert!(retry.contains("Here is a branch name that describes your requirement"));
     assert!(retry.contains("Branch model must return 2–3 English words, at most 64 characters"));
@@ -682,7 +683,8 @@ async fn empty_branch_outputs_are_corrected_once_with_an_accurate_error() {
         );
         let requests = mock.requests.lock().await;
         let retry = requests[1].to_string();
-        assert!(retry.contains("previousOutput"));
+        assert!(retry.contains("<previous_output>"));
+        assert!(retry.contains("<rejection>"));
         assert!(retry.contains("Branch model returned an empty branch name"));
         assert!(!retry.contains("empty summary"));
         drop(requests);
