@@ -4,8 +4,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin, Position, Rect},
-    style::Modifier,
-    text::{Line, Span, Text},
+    style::{Color, Modifier, Style},
+    text::{Line, Text},
     widgets::{Block, Clear, Paragraph, Wrap},
 };
 use ratatui_textarea::TextArea;
@@ -225,6 +225,13 @@ fn session_label(request: &PermissionRequest) -> String {
     format!("Yes, allow {} {pattern:?} for this session", request.tool)
 }
 
+/// Matches the selected slash menu row: a bright band with dark text.
+fn selected_style() -> Style {
+    Style::default()
+        .bg(Color::Rgb(224, 224, 224))
+        .fg(Color::Rgb(32, 32, 32))
+}
+
 fn options(app: &App, request: &PermissionRequest) -> Text<'static> {
     let labels = [
         "Yes".to_owned(),
@@ -236,22 +243,12 @@ fn options(app: &App, request: &PermissionRequest) -> Text<'static> {
         .iter()
         .zip(labels)
         .map(|(choice, label)| {
-            let selected = app.permission.selected == *choice;
-            Line::from(vec![
-                Span::styled(
-                    if selected { "▶ " } else { "  " },
-                    if selected {
-                        Theme::accent()
-                    } else {
-                        Theme::panel()
-                    },
-                ),
-                Span::raw(format!(
-                    "({}) {}",
-                    choice.letter(),
-                    markdown::sanitize(&label)
-                )),
-            ])
+            let text = format!("({}) {}", choice.letter(), markdown::sanitize(&label));
+            if app.permission.selected == *choice {
+                Line::styled(text, selected_style())
+            } else {
+                Line::styled(text, Theme::panel())
+            }
         })
         .collect();
     lines.push(Line::from(""));
@@ -381,29 +378,56 @@ impl PermissionLayout {
         let cursor = if let Some(reason) = &app.permission.reason {
             let rows =
                 Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(parts[2]);
-            frame.render_widget(
-                Paragraph::new("Reason (sent to model):").style(Theme::muted()),
-                rows[0],
-            );
+            frame.render_widget(Paragraph::new("Reason").style(Theme::muted()), rows[0]);
             frame.render_widget(reason, rows[1]);
             input::cursor_position(frame, rows[1])
         } else {
-            let index = CHOICES
+            let selected = CHOICES
                 .iter()
                 .position(|choice| *choice == app.permission.selected)
                 .unwrap();
-            let selected_row = Paragraph::new(Text::from(self.options.lines[..index].to_vec()))
-                .wrap(Wrap { trim: false })
-                .line_count(parts[2].width.max(1));
-            let paragraph = Paragraph::new(self.options).wrap(Wrap { trim: false });
-            let maximum = paragraph
-                .line_count(parts[2].width.max(1))
-                .saturating_sub(usize::from(parts[2].height));
-            let offset = selected_row.min(maximum).min(u16::MAX as usize) as u16;
-            frame.render_widget(
-                paragraph.style(Theme::panel()).scroll((offset, 0)),
-                parts[2],
-            );
+            let width = parts[2].width.max(1);
+            let heights: Vec<usize> = self
+                .options
+                .lines
+                .iter()
+                .map(|line| {
+                    Paragraph::new(line.clone())
+                        .wrap(Wrap { trim: false })
+                        .line_count(width)
+                })
+                .collect();
+            let rows_before: usize = heights[..selected].iter().sum();
+            let total: usize = heights.iter().sum();
+            let maximum = total.saturating_sub(usize::from(parts[2].height));
+            let offset = rows_before.min(maximum).min(u16::MAX as usize) as u16;
+            // Each option owns its rows like a slash menu entry: the selection is a
+            // full-width highlight band instead of a left arrow marker.
+            let mut top = i64::from(parts[2].y) - i64::from(offset);
+            for (index, line) in self.options.lines.iter().enumerate() {
+                let bottom = top + heights[index] as i64;
+                let visible_top = top.max(i64::from(parts[2].y));
+                let visible_bottom = bottom.min(i64::from(parts[2].bottom()));
+                if visible_bottom > visible_top {
+                    let rows = (visible_bottom - visible_top) as u16;
+                    let style = if index == selected {
+                        selected_style()
+                    } else {
+                        Theme::panel()
+                    };
+                    frame.render_widget(
+                        Block::default().style(style),
+                        Rect::new(self.area.x, visible_top as u16, self.area.width, rows),
+                    );
+                    frame.render_widget(
+                        Paragraph::new(line.clone())
+                            .wrap(Wrap { trim: false })
+                            .scroll(((visible_top - top) as u16, 0)),
+                        Rect::new(parts[2].x, visible_top as u16, parts[2].width, rows),
+                    );
+                }
+                top = bottom;
+            }
             None
         };
         frame.render_widget(self.hint.style(Theme::muted()), parts[3]);

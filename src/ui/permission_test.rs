@@ -33,13 +33,15 @@ fn draw(app: &mut App, width: u16, height: u16) -> (Buffer, Option<Position>) {
     (terminal.backend().buffer().clone(), cursor)
 }
 
+fn row(buffer: &Buffer, y: u16) -> String {
+    (buffer.area.x..buffer.area.right())
+        .map(|x| buffer[(x, y)].symbol())
+        .collect()
+}
+
 fn text(buffer: &Buffer) -> String {
     (buffer.area.y..buffer.area.bottom())
-        .map(|y| {
-            (buffer.area.x..buffer.area.right())
-                .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>()
-        })
+        .map(|y| row(buffer, y))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -90,6 +92,41 @@ fn every_letter_selects_then_requires_the_same_letter_or_enter_to_confirm() {
             } if actual == decision)
             );
         }
+    }
+}
+
+#[test]
+fn selected_options_use_the_slash_menu_highlight_without_a_left_arrow() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = App::new(state(Some("one")));
+    let (bright, dark) = (
+        ratatui::style::Color::Rgb(224, 224, 224),
+        ratatui::style::Color::Rgb(32, 32, 32),
+    );
+    for label in [
+        "(y) Yes",
+        "(s) Yes, allow bash",
+        "(n) No",
+        "(r) No, provide reason",
+    ] {
+        let (buffer, _) = draw(&mut app, 100, 40);
+        assert!(!text(&buffer).contains('▶'));
+        let mut highlighted = 0;
+        for y in app.permission.area.y..app.permission.area.bottom() - 1 {
+            if buffer[(0, y)].bg == bright {
+                highlighted += 1;
+                assert!(row(&buffer, y).contains(label));
+                for x in 0..100 {
+                    assert_eq!((buffer[(x, y)].fg, buffer[(x, y)].bg), (dark, bright));
+                }
+            } else {
+                for x in 0..100 {
+                    assert_eq!(buffer[(x, y)].bg, Theme::panel().bg.unwrap());
+                }
+            }
+        }
+        assert_eq!(highlighted, 1);
+        app.handle(key(KeyCode::Down), &tx);
     }
 }
 
@@ -162,7 +199,8 @@ fn reason_entry_accepts_multiline_paste_and_sends_the_reason_without_replacing_t
     assert!(app.permission.reason.is_some());
     app.handle(Event::Paste(" use cargo\r\nnot shell ".into()), &tx);
     let (buffer, cursor) = draw(&mut app, 100, 32);
-    assert!(text(&buffer).contains("Reason (sent to model)"));
+    assert!(text(&buffer).contains("Reason"));
+    assert!(!text(&buffer).contains("sent to model"));
     assert!(cursor.is_some());
     app.handle(key(KeyCode::Enter), &tx);
     assert!(
@@ -251,7 +289,13 @@ fn bottom_overlay_keeps_the_transcript_and_directory_but_covers_the_editor_and_s
     assert_eq!(app.permission.area.bottom(), 39);
     assert_eq!(app.message_area.bottom(), app.permission.area.y);
     assert!(cursor.is_none());
+    let bright = ratatui::style::Color::Rgb(224, 224, 224);
     for y in app.permission.area.y..app.permission.area.bottom() - 1 {
+        if buffer[(0, y)].bg == bright {
+            // The selected option is a bright slash-menu style band.
+            assert!(row(&buffer, y).contains("(y) Yes"));
+            continue;
+        }
         for x in 0..100 {
             assert_eq!(buffer[(x, y)].bg, Theme::panel().bg.unwrap());
         }
