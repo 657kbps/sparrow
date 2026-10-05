@@ -90,6 +90,7 @@ struct PermissionReply {
 }
 struct PendingPermission {
     request: PermissionRequest,
+    grant: String,
     reply: oneshot::Sender<PermissionReply>,
 }
 struct Active {
@@ -1309,6 +1310,7 @@ impl Service {
                         PermissionScope::Rules
                     },
                 },
+                grant,
                 reply: send,
             });
             self.changed();
@@ -1342,16 +1344,6 @@ impl Service {
                     .unwrap_or_default()
             );
         }
-        if response.decision == "allow_session" {
-            self.shared
-                .data
-                .lock()
-                .await
-                .as_mut()
-                .context("Agent unavailable")?
-                .grants
-                .insert(grant);
-        }
         Ok(())
     }
     async fn respond(&self, params: &Value) -> Result<()> {
@@ -1364,17 +1356,20 @@ impl Service {
                 .is_some_and(|p| p.request.id == params["id"].as_str().unwrap_or("")),
             "Permission request is no longer active"
         );
+        let decision = params["decision"].as_str().context("Missing decision")?;
         let pending = active.permission.take().unwrap();
         pending
             .reply
             .send(PermissionReply {
-                decision: params["decision"]
-                    .as_str()
-                    .context("Missing decision")?
-                    .into(),
+                decision: decision.into(),
                 reason: params["reason"].as_str().map(|r| r.trim().to_owned()),
             })
             .map_err(|_| anyhow::anyhow!("Permission request is no longer active"))?;
+        // Commit the grant under the same lock as the reply, before any later
+        // authorization can publish another request for this rule.
+        if decision == "allow_session" {
+            active.grants.insert(pending.grant);
+        }
         self.changed();
         Ok(())
     }
@@ -1830,6 +1825,163 @@ async fn instructions(home: &Path, cwd: &Path) -> Result<String> {
 #[cfg(test)]
 #[path = "title_test.rs"]
 mod title_test;
+
+#[cfg(test)]
+mod permission_grant_tests {
+    use super::*;
+
+    fn check(request_only: bool) -> permissions::Check {
+        permissions::Check {
+            action: "ask".into(),
+            rule: "bash: git commit *".into(),
+            surface: "bash".into(),
+            command: Some("git commit -m first".into()),
+            request_only,
+            reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_grants_are_available_before_the_confirmation_waiter_resumes() {
+        for request_only in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let service = Service::new(root.path().into(), root.path().into()).unwrap();
+            service
+                .call("agent.initialize", json!({"resume":false}))
+                .await
+                .unwrap();
+            let cancel = CancellationToken::new();
+            let call = ToolCall {
+                id: "first".into(),
+                name: "bash".into(),
+                arguments: String::new(),
+            };
+            let first_args = json!({"command":"git commit -m first"});
+            let mut first =
+                Box::pin(service.authorize(&call, &first_args, check(request_only), &cancel));
+            assert!(futures_util::poll!(first.as_mut()).is_pending());
+            let request = service.state().await.unwrap().permission_request.unwrap();
+            service
+                .call(
+                    "permission.respond",
+                    json!({"id":request.id,"decision":"allow_session"}),
+                )
+                .await
+                .unwrap();
+
+            // Do not poll the first waiter again: accepting the response must
+            // already make its grant visible to later authorization checks.
+            let next_args = if request_only {
+                first_args.clone()
+            } else {
+                json!({"command":"git commit -m second"})
+            };
+            let mut next_check = check(request_only);
+            next_check.command = Some(next_args["command"].as_str().unwrap().into());
+            let mut next = Box::pin(service.authorize(&call, &next_args, next_check, &cancel));
+            assert!(matches!(
+                futures_util::poll!(next.as_mut()),
+                std::task::Poll::Ready(Ok(()))
+            ));
+            assert!(service.state().await.unwrap().permission_request.is_none());
+            assert!(first.await.is_ok());
+            service.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_confirmations_do_not_create_session_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(root.path().into(), root.path().into()).unwrap();
+        service
+            .call("agent.initialize", json!({"resume":false}))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let call = ToolCall {
+            id: "first".into(),
+            name: "bash".into(),
+            arguments: String::new(),
+        };
+        let args = json!({"command":"git commit -m first"});
+        let mut first = Box::pin(service.authorize(&call, &args, check(false), &cancel));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        let request = service.state().await.unwrap().permission_request.unwrap();
+        drop(first);
+        assert!(
+            service
+                .call(
+                    "permission.respond",
+                    json!({"id":request.id,"decision":"allow_session"})
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .shared
+                .data
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .grants
+                .is_empty()
+        );
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn once_denials_and_exact_request_grants_do_not_approve_other_requests() {
+        for (decision, request_only) in [
+            ("allow_once", false),
+            ("deny", false),
+            ("allow_session", true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let service = Service::new(root.path().into(), root.path().into()).unwrap();
+            service
+                .call("agent.initialize", json!({"resume":false}))
+                .await
+                .unwrap();
+            let cancel = CancellationToken::new();
+            let call = ToolCall {
+                id: "first".into(),
+                name: "bash".into(),
+                arguments: String::new(),
+            };
+            let first_args = json!({"command":"git commit -m first"});
+            let mut first =
+                Box::pin(service.authorize(&call, &first_args, check(request_only), &cancel));
+            assert!(futures_util::poll!(first.as_mut()).is_pending());
+            let request = service.state().await.unwrap().permission_request.unwrap();
+            service
+                .call(
+                    "permission.respond",
+                    json!({"id":request.id,"decision":decision}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(first.await.is_err(), decision == "deny");
+
+            let next_args = json!({"command":"git commit -m second"});
+            let mut next_check = check(request_only);
+            next_check.command = Some(next_args["command"].as_str().unwrap().into());
+            let mut next = Box::pin(service.authorize(&call, &next_args, next_check, &cancel));
+            assert!(futures_util::poll!(next.as_mut()).is_pending());
+            let request = service.state().await.unwrap().permission_request.unwrap();
+            service
+                .call(
+                    "permission.respond",
+                    json!({"id":request.id,"decision":"deny"}),
+                )
+                .await
+                .unwrap();
+            assert!(next.await.is_err());
+            service.close().await.unwrap();
+        }
+    }
+}
 
 #[cfg(test)]
 mod tool_result_tests {

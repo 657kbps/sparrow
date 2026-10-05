@@ -990,6 +990,57 @@ async fn batch_permissions_are_asked_before_any_tool_runs() {
 }
 
 #[tokio::test]
+async fn batch_session_approval_skips_remaining_calls_matching_the_same_rule() {
+    let (home, service, _, server) = fixture(
+        "parallel-permission",
+        json!({"*":"allow", "bash":{"printf *":"ask"}}),
+    )
+    .await;
+    service
+        .call("agent.prompt", json!({"text":"approve the batch"}))
+        .await
+        .unwrap();
+    let first = wait_permission(&service).await;
+    assert_eq!(first.rules, vec!["bash: printf *"]);
+    assert_eq!(first.session_scope, crate::protocol::PermissionScope::Rules);
+    assert!(!home.path().join("prompt-a.done").exists());
+    assert!(!home.path().join("prompt-b.done").exists());
+    service
+        .call(
+            "permission.respond",
+            json!({"id":first.id,"decision":"allow_session"}),
+        )
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert_eq!(snapshot.error, None);
+    assert!(snapshot.permission_request.is_none());
+    assert_eq!(
+        tokio::fs::read_to_string(home.path().join("prompt-a.done"))
+            .await
+            .unwrap(),
+        "a"
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(home.path().join("prompt-b.done"))
+            .await
+            .unwrap(),
+        "b"
+    );
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .filter(|item| item.tool_name.is_some())
+            .all(|item| item.status.as_deref() == Some("success"))
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn tool_continuation_can_finish_after_more_than_256_rounds() {
     let (_home, service, mock, server) = fixture("many-tools", json!({"*":"allow"})).await;
     service
