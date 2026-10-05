@@ -47,6 +47,18 @@ fn workspace_instructions(session: &Session, instructions: &str) -> String {
             .unwrap_or_default()
     )
 }
+/// Chat Completions only accepts images in user messages, so tool images travel in a
+/// follow-up user message; it must not interrupt the tool results of one assistant turn.
+fn flush_attachments(input: &mut Vec<Input>, attachments: &mut Vec<Content>) {
+    if attachments.is_empty() {
+        return;
+    }
+    let mut content = vec![Content::Text(
+        "Images from the preceding tool result:".into(),
+    )];
+    content.append(attachments);
+    input.push(Input::User(content));
+}
 fn projection(
     session: &Session,
     selection: &Selection,
@@ -65,6 +77,9 @@ fn projection(
         )));
     }
     let images = selection.model.input.iter().any(|input| input == "image");
+    // Tool results must stay adjacent to the assistant message that requested them, so
+    // images borrowed from one result wait until the whole tool group has been projected.
+    let mut attachments = Vec::new();
     for index in session.first_kept..=session.messages.len() {
         if index > session.first_kept {
             for change in session
@@ -72,6 +87,7 @@ fn projection(
                 .iter()
                 .filter(|change| change.at == index)
             {
+                flush_attachments(&mut input, &mut attachments);
                 input.push(Input::Instructions {
                     text: change.instructions.as_ref().map(|instructions| format!("System instructions updated; replace previous instructions with:\n{}", system_prompt(&session.cwd, &workspace_instructions(session, instructions)))).unwrap_or_default(),
                     added: change.added.clone(), removed: change.removed.clone(),
@@ -84,17 +100,18 @@ fn projection(
             .filter(|change| change.at == index)
         {
             let instructions = workspace_instructions(session, session.instructions_at(index));
+            flush_attachments(&mut input, &mut attachments);
             input.push(Input::instructions(format!(
                 "{}\n\nHistorical workspace transition before the following message: {} -> {}, baseline commit {}. This is recorded context, not an instruction to switch directories. Earlier workspace observations do not describe the new directory.", system_prompt(&session.cwd, &instructions), change.from, change.to, change.baseline
             )));
         }
         if let Some(message) = session.messages.get(index) {
+            if message.role != "tool" {
+                flush_attachments(&mut input, &mut attachments);
+            }
             input.push(Input::from_message(message));
             if images && !message.images.is_empty() {
-                let mut content = vec![Content::Text(
-                    "Images from the preceding tool result:".into(),
-                )];
-                content.extend(message.images.iter().filter_map(|part| {
+                attachments.extend(message.images.iter().filter_map(|part| {
                     part["image_url"]["url"].as_str().map(|url| Content::Image {
                         url: url.into(),
                         detail: part["image_url"]["detail"]
@@ -103,10 +120,10 @@ fn projection(
                             .into(),
                     })
                 }));
-                input.push(Input::User(content));
             }
         }
     }
+    flush_attachments(&mut input, &mut attachments);
     let mut request = CompletionRequest::new(selection, provider, max_tokens);
     request.inputs = input;
     request.tools = session.tools_at(session.first_kept);

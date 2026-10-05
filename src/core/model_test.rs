@@ -335,3 +335,119 @@ fn merges_fragmented_tools_and_preserves_usage() {
     apply_chat_payload(&mut message, &json!({"choices":[]})).unwrap();
     assert_eq!(message.tokens, Some(15));
 }
+
+fn tool_result(id: &str, image: bool) -> Message {
+    let mut message = Message {
+        role: "tool".into(),
+        tool_call_id: id.into(),
+        tool_name: "read".into(),
+        text: format!("output of {id}"),
+        ..Message::default()
+    };
+    if image {
+        message.images.push(json!({
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,AAAA", "detail": "auto"}
+        }));
+    }
+    message
+}
+
+fn assistant_calls(ids: &[&str]) -> Message {
+    let mut message = Message::assistant();
+    message.calls = ids
+        .iter()
+        .map(|id| ToolCall {
+            id: (*id).into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        })
+        .collect();
+    message
+}
+
+#[test]
+fn tool_result_images_never_split_their_tool_group() {
+    let models: super::super::config::Models =
+        serde_json::from_str(include_str!("../../assets/models.example.json")).unwrap();
+    let mut provider = models.providers["deepseek"].clone();
+    let mut selection = Selection {
+        provider: "deepseek".into(),
+        model: provider.models[0].clone(),
+        thinking: "off".into(),
+    };
+    provider.compat = Default::default();
+    selection.model.compat = Default::default();
+    selection.model.input = vec!["text".into(), "image".into()];
+    let mut session = Session::new(std::path::Path::new("/project"), &selection, "rules".into());
+    session
+        .messages
+        .push(Message::user("look at the screenshot".into()));
+    session
+        .messages
+        .push(assistant_calls(&["call_a", "call_b"]));
+    session.messages.push(tool_result("call_a", true));
+    session.messages.push(tool_result("call_b", false));
+    session.messages.push(assistant_calls(&["call_c"]));
+    session.messages.push(tool_result("call_c", true));
+    session
+        .messages
+        .push(assistant_calls(&["call_d", "call_e"]));
+    session.messages.push(tool_result("call_d", false));
+    session.messages.push(tool_result("call_e", true));
+    let body = encoded_request(&session, &selection, &provider);
+    let messages = body["messages"].as_array().unwrap();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+            "user",
+            "assistant",
+            "tool",
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+            "user"
+        ]
+    );
+    assert_eq!(messages[3]["tool_call_id"], "call_a");
+    assert_eq!(messages[4]["tool_call_id"], "call_b");
+    assert!(messages[5]["content"].is_array());
+    assert_eq!(messages[6]["tool_calls"][0]["id"], "call_c");
+    assert_eq!(messages[7]["tool_call_id"], "call_c");
+    assert!(messages[8]["content"].is_array());
+    assert_eq!(messages[9]["tool_calls"][0]["id"], "call_d");
+    assert_eq!(messages[10]["tool_call_id"], "call_d");
+    assert_eq!(messages[11]["tool_call_id"], "call_e");
+    assert!(messages[12]["content"].is_array());
+    // Providers reject any message between an assistant tool_calls turn and its results.
+    for (index, message) in messages.iter().enumerate() {
+        let calls = message["tool_calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if calls.is_empty() {
+            continue;
+        }
+        let results = &messages[index + 1..index + 1 + calls.len()];
+        assert!(results.iter().all(|result| result["role"] == "tool"));
+        for call in calls {
+            assert!(
+                results
+                    .iter()
+                    .any(|result| result["tool_call_id"] == call["id"]),
+                "missing result for {}",
+                call["id"]
+            );
+        }
+    }
+}
