@@ -326,7 +326,7 @@ fn compaction_dividers_are_centered_with_normal_spacing_and_tool_name_colors() {
         assert_eq!(content.chars().count(), 76);
         let left = content.chars().take_while(|&c| c == '―').count();
         let right = content.chars().rev().take_while(|&c| c == '―').count();
-        assert!(left.abs_diff(right) <= 1, "{line}");
+        assert_eq!(left, right, "{line}");
         for x in 2..78 {
             assert_eq!(
                 terminal.backend().buffer()[(x, y as u16)].fg,

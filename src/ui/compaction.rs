@@ -41,12 +41,16 @@ pub fn heading(item: &ConversationItem, width: u16, now: u64) -> Line<'static> {
     if remaining < 4 {
         return Line::from(label).style(style).centered();
     }
-    let left = (remaining - 4) / 2;
-    let right = remaining - 4 - left;
+    // An odd leftover widens the gap after the label instead of one of the two bars,
+    // so both dividers always come out the same length. The label keeps its place:
+    // two blank columns before it, two or three after it.
+    let trailing = 2 + (remaining - 4) % 2;
+    let bar = (remaining - 2 - trailing) / 2;
     Line::from(format!(
-        "{}  {label}  {}",
-        "―".repeat(left),
-        "―".repeat(right)
+        "{}  {label}{}{}",
+        "―".repeat(bar),
+        " ".repeat(trailing),
+        "―".repeat(bar)
     ))
     .style(style)
 }
@@ -82,12 +86,27 @@ mod tests {
                 let text = line.to_string();
                 let left = text.chars().take_while(|&c| c == '―').count();
                 let right = text.chars().rev().take_while(|&c| c == '―').count();
-                assert!(left.abs_diff(right) <= 1);
+                assert_eq!(left, right, "width={width}: {text}");
+                // The label keeps two blank columns before it and two or three after.
+                let rest = text.trim_start_matches('―');
+                assert!(rest.starts_with("  ⌘ Context compacted "), "{text}");
+                let trailing = rest
+                    .trim_end_matches('―')
+                    .chars()
+                    .rev()
+                    .take_while(|&c| c == ' ')
+                    .count();
+                assert!((2..=3).contains(&trailing), "width={width}: {text}");
             }
         }
         assert_eq!(
             heading(&completed, 35, 100).to_string(),
             "――――――  ⌘ Context compacted  ――――――"
+        );
+        // An odd leftover widens the gap after the label, never one of the bars.
+        assert_eq!(
+            heading(&completed, 36, 100).to_string(),
+            "――――――  ⌘ Context compacted   ――――――"
         );
     }
 
