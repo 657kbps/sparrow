@@ -34,9 +34,14 @@ fn draw(app: &mut App, width: u16, height: u16) -> (Buffer, Option<Position>) {
 }
 
 fn row(buffer: &Buffer, y: u16) -> String {
-    (buffer.area.x..buffer.area.right())
-        .map(|x| buffer[(x, y)].symbol())
-        .collect()
+    let mut text = String::new();
+    let mut x = buffer.area.x;
+    while x < buffer.area.right() {
+        let symbol = buffer[(x, y)].symbol();
+        text.push_str(symbol);
+        x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
+    }
+    text
 }
 
 fn text(buffer: &Buffer) -> String {
@@ -74,6 +79,64 @@ fn arrows_and_enter_confirm_the_selected_option_without_editing_or_submitting_th
 }
 
 #[test]
+fn submitted_decisions_close_the_popup_immediately_without_losing_retry_state() {
+    for choice in [Choice::Yes, Choice::Session, Choice::No, Choice::Reason] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = App::new(state(Some("one")));
+        app.editor.insert_str("preserved draft");
+        app.permission.selected = choice;
+        app.handle(key(KeyCode::Enter), &tx);
+        if choice == Choice::Reason {
+            app.handle(Event::Paste("reason".into()), &tx);
+            app.handle(key(KeyCode::Enter), &tx);
+        }
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Command::RespondPermission { .. }
+        ));
+        assert!(app.permission.pending);
+        let (buffer, _) = draw(&mut app, 100, 40);
+        assert!(!text(&buffer).contains("Permission Required"));
+        assert!(!text(&buffer).contains("Submitting"));
+        assert!(text(&buffer).contains("preserved draft"));
+        assert!(app.permission.area.is_empty());
+        app.handle(key(KeyCode::Enter), &tx);
+        app.handle(Event::Paste("ignored".into()), &tx);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.editor.lines().join("\n"), "preserved draft");
+
+        // A drag snapshot of the ordinary view must not hide a failed request.
+        app.selection.start(Position::new(2, 0));
+        app.selection.drag(Position::new(8, 0));
+        app.update(Update::State(state(Some("one"))));
+        let (buffer, _) = draw(&mut app, 100, 40);
+        assert!(!text(&buffer).contains("Permission Required"));
+        app.update(Update::Error(Some(Action::Permission), "failed".into()));
+        assert!(!app.permission.pending);
+        assert!(!app.selection.is_dragging());
+        let (buffer, _) = draw(&mut app, 100, 40);
+        assert!(text(&buffer).contains("Permission Required"));
+        app.handle(key(KeyCode::Enter), &tx);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Command::RespondPermission { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_closed_command_channel_keeps_the_permission_popup_open() {
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    let mut app = App::new(state(Some("one")));
+    app.handle(key(KeyCode::Enter), &tx);
+    assert!(!app.permission.pending);
+    let (buffer, _) = draw(&mut app, 100, 40);
+    assert!(text(&buffer).contains("Permission Required"));
+    assert!(!text(&buffer).contains("Submitting"));
+}
+
+#[test]
 fn every_letter_selects_then_requires_the_same_letter_or_enter_to_confirm() {
     for (letter, decision) in [
         ('y', PermissionDecision::AllowOnce),
@@ -93,6 +156,106 @@ fn every_letter_selects_then_requires_the_same_letter_or_enter_to_confirm() {
             );
         }
     }
+}
+
+fn warning_text(buffer: &Buffer, label: &str) -> String {
+    let y = (0..buffer.area.height)
+        .find(|&y| row(buffer, y).contains(label))
+        .unwrap();
+    let mut text = String::new();
+    let mut x = 0;
+    while x < buffer.area.width {
+        let cell = &buffer[(x, y)];
+        if cell.fg == Theme::warning().fg.unwrap() {
+            text.push_str(cell.symbol());
+        }
+        x += unicode_width::UnicodeWidthStr::width(cell.symbol()).max(1) as u16;
+    }
+    text
+}
+
+#[test]
+fn command_highlighting_marks_rule_literals_and_only_the_matching_shell_node() {
+    let mut app = App::new(state(Some("one")));
+    let request = app.state.permission_request.as_mut().unwrap();
+    request.command = Some("git commit -m 'test'".into());
+    request.full_command = Some("echo \"git commit -m 'test'\" && git commit -m 'test'".into());
+    let (buffer, _) = draw(&mut app, 140, 40);
+    assert_eq!(warning_text(&buffer, "command      :"), "git commit");
+    assert_eq!(warning_text(&buffer, "full command :"), "git commit");
+    assert_eq!(warning_text(&buffer, "rule         :"), "git commit *");
+    let y = (0..40)
+        .find(|&y| row(&buffer, y).contains("command      :"))
+        .unwrap();
+    let x = row(&buffer, y).find("test").unwrap() as u16;
+    assert_eq!(buffer[(x, y)].fg, Theme::syntax(2).fg.unwrap());
+}
+
+#[test]
+fn rule_highlighting_handles_wildcards_exact_matches_multiple_rules_and_other_surfaces() {
+    for (rules, command, expected) in [
+        (vec!["bash: git commit *"], "git commit", "git commit"),
+        (vec!["bash: git ?ommit *"], "git commit -m test", "gitommit"),
+        (
+            vec!["bash: * --force *"],
+            "git push --force origin",
+            "--force",
+        ),
+        (
+            vec!["bash: git commit", "bash: * commit"],
+            "git commit",
+            "git commit",
+        ),
+        (vec!["bash: *"], "git commit -m test", "git commit -m test"),
+        (vec!["bash"], "git commit -m test", "git commit -m test"),
+        (vec!["*"], "git commit -m test", "git commit -m test"),
+        (vec!["external_directory_read: *"], "git commit -m test", ""),
+        (vec!["bash: rm *"], "git commit -m test", ""),
+        (vec!["bash: ?"], "git commit -m test", ""),
+        (vec!["bash: echo 你好*"], "echo 你好世界", "echo 你好"),
+    ] {
+        let mut app = App::new(state(Some("one")));
+        let request = app.state.permission_request.as_mut().unwrap();
+        request.rules = rules.iter().map(|rule| (*rule).to_owned()).collect();
+        request.command = Some(command.into());
+        request.full_command = Some(command.into());
+        let (buffer, _) = draw(&mut app, 140, 40);
+        assert_eq!(
+            warning_text(&buffer, "command      :"),
+            expected,
+            "{rules:?}"
+        );
+        assert_eq!(
+            warning_text(&buffer, "full command :"),
+            expected,
+            "{rules:?}"
+        );
+    }
+}
+
+#[test]
+fn command_highlighting_sanitizes_controls_and_preserves_multiline_byte_offsets() {
+    let mut app = App::new(state(Some("one")));
+    let request = app.state.permission_request.as_mut().unwrap();
+    request.command = Some("git\tcommit -m test".into());
+    request.full_command = Some("echo '\u{1b}[31m你好\u{1b}[0m'\ngit\tcommit -m test".into());
+    request.rules = vec!["bash: git?commit *".into()];
+    let (buffer, _) = draw(&mut app, 140, 40);
+    let output = text(&buffer);
+    assert!(!output.contains('\u{1b}'));
+    assert!(!output.contains("[31m"));
+    assert!(!output.contains("[0m"));
+    assert!(output.contains("你好"));
+    assert_eq!(warning_text(&buffer, "command      :"), "gitcommit");
+    let y = (0..40)
+        .find(|&y| row(&buffer, y).contains("echo '"))
+        .unwrap()
+        + 1;
+    let highlighted: String = (0..140)
+        .filter(|&x| buffer[(x, y)].fg == Theme::warning().fg.unwrap())
+        .map(|x| buffer[(x, y)].symbol())
+        .collect();
+    assert_eq!(highlighted, "gitcommit");
 }
 
 #[test]
@@ -448,6 +611,10 @@ fn uncertainty_requests_label_session_approval_as_identical_request_only() {
     let (buffer, _) = draw(&mut app, 100, 40);
     assert!(text(&buffer).contains("allow identical request for this session"));
     assert!(!text(&buffer).contains("allow bash"));
+    assert_eq!(
+        warning_text(&buffer, "command      :"),
+        "git commit -m test"
+    );
 }
 
 #[test]

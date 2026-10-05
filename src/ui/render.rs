@@ -69,7 +69,7 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
 fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Rect>) {
     let area = frame.area();
     frame.render_widget(Block::default().style(Theme::text()), area);
-    if app.state.permission_request.is_some() {
+    if app.state.permission_request.is_some() && !app.permission.pending {
         let input = InputLayout::new(area, editor_rows(&app.editor, area.width), false);
         let popup = PermissionLayout::new(app, area, input.panel.height);
         let transcript = Rect::new(

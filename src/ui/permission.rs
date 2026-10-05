@@ -5,7 +5,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin, Position, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Text},
+    text::{Line, Span, Text},
     widgets::{Block, Clear, Paragraph, Wrap},
 };
 use ratatui_textarea::TextArea;
@@ -170,10 +170,12 @@ fn submit(
     ) {
         app.permission.pending = true;
         app.permission.armed = None;
+        app.permission.area = Rect::default();
+        app.selection.clear();
     }
 }
 
-fn details(request: &PermissionRequest) -> String {
+fn details(request: &PermissionRequest) -> Text<'static> {
     let prefix = format!("{}: ", request.tool);
     let rules = request
         .rules
@@ -181,13 +183,21 @@ fn details(request: &PermissionRequest) -> String {
         .map(|rule| rule.strip_prefix(&prefix).unwrap_or(rule))
         .collect::<Vec<_>>()
         .join("; ");
-    let mut text = format!("tool         : {}\n", request.tool);
+    let mut lines = vec![Line::from(markdown::sanitize(&format!(
+        "tool         : {}",
+        request.tool
+    )))];
     if let Some(surface) = &request.surface
         && surface != &request.tool
     {
-        text.push_str(&format!("surface      : {surface}\n"));
+        lines.push(Line::from(markdown::sanitize(&format!(
+            "surface      : {surface}"
+        ))));
     }
-    text.push_str(&format!("rule         : {rules}\n"));
+    lines.push(Line::from(vec![
+        Span::raw("rule         : "),
+        Span::styled(markdown::sanitize(&rules), Theme::warning()),
+    ]));
     if request.tool == "bash" {
         let parsed = serde_json::from_str::<serde_json::Value>(&request.input).ok();
         let original = parsed
@@ -197,13 +207,155 @@ fn details(request: &PermissionRequest) -> String {
             .unwrap_or(&request.input);
         let command = request.command.as_deref().unwrap_or(original);
         let full = request.full_command.as_deref().unwrap_or(original);
-        text.push_str(&format!(
-            "command      : {command}\nfull command : {full}\n"
-        ));
+        let ranges = rule_ranges(request, command);
+        lines.extend(command_lines("command      : ", command, &ranges));
+        let full_ranges = command_occurrences(full, command)
+            .into_iter()
+            .flat_map(|offset| {
+                ranges
+                    .iter()
+                    .map(move |range| offset + range.start..offset + range.end)
+            })
+            .collect::<Vec<_>>();
+        lines.extend(command_lines("full command : ", full, &full_ranges));
     } else {
-        text.push_str(&format!("input        : {}\n", request.input));
+        lines.extend(
+            Text::from(markdown::sanitize(&format!(
+                "input        : {}",
+                request.input
+            )))
+            .lines,
+        );
     }
-    markdown::sanitize(&text)
+    Text::from(lines)
+}
+
+/// Highlight literal captures only, not arguments covered by a wildcard.
+/// Broad and uncertainty rules have no precise literal: mark the whole command.
+fn rule_ranges(request: &PermissionRequest, command: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    for rule in &request.rules {
+        if rule == "*" || rule == "bash" || request.session_scope == PermissionScope::Request {
+            return std::iter::once(0..command.len()).collect();
+        }
+        let Some(pattern) = rule.strip_prefix("bash: ") else {
+            continue;
+        };
+        let pattern = pattern
+            .strip_suffix(" *")
+            .filter(|prefix| *prefix == command)
+            .unwrap_or(pattern);
+        let mut expression = String::from("(?s)^");
+        let mut literal = String::new();
+        for ch in pattern.chars() {
+            if matches!(ch, '*' | '?') {
+                if !literal.is_empty() {
+                    expression.push_str(&format!("({})", regex::escape(&literal)));
+                    literal.clear();
+                }
+                expression.push_str(if ch == '*' { ".*" } else { "." });
+            } else {
+                literal.push(ch);
+            }
+        }
+        if !literal.is_empty() {
+            expression.push_str(&format!("({})", regex::escape(&literal)));
+        }
+        expression.push('$');
+        if let Ok(regex) = regex::Regex::new(&expression)
+            && let Some(captures) = regex.captures(command)
+        {
+            if captures.len() == 1 {
+                return std::iter::once(0..command.len()).collect();
+            }
+            ranges.extend(captures.iter().skip(1).flatten().filter_map(|capture| {
+                let text = capture.as_str();
+                let start = capture.start() + text.len() - text.trim_start().len();
+                let end = capture.start() + text.trim_end().len();
+                (start < end).then_some(start..end)
+            }));
+        }
+    }
+    ranges
+}
+
+/// Use shell node boundaries so quoted text resembling a command is not marked.
+fn command_occurrences(full: &str, command: &str) -> Vec<usize> {
+    if full == command {
+        return vec![0];
+    }
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(full, None) else {
+        return Vec::new();
+    };
+    let mut offsets = Vec::new();
+    let mut nodes = vec![tree.root_node()];
+    while let Some(node) = nodes.pop() {
+        if node.kind() == "command" && node.utf8_text(full.as_bytes()).ok() == Some(command) {
+            offsets.push(node.start_byte());
+        }
+        let mut cursor = node.walk();
+        nodes.extend(node.named_children(&mut cursor));
+    }
+    offsets
+}
+
+fn command_lines(
+    label: &str,
+    command: &str,
+    ranges: &[std::ops::Range<usize>],
+) -> Vec<Line<'static>> {
+    // Sanitize the whole source before tokenization so escape sequences cannot
+    // be split across syntax spans. Remap source ranges for removed controls/tabs.
+    let ranges = ranges
+        .iter()
+        .map(|range| {
+            markdown::sanitize(&command[..range.start]).len()
+                ..markdown::sanitize(&command[..range.end]).len()
+        })
+        .collect::<Vec<_>>();
+    let mut offset = 0;
+    let mut lines = markdown::shell(&markdown::sanitize(command));
+    for line in &mut lines {
+        let mut spans = Vec::new();
+        for span in &line.spans {
+            let start = offset;
+            let end = start + span.content.len();
+            let mut boundaries = vec![start, end];
+            for range in &ranges {
+                if range.start < end && range.end > start {
+                    boundaries.extend([range.start.max(start), range.end.min(end)]);
+                }
+            }
+            boundaries.sort_unstable();
+            boundaries.dedup();
+            for pair in boundaries.windows(2) {
+                let style = if ranges.iter().any(|range| range.contains(&pair[0])) {
+                    span.style.patch(Theme::warning())
+                } else {
+                    span.style
+                };
+                spans.push(Span::styled(
+                    span.content[pair[0] - start..pair[1] - start].to_owned(),
+                    style,
+                ));
+            }
+            offset = end;
+        }
+        // shell() omits each newline from its line spans.
+        offset += 1;
+        line.spans = spans;
+    }
+    if let Some(first) = lines.first_mut() {
+        first.spans.insert(0, Span::raw(label.to_owned()));
+    }
+    lines
 }
 
 fn session_label(request: &PermissionRequest) -> String {
@@ -256,9 +408,7 @@ fn options(app: &App, request: &PermissionRequest) -> Text<'static> {
 }
 
 fn hint(app: &App) -> String {
-    if app.permission.pending {
-        "Submitting decision...".into()
-    } else if app.permission.reason_error {
+    if app.permission.reason_error {
         "Enter a reason (1–4000 characters) · esc back".into()
     } else if app.permission.reason.is_some() {
         "enter deny with reason · shift+enter newline · esc back".into()

@@ -52,7 +52,7 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
             .min(app.path_limit);
         return;
     }
-    if app.state.permission_request.is_some() {
+    if app.state.permission_request.is_some() && !app.permission.pending {
         if app.permission.area.contains(position) {
             app.permission.scroll = app.permission.scroll.saturating_add_signed(-delta);
         } else if app.message_area.contains(position) {

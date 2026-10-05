@@ -195,7 +195,10 @@ impl App {
             Some(Action::Prompt | Action::Compact) => self.pending_prompt = false,
             Some(Action::Session) => self.pending_reset = false,
             Some(Action::Reload) => self.pending_reload = false,
-            Some(Action::Permission) => self.permission.pending = false,
+            Some(Action::Permission) => {
+                self.permission.pending = false;
+                self.selection.clear();
+            }
             Some(Action::Mcp) => self.mcp_pending = false,
             _ => {}
         }

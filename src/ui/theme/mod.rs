@@ -76,6 +76,10 @@ impl Theme {
         Style::default().fg(Color::Indexed(4))
     }
 
+    pub fn warning() -> Style {
+        Style::default().fg(Color::Rgb(255, 165, 0))
+    }
+
     pub fn error() -> Style {
         Self::style(Role::Notice)
     }
