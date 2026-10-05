@@ -348,6 +348,70 @@ fn thinking_lifecycle_and_tool_titles_follow_the_confirmed_design() {
 }
 
 #[test]
+fn copied_toast_erases_a_double_width_symbol_split_by_its_left_edge() {
+    fn width(buffer: &ratatui::buffer::Buffer, x: u16, y: u16) -> usize {
+        unicode_width::UnicodeWidthStr::width(buffer[(x, y)].symbol())
+    }
+    let mut app = app();
+    app.state.items = vec![
+        serde_json::from_value(json!({"kind":"assistant","text":"开头\n\ny中中中中中中中中中中中中中中中中中中中中中中中中中中"})).unwrap(),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let before = terminal.backend().buffer().clone();
+    app.copied(std::time::Instant::now());
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let after = terminal.backend().buffer().clone();
+    let label_row = 1;
+    let bright = ratatui::style::Color::Rgb(224, 224, 224);
+    let left = (0..40)
+        .find(|&x| after[(x, label_row)].bg == bright)
+        .unwrap();
+    assert_eq!(left, 30);
+    let repainted = before
+        .diff(&after)
+        .iter()
+        .map(|(x, y, _)| (*x, *y))
+        .collect::<Vec<_>>();
+    let mut split = false;
+    for y in [label_row - 1, label_row, label_row + 1] {
+        if width(&before, left - 1, y) > 1 {
+            // The terminal would paint the whole glyph over the toast, and the diff would skip
+            // the covered column, so the leading half must be erased and repainted.
+            split = true;
+            assert_eq!(after[(left - 1, y)].symbol(), " ");
+            assert!(repainted.contains(&(left - 1, y)), "row {y}");
+            assert!(repainted.contains(&(left, y)), "row {y}");
+        }
+        assert!(width(&after, left - 1, y) <= 1, "row {y}");
+    }
+    assert!(split, "the fixture must straddle the toast's left edge");
+    assert!(
+        screen(&terminal)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with("  Copied  ")
+    );
+}
+
+#[test]
+fn notices_survive_zero_sized_terminals() {
+    let mut app = app();
+    app.copied(std::time::Instant::now());
+    for (width, height) in [(40_u16, 0_u16), (0, 8)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+    }
+}
+
+#[test]
 fn tiny_terminals_keep_the_toast_label_on_the_first_row_without_halves() {
     let mut app = app();
     app.copied(std::time::Instant::now());

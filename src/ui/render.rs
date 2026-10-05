@@ -11,6 +11,7 @@ use super::{
 };
 use ratatui::{
     Frame,
+    buffer::Buffer,
     layout::{Alignment, Position, Rect},
     style::{Color, Style},
     widgets::{Block, Paragraph},
@@ -148,21 +149,92 @@ fn draw_notice(frame: &mut Frame, app: &mut App) {
         .bg(Color::Rgb(224, 224, 224))
         .fg(Color::Rgb(32, 32, 32));
     let label = Paragraph::new(format!("{padding}{text}{padding}")).style(style);
-    if area.height < 3 {
+    let rows = if area.height < 3 {
         // A terminal without the room for the half rows keeps the label on the first row.
         frame.render_widget(label, Rect::new(x, area.y, width, 1));
+        1
+    } else {
+        let bright = style.bg.expect("toast background must be defined");
+        let surface = Theme::text()
+            .bg
+            .expect("surface background must be defined");
+        let half = Style::default().fg(bright).bg(surface);
+        for (offset, symbol) in [(0, "▄"), (2, "▀")] {
+            frame.render_widget(
+                Paragraph::new(symbol.repeat(usize::from(width))).style(half),
+                Rect::new(x, area.y + offset, width, 1),
+            );
+        }
+        frame.render_widget(label, Rect::new(x, area.y + 1, width, 1));
+        3
+    };
+    if x > area.x {
+        let buffer = frame.buffer_mut();
+        for y in area.y..area.y + rows {
+            erase_split_wide_symbol(buffer, x, y);
+        }
+    }
+}
+
+/// Blanks the leading half of a double-width symbol that the toast would split.
+///
+/// When the toast starts on the trailing half of such a symbol, the terminal keeps painting
+/// the whole glyph over the toast, and the diff never repaints the covered column. Erasing the
+/// leading half turns that column into a plain cell the terminal redraws, so the toast starts
+/// on a clean edge.
+fn erase_split_wide_symbol(buffer: &mut Buffer, x: u16, y: u16) {
+    if x <= buffer.area.x || !buffer.area.contains((x - 1, y).into()) {
         return;
     }
-    let bright = style.bg.expect("toast background must be defined");
-    let surface = Theme::text()
-        .bg
-        .expect("surface background must be defined");
-    let half = Style::default().fg(bright).bg(surface);
-    for (offset, symbol) in [(0, "▄"), (2, "▀")] {
-        frame.render_widget(
-            Paragraph::new(symbol.repeat(usize::from(width))).style(half),
-            Rect::new(x, area.y + offset, width, 1),
-        );
+    let cell = &mut buffer[(x - 1, y)];
+    if unicode_width::UnicodeWidthStr::width(cell.symbol()) > 1 {
+        cell.set_symbol(" ");
     }
-    frame.render_widget(label, Rect::new(x, area.y + 1, width, 1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer(text: &str) -> Buffer {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
+        buffer.set_string(0, 0, text, Style::default());
+        buffer
+    }
+
+    #[test]
+    fn erases_a_wide_symbol_split_by_the_left_edge() {
+        let mut buffer = buffer("中");
+        erase_split_wide_symbol(&mut buffer, 1, 0);
+        assert_eq!(buffer[(0, 0)].symbol(), " ");
+    }
+
+    #[test]
+    fn keeps_narrow_symbols_and_symbols_that_end_before_the_left_edge() {
+        let mut narrow = buffer("A");
+        erase_split_wide_symbol(&mut narrow, 1, 0);
+        assert_eq!(narrow[(0, 0)].symbol(), "A");
+        // The wide symbol occupies 0..2, so it does not reach the left edge at x = 2.
+        let mut trailing = buffer("中A");
+        erase_split_wide_symbol(&mut trailing, 2, 0);
+        assert_eq!(trailing[(0, 0)].symbol(), "中");
+        assert_eq!(trailing[(1, 0)].symbol(), " ");
+        assert_eq!(trailing[(2, 0)].symbol(), "A");
+    }
+
+    #[test]
+    fn does_nothing_when_the_toast_starts_at_the_buffer_edge() {
+        let mut buffer = buffer("中");
+        erase_split_wide_symbol(&mut buffer, 0, 0);
+        assert_eq!(buffer[(0, 0)].symbol(), "中");
+    }
+
+    #[test]
+    fn does_nothing_outside_the_buffer() {
+        let mut buffer = buffer("中");
+        erase_split_wide_symbol(&mut buffer, 1, 1);
+        assert_eq!(buffer[(0, 0)].symbol(), "中");
+        let mut empty = Buffer::empty(Rect::new(0, 0, 6, 0));
+        erase_split_wide_symbol(&mut empty, 1, 0);
+    }
 }
