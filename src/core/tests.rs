@@ -10,6 +10,8 @@ mod dynamic_tools_test;
 mod network_retry_test;
 #[path = "persistence_test.rs"]
 mod persistence_test;
+#[path = "prompts_test.rs"]
+mod prompts_test;
 #[path = "reload_test.rs"]
 mod reload_test;
 #[path = "responses_test.rs"]

@@ -1,7 +1,9 @@
 use super::{
     config::{self, Config, Models, Selection},
     mcp::{self, Manager},
-    model, permissions, registry,
+    model, permissions,
+    prompts::{self, PromptTemplate},
+    registry,
     session::{Message, Session, Store, ToolCall, item, now, repair_calls},
     title,
     tools::{self, ToolOutput},
@@ -9,7 +11,7 @@ use super::{
 };
 use crate::{
     logging::{self, Level, log},
-    protocol::{AgentState, ItemKind, PermissionRequest, PermissionScope},
+    protocol::{AgentState, ItemKind, PermissionRequest, PermissionScope, PromptCommand},
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -93,6 +95,7 @@ struct PendingPermission {
 struct Active {
     config: Config,
     models: Models,
+    prompts: Vec<PromptTemplate>,
     selection: Selection,
     session: Session,
     store: Store,
@@ -198,6 +201,15 @@ impl Service {
                 .or_else(|| active.directory_error.clone()),
             permission_request: active.permission.as_ref().map(|p| p.request.clone()),
             mcp_servers: active.mcp.snapshots(),
+            prompts: active
+                .prompts
+                .iter()
+                .map(|template| PromptCommand {
+                    name: template.command.clone(),
+                    description: template.description.clone(),
+                    argument_hint: template.argument_hint.clone(),
+                })
+                .collect(),
         })
     }
     // The same command boundary is used by in-process TUI and authenticated RPC.
@@ -332,10 +344,12 @@ impl Service {
         if resume {
             store.save(&session).await?;
         }
+        let prompts = prompts::load(&self.shared.home, Path::new(&session.cwd)).await?;
         let mut data = self.shared.data.lock().await;
         *data = Some(Active {
             config,
             models,
+            prompts,
             selection,
             session,
             store,
@@ -414,7 +428,18 @@ impl Service {
                         ..Default::default()
                     });
                 } else {
-                    active.session.messages.push(Message::user(text));
+                    // Prompt templates expand before their text enters the agent.
+                    let expanded = prompts::expand(&active.prompts, &text);
+                    let body = expanded.as_deref().unwrap_or(&text);
+                    ensure!(
+                        !body.trim().is_empty(),
+                        "Prompt template expands to empty text"
+                    );
+                    let mut message = Message::user(body.to_owned());
+                    if expanded.is_some() {
+                        message.display_text = Some(text);
+                    }
+                    active.session.messages.push(message);
                 }
             }
             Job::Compact => ensure!(
@@ -1419,6 +1444,7 @@ impl Service {
         };
         next.select(&selection);
         let (manager, directory_error) = self.prepare_environment(&mut next).await?;
+        let prompts = prompts::load(&self.shared.home, Path::new(&next.cwd)).await?;
         manager.restore_declarations(&next.current_tools())?;
         next.sync_tools(available_tools(&active.config, &manager)?);
         if id.is_some() {
@@ -1428,6 +1454,7 @@ impl Service {
         active.mcp = manager;
         active.session = next;
         active.retry_notices.clear();
+        active.prompts = prompts;
         active.selection = selection;
         active.grants.clear();
         active.error = None;
@@ -1462,6 +1489,7 @@ impl Service {
         );
         worktree::available(&cwd, None).await?;
         let instructions = instructions(&self.shared.home, &cwd).await?;
+        let prompts = prompts::load(&self.shared.home, &cwd).await?;
         let manager = Manager::load(&self.shared.home, &cwd, self.shared.changes.clone()).await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
@@ -1505,6 +1533,7 @@ impl Service {
         active.mcp.close().await;
         active.config = config;
         active.models = models;
+        active.prompts = prompts;
         active.selection = selection;
         active.mcp = manager;
         active.grants.clear();

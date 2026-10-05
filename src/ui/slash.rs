@@ -1,4 +1,5 @@
 use super::{App, Screen, input::draft as editor, theme::Theme};
+use crate::protocol::PromptCommand;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
@@ -7,6 +8,9 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph},
 };
+use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
@@ -26,7 +30,16 @@ pub(super) struct SlashCommand {
     action: Action,
 }
 
-const COMMANDS: &[SlashCommand] = &[
+/// One candidate menu row: a built-in command or a prompt template.
+#[derive(Clone)]
+struct Entry {
+    name: String,
+    description: String,
+    hint: Option<String>,
+    shortcut: Option<&'static str>,
+}
+
+pub(super) const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/worktree",
         description: "Create a worktree for a task",
@@ -83,10 +96,25 @@ pub(super) struct Menu {
     query: Option<String>,
     selected: usize,
     dismissed: bool,
+    prompts: Vec<PromptCommand>,
+    marquee: Option<Marquee>,
+}
+
+struct Marquee {
+    name: String,
+    text: String,
+    width: usize,
+    started_at: Instant,
 }
 
 impl Menu {
-    pub fn sync(&mut self, editor: &ratatui_textarea::TextArea<'_>) {
+    pub fn sync(&mut self, editor: &ratatui_textarea::TextArea<'_>, prompts: &[PromptCommand]) {
+        if self.prompts != prompts {
+            self.prompts = prompts.to_vec();
+            self.marquee = None;
+            self.selected = 0;
+            self.dismissed = false;
+        }
         let query = editor.lines().first().filter(|text| {
             editor.lines().len() == 1
                 && text.starts_with('/')
@@ -95,23 +123,61 @@ impl Menu {
         });
         if query.map(String::as_str) != self.query.as_deref() {
             self.query = query.cloned();
+            self.marquee = None;
             self.selected = 0;
             self.dismissed = false;
         }
     }
 
-    fn matches(&self) -> Vec<&'static SlashCommand> {
+    fn matches(&self) -> Vec<Entry> {
         if self.dismissed {
             return vec![];
         }
-        let mut entries: Vec<_> = self.query.as_deref().map_or_else(Vec::new, |query| {
-            COMMANDS
-                .iter()
-                .filter(|entry| entry.name.starts_with(query))
-                .collect()
-        });
-        entries.sort_unstable_by_key(|entry| entry.name);
+        let Some(query) = self.query.as_deref() else {
+            return vec![];
+        };
+        self.rows()
+            .into_iter()
+            .filter(|entry| entry.name.starts_with(query))
+            .collect()
+    }
+
+    /// Every command the menu can show. The name column derives from this full
+    /// catalog, so rows keep their alignment while the query filters them.
+    fn rows(&self) -> Vec<Entry> {
+        let mut entries: Vec<Entry> = COMMANDS
+            .iter()
+            .map(|entry| Entry {
+                name: entry.name.into(),
+                description: entry.description.into(),
+                hint: None,
+                shortcut: entry.shortcut,
+            })
+            .chain(self.prompts.iter().map(|prompt| Entry {
+                name: prompt.name.clone(),
+                description: prompt.description.clone(),
+                hint: prompt.argument_hint.clone(),
+                shortcut: None,
+            }))
+            .collect();
+        entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         entries
+    }
+
+    /// Width of the shared name column: the longest command name plus a gap,
+    /// so descriptions line up even when template names are long. The column
+    /// stays between [`MIN_NAME_WIDTH`] and half the terminal; longer names
+    /// truncate with an ellipsis so descriptions keep the rest of the row.
+    pub(super) fn name_width(&self, terminal: u16) -> usize {
+        let desired = self
+            .rows()
+            .iter()
+            .map(|entry| entry.name.width())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(2);
+        let cap = (usize::from(terminal) / 2).max(MIN_NAME_WIDTH);
+        desired.clamp(MIN_NAME_WIDTH, cap)
     }
 
     pub fn area(&self, transcript: Rect) -> Rect {
@@ -129,8 +195,13 @@ impl Menu {
         )
     }
 
-    pub fn draw(&self, frame: &mut Frame, area: Rect) {
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        self.draw_at(frame, area, Instant::now());
+    }
+
+    pub(super) fn draw_at(&mut self, frame: &mut Frame, area: Rect, now: Instant) {
         if area.is_empty() {
+            self.marquee = None;
             return;
         }
         frame.render_widget(Clear, area);
@@ -149,6 +220,8 @@ impl Menu {
             );
         }
         let entries = self.matches();
+        let name_width = self.name_width(area.width);
+        let mut animating = false;
         let rows = usize::from(area.height.saturating_sub(1).max(1));
         let offset = self.selected.saturating_add(1).saturating_sub(rows);
         for (index, entry) in entries.iter().enumerate().skip(offset).take(rows) {
@@ -174,40 +247,169 @@ impl Menu {
             };
             let description_style = if selected { style } else { Theme::muted() };
             let content = row.inner(Margin::new(super::HORIZONTAL_PADDING, 0));
-            // Keep the command readable in narrow windows; omit shortcuts if both cannot fit.
-            let shortcut = entry.shortcut.filter(|shortcut| {
-                usize::from(content.width) >= entry.name.len() + 2 + shortcut.len()
-            });
-            let shortcut_width = shortcut.map_or(0, |shortcut| shortcut.len() as u16);
+            // Built-in keyboard shortcuts keep their right-aligned slot. Template
+            // hints and descriptions instead share one continuous text viewport.
+            let trailing = entry
+                .shortcut
+                .filter(|label| usize::from(content.width) >= name_width + 2 + label.width());
+            let trailing_width = trailing.map_or(0, |label| label.width() as u16);
+            // Templates use all remaining space after the command name.
             let text_width = content
                 .width
-                .saturating_sub(shortcut_width + u16::from(shortcut.is_some()) * 2);
+                .saturating_sub(trailing_width + u16::from(trailing.is_some()) * 2);
+            let detail = match entry.hint.as_deref().filter(|hint| !hint.is_empty()) {
+                Some(hint) if !entry.description.is_empty() => {
+                    format!("{hint} {}", entry.description)
+                }
+                Some(hint) => hint.to_owned(),
+                None => entry.description.clone(),
+            };
+            let width = usize::from(text_width).saturating_sub(name_width);
+            let elapsed = if selected && width > 3 && detail.width() > width {
+                animating = true;
+                let restart = self.marquee.as_ref().is_none_or(|marquee| {
+                    marquee.name != entry.name || marquee.text != detail || marquee.width != width
+                });
+                if restart {
+                    self.marquee = Some(Marquee {
+                        name: entry.name.clone(),
+                        text: detail.clone(),
+                        width,
+                        started_at: now,
+                    });
+                }
+                Some(now.saturating_duration_since(self.marquee.as_ref().unwrap().started_at))
+            } else {
+                None
+            };
+            let shown = fit_detail(&detail, width, elapsed);
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{:<10}", entry.name), name_style),
-                    Span::styled(entry.description, description_style),
+                    Span::styled(pad_name(&entry.name, name_width), name_style),
+                    Span::styled(shown, description_style),
                 ])),
                 Rect::new(content.x, content.y, text_width, 1),
             );
-            if let Some(shortcut) = shortcut {
+            if let Some(label) = trailing {
                 frame.render_widget(
-                    Paragraph::new(shortcut)
+                    Paragraph::new(label)
                         .style(description_style)
                         .alignment(Alignment::Right),
                     Rect::new(
-                        content.right() - shortcut_width,
+                        content.right() - trailing_width,
                         content.y,
-                        shortcut_width,
+                        trailing_width,
                         1,
                     ),
                 );
             }
         }
+        if !animating {
+            self.marquee = None;
+        }
     }
 }
 
+// A readable ~5.6 terminal cells/second, with a one-second pause at both ends.
+// The terminal's existing 50 ms redraw tick drives this; no extra task is needed.
+const MARQUEE_STEP: Duration = Duration::from_millis(180);
+const MARQUEE_PAUSE: Duration = Duration::from_secs(1);
+
+fn marquee_offset(max: usize, elapsed: Duration) -> usize {
+    let pause = MARQUEE_PAUSE.as_millis();
+    let travel = max as u128 * MARQUEE_STEP.as_millis();
+    let phase = elapsed.as_millis() % (2 * (pause + travel));
+    if phase < pause {
+        0
+    } else if phase < pause + travel {
+        ((phase - pause) / MARQUEE_STEP.as_millis()) as usize
+    } else if phase < 2 * pause + travel {
+        max
+    } else {
+        max - ((phase - 2 * pause - travel) / MARQUEE_STEP.as_millis()) as usize
+    }
+}
+
+/// A display-cell viewport, keeping grapheme clusters intact even at wide-character edges.
+fn text_window(text: &str, offset: usize, width: usize) -> String {
+    let mut shown = String::new();
+    let mut position = 0;
+    let end = offset.saturating_add(width);
+    for grapheme in text.graphemes(true) {
+        let next = position + grapheme.width();
+        if position >= end {
+            break;
+        }
+        if position >= offset && next <= end {
+            shown.push_str(grapheme);
+        } else if next > offset {
+            // A clipped wide glyph occupies blank cells, not half a glyph.
+            let blanks = next.min(end).saturating_sub(position.max(offset));
+            shown.push_str(&" ".repeat(blanks));
+        }
+        position = next;
+    }
+    shown
+}
+
+pub(super) fn fit_detail(text: &str, width: usize, elapsed: Option<Duration>) -> String {
+    let full_width = text.width();
+    if full_width <= width {
+        return text.to_owned();
+    }
+    if width <= 3 {
+        return ".".repeat(width);
+    }
+    let max = full_width - (width - 3);
+    let offset = elapsed.map_or(0, |elapsed| marquee_offset(max, elapsed));
+    // Narrow viewports have room for only one omission marker and some text.
+    let prefix = if offset > 0 && (width > 6 || offset == max) {
+        "..."
+    } else {
+        ""
+    };
+    let available = width - prefix.len();
+    let suffix = if full_width - offset > available {
+        "..."
+    } else {
+        ""
+    };
+    let window = text_window(text, offset, available - suffix.len());
+    format!("{prefix}{window}{suffix}")
+}
+
+/// The name column never shrinks below this, even in tiny terminals.
+const MIN_NAME_WIDTH: usize = 5;
+
+/// Renders a command name inside the name column, truncating with an ellipsis.
+pub(super) fn fit_name(name: &str, column: usize) -> String {
+    if name.width() <= column {
+        return name.to_owned();
+    }
+    let budget = column.saturating_sub(1);
+    let mut shown = String::new();
+    let mut width = 0;
+    for c in name.chars() {
+        let next = c.width().unwrap_or(0);
+        if width + next > budget {
+            break;
+        }
+        shown.push(c);
+        width += next;
+    }
+    shown.push('…');
+    shown
+}
+
+/// Pads a command name to the shared name column by display width.
+fn pad_name(name: &str, column: usize) -> String {
+    let mut padded = fit_name(name, column);
+    padded.push_str(&" ".repeat(column.saturating_sub(padded.width())));
+    padded
+}
+
 pub(super) fn sync(app: &mut App) {
-    app.slash.sync(&app.editor);
+    app.slash.sync(&app.editor, &app.state.prompts);
 }
 
 pub(super) fn visible(app: &App) -> bool {
@@ -234,20 +436,24 @@ pub(super) fn handle(app: &mut App, key: KeyEvent) -> bool {
     if entries.is_empty() {
         return false;
     }
+    // Reloads can shrink the list while the menu is open.
+    app.slash.selected = app.slash.selected.min(entries.len() - 1);
     match key.code {
         KeyCode::Up => {
             app.slash.selected = (app.slash.selected + entries.len() - 1) % entries.len();
+            app.slash.marquee = None;
         }
         KeyCode::Down => {
             app.slash.selected = (app.slash.selected + 1) % entries.len();
+            app.slash.marquee = None;
         }
         KeyCode::Esc => app.slash.dismissed = true,
         KeyCode::Tab | KeyCode::Enter => {
-            let name = entries[app.slash.selected].name;
+            let name = entries[app.slash.selected].name.clone();
             // Keep exact commands intact (including their editor undo history).
             if app.editor.lines()[0] != name {
                 app.editor = editor();
-                app.editor.insert_str(name);
+                app.editor.insert_str(&name);
                 app.input_history.reset();
             }
             sync(app);

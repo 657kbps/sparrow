@@ -122,9 +122,10 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     (cursor, selectable)
 }
 
-fn draw_menu(frame: &mut Frame, app: &App) {
+fn draw_menu(frame: &mut Frame, app: &mut App) {
     // Draw last, above messages, selection highlights and notices.
-    app.slash.draw(frame, super::slash::popup(app));
+    let area = super::slash::popup(app);
+    app.slash.draw(frame, area);
 }
 
 /// Blank columns added on each side of the toast label.

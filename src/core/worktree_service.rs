@@ -202,6 +202,7 @@ impl Service {
             .context("Cannot save worktree origin")?;
         ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
         let instructions = instructions(&self.shared.home, &path).await?;
+        let prompts = prompts::load(&self.shared.home, &path).await?;
         ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
         let manager = Manager::load(&self.shared.home, &path, self.shared.changes.clone()).await?;
         let old_manager = {
@@ -249,6 +250,7 @@ impl Service {
                 "Cannot save completed worktree state; working directory was not switched",
             )?;
             active.session = next;
+            active.prompts = prompts;
             active.grants.clear();
             active.directory_error = None;
             active.error = None;

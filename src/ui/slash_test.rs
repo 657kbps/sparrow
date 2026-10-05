@@ -1,6 +1,8 @@
 use super::{Action, App, Command, Screen, Update, render, render_test::app};
+use crate::protocol::PromptCommand;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
+use std::collections::HashSet;
 use tokio::sync::mpsc;
 
 fn press(app: &mut App, tx: &mpsc::Sender<Command>, code: KeyCode) {
@@ -515,12 +517,14 @@ fn menu_shortcuts_are_right_aligned_and_do_not_overlap_commands_in_narrow_window
             .draw(|frame| render::render(frame, &mut app))
             .unwrap();
         let text = screen(&terminal);
+        let name_width = app.slash.name_width(width);
         for (name, shortcut) in [("/mcp", "Ctrl+`"), ("/resume", "Ctrl+R")] {
+            let shown = super::slash::fit_name(name, name_width);
             let row = text
                 .lines()
-                .find(|line| line.trim_start().starts_with(name))
+                .find(|line| line.trim_start().starts_with(shown.as_str()))
                 .unwrap();
-            if usize::from(width.saturating_sub(4)) >= name.len() + 2 + shortcut.len() {
+            if usize::from(width.saturating_sub(4)) >= name_width + 2 + shortcut.len() {
                 assert!(row.ends_with(&format!("{shortcut}  ")), "{row:?}");
             } else {
                 assert!(!row.contains("Ctrl"), "{row:?}");
@@ -528,9 +532,10 @@ fn menu_shortcuts_are_right_aligned_and_do_not_overlap_commands_in_narrow_window
             assert_eq!(row.chars().count(), usize::from(width));
         }
         for name in ["/new", "/compact", "/reload", "/help"] {
+            let shown = super::slash::fit_name(name, name_width);
             let row = text
                 .lines()
-                .find(|line| line.trim_start().starts_with(name))
+                .find(|line| line.trim_start().starts_with(shown.as_str()))
                 .unwrap();
             assert!(!row.contains("Ctrl"));
         }
@@ -673,4 +678,254 @@ fn directory_shows_branch_and_clears_it_when_cwd_changes() {
     let text = screen(&draw(&mut app));
     assert!(text.contains("/another/project"));
     assert!(!text.contains("feature/menu"));
+}
+
+#[test]
+fn prompt_templates_join_the_menu_and_complete_like_builtins() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.prompts = vec![
+        PromptCommand {
+            name: "/review".into(),
+            description: "Review staged changes".into(),
+            argument_hint: Some("[focus]".into()),
+        },
+        PromptCommand {
+            name: "/release".into(),
+            description: "Draft release notes".into(),
+            argument_hint: None,
+        },
+    ];
+    press(&mut app, &tx, KeyCode::Char('/'));
+    let text = screen(&draw(&mut app));
+    assert!(text.contains("/review"));
+    assert!(text.contains("Review staged changes"));
+    assert!(text.contains("[focus]"));
+    assert!(text.contains("Draft release notes"));
+    // Templates sort together with the built-in commands.
+    assert!(text.find("/release").unwrap() < text.find("/reload").unwrap());
+    assert!(text.find("/resume").unwrap() < text.find("/review").unwrap());
+    press(&mut app, &tx, KeyCode::Char('r'));
+    press(&mut app, &tx, KeyCode::Char('e'));
+    press(&mut app, &tx, KeyCode::Char('v'));
+    press(&mut app, &tx, KeyCode::Tab);
+    assert_eq!(app.editor.lines(), &["/review"]);
+    assert!(rx.try_recv().is_err());
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(text) if text == "/review"));
+}
+
+#[test]
+fn prompt_templates_cannot_shadow_builtin_commands() {
+    let builtins: HashSet<&str> = super::slash::COMMANDS
+        .iter()
+        .map(|entry| entry.name)
+        .collect();
+    let reserved: HashSet<&str> = crate::core::prompts::RESERVED_COMMANDS
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(builtins, reserved);
+}
+
+#[test]
+fn descriptions_share_one_column_even_when_template_names_are_long() {
+    let mut app = app();
+    app.state.prompts = vec![PromptCommand {
+        name: "/code-review".into(),
+        description: "Review code changes".into(),
+        argument_hint: Some("[focus]".into()),
+    }];
+    app.editor.insert_str("/");
+    let text = screen(&draw(&mut app));
+    let column = |name: &str, description: &str| {
+        let row = text
+            .lines()
+            .find(|line| line.trim_start().starts_with(name))
+            .unwrap();
+        let start = row.find(description).unwrap();
+        // The description never collides with its command name.
+        assert!(start > row.find(name).unwrap() + name.len(), "{row:?}");
+        start
+    };
+    let shared = column("/code-review", "[focus] Review code changes");
+    assert_eq!(column("/compact", "Summarize earlier context"), shared);
+    assert_eq!(column("/worktree", "Create a worktree"), shared);
+    // Argument hints lead the description in the same shared column.
+    let row = text
+        .lines()
+        .find(|line| line.contains("/code-review"))
+        .unwrap();
+    assert!(
+        row.trim_end().ends_with("[focus] Review code changes"),
+        "{row:?}"
+    );
+}
+
+#[test]
+fn long_command_names_truncate_with_an_ellipsis_at_half_the_terminal() {
+    let mut app = app();
+    app.state.prompts = vec![PromptCommand {
+        name: "/code-review".into(),
+        description: "Review code changes".into(),
+        argument_hint: None,
+    }];
+    app.editor.insert_str("/");
+    super::slash::sync(&mut app);
+    // The name column caps at half the terminal and never drops below five.
+    assert_eq!(app.slash.name_width(20), 10);
+    assert_eq!(app.slash.name_width(80), 14);
+    assert_eq!(app.slash.name_width(4), 5);
+    let mut terminal = Terminal::new(TestBackend::new(20, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = screen(&terminal);
+    assert!(text.contains("/code-rev…"), "{text}");
+    assert!(text.contains("/worktree "), "{text}");
+}
+
+#[test]
+fn hints_and_descriptions_share_the_remaining_width_and_truncate_with_dots() {
+    let mut app = app();
+    app.state.prompts = vec![
+        PromptCommand {
+            name: "/code-review".into(),
+            description: "R".repeat(120),
+            argument_hint: None,
+        },
+        PromptCommand {
+            name: "/code-summary".into(),
+            description: "S".repeat(120),
+            argument_hint: Some("[focus]".into()),
+        },
+    ];
+    app.editor.insert_str("/");
+    let text = screen(&draw(&mut app));
+    let row = |name: &str| {
+        text.lines()
+            .find(|line| line.trim_start().starts_with(name))
+            .unwrap()
+            .to_owned()
+    };
+    let plain = row("/code-review");
+    let hinted = row("/code-summary");
+    assert_eq!(plain.trim_end().chars().count(), 78, "{plain:?}");
+    assert_eq!(hinted.trim_end().chars().count(), 78, "{hinted:?}");
+    assert!(plain.trim_end().ends_with("..."), "{plain:?}");
+    assert!(hinted.trim_end().ends_with("..."), "{hinted:?}");
+    assert!(hinted.contains("[focus] SSS"), "{hinted:?}");
+    // The hint consumes only its own width plus one separating space.
+    assert_eq!(plain.matches('R').count() - hinted.matches('S').count(), 8);
+}
+
+#[test]
+fn detail_marquee_pauses_at_both_ends_and_returns_to_the_start() {
+    use super::slash::fit_detail;
+    use std::time::Duration;
+
+    let text = "abcdefghijklmnopqrst";
+    let at = |millis| fit_detail(text, 10, Some(Duration::from_millis(millis)));
+    assert_eq!(fit_detail(text, 10, None), "abcdefg...");
+    assert_eq!(at(0), "abcdefg...");
+    assert_eq!(at(999), "abcdefg...");
+    assert_eq!(at(1180), "...bcde...");
+    assert_eq!(at(3340), "...nopqrst");
+    assert_eq!(at(4339), "...nopqrst");
+    assert_eq!(at(4520), "...mnop...");
+    assert_eq!(at(6680), "abcdefg...");
+    assert_eq!(at(7000), "abcdefg...");
+    assert_eq!(
+        fit_detail("short", 10, Some(Duration::from_secs(9))),
+        "short"
+    );
+    assert_eq!(fit_detail(text, 0, None), "");
+    assert_eq!(fit_detail(text, 2, None), "..");
+    assert_eq!(
+        fit_detail(text, 6, Some(Duration::from_millis(1180))),
+        "bcd..."
+    );
+}
+
+#[test]
+fn detail_viewport_preserves_unicode_graphemes_and_display_width() {
+    use super::slash::fit_detail;
+    use std::time::Duration;
+    use unicode_width::UnicodeWidthStr;
+
+    let text = "中e\u{301}👩‍💻文描述参数以及更多内容";
+    for width in 0..=24 {
+        for millis in (0..10000).step_by(180) {
+            let shown = fit_detail(text, width, Some(Duration::from_millis(millis)));
+            assert!(shown.width() <= width, "{width}: {shown:?}");
+            if shown.contains('\u{301}') {
+                assert!(shown.contains("e\u{301}"), "{shown:?}");
+            }
+            if shown.contains('👩') || shown.contains('💻') || shown.contains('\u{200d}') {
+                assert!(shown.contains("👩‍💻"), "{shown:?}");
+            }
+        }
+    }
+    assert_eq!(fit_detail("中文描述", 5, None), "中...");
+    assert_eq!(fit_detail("e\u{301}abcdef", 5, None), "e\u{301}a...");
+}
+
+fn draw_slash_at(app: &mut App, width: u16, now: std::time::Instant) -> String {
+    super::slash::sync(app);
+    let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+    terminal
+        .draw(|frame| {
+            app.slash
+                .draw_at(frame, ratatui::layout::Rect::new(0, 0, width, 12), now);
+        })
+        .unwrap();
+    screen(&terminal)
+}
+
+#[test]
+fn only_selected_overflow_scrolls_and_selection_query_reload_and_resize_reset_it() {
+    use std::time::{Duration, Instant};
+
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.prompts = ["/aaa", "/aab"]
+        .into_iter()
+        .map(|name| PromptCommand {
+            name: name.into(),
+            description: "abcdefghijklmnopqrstuvwxyz".into(),
+            argument_hint: Some("[focus]".into()),
+        })
+        .collect();
+    app.editor.insert_str("/");
+    let now = Instant::now();
+    let initial = draw_slash_at(&mut app, 40, now);
+    let moving = draw_slash_at(&mut app, 40, now + Duration::from_millis(1360));
+    let row = |text: &str, name: &str| {
+        text.lines()
+            .find(|line| line.contains(name))
+            .unwrap()
+            .to_owned()
+    };
+    assert_ne!(row(&initial, "/aaa"), row(&moving, "/aaa"));
+    assert_eq!(row(&initial, "/aab"), row(&moving, "/aab"));
+
+    press(&mut app, &tx, KeyCode::Down);
+    let selected = draw_slash_at(&mut app, 40, now + Duration::from_secs(2));
+    assert_eq!(row(&initial, "/aaa"), row(&selected, "/aaa"));
+    assert_eq!(row(&initial, "/aab"), row(&selected, "/aab"));
+    let moving = draw_slash_at(&mut app, 40, now + Duration::from_millis(3360));
+    assert_ne!(row(&selected, "/aab"), row(&moving, "/aab"));
+
+    let resized = draw_slash_at(&mut app, 42, now + Duration::from_secs(4));
+    assert!(row(&resized, "/aab").contains("[focus]"));
+    app.state.prompts[1].description = "updated description with lots of content".into();
+    let reloaded = draw_slash_at(&mut app, 42, now + Duration::from_secs(5));
+    assert!(row(&reloaded, "/aaa").contains("[focus]"));
+
+    app.editor = super::input::draft();
+    app.editor.insert_str("/aab");
+    let filtered = draw_slash_at(&mut app, 42, now + Duration::from_secs(6));
+    assert!(row(&filtered, "/aab").contains("[focus] updated"));
+    press(&mut app, &tx, KeyCode::Esc);
+    assert!(!draw_slash_at(&mut app, 42, now + Duration::from_secs(7)).contains("/aab"));
 }

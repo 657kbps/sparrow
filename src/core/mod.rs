@@ -4,6 +4,7 @@ mod images;
 pub(crate) mod mcp;
 pub(crate) mod model;
 pub(crate) mod permissions;
+pub(crate) mod prompts;
 pub(crate) mod registry;
 mod service;
 pub(crate) mod session;

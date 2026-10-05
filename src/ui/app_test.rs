@@ -20,6 +20,7 @@ fn state() -> AgentState {
         error: None,
         permission_request: None,
         mcp_servers: vec![],
+        prompts: vec![],
     }
 }
 #[test]

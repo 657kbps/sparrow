@@ -23,6 +23,19 @@ pub struct AgentState {
     pub permission_request: Option<PermissionRequest>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerState>,
+    #[serde(default)]
+    pub prompts: Vec<PromptCommand>,
+}
+
+/// A prompt template exposed as a slash command in the candidate menu.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptCommand {
+    /// Command name including the leading `/`.
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub argument_hint: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]

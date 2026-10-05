@@ -282,6 +282,99 @@ async fn successful_switch_preserves_dirty_original_and_uses_new_tools_and_histo
 }
 
 #[tokio::test]
+async fn successful_switch_refreshes_project_prompts_and_preserves_user_prompts() {
+    let (home, repo, service, _, server) = repo_fixture("worktree").await;
+    let project_prompts = repo.join(".sparrow/prompts");
+    let user_prompts = home.path().join(".config/sparrow/prompts");
+    std::fs::create_dir_all(&project_prompts).unwrap();
+    std::fs::create_dir_all(&user_prompts).unwrap();
+    std::fs::write(project_prompts.join("review.md"), "baseline review").unwrap();
+    git(&repo, &["add", ".sparrow/prompts/review.md"]);
+    git(&repo, &["commit", "-m", "add review template"]);
+    std::fs::write(project_prompts.join("review.md"), "uncommitted review").unwrap();
+    std::fs::write(project_prompts.join("local.md"), "original directory only").unwrap();
+    std::fs::write(user_prompts.join("global.md"), "user template").unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    let before = state(&service).await;
+    assert_eq!(before.prompts.len(), 3);
+    assert_eq!(
+        before
+            .prompts
+            .iter()
+            .find(|p| p.name == "/review")
+            .unwrap()
+            .description,
+        "uncommitted review"
+    );
+
+    prompt(&service, "/worktree refresh templates").await;
+    let switched = state(&service).await;
+    assert_eq!(switched.error, None);
+    assert_ne!(switched.cwd, repo.to_string_lossy());
+    assert_eq!(switched.prompts.len(), 2);
+    assert!(!switched.prompts.iter().any(|p| p.name == "/local"));
+    assert_eq!(
+        switched
+            .prompts
+            .iter()
+            .find(|p| p.name == "/review")
+            .unwrap()
+            .description,
+        "baseline review"
+    );
+    assert_eq!(
+        switched
+            .prompts
+            .iter()
+            .find(|p| p.name == "/global")
+            .unwrap()
+            .description,
+        "user template"
+    );
+    prompt(&service, "/review").await;
+    let snapshot = saved(home.path(), &repo).await;
+    assert_eq!(
+        snapshot
+            .messages
+            .iter()
+            .rfind(|m| m.role == "user")
+            .unwrap()
+            .text,
+        "baseline review"
+    );
+    service
+        .call("session.resume", json!({"id":switched.session_id}))
+        .await
+        .unwrap();
+    assert_eq!(state(&service).await.prompts, switched.prompts);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn failed_switch_keeps_the_original_prompt_catalog() {
+    let (home, repo, service, _, server) = repo_fixture("worktree-invalid").await;
+    let project_prompts = repo.join(".sparrow/prompts");
+    std::fs::create_dir_all(&project_prompts).unwrap();
+    std::fs::write(project_prompts.join("local.md"), "original directory only").unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    let before = state(&service).await;
+    prompt(&service, "/worktree cannot generate a branch name").await;
+    let failed = state(&service).await;
+    assert_eq!(failed.cwd, before.cwd);
+    assert_eq!(failed.prompts, before.prompts);
+    assert_eq!(
+        failed.items.last().unwrap().status.as_deref(),
+        Some("worktreeError")
+    );
+    assert_eq!(saved(home.path(), &repo).await.cwd, before.cwd);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn repeated_switches_share_one_store_resume_actual_branch_and_new_uses_current_directory() {
     let (home, repo, service, _, server) = repo_fixture("worktree").await;
     prompt(&service, "/worktree first task").await;
@@ -1014,6 +1107,11 @@ async fn cancel_git_kills_and_waits_for_hooks_and_retains_residuals() {
 async fn final_save_failure_keeps_old_directory_and_retained_worktree() {
     use sha2::{Digest, Sha256};
     let (home, repo, service, mock, server) = repo_fixture("worktree").await;
+    let prompts = repo.join(".sparrow/prompts");
+    std::fs::create_dir_all(&prompts).unwrap();
+    std::fs::write(prompts.join("local.md"), "original directory only").unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    let original_prompts = state(&service).await.prompts;
     let started = home.path().join("hook-started");
     let release = home.path().join("hook-release");
     hook(
@@ -1052,6 +1150,7 @@ async fn final_save_failure_keeps_old_directory_and_retained_worktree() {
             .contains("Cannot save completed worktree state")
     );
     assert!(state.error.unwrap().contains("Cannot save session"));
+    assert_eq!(state.prompts, original_prompts);
     assert_eq!(mock.count.load(Ordering::Relaxed), 1);
     assert!(service.close().await.is_err());
     server.abort();
