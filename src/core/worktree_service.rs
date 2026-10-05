@@ -100,7 +100,7 @@ impl Service {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let requirement = worktree::requirement(input).context("Invalid worktree command")?;
-        let (cwd, selection, provider, timeout, owner, expected_identity) = {
+        let (cwd, selection, provider, timeouts, owner, expected_identity) = {
             let data = self.shared.data.lock().await;
             let active = data.as_ref().context("Agent unavailable")?;
             let selection = active
@@ -111,7 +111,7 @@ impl Service {
                 PathBuf::from(&active.session.cwd),
                 selection.clone(),
                 active.models.providers[&selection.provider].clone(),
-                Duration::from_millis(active.config.agent.request_timeout_ms),
+                active.config.agent.timeouts(),
                 active.session.owner.clone(),
                 active.session.worktree_identity.clone(),
             )
@@ -131,7 +131,7 @@ impl Service {
             &provider,
             &selection,
             requirement,
-            timeout,
+            timeouts,
             cancel,
         )
         .await?;

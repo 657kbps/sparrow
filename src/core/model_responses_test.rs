@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::config::Models;
+use crate::core::config::{Models, Timeouts};
 use axum::{Json, Router, http::HeaderMap, routing::post};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -277,7 +277,7 @@ async fn responses_transport_handles_sse_json_headers_and_truncated_streams() {
             &reqwest::Client::new(),
             &provider,
             body,
-            Duration::from_secs(2),
+            Timeouts::new(Duration::from_secs(2)),
             &CancellationToken::new(),
             |chunk| {
                 let message = message.clone();

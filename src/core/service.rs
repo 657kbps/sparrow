@@ -118,7 +118,7 @@ struct TitleJob {
     selection: Selection,
     provider: config::Provider,
     user: String,
-    timeout: Duration,
+    timeouts: config::Timeouts,
 }
 
 struct Shared {
@@ -592,7 +592,7 @@ impl Service {
             provider: active.models.providers[&selection.provider].clone(),
             selection,
             user: user.into(),
-            timeout: Duration::from_millis(active.config.agent.request_timeout_ms),
+            timeouts: active.config.agent.timeouts(),
         };
         let service = self.clone();
         let id = work.id.clone();
@@ -621,7 +621,7 @@ impl Service {
             &work.provider,
             &work.selection,
             &work.user,
-            work.timeout,
+            work.timeouts,
             &self.shared.title_cancel,
         )
         .await?;
@@ -663,6 +663,7 @@ impl Service {
                 active.mcp.clone(),
             )
         };
+        let timeouts = config.agent.timeouts();
         if manual_compaction {
             return self
                 .compact(&selection, &provider, &config, cancel, true)
@@ -721,7 +722,7 @@ impl Service {
                             &self.shared.client,
                             provider,
                             body,
-                            Duration::from_millis(config.agent.request_timeout_ms),
+                            timeouts,
                             cancel,
                             |chunk| {
                                 let service = self.clone();
@@ -1710,7 +1711,7 @@ impl Service {
                     &self.shared.client,
                     provider,
                     body.clone(),
-                    Duration::from_millis(config.agent.request_timeout_ms),
+                    config.agent.timeouts(),
                     cancel,
                 )
             })

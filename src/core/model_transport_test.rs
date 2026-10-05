@@ -1,5 +1,6 @@
 use super::*;
 use axum::{Router, body::Body, http::StatusCode, routing::post};
+use std::time::Duration;
 
 async fn response(
     status: StatusCode,
@@ -30,7 +31,7 @@ async fn consume(provider: &Provider) -> Result<FinishReason> {
         &reqwest::Client::new(),
         provider,
         empty_request(),
-        Duration::from_secs(2),
+        Timeouts::new(Duration::from_secs(2)),
         &CancellationToken::new(),
         |_| async { Ok(()) },
     )
@@ -178,24 +179,71 @@ async fn connection_failures_keep_causes_but_do_not_echo_request_urls() {
 }
 
 #[tokio::test]
-async fn parser_bounds_unterminated_events_and_nonstream_responses() {
-    for (kind, body, expected) in [
-        (
-            "text/event-stream",
-            format!("data: {}", "x".repeat(EVENT_LIMIT + 1)),
-            "event exceeds",
-        ),
-        (
-            "application/json",
-            " ".repeat(RESPONSE_LIMIT + 1),
-            "response too large",
-        ),
-    ] {
-        let (provider, server) = response(StatusCode::OK, kind, body).await;
-        let error = consume(&provider).await.unwrap_err();
+async fn large_responses_are_not_size_capped() {
+    // One long turn may stream far more wire bytes than it produces text, and a
+    // single frame may carry a large tool call. Only the idle timeout ends a
+    // response, never the former 8 MiB body or 2 MiB event thresholds.
+    let sse = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"reasoning_content":"x".repeat(9 * 1024 * 1024)}}]}),
+        json!({"choices":[{"delta":{"content":""},"finish_reason":"stop"}]})
+    );
+    let (provider, server) = response(StatusCode::OK, "text/event-stream", sse).await;
+    assert_eq!(consume(&provider).await.unwrap(), FinishReason::Stop);
+    server.abort();
+    let _ = server.await;
+    let json_body = json!({"choices":[{"message":{"content":"x".repeat(9 * 1024 * 1024)},"finish_reason":"stop"}]}).to_string();
+    let (provider, server) = response(StatusCode::OK, "application/json", json_body).await;
+    assert_eq!(consume(&provider).await.unwrap(), FinishReason::Stop);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn stalled_responses_abort_after_the_idle_timeout() {
+    use futures_util::StreamExt;
+
+    for kind in ["text/event-stream", "application/json"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = Provider {
+            api: "openai-completions".into(),
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            api_key: None,
+            compat: Default::default(),
+            models: vec![],
+        };
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || async move {
+                let first = futures_util::stream::once(async move {
+                    Ok::<_, std::io::Error>(r#"data: {"choices":["#.to_string())
+                });
+                (
+                    [("content-type", kind)],
+                    Body::from_stream(first.chain(futures_util::stream::pending())),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = stream(
+            &reqwest::Client::new(),
+            &provider,
+            empty_request(),
+            Timeouts {
+                response: Duration::from_secs(2),
+                idle: Some(Duration::from_millis(100)),
+            },
+            &CancellationToken::new(),
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
         server.abort();
         let _ = server.await;
-        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        let details = format!("{error:#}");
+        assert!(details.contains("idle timeout"), "{details}");
+        assert!(details.contains("no data received for 100ms"), "{details}");
+        assert!(is_network_error(&error), "{details}");
     }
 }
 
@@ -223,7 +271,7 @@ async fn usage_after_finish_and_interleaved_tool_fragments_are_preserved() {
         &reqwest::Client::new(),
         &provider,
         empty_request(),
-        Duration::from_secs(2),
+        Timeouts::new(Duration::from_secs(2)),
         &CancellationToken::new(),
         |chunk| {
             let message = message.clone();
@@ -274,9 +322,9 @@ async fn waiting_for_response_headers_obeys_deadline_and_cancellation() {
             &provider,
             empty_request(),
             if cancellation {
-                Duration::from_secs(30)
+                Timeouts::new(Duration::from_secs(30))
             } else {
-                Duration::from_millis(100)
+                Timeouts::new(Duration::from_millis(100))
             },
             &cancel,
             |_| async { Ok(()) },
@@ -362,7 +410,7 @@ async fn response_bodies_can_outlive_initial_timeout_and_remain_cancellable() {
                 &client,
                 &provider,
                 empty_request(),
-                Duration::from_millis(500),
+                Timeouts::new(Duration::from_millis(500)),
                 &cancel,
                 |chunk| {
                     let message = message.clone();
@@ -465,7 +513,7 @@ async fn responses_completion_drains_delayed_http_tail_without_decoding_it() {
                 &reqwest::Client::new(),
                 &provider,
                 empty_request(),
-                Duration::from_secs(2),
+                Timeouts::new(Duration::from_secs(2)),
                 &cancel,
                 |event| {
                     let message = message.clone();
@@ -524,7 +572,7 @@ async fn titles_require_a_normal_finish_reason_for_both_transports() {
                 &provider,
                 &selection,
                 "goal",
-                Duration::from_secs(2),
+                Timeouts::new(Duration::from_secs(2)),
                 &CancellationToken::new(),
             )
             .await;
@@ -540,18 +588,13 @@ async fn titles_require_a_normal_finish_reason_for_both_transports() {
 }
 
 #[test]
-fn invalid_tool_indices_and_oversized_arguments_are_rejected() {
-    for call in [
-        json!({"index":128}),
-        json!({"index":0,"function":{"arguments":"x".repeat(EVENT_LIMIT + 1)}}),
-    ] {
-        let mut message = Message::assistant();
-        assert!(
-            apply_chat_payload(
-                &mut message,
-                &json!({"choices":[{"delta":{"tool_calls":[call]}}]})
-            )
-            .is_err()
-        );
-    }
+fn invalid_tool_indices_are_rejected() {
+    let mut message = Message::assistant();
+    assert!(
+        apply_chat_payload(
+            &mut message,
+            &json!({"choices":[{"delta":{"tool_calls":[{"index":128}]}}]})
+        )
+        .is_err()
+    );
 }

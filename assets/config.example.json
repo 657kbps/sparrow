@@ -9,7 +9,8 @@
     "xiaomi/mimo-v2.6-pro": "high"
   },
   "agent": {
-    "requestTimeoutMs": 120000
+    "requestTimeoutMs": 120000,
+    "streamIdleTimeoutMs": 300000
   },
   "images": {
     "autoResize": true

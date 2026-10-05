@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 #[test]
 fn worktree_context_survives_protocol_fallbacks_and_instruction_updates() {
@@ -251,7 +252,7 @@ async fn reads_fragmented_utf8_sse_and_nonstream_json() {
         &reqwest::Client::new(),
         &provider,
         empty_request(),
-        Duration::from_secs(2),
+        Timeouts::new(Duration::from_secs(2)),
         &CancellationToken::new(),
         |chunk| {
             let buffer = buffer.clone();
@@ -276,7 +277,7 @@ async fn reads_fragmented_utf8_sse_and_nonstream_json() {
         &reqwest::Client::new(),
         &provider,
         empty_request(),
-        Duration::from_secs(2),
+        Timeouts::new(Duration::from_secs(2)),
         &CancellationToken::new(),
         |chunk| {
             let buffer = buffer.clone();

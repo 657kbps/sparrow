@@ -1,4 +1,4 @@
-use super::{model, permissions, session::atomic_json};
+use super::{config::Timeouts, model, permissions, session::atomic_json};
 use anyhow::{Context, Result, ensure};
 use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
@@ -404,10 +404,10 @@ pub(super) async fn generate(
     provider: &super::config::Provider,
     selection: &super::config::Selection,
     requirement: &str,
-    timeout: Duration,
+    timeouts: Timeouts,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let timeout = timeout.min(Duration::from_secs(60));
+    let total = timeouts.response.min(Duration::from_secs(60));
     let started = tokio::time::Instant::now();
     let output = branch_name(
         client,
@@ -415,7 +415,10 @@ pub(super) async fn generate(
         selection,
         requirement,
         None,
-        timeout,
+        Timeouts {
+            response: total,
+            ..timeouts
+        },
         cancel,
     )
     .await?;
@@ -430,7 +433,10 @@ pub(super) async fn generate(
                 selection,
                 requirement,
                 Some((&output, &format!("{error:#}"))),
-                retry_budget(timeout, started.elapsed()),
+                Timeouts {
+                    response: retry_budget(total, started.elapsed()),
+                    ..timeouts
+                },
                 cancel,
             )
             .await?;
@@ -451,18 +457,18 @@ async fn branch_name(
     selection: &super::config::Selection,
     requirement: &str,
     rejection: Option<(&str, &str)>,
-    timeout: Duration,
+    timeouts: Timeouts,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    // The normal conversation transport only bounds response headers. Branch naming
-    // needs a deadline for the entire response, including a stalled streaming body.
+    // The transport only bounds response headers and idle stalls; branch naming also
+    // needs a deadline for the entire response.
     tokio::time::timeout(
-        timeout,
+        timeouts.response,
         model::complete_text_output(
             client,
             provider,
             model::branch_request(requirement, rejection, selection, provider),
-            timeout,
+            timeouts,
             cancel,
             "Branch model",
         ),

@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -55,11 +56,39 @@ impl Default for ImagesConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct AgentConfig {
     pub request_timeout_ms: u64,
+    pub stream_idle_timeout_ms: u64,
 }
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             request_timeout_ms: 120_000,
+            stream_idle_timeout_ms: 300_000,
+        }
+    }
+}
+impl AgentConfig {
+    pub fn timeouts(&self) -> Timeouts {
+        Timeouts {
+            response: Duration::from_millis(self.request_timeout_ms),
+            idle: (self.stream_idle_timeout_ms > 0)
+                .then(|| Duration::from_millis(self.stream_idle_timeout_ms)),
+        }
+    }
+}
+/// Deadlines for one provider request. `response` bounds connecting and receiving
+/// response headers; `idle` aborts a response body that stops producing data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeouts {
+    pub response: Duration,
+    pub idle: Option<Duration>,
+}
+impl Timeouts {
+    /// A response deadline without a body idle timeout.
+    #[cfg(test)]
+    pub fn new(response: Duration) -> Self {
+        Self {
+            response,
+            idle: None,
         }
     }
 }
@@ -432,6 +461,10 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
         "Invalid requestTimeoutMs"
     );
     ensure!(
+        config.agent.stream_idle_timeout_ms <= 3_600_000,
+        "Invalid streamIdleTimeoutMs"
+    );
+    ensure!(
         config.permission_timeout_ms > 0,
         "Invalid permissionTimeoutMs"
     );
@@ -568,6 +601,8 @@ mod tests {
         let (config, models) = load(home.path()).await.unwrap();
         assert_eq!(models.default_selection(&config).unwrap().thinking, "off");
         assert_eq!(config.permission_timeout_ms, 180_000);
+        assert_eq!(config.agent.request_timeout_ms, 120_000);
+        assert_eq!(config.agent.stream_idle_timeout_ms, 300_000);
         assert_eq!(config.auxiliary_model, None);
         assert!(config.images.auto_resize);
         assert!(config.tool_grammars.is_empty());
@@ -651,6 +686,7 @@ mod tests {
             "[]",
             "{",
             r#"{"agent":{"requestTimeoutMs":0}}"#,
+            r#"{"agent":{"streamIdleTimeoutMs":3600001}}"#,
             r#"{"permissionTimeoutMs":0}"#,
             r#"{"permissionTimeoutMs":-1}"#,
             r#"{"permissionTimeoutMs":1.5}"#,

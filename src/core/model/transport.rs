@@ -1,6 +1,9 @@
 //! Shared bounded HTTP/JSON/SSE transport. It knows no provider wire format.
 use super::{protocol::PreparedCall, types::*};
-use crate::{core::config::Provider, logging::Level};
+use crate::{
+    core::config::{Provider, Timeouts},
+    logging::Level,
+};
 use anyhow::{Context, Result, ensure};
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
@@ -11,15 +14,13 @@ use diagnostics::Diagnostics;
 use std::{future::Future, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-pub(super) const EVENT_LIMIT: usize = 2 * 1024 * 1024;
-pub(super) const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
-
 /// Typed retry eligibility: never infer network failures from error text.
 #[derive(Debug)]
 pub(super) enum NetworkFailure {
     Connection,
     HeadersTimeout,
     Body,
+    IdleTimeout,
     IncompleteStream,
 }
 
@@ -29,9 +30,14 @@ impl std::fmt::Display for NetworkFailure {
             Self::Connection => "Model connection failed",
             Self::HeadersTimeout => "Model request timed out",
             Self::Body => "Failed to read model response body",
+            Self::IdleTimeout => "Model stream idle timeout",
             Self::IncompleteStream => "Model stream ended before completion",
         })
     }
+}
+
+fn idle_timeout(idle: Duration) -> anyhow::Error {
+    anyhow::anyhow!("no data received for {idle:?}").context(NetworkFailure::IdleTimeout)
 }
 
 fn connection_error(error: reqwest::Error) -> anyhow::Error {
@@ -63,7 +69,7 @@ pub async fn run<F, Fut>(
     client: &reqwest::Client,
     provider: &Provider,
     prepared: PreparedCall,
-    timeout: Duration,
+    timeouts: Timeouts,
     cancel: &CancellationToken,
     mut on_event: F,
 ) -> Result<FinishReason>
@@ -81,7 +87,7 @@ where
             .headers(prepared.protocol.headers(provider)?)
             .json(&prepared.request.body);
         progress.phase("waiting_headers");
-        let response = tokio::time::timeout(timeout, request.send())
+        let response = tokio::time::timeout(timeouts.response, request.send())
             .await
             .context(NetworkFailure::HeadersTimeout)?
             .map_err(connection_error)?;
@@ -109,15 +115,20 @@ where
         {
             let mut bytes = Vec::new();
             let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
+            loop {
+                let next = match timeouts.idle {
+                    Some(idle) => tokio::time::timeout(idle, stream.next())
+                        .await
+                        .map_err(|_| idle_timeout(idle))?,
+                    None => stream.next().await,
+                };
+                let Some(chunk) = next else {
+                    break;
+                };
                 let chunk = chunk
                     .map_err(reqwest::Error::without_url)
                     .context(NetworkFailure::Body)?;
                 progress.bytes(chunk.len());
-                ensure!(
-                    bytes.len() + chunk.len() <= RESPONSE_LIMIT,
-                    "Model response too large"
-                );
                 bytes.extend_from_slice(&chunk);
             }
             let value: Value = serde_json::from_slice(&bytes).context("Invalid model response")?;
@@ -138,35 +149,34 @@ where
             progress.transport_end("http_eof");
         } else {
             let mut transport_done = false;
-            let mut event_bytes = 0usize;
-            let mut total = 0usize;
-            let mut newline = false;
             let received = progress.clone();
-            let bounded = response.bytes_stream().map(move |chunk| -> Result<_> {
-                let chunk = chunk
-                    .map_err(reqwest::Error::without_url)
-                    .context(NetworkFailure::Body)?;
-                received.bytes(chunk.len());
-                total += chunk.len();
-                ensure!(total <= RESPONSE_LIMIT, "Model response exceeds 8 MiB");
-                for byte in &chunk {
-                    event_bytes += 1;
-                    if *byte == b'\n' {
-                        if newline {
-                            event_bytes = 0;
+            let idle = timeouts.idle;
+            // Bodies are bounded by the provider and the idle timeout, never by size:
+            // long reasoning is legitimate and per-frame overhead is provider-specific.
+            let chunks = futures_util::stream::unfold(response.bytes_stream(), move |mut bytes| {
+                let received = received.clone();
+                async move {
+                    let next = match idle {
+                        Some(idle) => match tokio::time::timeout(idle, bytes.next()).await {
+                            Ok(next) => next,
+                            Err(_) => return Some((Err(idle_timeout(idle)), bytes)),
+                        },
+                        None => bytes.next().await,
+                    };
+                    let chunk = match next {
+                        Some(Ok(chunk)) => chunk,
+                        Some(Err(error)) => {
+                            let error = anyhow::Error::new(error.without_url())
+                                .context(NetworkFailure::Body);
+                            return Some((Err(error), bytes));
                         }
-                        newline = true;
-                    } else if *byte != b'\r' {
-                        newline = false;
-                    }
-                    ensure!(
-                        event_bytes <= EVENT_LIMIT,
-                        "Model stream event exceeds 2 MiB"
-                    );
+                        None => return None,
+                    };
+                    received.bytes(chunk.len());
+                    Some((Ok(chunk), bytes))
                 }
-                Ok(chunk)
             });
-            let events = bounded.eventsource();
+            let events = chunks.eventsource();
             tokio::pin!(events);
             while let Some(event) = events.next().await {
                 let event = event
@@ -267,6 +277,7 @@ mod tests {
             NetworkFailure::Connection,
             NetworkFailure::HeadersTimeout,
             NetworkFailure::Body,
+            NetworkFailure::IdleTimeout,
             NetworkFailure::IncompleteStream,
         ] {
             let error = anyhow::anyhow!("underlying cause")
@@ -279,7 +290,6 @@ mod tests {
             "Connection reset by peer",
             "Model API returned a stream error",
             "Invalid JSON in model stream",
-            "Model stream event exceeds 2 MiB",
             "Generation cancelled",
         ] {
             assert!(!crate::core::model::is_network_error(&anyhow::anyhow!(

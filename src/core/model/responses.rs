@@ -1,6 +1,6 @@
 //! Standard OpenAI Responses. Native output items are retained as opaque state,
 //! but emitted events and tool arguments use the application-independent model.
-use super::{protocol::*, transport::EVENT_LIMIT, types::*};
+use super::{protocol::*, types::*};
 use crate::core::registry::Declaration;
 use crate::core::{config::Compat, session::ToolCall};
 use crate::logging::{Level, log};
@@ -94,7 +94,6 @@ impl Decoder {
             .custom
             .as_mut()
             .context("Missing Responses custom tool input")?;
-        ensure!(input.len() <= EVENT_LIMIT, "Tool input too large");
         ensure!(
             input.starts_with(&custom.input) && (!custom.closed || input == custom.input),
             "Inconsistent Responses custom tool input"
@@ -189,7 +188,6 @@ impl Decoder {
                     .as_str()
                     .filter(|text| done || !text.is_empty())
                 {
-                    ensure!(arguments.len() <= EVENT_LIMIT, "Tool arguments too large");
                     ensure!(
                         !slot.input_done || arguments == slot.arguments,
                         "Tool arguments changed after completion"
@@ -319,10 +317,6 @@ impl StreamDecoder for Decoder {
                             "Invalid Responses function argument delta"
                         );
                         slot.arguments.push_str(delta);
-                        ensure!(
-                            slot.arguments.len() <= EVENT_LIMIT,
-                            "Tool arguments too large"
-                        );
                         tool_delta(
                             slot.tool_index.context("Missing Responses tool call")?,
                             delta.into(),
@@ -405,7 +399,6 @@ impl StreamDecoder for Decoder {
                     "Tool arguments changed after completion"
                 );
                 slot.input_done = true;
-                ensure!(arguments.len() <= EVENT_LIMIT, "Tool arguments too large");
                 Ok(vec![tool_delta(
                     slot.tool_index.context("Missing Responses tool call")?,
                     suffix(&mut slot.arguments, arguments)?,

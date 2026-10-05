@@ -1,9 +1,9 @@
 use super::{
-    config::{Provider, Selection},
+    config::{Provider, Selection, Timeouts},
     model,
 };
 use anyhow::{Result, ensure};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -12,7 +12,7 @@ pub(super) async fn generate(
     provider: &Provider,
     selection: &Selection,
     user: &str,
-    timeout: Duration,
+    timeouts: Timeouts,
     cancel: &CancellationToken,
 ) -> Result<String> {
     let text = Arc::new(Mutex::new(String::new()));
@@ -20,7 +20,7 @@ pub(super) async fn generate(
         client,
         provider,
         model::title_request(user, selection, provider),
-        timeout,
+        timeouts,
         cancel,
         |chunk| {
             let text = text.clone();

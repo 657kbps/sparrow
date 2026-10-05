@@ -2,16 +2,16 @@
 //! normalized events, and keep tools/permissions outside provider adapters.
 //! The request/adapter/event split follows rig and genai. Adapters reuse
 //! async-openai request/tool types; opaque state and vendor extensions stay intact.
-//! HTTP/SSE framing uses reqwest and eventsource-stream with bounded reads and
+//! HTTP/SSE framing uses reqwest and eventsource-stream with idle timeouts and
 //! cancellation instead of handing those application policies to an SDK client.
 use super::{
-    config::{Provider, Selection},
+    config::{Provider, Selection, Timeouts},
     session::{ContextUsage, Message, Session, ToolCall, now},
 };
 use anyhow::{Result, bail, ensure};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -189,7 +189,7 @@ pub async fn stream<F, Fut>(
     client: &reqwest::Client,
     provider: &Provider,
     request: CompletionRequest,
-    timeout: Duration,
+    timeouts: Timeouts,
     cancel: &CancellationToken,
     on_event: F,
 ) -> Result<FinishReason>
@@ -201,7 +201,7 @@ where
         client,
         provider,
         protocol::prepare(provider, &request)?,
-        timeout,
+        timeouts,
         cancel,
         on_event,
     )
@@ -249,10 +249,6 @@ pub fn apply_event(message: &mut Message, event: &StreamEvent) -> Result<()> {
             current.id.push_str(id);
             current.name.push_str(name);
             current.arguments.push_str(arguments);
-            ensure!(
-                current.arguments.len() <= transport::EVENT_LIMIT,
-                "Tool arguments too large"
-            );
         }
         StreamEvent::Finish(_) => {}
     }
@@ -262,21 +258,21 @@ pub async fn summarize(
     client: &reqwest::Client,
     provider: &Provider,
     request: CompletionRequest,
-    timeout: Duration,
+    timeouts: Timeouts,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    complete_text(client, provider, request, timeout, cancel, "Compaction").await
+    complete_text(client, provider, request, timeouts, cancel, "Compaction").await
 }
 
 pub(super) async fn complete_text(
     client: &reqwest::Client,
     provider: &Provider,
     request: CompletionRequest,
-    timeout: Duration,
+    timeouts: Timeouts,
     cancel: &CancellationToken,
     purpose: &'static str,
 ) -> Result<String> {
-    let text = complete_text_output(client, provider, request, timeout, cancel, purpose).await?;
+    let text = complete_text_output(client, provider, request, timeouts, cancel, purpose).await?;
     ensure!(
         !text.trim().is_empty(),
         "{purpose} returned an empty summary"
@@ -290,12 +286,12 @@ pub(super) async fn complete_text_output(
     client: &reqwest::Client,
     provider: &Provider,
     request: CompletionRequest,
-    timeout: Duration,
+    timeouts: Timeouts,
     cancel: &CancellationToken,
     purpose: &'static str,
 ) -> Result<String> {
     let text = Arc::new(Mutex::new(String::new()));
-    let result = stream(client, provider, request, timeout, cancel, |event| {
+    let result = stream(client, provider, request, timeouts, cancel, |event| {
         let text = text.clone();
         async move {
             match event {
@@ -486,8 +482,6 @@ mod test_support;
 use super::tools;
 #[cfg(test)]
 use test_support::*;
-#[cfg(test)]
-use transport::{EVENT_LIMIT, RESPONSE_LIMIT};
 #[cfg(test)]
 #[path = "context_estimate_test.rs"]
 mod context_estimate_test;

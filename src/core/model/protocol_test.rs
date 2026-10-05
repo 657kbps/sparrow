@@ -5,6 +5,7 @@ use super::{
 };
 use axum::{Json, Router, routing::post};
 use serde_json::Value;
+use std::time::Duration;
 
 // A non-OpenAI adapter demonstrates that neither framing nor the agent needs
 // choices/delta or Responses item types when adding another protocol.
@@ -81,7 +82,7 @@ async fn registered_protocol_uses_shared_transport_and_normalized_events() {
         &reqwest::Client::new(),
         &provider,
         prepared,
-        Duration::from_secs(2),
+        Timeouts::new(Duration::from_secs(2)),
         &CancellationToken::new(),
         |event| {
             let message = message.clone();
