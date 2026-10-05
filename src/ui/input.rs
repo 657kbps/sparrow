@@ -12,6 +12,7 @@ use ratatui::{
 };
 use ratatui_textarea::{TextArea, WrapMode};
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub(super) struct InputLayout {
     pub transcript: Rect,
@@ -89,13 +90,25 @@ impl InputLayout {
         cursor
     }
 
-    pub(super) fn draw_directory(&self, frame: &mut Frame, app: &App) {
-        let mut path = display::home_path(&app.state.cwd, dirs::home_dir().as_deref());
-        if let Some(branch) = &app.git_branch {
-            path.push_str(&format!(" ({branch})"));
-        }
+    pub(super) fn draw_directory(&self, frame: &mut Frame, app: &mut App) {
+        let path = markdown::sanitize(&display::home_path(
+            &app.state.cwd,
+            dirs::home_dir().as_deref(),
+        ));
+        let branch = app
+            .git_branch
+            .as_deref()
+            .map(|branch| format!(" ({})", markdown::sanitize(branch)))
+            .unwrap_or_default();
+        // Reserve the branch label, then let the path window use every remaining column.
+        let width = usize::from(self.directory.width)
+            .saturating_sub(UnicodeWidthStr::width(branch.as_str()));
+        app.path_limit = display::path_limit(&path, width);
+        app.path_scroll = app.path_scroll.min(app.path_limit);
+        app.path_area = self.directory;
+        let visible = display::path_window(&path, width, app.path_scroll);
         frame.render_widget(
-            Paragraph::new(markdown::sanitize(&path)).style(Theme::style(Role::Path)),
+            Paragraph::new(format!("{visible}{branch}")).style(Theme::style(Role::Path)),
             self.directory,
         );
     }

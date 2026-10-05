@@ -25,23 +25,20 @@ fn multiline_editor_keeps_full_padding_and_half_status_edge_outside_editable_row
     assert_eq!(app.editor.lines(), ["first", "second", "third"]);
 }
 #[test]
-fn directory_has_only_left_padding_and_clips_safely_in_narrow_windows() {
+fn directory_has_only_left_padding_and_keeps_the_leaf_in_narrow_windows() {
     let mut app = app();
     app.state.cwd = format!("/{}", "x".repeat(80));
-    for width in [1_u16, 2, 3, 5, 80] {
+    for (width, expected) in [
+        (1_u16, " ".to_owned()),
+        (2, " …".to_owned()),
+        (3, " …x".to_owned()),
+        (5, " …xxx".to_owned()),
+        (80, format!(" …{}", "x".repeat(78))),
+    ] {
         let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
         terminal
             .draw(|frame| render::render(frame, &mut app))
             .unwrap();
-        let expected = format!(
-            "{}{}",
-            " ".repeat(usize::from(width.min(1))),
-            app.state
-                .cwd
-                .chars()
-                .take(usize::from(width.saturating_sub(1)))
-                .collect::<String>()
-        );
         assert_eq!(screen(&terminal).lines().nth(23).unwrap(), expected);
     }
 }

@@ -93,6 +93,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     }
     if !matches!(app.screen, Screen::Conversation) {
         app.message_area = Rect::default();
+        app.path_area = Rect::default();
         overlays::render(frame, app, area);
         return (None, vec![area]);
     }

@@ -19,7 +19,12 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
                 && app.clipboard.is_none()
                 && matches!(app.screen, Screen::Conversation)
             {
-                app.cache.toggle_expansion(position);
+                if app.path_area.contains(position) {
+                    // A plain click copies the whole path, not only its visible window.
+                    app.clipboard = Some(app.full_path());
+                } else {
+                    app.cache.toggle_expansion(position);
+                }
             }
         }
         _ => {}
@@ -36,6 +41,15 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
     }
     app.selection.clear();
     if over_menu {
+        return;
+    }
+    if app.path_area.contains(position) {
+        // Over the path the wheel moves sideways: up reveals the left, down returns to
+        // the leaf, and each report moves one column like the message viewport.
+        app.path_scroll = app
+            .path_scroll
+            .saturating_add_signed(delta.into())
+            .min(app.path_limit);
         return;
     }
     if app.state.permission_request.is_some() {

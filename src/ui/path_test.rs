@@ -1,0 +1,229 @@
+use super::{
+    Update, render,
+    render_test::{app, screen},
+};
+use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::{Terminal, backend::TestBackend};
+use unicode_width::UnicodeWidthStr;
+
+fn mouse(kind: MouseEventKind, x: u16, y: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+fn wheel(app: &mut super::App, kind: MouseEventKind, times: usize) {
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    for _ in 0..times {
+        app.handle(mouse(kind, 10, 29), &commands);
+    }
+}
+
+fn directory_row(terminal: &Terminal<TestBackend>, row: u16) -> String {
+    screen(terminal)
+        .lines()
+        .nth(usize::from(row))
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn path_keeps_the_leaf_visible_and_reserves_the_branch_width() {
+    let mut app = app();
+    app.state.cwd = format!("/{}", "x".repeat(120));
+    app.git_branch = Some("main".into());
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    // 100 columns, one column of padding and 7 columns of branch leave 92 for the path,
+    // which starts at its leaf: the left edge is hidden behind an ellipsis.
+    let row = directory_row(&terminal, 29);
+    assert_eq!(row, format!(" …{} (main)", "x".repeat(91)));
+    assert_eq!(UnicodeWidthStr::width(row.as_str()), 100);
+
+    // Scrolling up moves the window back one column per report.
+    wheel(&mut app, MouseEventKind::ScrollUp, 10);
+    assert_eq!(app.scroll_from_bottom, 0);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(
+        directory_row(&terminal, 29),
+        format!(" …{}… (main)", "x".repeat(90))
+    );
+
+    // Over-scrolling stops at the root instead of drifting past it.
+    wheel(&mut app, MouseEventKind::ScrollUp, 100);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(
+        directory_row(&terminal, 29),
+        format!(" /{}… (main)", "x".repeat(90))
+    );
+    assert_eq!(app.path_scroll, 29);
+
+    // Scrolling down returns to the leaf and stops there.
+    wheel(&mut app, MouseEventKind::ScrollDown, 100);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(
+        directory_row(&terminal, 29),
+        format!(" …{} (main)", "x".repeat(91))
+    );
+    assert_eq!(app.path_scroll, 0);
+}
+
+#[test]
+fn path_with_ligatures_keeps_the_leaf_and_scrolls_to_the_root() {
+    let mut app = app();
+    app.state.cwd = "/لا/leaf".into();
+    app.git_branch = Some("main".into());
+    let mut terminal = Terminal::new(TestBackend::new(13, 30)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(directory_row(&terminal, 29), " …leaf (main)");
+    assert_eq!(app.path_limit, 3);
+
+    wheel(&mut app, MouseEventKind::ScrollUp, 100);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(directory_row(&terminal, 29), " /لا/… (main)");
+    assert_eq!(app.path_scroll, 3);
+
+    wheel(&mut app, MouseEventKind::ScrollDown, 100);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(directory_row(&terminal, 29), " …leaf (main)");
+    assert_eq!(app.path_scroll, 0);
+}
+
+#[test]
+fn path_wheel_scrolling_stays_on_the_path_row() {
+    let mut app = app();
+    app.state.cwd = format!("/{}", "x".repeat(120));
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    // Above the path row the wheel still scrolls the message viewport.
+    app.handle(mouse(MouseEventKind::ScrollUp, 5, 10), &commands);
+    assert_eq!(app.scroll_from_bottom, 1);
+    assert_eq!(app.path_scroll, 0);
+    // On the path row it moves the path and leaves the messages alone.
+    app.handle(mouse(MouseEventKind::ScrollUp, 5, 29), &commands);
+    assert_eq!(app.path_scroll, 1);
+    assert_eq!(app.scroll_from_bottom, 1);
+}
+
+#[test]
+fn clicking_the_path_copies_the_complete_path() {
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 3, 23),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 3, 23),
+        &commands,
+    );
+    assert_eq!(app.clipboard.as_deref(), Some("/core/project"));
+
+    // A clipped row still copies every character, never the visible window.
+    app.clipboard = None;
+    app.state.cwd = format!("/{}/leaf", "x".repeat(120));
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(directory_row(&terminal, 23).contains('…'));
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 3, 23),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 3, 23),
+        &commands,
+    );
+    let copied = app.clipboard.take().unwrap();
+    assert!(copied.ends_with("/leaf"), "{copied}");
+    assert!(!copied.contains('…'), "{copied}");
+    assert_eq!(copied.matches('x').count(), 120);
+
+    // The row shortens the home directory, but the clipboard keeps the real path.
+    if let Some(home) = dirs::home_dir() {
+        app.clipboard = None;
+        app.state.cwd = home.join("project/deep").to_string_lossy().into_owned();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        assert!(directory_row(&terminal, 23).contains("~/project/deep"));
+        app.handle(
+            mouse(MouseEventKind::Down(MouseButton::Left), 3, 23),
+            &commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Up(MouseButton::Left), 3, 23),
+            &commands,
+        );
+        assert_eq!(app.clipboard.as_deref(), Some(app.state.cwd.as_str()));
+    }
+}
+
+#[test]
+fn short_paths_ignore_horizontal_scrolling_and_keep_the_branch_adjacent() {
+    let mut app = app();
+    app.git_branch = Some("feature/menu".into());
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(
+        directory_row(&terminal, 23).trim_end(),
+        " /core/project (feature/menu)"
+    );
+    for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+        app.handle(mouse(kind, 3, 23), &commands);
+    }
+    assert_eq!(app.path_scroll, 0);
+    assert_eq!(app.path_limit, 0);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(
+        directory_row(&terminal, 23).trim_end(),
+        " /core/project (feature/menu)"
+    );
+}
+
+#[test]
+fn changing_directory_resets_the_path_scroll() {
+    let mut app = app();
+    app.state.cwd = format!("/{}", "x".repeat(120));
+    app.git_branch = Some("main".into());
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    wheel(&mut app, MouseEventKind::ScrollUp, 5);
+    assert_eq!(app.path_scroll, 5);
+    let mut state = app.state.clone();
+    state.cwd = "/another/project".into();
+    app.update(Update::State(state));
+    assert_eq!(app.path_scroll, 0);
+    assert!(app.git_branch.is_none());
+}

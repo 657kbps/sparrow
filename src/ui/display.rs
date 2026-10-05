@@ -1,5 +1,6 @@
 use chrono::{DateTime, Local, TimeZone};
 use std::path::Path;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn now_ms() -> u64 {
@@ -19,6 +20,62 @@ pub fn home_path(cwd: &str, home: Option<&Path>) -> String {
         return format!("~/{}", relative.display());
     }
     cwd.into()
+}
+
+/// Columns of `path` hidden on the right when it is scrolled as far left as it goes.
+pub fn path_limit(path: &str, width: usize) -> usize {
+    path.graphemes(true)
+        .map(UnicodeWidthStr::width)
+        .sum::<usize>()
+        .saturating_sub(width)
+}
+
+/// The part of `path` visible in `width` display columns, `scroll` columns back from its end.
+///
+/// The leaf of the path stays visible until the wheel scrolls away from it: `scroll` counts
+/// the columns hidden on the right, so zero keeps the end and the limit keeps the start.
+/// `…` replaces each edge the window cuts off, and a single column too narrow for both
+/// edges shows one ellipsis.
+pub fn path_window(path: &str, width: usize, scroll: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    // Match the per-grapheme columns below and in the renderer; whole-string widths
+    // can merge script ligatures spanning multiple graphemes.
+    let total = path
+        .graphemes(true)
+        .map(UnicodeWidthStr::width)
+        .sum::<usize>();
+    if total <= width {
+        return path.to_owned();
+    }
+    let start = total - width - scroll.min(total - width);
+    let left = start > 0;
+    let right = scroll > 0;
+    if left && right && width == 1 {
+        return "…".into();
+    }
+    let mut visible = String::new();
+    if left {
+        visible.push('…');
+    }
+    let first = start + usize::from(left);
+    let last = start + width - usize::from(right);
+    let mut column = 0;
+    for grapheme in path.graphemes(true) {
+        let next = column + UnicodeWidthStr::width(grapheme);
+        if column >= first && next <= last {
+            visible.push_str(grapheme);
+        }
+        column = next;
+        if column >= last {
+            break;
+        }
+    }
+    if right {
+        visible.push('…');
+    }
+    visible
 }
 
 fn plural(number: i64, unit: &str) -> String {
@@ -90,6 +147,67 @@ mod tests {
             "/home/test2"
         );
         assert_eq!(home_path("/home/test", Some(Path::new("/home/test"))), "~");
+    }
+
+    #[test]
+    fn path_window_keeps_the_leaf_visible_and_marks_hidden_edges() {
+        let path = "~/.local/share/sparrow/worktrees/worktree-1";
+        assert_eq!(path_limit(path, 38), 5);
+        assert_eq!(path_limit(path, 43), 0);
+        assert_eq!(path_limit(path, 80), 0);
+        // The window starts at the leaf and only the wheel moves it back to the root.
+        assert_eq!(
+            path_window(path, 38, 0),
+            "…al/share/sparrow/worktrees/worktree-1"
+        );
+        assert_eq!(
+            path_window(path, 38, 3),
+            "…local/share/sparrow/worktrees/worktr…"
+        );
+        assert_eq!(
+            path_window(path, 38, 5),
+            "~/.local/share/sparrow/worktrees/work…"
+        );
+        // Over-scrolling stays at the ends instead of drifting.
+        assert_eq!(
+            path_window(path, 38, usize::MAX),
+            "~/.local/share/sparrow/worktrees/work…"
+        );
+        assert_eq!(path_window(path, 100, 0), path);
+        assert_eq!(path_window(path, 0, 0), "");
+    }
+
+    #[test]
+    fn path_window_measures_wide_graphemes_and_tiny_windows() {
+        let path = "/项目/目录/子目录";
+        assert_eq!(UnicodeWidthStr::width(path), 17);
+        assert_eq!(path_limit(path, 9), 8);
+        assert_eq!(path_limit(path, 17), 0);
+        assert_eq!(path_window(path, 17, 0), path);
+        // A wide grapheme never splits, so a window may end one column early.
+        assert_eq!(path_window(path, 8, 0), "…/子目录");
+        assert_eq!(path_window(path, 8, 8), "…目/目…");
+        // One column cannot show both edges.
+        assert_eq!(path_window(path, 1, 0), "…");
+        assert_eq!(path_window(path, 2, 4), "……");
+    }
+
+    #[test]
+    fn path_window_measures_ligatures_per_grapheme() {
+        let path = "/لا/leaf";
+        // Lam and alef are separate graphemes rendered in separate cells, even though
+        // unicode-width measures their ligature as one column in the complete string.
+        assert_eq!(UnicodeWidthStr::width(path), 7);
+        assert_eq!(path_limit(path, 5), 3);
+        assert_eq!(path_limit(path, 7), 1);
+        assert_eq!(path_limit(path, 8), 0);
+        assert_eq!(path_window(path, 5, 0), "…leaf");
+        assert_eq!(path_window(path, 5, 1), "…/le…");
+        assert_eq!(path_window(path, 5, 3), "/لا/…");
+        assert_eq!(path_window(path, 5, usize::MAX), "/لا/…");
+        assert_eq!(path_window(path, 7, 0), "…ا/leaf");
+        assert_eq!(path_window(path, 8, usize::MAX), path);
+        assert_eq!(path_window(path, 0, 0), "");
     }
 
     #[test]

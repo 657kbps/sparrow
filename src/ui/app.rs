@@ -48,6 +48,12 @@ pub struct App {
     pub(super) pastes: Pastes,
     pub(super) slash: super::slash::Menu,
     pub(super) git_branch: Option<String>,
+    /// Columns of the path label hidden on the right; zero keeps the leaf visible.
+    pub(super) path_scroll: usize,
+    /// Largest `path_scroll` the last drawn path row allowed.
+    pub(super) path_limit: usize,
+    /// Screen row of the path label, for wheel and click hit testing.
+    pub(super) path_area: Rect,
     pub scroll_from_bottom: usize,
     pub(super) diagnostics: Vec<LocalMessage>,
     pub(super) help: Option<LocalMessage>,
@@ -79,6 +85,9 @@ impl App {
             pastes: Pastes::default(),
             slash: super::slash::Menu::default(),
             git_branch: None,
+            path_scroll: 0,
+            path_limit: 0,
+            path_area: Rect::default(),
             scroll_from_bottom: 0,
             diagnostics: Vec::new(),
             help: None,
@@ -339,6 +348,7 @@ impl App {
         }
         if self.state.cwd != state.cwd {
             self.git_branch = None;
+            self.path_scroll = 0;
         }
         if (new_session
             || action == Some(Action::Session)
@@ -475,6 +485,11 @@ impl App {
             && self.help.is_none()
             && !self.pending_prompt
             && !self.pending_reset
+    }
+
+    /// The complete real directory behind the width-limited, home-shortened path row.
+    pub(super) fn full_path(&self) -> String {
+        self.state.cwd.clone()
     }
 
     pub(super) fn worktree_creation(&self) -> Option<&ConversationItem> {
