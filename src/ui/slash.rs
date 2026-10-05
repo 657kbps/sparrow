@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::{Alignment, Margin, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph},
 };
@@ -233,9 +233,7 @@ impl Menu {
             );
             let selected = index == self.selected;
             let style = if selected {
-                Style::default()
-                    .bg(Color::Rgb(224, 224, 224))
-                    .fg(Color::Rgb(32, 32, 32))
+                Theme::selected()
             } else {
                 Theme::panel()
             };

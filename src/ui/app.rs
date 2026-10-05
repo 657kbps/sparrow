@@ -24,6 +24,10 @@ pub enum Screen {
         entries: Vec<SessionSummary>,
         selected: usize,
         loading: bool,
+        /// Index of the first entry visible in the list viewport.
+        scroll: usize,
+        /// Session rows the viewport last showed; the PageUp/PageDown step.
+        rows: usize,
     },
 }
 
@@ -170,6 +174,8 @@ impl App {
             entries: previous,
             selected,
             loading,
+            scroll,
+            rows,
         } = &self.screen
         {
             let preferred = if *loading {
@@ -182,10 +188,14 @@ impl App {
                 .iter()
                 .position(|entry| &entry.id == preferred)
                 .unwrap_or(0);
+            let scroll = *scroll;
+            let rows = *rows;
             self.screen = Screen::Sessions {
                 entries,
                 selected,
                 loading: false,
+                scroll,
+                rows,
             };
         }
     }

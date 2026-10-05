@@ -10,57 +10,89 @@ use ratatui::{
     widgets::Paragraph,
 };
 
+const HINT: &str = "Up/Down: select  PageUp/PageDown: page  Enter: resume  Esc: return";
+
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     if matches!(app.screen, Screen::Mcp { .. }) {
         super::mcp::render(frame, app, area);
         return;
     }
-    let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
     match &mut app.screen {
         Screen::Sessions {
             entries,
             selected,
             loading,
+            scroll,
+            rows,
         } => {
-            let mut lines = vec![Line::styled("Sessions", Theme::accent()), Line::from("")];
+            let hint = display::hint_lines(HINT, area.width);
+            let parts = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(hint.len() as u16),
+            ])
+            .split(area);
+            frame.render_widget(
+                Paragraph::new(Text::from(vec![
+                    Line::styled("  [ Sessions ]", Theme::text()),
+                    Line::from(""),
+                ]))
+                .style(Theme::text()),
+                parts[0],
+            );
+            let height = usize::from(parts[1].height);
+            *rows = height;
+            let mut lines = Vec::new();
             if *loading {
-                lines.push(Line::styled("Loading sessions...", Theme::muted()));
+                lines.push(Line::styled("  Loading sessions...", Theme::muted()));
             } else if entries.is_empty() {
                 lines.push(Line::styled(
-                    "No saved sessions in this directory",
+                    "  No saved sessions in this directory",
                     Theme::muted(),
                 ));
             } else {
+                // The viewport stays put while the selection moves inside it. The
+                // list as a whole only shifts when the selection reaches a visible
+                // edge and keeps going: up past the first row or down past the last.
+                if *selected < *scroll {
+                    *scroll = *selected;
+                } else if height > 0 && *selected >= scroll.saturating_add(height) {
+                    *scroll = *selected + 1 - height;
+                }
+                *scroll = (*scroll).min(entries.len().saturating_sub(height));
                 let now = chrono::Local::now();
-                for (index, entry) in entries.iter().enumerate() {
+                for (index, entry) in entries.iter().enumerate().skip(*scroll).take(height) {
                     let title = markdown::sanitize(&entry.title)
                         .lines()
                         .next()
                         .unwrap_or("New session")
                         .to_owned();
                     let date = display::session_date(entry.updated_at, now);
+                    // Two blank columns on each side, like the slash menu rows.
+                    let row = display::list_row(&title, &date, parts[1].width.saturating_sub(4));
                     lines.push(Line::styled(
-                        display::list_row(&title, &date, area.width),
+                        format!("  {row}  "),
                         if index == *selected {
-                            Theme::panel()
+                            Theme::selected()
                         } else {
                             Theme::text()
                         },
                     ));
                 }
             }
-            let offset = selected
-                .saturating_add(2)
-                .saturating_sub(usize::from(parts[0].height).saturating_sub(1));
             frame.render_widget(
-                Paragraph::new(Text::from(lines))
-                    .style(Theme::text())
-                    .scroll((offset.min(u16::MAX as usize) as u16, 0)),
-                parts[0],
+                Paragraph::new(Text::from(lines)).style(Theme::text()),
+                parts[1],
             );
             frame.render_widget(
-                Paragraph::new("Up/Down: select  Enter: resume  Esc: return").style(Theme::muted()),
-                parts[1],
+                Paragraph::new(
+                    hint.into_iter()
+                        .map(|line| Line::styled(line, Theme::muted()))
+                        .collect::<Vec<_>>(),
+                )
+                .style(Theme::muted()),
+                parts[3],
             );
         }
         Screen::Conversation | Screen::Mcp { .. } => {}

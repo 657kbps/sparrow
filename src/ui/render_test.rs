@@ -1,5 +1,6 @@
 use super::{App, Screen, render};
 use crate::protocol::{AgentState, ConversationItem};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Terminal,
     backend::TestBackend,
@@ -62,6 +63,8 @@ fn worktree_creation_replaces_everything_with_a_centered_spinner() {
         entries: vec![],
         selected: 0,
         loading: true,
+        scroll: 0,
+        rows: 0,
     };
     let mut creating = item("notice", "Creating worktree");
     creating.status = Some("creatingWorktree".into());
@@ -364,8 +367,6 @@ fn reference_layout_has_status_inside_input_path_below_and_no_hints_or_welcome()
 }
 #[test]
 fn newlines_grow_the_editor_immediately_without_hiding_previous_text() {
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-
     for key in [
         KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
         KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
@@ -673,17 +674,234 @@ fn sessions_are_fullscreen_and_hide_editor_without_losing_the_draft() {
         entries: vec![],
         selected: 0,
         loading: false,
+        scroll: 0,
+        rows: 0,
     };
     let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     let text = screen(&terminal);
-    assert!(text.contains("Sessions") && text.contains("Esc: return"));
+    assert!(text.starts_with("  [ Sessions ]"));
+    assert!(text.contains("Esc: return"));
+    assert!(text.contains("  No saved sessions in this directory"));
     assert!(!text.contains("Private draft") && !text.contains("/core/project"));
     assert!(!terminal.backend().cursor_visible());
     assert_eq!(app.editor.lines().join("\n"), "Private draft");
+    if let Screen::Sessions { loading, .. } = &mut app.screen {
+        *loading = true;
+    }
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(screen(&terminal).contains("  Loading sessions..."));
 }
+
+fn press(terminal: &mut Terminal<TestBackend>, app: &mut App, code: KeyCode) -> String {
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), &tx);
+    terminal.draw(|frame| render::render(frame, app)).unwrap();
+    screen(terminal)
+}
+
+fn picked(app: &App) -> (usize, usize) {
+    match &app.screen {
+        Screen::Sessions {
+            selected, scroll, ..
+        } => (*selected, *scroll),
+        _ => panic!("expected the sessions screen"),
+    }
+}
+
+#[test]
+fn session_list_scrolls_only_when_the_selection_reaches_a_visible_edge() {
+    use crate::protocol::SessionSummary;
+    let mut app = app();
+    app.screen = Screen::Sessions {
+        entries: (0..8)
+            .map(|index| SessionSummary {
+                id: format!("s{index}"),
+                title: format!("Session {index}"),
+                updated_at: 1.0,
+            })
+            .collect(),
+        selected: 0,
+        loading: false,
+        scroll: 0,
+        rows: 0,
+    };
+    // 80x7: two heading rows, three session rows, one blank row, one hint row.
+    let mut terminal = Terminal::new(TestBackend::new(80, 7)).unwrap();
+    let text = press(&mut terminal, &mut app, KeyCode::Null);
+    assert!(text.contains("Session 0") && text.contains("Session 2"));
+    assert!(!text.contains("Session 3"));
+    assert_eq!(picked(&app), (0, 0));
+
+    // Moving past the last visible row scrolls the list up one row.
+    press(&mut terminal, &mut app, KeyCode::Down);
+    press(&mut terminal, &mut app, KeyCode::Down);
+    let text = press(&mut terminal, &mut app, KeyCode::Down);
+    assert_eq!(picked(&app), (3, 1));
+    assert!(!text.contains("Session 0"));
+    assert!(text.contains("Session 1") && text.contains("Session 3"));
+
+    // Coming back up moves the selection inside the viewport first.
+    let text = press(&mut terminal, &mut app, KeyCode::Up);
+    assert_eq!(picked(&app), (2, 1));
+    assert!(text.contains("Session 1") && text.contains("Session 3"));
+    press(&mut terminal, &mut app, KeyCode::Up);
+    assert_eq!(picked(&app), (1, 1));
+    // Only at the first visible row does the list scroll down one row.
+    let text = press(&mut terminal, &mut app, KeyCode::Up);
+    assert_eq!(picked(&app), (0, 0));
+    assert!(text.contains("Session 0") && !text.contains("Session 3"));
+
+    // Jumping to the end pins the selection to the last visible row.
+    let text = press(&mut terminal, &mut app, KeyCode::End);
+    assert_eq!(picked(&app), (7, 5));
+    assert!(text.contains("Session 7") && !text.contains("Session 4"));
+    // Up again moves the selection without scrolling the list back.
+    let text = press(&mut terminal, &mut app, KeyCode::Up);
+    assert_eq!(picked(&app), (6, 5));
+    assert!(text.contains("Session 5") && text.contains("Session 7"));
+    press(&mut terminal, &mut app, KeyCode::Down);
+    press(&mut terminal, &mut app, KeyCode::Down);
+    assert_eq!(picked(&app), (7, 5));
+}
+
+#[test]
+fn selected_session_row_uses_the_picker_highlight_without_bold_text() {
+    use crate::protocol::SessionSummary;
+    let mut app = app();
+    app.screen = Screen::Sessions {
+        entries: ["first", "second"]
+            .into_iter()
+            .map(|title| SessionSummary {
+                id: title.into(),
+                title: title.into(),
+                updated_at: 1.0,
+            })
+            .collect(),
+        selected: 1,
+        loading: false,
+        scroll: 0,
+        rows: 0,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(80, 6)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    // Same inversion as the slash menu highlight: bright background, dark text,
+    // but never bold.
+    let (bright, dark) = (Color::Rgb(224, 224, 224), Color::Rgb(32, 32, 32));
+    let surface = super::theme::Theme::text().bg.unwrap();
+    let buffer = terminal.backend().buffer();
+    for x in 0..80 {
+        // Rows 0-1 hold the heading, row 2 the first entry, row 3 the selection.
+        assert_eq!(buffer[(x, 2)].bg, surface);
+        assert_eq!((buffer[(x, 3)].fg, buffer[(x, 3)].bg), (dark, bright));
+        assert_eq!(buffer[(x, 3)].modifier, Modifier::empty());
+    }
+    // Rows are inset two blank columns on both sides.
+    for y in 2..=3 {
+        for x in [0, 1, 78, 79] {
+            assert_eq!(buffer[(x, y)].symbol(), " ");
+        }
+    }
+    assert_eq!(buffer[(2, 2)].symbol(), "f");
+    assert_eq!(buffer[(2, 3)].symbol(), "s");
+}
+
+#[test]
+fn session_list_pages_keep_the_selected_row_and_nearest_entry_at_the_ends() {
+    use crate::protocol::SessionSummary;
+    let mut app = app();
+    app.screen = Screen::Sessions {
+        entries: (0..8)
+            .map(|index| SessionSummary {
+                id: format!("s{index}"),
+                title: format!("Session {index}"),
+                updated_at: 1.0,
+            })
+            .collect(),
+        selected: 0,
+        loading: false,
+        scroll: 0,
+        rows: 0,
+    };
+    // 80x7: two heading rows, three session rows, one blank row, one hint row.
+    let mut terminal = Terminal::new(TestBackend::new(80, 7)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(picked(&app), (0, 0));
+
+    // A page is the three visible rows and the selection stays on its row.
+    let text = press(&mut terminal, &mut app, KeyCode::PageDown);
+    assert_eq!(picked(&app), (3, 3));
+    assert!(text.contains("Session 3") && text.contains("Session 5"));
+    assert!(!text.contains("Session 2"));
+    // The view flips only as far as the list allows; the row is kept.
+    let text = press(&mut terminal, &mut app, KeyCode::PageDown);
+    assert_eq!(picked(&app), (5, 5));
+    assert!(text.contains("Session 5") && text.contains("Session 7"));
+    // The row has no entry left past the end: take the nearest one.
+    press(&mut terminal, &mut app, KeyCode::PageDown);
+    assert_eq!(picked(&app), (7, 5));
+    press(&mut terminal, &mut app, KeyCode::PageDown);
+    assert_eq!(picked(&app), (7, 5));
+
+    // Paging back up keeps the row again.
+    let text = press(&mut terminal, &mut app, KeyCode::PageUp);
+    assert_eq!(picked(&app), (4, 2));
+    assert!(text.contains("Session 2") && text.contains("Session 4"));
+    press(&mut terminal, &mut app, KeyCode::PageUp);
+    assert_eq!(picked(&app), (2, 0));
+    // Past the top the nearest entry is the first one.
+    press(&mut terminal, &mut app, KeyCode::PageUp);
+    assert_eq!(picked(&app), (0, 0));
+    press(&mut terminal, &mut app, KeyCode::PageUp);
+    assert_eq!(picked(&app), (0, 0));
+}
+
+#[test]
+fn session_rows_mark_title_overflow_and_wrap_the_hint_with_shortcuts_intact() {
+    use crate::protocol::SessionSummary;
+    let mut app = app();
+    app.screen = Screen::Sessions {
+        entries: vec![SessionSummary {
+            id: "long".into(),
+            title: "T".repeat(120),
+            updated_at: 1.0,
+        }],
+        selected: 0,
+        loading: false,
+        scroll: 0,
+        rows: 0,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(80, 6)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    // Two heading rows, the entry inset two columns, and one hint row.
+    let row = screen(&terminal).lines().nth(2).unwrap().to_owned();
+    assert!(row.starts_with("  TT"));
+    assert!(row.contains(&format!("{}...", "T".repeat(56))));
+    assert!(!row.contains(&"T".repeat(59)));
+
+    // A narrow terminal wraps the hint, keeping every shortcut with its name.
+    let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = screen(&terminal);
+    assert!(text.contains("  Up/Down: select  "));
+    assert!(text.contains("  PageUp/PageDown: page  "));
+    assert!(text.contains("  Enter: resume  Esc: return  "));
+    // One blank row separates the list from the hints.
+    assert!(text.lines().nth(6).unwrap().trim().is_empty());
+}
+
 #[test]
 fn markdown_updates_in_place_while_thinking_stays_collapsed() {
     let mut app = app();

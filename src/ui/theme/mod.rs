@@ -68,6 +68,13 @@ impl Theme {
         Self::style(Role::Input)
     }
 
+    /// Highlighted row in pickers: bright background with dark inverted text.
+    pub fn selected() -> Style {
+        Style::default()
+            .bg(Color::Rgb(224, 224, 224))
+            .fg(Color::Rgb(32, 32, 32))
+    }
+
     pub fn muted() -> Style {
         Style::default().fg(Self::style(Role::Context).fg.unwrap_or(Color::Reset))
     }

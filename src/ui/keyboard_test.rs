@@ -76,6 +76,8 @@ fn ctrl_c_and_history_do_not_modify_overlays_or_pending_input() {
         entries: vec![],
         selected: 0,
         loading: false,
+        scroll: 0,
+        rows: 0,
     };
     copy(&mut app, &tx);
     press(&mut app, &tx, KeyCode::Up);

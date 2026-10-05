@@ -96,6 +96,8 @@ fn worktree_creation_keeps_cancel_and_exit_but_disables_hidden_controls() {
         entries: vec![],
         selected: 0,
         loading: false,
+        scroll: 0,
+        rows: 0,
     };
     app.handle(
         Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
@@ -223,13 +225,15 @@ fn background_title_updates_preserve_session_picker_selection_and_editor_draft()
         entries: vec![entry("test", "first"), entry("second", "fallback")],
         selected: 1,
         loading: false,
+        scroll: 0,
+        rows: 0,
     };
     app.update(Update::Sessions(vec![
         entry("second", "generated title"),
         entry("test", "first"),
     ]));
     assert!(
-        matches!(&app.screen, Screen::Sessions { entries, selected: 0, loading: false }
+        matches!(&app.screen, Screen::Sessions { entries, selected: 0, loading: false, .. }
         if entries[0].id == "second" && entries[0].title == "generated title")
     );
     assert_eq!(app.editor.lines().join("\n"), "keep my draft");
@@ -600,6 +604,8 @@ fn clipboard_paste_is_ignored_on_overlays_and_while_waiting_for_acknowledgement(
         entries: vec![],
         selected: 0,
         loading: false,
+        scroll: 0,
+        rows: 0,
     };
     app.handle(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &tx);
     assert!(!app.clipboard_paste_pending);
@@ -615,6 +621,8 @@ fn clipboard_paste_is_ignored_on_overlays_and_while_waiting_for_acknowledgement(
         entries: vec![],
         selected: 0,
         loading: false,
+        scroll: 0,
+        rows: 0,
     };
     app.finish_clipboard_paste(Ok(super::paste::Paste::Text("ignored".into())));
     assert_eq!(app.editor.lines().join("\n"), "");

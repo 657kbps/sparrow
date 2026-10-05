@@ -83,6 +83,8 @@ fn long_streaming_diffs_never_render_with_a_visible_hardware_cursor() {
         entries: vec![],
         selected: 0,
         loading: false,
+        scroll: 0,
+        rows: 0,
     };
     draw_frame(&mut terminal, &mut app).unwrap();
     assert!(!terminal.backend().inner.cursor_visible());

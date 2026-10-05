@@ -97,7 +97,8 @@ pub fn session_date(updated: f64, now: DateTime<Local>) -> String {
         if minutes < 60 {
             return plural(minutes, "minute");
         }
-        return plural(minutes / 60, "hour");
+        // Older today: the clock time is more useful than "3 hours ago".
+        return date.format("%H:%M").to_string();
     }
     if Some(date.date_naive()) == now.date_naive().pred_opt() {
         return format!("Yesterday {}", date.format("%H:%M"));
@@ -111,11 +112,44 @@ pub fn list_row(title: &str, date: &str, width: u16) -> String {
     if date_width >= width {
         return truncate(date, width);
     }
-    let title = truncate(title, width.saturating_sub(date_width + 1));
+    let title = ellipsis(title, width.saturating_sub(date_width + 1));
     format!(
         "{title}{}{date}",
         " ".repeat(width.saturating_sub(UnicodeWidthStr::width(title.as_str()) + date_width))
     )
+}
+
+/// Cuts `text` to `width` columns and marks the cut with `...`.
+fn ellipsis(text: &str, width: usize) -> String {
+    if UnicodeWidthStr::width(text) <= width {
+        return text.to_owned();
+    }
+    let dots = width.min(3);
+    format!("{}{}", truncate(text, width - dots), &"..."[..dots])
+}
+
+/// Wraps the hint bar into lines indented like the list rows, keeping each
+/// `key: action` unit on one line while the lines last.
+pub fn hint_lines(hint: &str, width: u16) -> Vec<String> {
+    let content = usize::from(width).saturating_sub(4);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for unit in hint.split("  ").filter(|unit| !unit.is_empty()) {
+        let wider = UnicodeWidthStr::width(line.as_str()) + 2 + UnicodeWidthStr::width(unit);
+        if !line.is_empty() && wider > content {
+            lines.push(format!("  {line}  "));
+            line = unit.to_owned();
+        } else if line.is_empty() {
+            line.push_str(unit);
+        } else {
+            line.push_str("  ");
+            line.push_str(unit);
+        }
+    }
+    if !line.is_empty() {
+        lines.push(format!("  {line}  "));
+    }
+    lines
 }
 
 fn truncate(text: &str, width: usize) -> String {
@@ -220,8 +254,8 @@ mod tests {
             (10, "Just now"),
             (60, "1 minute ago"),
             (120, "2 minutes ago"),
-            (3600, "1 hour ago"),
-            (7200, "2 hours ago"),
+            (3600, "11:00"),
+            (7200, "10:00"),
             (86400, "Yesterday 12:00"),
             (172800, "2026/07/08 12:00"),
         ] {
@@ -269,5 +303,31 @@ mod tests {
         );
         assert_eq!(session_date(f64::NAN, now), "Unknown date");
         assert_eq!(session_date(f64::INFINITY, now), "Unknown date");
+    }
+
+    #[test]
+    fn list_row_marks_title_overflow_with_an_ellipsis() {
+        assert_eq!(list_row("abc", "12:00", 12), "abc    12:00");
+        assert_eq!(list_row("abcdef", "12:00", 12), "abcdef 12:00");
+        assert_eq!(list_row("abcdefghij", "12:00", 12), "abc... 12:00");
+        // Slots narrower than the ellipsis show what fits.
+        assert_eq!(list_row("abcdefghij", "12:00", 8), ".. 12:00");
+    }
+
+    #[test]
+    fn hint_lines_keep_shortcut_units_together() {
+        let hint = "Up/Down: select  PageUp/PageDown: page  Enter: resume  Esc: return";
+        assert_eq!(
+            hint_lines(hint, 80),
+            ["  Up/Down: select  PageUp/PageDown: page  Enter: resume  Esc: return  "]
+        );
+        assert_eq!(
+            hint_lines(hint, 30),
+            [
+                "  Up/Down: select  ",
+                "  PageUp/PageDown: page  ",
+                "  Enter: resume  Esc: return  ",
+            ]
+        );
     }
 }

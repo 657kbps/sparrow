@@ -222,6 +222,8 @@ fn menu_is_hidden_for_plain_text_arguments_multiline_overlays_and_pending_input(
         entries: vec![],
         selected: 0,
         loading: false,
+        scroll: 0,
+        rows: 0,
     };
     assert!(!menu_shown(&mut app));
     app.screen = Screen::Conversation;

@@ -107,6 +107,8 @@ fn session_errors_return_to_the_conversation_and_preserve_the_session_and_draft(
         entries: vec![],
         selected: 0,
         loading: true,
+        scroll: 0,
+        rows: 0,
     };
     app.update(Update::Error(Some(Action::Session), "Cannot resume".into()));
     assert!(matches!(app.screen, Screen::Conversation));

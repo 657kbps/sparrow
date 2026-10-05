@@ -71,6 +71,8 @@ fn list_sessions(app: &mut App, commands: &mpsc::Sender<Command>) -> bool {
         entries: vec![],
         selected: 0,
         loading: true,
+        scroll: 0,
+        rows: 0,
     };
     true
 }
@@ -78,7 +80,11 @@ fn list_sessions(app: &mut App, commands: &mpsc::Sender<Command>) -> bool {
 fn overlay(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> bool {
     match &mut app.screen {
         Screen::Sessions {
-            entries, selected, ..
+            entries,
+            selected,
+            scroll,
+            rows,
+            ..
         } => match code {
             KeyCode::Esc => app.screen = Screen::Conversation,
             KeyCode::Up => *selected = selected.saturating_sub(1),
@@ -86,6 +92,29 @@ fn overlay(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> bo
                 *selected = selected
                     .saturating_add(1)
                     .min(entries.len().saturating_sub(1))
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let page = (*rows).max(1) as isize;
+                let count = entries.len() as isize;
+                let last = count.saturating_sub(1);
+                // The row the selection sits on in the viewport.
+                let offset = *selected as isize - *scroll as isize;
+                let flipped = *scroll as isize
+                    + if code == KeyCode::PageDown {
+                        page
+                    } else {
+                        -page
+                    };
+                if (0..count).contains(&(flipped + offset)) {
+                    // The row still holds an entry after the flip: the view moves
+                    // a page and the selection rides along on the same row.
+                    *scroll = flipped.clamp(0, count.saturating_sub(*rows as isize)) as usize;
+                    *selected = (*scroll as isize + offset).clamp(0, last) as usize;
+                } else {
+                    // The flip would leave the row without an entry: take the
+                    // nearest one instead.
+                    *selected = (flipped + offset).clamp(0, last) as usize;
+                }
             }
             KeyCode::Home => *selected = 0,
             KeyCode::End => *selected = entries.len().saturating_sub(1),
