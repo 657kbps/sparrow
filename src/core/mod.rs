@@ -1,3 +1,4 @@
+mod compaction;
 pub(crate) mod config;
 mod context;
 mod images;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::compaction;
 use serde_json::Value;
 
 pub(super) fn empty_request() -> CompletionRequest {
@@ -39,9 +40,21 @@ pub(super) fn encoded_summary_request(
     selection: &Selection,
     provider: &Provider,
 ) -> Value {
+    let conversation = format!("[User]: {transcript}");
+    let prompt = if previous.is_empty() {
+        compaction::initial_summary_prompt(&conversation)
+    } else {
+        compaction::update_summary_prompt(previous, &conversation)
+    };
     protocol::prepare(
         provider,
-        &summary_request(previous, transcript, selection, provider),
+        &summarization_request(
+            selection,
+            provider,
+            compaction::SUMMARY_SYSTEM_PROMPT,
+            prompt,
+            compaction::summary_max_tokens(16_384, selection.model.max_tokens),
+        ),
     )
     .unwrap()
     .request

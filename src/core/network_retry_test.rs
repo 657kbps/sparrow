@@ -340,6 +340,7 @@ async fn retry_notices_are_cleared_while_attempt_is_streaming_reasoning() {
 async fn compaction_retries_use_fresh_summary_buffers_and_ephemeral_notices() {
     let (home, service, mock, server) =
         fixture("summary-retry-success", json!({"*":"allow"})).await;
+    allow_short_compaction(&service, home.path()).await;
     prompt_and_wait(&service, "first").await;
     service.call("agent.compact", json!({})).await.unwrap();
     wait_retry(&service, 1).await;
@@ -356,7 +357,8 @@ async fn compaction_retries_use_fresh_summary_buffers_and_ephemeral_notices() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(saved.summary, "summary");
+    assert!(saved.summary.contains("Turn Context (split turn)"));
+    assert!(saved.summary.ends_with("summary"));
     assert_eq!(saved.messages.len(), 2);
     assert_eq!(saved.first_kept, 1);
     assert!(

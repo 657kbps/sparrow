@@ -111,14 +111,11 @@ fn summary_requests_share_compatibility_thinking_and_token_limits() {
             assert_eq!(body["messages"][0]["role"], "developer");
             assert_eq!(body["store"], false);
             assert_eq!(body["stream_options"]["include_usage"], true);
-            assert_eq!(body["max_completion_tokens"], 4096);
+            assert_eq!(body["max_completion_tokens"], 13_107);
             assert!(body.get("tools").is_none());
-            assert!(
-                body["messages"][1]["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("old summary\n\nTranscript:\nquoted transcript")
-            );
+            let content = body["messages"][1]["content"].as_str().unwrap();
+            assert!(content.contains("<previous-summary>\nold summary\n</previous-summary>"));
+            assert!(content.contains("quoted transcript"));
             match format {
                 "openai" => assert_eq!(
                     body["reasoning_effort"],
@@ -152,8 +149,7 @@ fn summary_requests_share_compatibility_thinking_and_token_limits() {
     selection.model.compat.supports_store = Some(false);
     selection.model.compat.supports_usage_in_streaming = Some(false);
     selection.model.compat.max_tokens_field = Some("max_tokens".into());
-    for (context, max_tokens, expected) in [(100000, 12, 12), (800, 600, 200)] {
-        selection.model.context_window = context;
+    for (max_tokens, expected) in [(12, 12), (600, 600)] {
         selection.model.max_tokens = max_tokens;
         let body = encoded_summary_request("", "transcript", &selection, &provider);
         assert_eq!(body["messages"][0]["role"], "system");

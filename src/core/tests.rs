@@ -256,7 +256,9 @@ async fn mock(
         || (state.mode == "worktree-permission" && !summary && matches!(count, 0 | 3))
     {
         json!({"choices":[{"delta":{"reasoning_content":"checking","tool_calls":[{"index":0,"id":"test-call","function":{"name":"write","arguments":"{\"path\":\"created.txt\",\"content\":\"hello\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}})
-    } else if summary && state.mode == "summary-error" && count >= 3 {
+    } else if summary && state.mode == "summary-error" && count >= 4 {
+        // A split compaction issues a history summary and then a turn-prefix
+        // summary; fail the second compaction's first summary call.
         json!({"error":{"message":"mock summary failure"}})
     } else if !summary
         && ((state.mode == "error-after-compaction" && count == 2)
@@ -866,13 +868,14 @@ async fn compaction_keeps_transcript_and_sends_summary_without_tools() {
     assert!(requests[2]["messages"].as_array().unwrap().iter().any(|m| {
         m["content"]
             .as_str()
-            .is_some_and(|s| s.contains("Previous conversation summary"))
+            .is_some_and(|s| s.contains("compacted into the following summary"))
     }));
     drop(requests);
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;
 }
+
 async fn prompt_and_wait(service: &Service, text: &str) {
     service
         .call("agent.prompt", json!({"text":text}))
@@ -880,6 +883,17 @@ async fn prompt_and_wait(service: &Service, text: &str) {
         .unwrap();
     wait_idle(service).await;
     assert_eq!(state(service).await.error, None);
+}
+/// pi's own tests lower the recent-token budget so a small conversation still
+/// has something to summarize (a split turn keeps its assistant reply).
+async fn allow_short_compaction(service: &Service, home: &std::path::Path) {
+    let file = home.join(".config/sparrow/config.json");
+    let mut config: Value = serde_json::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
+    config["compaction"]["keepRecentTokens"] = json!(1);
+    tokio::fs::write(&file, serde_json::to_vec(&config).unwrap())
+        .await
+        .unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
 }
 
 async fn wait_requests(mock: &MockState, count: usize) {
@@ -1115,6 +1129,9 @@ async fn manual_compaction_ignores_automatic_settings_and_preserves_saved_histor
     let file = home.path().join(".config/sparrow/config.json");
     let mut config: Value = serde_json::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
     config["compaction"]["enabled"] = json!(false);
+    // pi's manual compaction still needs a cut point; a small kept suffix keeps
+    // the whole conversation otherwise.
+    config["compaction"]["keepRecentTokens"] = json!(1);
     tokio::fs::write(&file, serde_json::to_vec(&config).unwrap())
         .await
         .unwrap();
@@ -1152,12 +1169,14 @@ async fn manual_compaction_ignores_automatic_settings_and_preserves_saved_histor
     let store = super::session::Store::new(home.path(), home.path());
     let saved = store.load(None).await.unwrap().unwrap();
     assert_eq!(saved.messages.len(), 4);
-    assert_eq!(saved.summary, "summary");
+    // The second user turn is split: history and turn prefix are merged.
+    assert!(saved.summary.contains("Turn Context (split turn)"));
     assert!(saved.first_kept > 0);
     assert_ne!(saved.messages[saved.first_kept].role, "tool");
     let requests = mock.requests.lock().await;
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert!(requests[2].get("tools").is_none());
+    assert!(requests[3].get("tools").is_none());
     assert!(
         requests[2]["messages"][1]["content"]
             .as_str()
@@ -1179,14 +1198,14 @@ async fn manual_compaction_ignores_automatic_settings_and_preserves_saved_histor
     prompt_and_wait(&restored, "continue").await;
     assert_eq!(state(&restored).await.context_tokens, Some(40));
     assert!(
-        mock.requests.lock().await[3]["messages"]
+        mock.requests.lock().await[4]["messages"]
             .as_array()
             .unwrap()
             .iter()
             .any(|m| {
                 m["content"]
                     .as_str()
-                    .is_some_and(|s| s.contains("Previous conversation summary"))
+                    .is_some_and(|s| s.contains("compacted into the following summary"))
             })
     );
     restored.close().await.unwrap();
@@ -1197,7 +1216,8 @@ async fn manual_compaction_ignores_automatic_settings_and_preserves_saved_histor
 #[tokio::test]
 async fn post_compaction_usage_stays_unknown_on_missing_usage_or_failure_until_a_measured_reply() {
     for mode in ["missing-usage-after-compaction", "error-after-compaction"] {
-        let (_home, service, _, server) = fixture(mode, json!({"*":"allow"})).await;
+        let (home, service, _, server) = fixture(mode, json!({"*":"allow"})).await;
+        allow_short_compaction(&service, home.path()).await;
         prompt_and_wait(&service, "first").await;
         assert_eq!(state(&service).await.context_tokens, Some(40));
         service.call("agent.compact", json!({})).await.unwrap();
@@ -1223,7 +1243,8 @@ async fn post_compaction_usage_stays_unknown_on_missing_usage_or_failure_until_a
 
 #[tokio::test]
 async fn post_compaction_tool_reply_restores_usage_before_permission_wait_and_turn_completion() {
-    let (_home, service, _, server) = fixture("tool-after-compaction", json!({"*":"ask"})).await;
+    let (home, service, _, server) = fixture("tool-after-compaction", json!({"*":"ask"})).await;
+    allow_short_compaction(&service, home.path()).await;
     prompt_and_wait(&service, "first").await;
     service.call("agent.compact", json!({})).await.unwrap();
     wait_idle(&service).await;
@@ -1314,6 +1335,7 @@ async fn manual_compaction_rejects_an_empty_session_and_busy_generation() {
 #[tokio::test]
 async fn failed_manual_compaction_keeps_the_previous_summary_and_boundary() {
     let (home, service, mock, server) = fixture("summary-error", json!({"*":"allow"})).await;
+    allow_short_compaction(&service, home.path()).await;
     prompt_and_wait(&service, "first").await;
     prompt_and_wait(&service, "second").await;
     service.call("agent.compact", json!({})).await.unwrap();
@@ -1335,7 +1357,9 @@ async fn failed_manual_compaction_keeps_the_previous_summary_and_boundary() {
     assert_eq!(after.first_kept, before.first_kept);
     assert_eq!(after.messages.len(), before.messages.len());
     assert_eq!(snapshot.context_tokens, Some(40));
-    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 5);
+    // prompt, prompt, history summary, turn prefix summary, prompt, failed
+    // history summary (the turn-prefix call is never reached).
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 6);
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;
@@ -1356,6 +1380,7 @@ async fn incomplete_summaries_preserve_previous_context_images_and_usage() {
         "json-summary-missing-finish",
     ] {
         let (home, service, _, server) = fixture(mode, json!({"*":"allow"})).await;
+        allow_short_compaction(&service, home.path()).await;
         let (config, models) = super::config::load(home.path()).await.unwrap();
         let selection = models.default_selection(&config).unwrap();
         let mut before = super::session::Session::new(home.path(), &selection, String::new());
@@ -1409,6 +1434,7 @@ async fn incomplete_summaries_preserve_previous_context_images_and_usage() {
 #[tokio::test]
 async fn complete_nonstream_summary_is_committed_without_an_extra_reply() {
     let (home, service, mock, server) = fixture("json-summary-success", json!({"*":"allow"})).await;
+    allow_short_compaction(&service, home.path()).await;
     prompt_and_wait(&service, "first").await;
     service.call("agent.compact", json!({})).await.unwrap();
     wait_idle(&service).await;
@@ -1427,7 +1453,8 @@ async fn complete_nonstream_summary_is_committed_without_an_extra_reply() {
         snapshot.items.last().unwrap().status.as_deref(),
         Some("compacted")
     );
-    assert_eq!(saved.summary, "summary");
+    assert!(saved.summary.contains("Turn Context (split turn)"));
+    assert!(saved.summary.ends_with("summary"));
     assert_eq!(saved.first_kept, 1);
     assert_eq!(saved.messages.len(), 2);
     assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 2);
@@ -1436,6 +1463,7 @@ async fn complete_nonstream_summary_is_committed_without_an_extra_reply() {
 #[tokio::test]
 async fn manual_summary_honors_compatibility_and_fixed_thinking_selection() {
     let (home, service, mock, server) = fixture("slow-summary", json!({"*":"allow"})).await;
+    allow_short_compaction(&service, home.path()).await;
     prompt_and_wait(&service, "first").await;
     let (_, mut models) = super::config::load(home.path()).await.unwrap();
     let model = &mut models.providers.get_mut("test").unwrap().models[0];
@@ -1461,7 +1489,7 @@ async fn manual_summary_honors_compatibility_and_fixed_thinking_selection() {
     let _ = server.await;
     assert_eq!(request["messages"][0]["role"], "developer");
     assert_eq!(request["enable_thinking"], false);
-    assert_eq!(request["max_tokens"], 4096);
+    assert_eq!(request["max_tokens"], 512);
     for field in ["tools", "max_completion_tokens", "stream_options", "store"] {
         assert!(request.get(field).is_none(), "{field}");
     }
@@ -1470,6 +1498,7 @@ async fn manual_summary_honors_compatibility_and_fixed_thinking_selection() {
 #[tokio::test]
 async fn empty_manual_summary_is_an_error_and_does_not_discard_messages() {
     let (home, service, mock, server) = fixture("empty-summary", json!({"*":"allow"})).await;
+    allow_short_compaction(&service, home.path()).await;
     prompt_and_wait(&service, "first").await;
     service.call("agent.compact", json!({})).await.unwrap();
     wait_idle(&service).await;
@@ -1495,6 +1524,7 @@ async fn empty_manual_summary_is_an_error_and_does_not_discard_messages() {
 #[tokio::test]
 async fn manual_compaction_is_cancellable_and_does_not_continue_generation() {
     let (home, service, mock, server) = fixture("slow-summary", json!({"*":"allow"})).await;
+    allow_short_compaction(&service, home.path()).await;
     prompt_and_wait(&service, "first").await;
     service.call("agent.compact", json!({})).await.unwrap();
     wait_requests(&mock, 2).await;

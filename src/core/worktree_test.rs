@@ -271,10 +271,14 @@ async fn successful_switch_preserves_dirty_original_and_uses_new_tools_and_histo
         assert!(!request.to_string().contains("/worktree   "));
     }
     drop(requests);
+    allow_short_compaction(&service, home.path()).await;
     service.call("agent.compact", json!({})).await.unwrap();
     wait_idle(&service).await;
+    assert_eq!(super::state(&service).await.error, None);
     let summary_request = mock.requests.lock().await.last().unwrap().clone();
-    assert!(summary_request.to_string().contains(&baseline));
+    // pi summarizes the serialized messages only; the switched workspace lives in
+    // the system prompt, which the next model request carries (asserted above).
+    assert!(summary_request.get("tools").is_none());
     assert!(!summary_request.to_string().contains("/worktree   "));
     service.close().await.unwrap();
     server.abort();

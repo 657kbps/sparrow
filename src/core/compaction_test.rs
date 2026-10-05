@@ -2,7 +2,7 @@ use super::*;
 use crate::core::{
     config,
     model::ContextEstimate,
-    session::{Message, Session, Store, now},
+    session::{Message, Session, Store, ToolCall, now},
 };
 
 #[tokio::test]
@@ -33,6 +33,14 @@ async fn automatic_compaction_and_output_budget_use_measured_input_after_resume(
         let selection = models.default_selection(&config).unwrap();
         let provider = &models.providers["test"];
         let mut saved = Session::new(home.path(), &selection, String::new());
+        // pi needs a cut point before the oversized prompt: a kept suffix that
+        // starts at the first message cannot be summarized.
+        saved.messages.push(Message::user("start".into()));
+        saved.messages.push(Message {
+            text: "ok".into(),
+            finished_at: Some(now()),
+            ..Message::assistant()
+        });
         saved.messages.push(Message::user("code".repeat(275_000)));
         let mut usage = ContextEstimate::new(&saved, &selection, provider).measurement();
         usage.prompt_tokens = total_tokens - 10;
@@ -70,7 +78,7 @@ async fn automatic_compaction_and_output_budget_use_measured_input_after_resume(
             assert!(requests[1]["messages"].as_array().unwrap().iter().any(|m| {
                 m["content"]
                     .as_str()
-                    .is_some_and(|s| s.contains("Previous conversation summary"))
+                    .is_some_and(|s| s.contains("compacted into the following summary"))
             }));
         } else {
             assert_eq!(requests[0]["max_completion_tokens"], 384_000 - estimate);
@@ -94,4 +102,356 @@ async fn automatic_compaction_and_output_budget_use_measured_input_after_resume(
         server.abort();
         let _ = server.await;
     }
+}
+
+#[tokio::test]
+async fn automatic_compaction_cuts_inside_a_long_tool_turn_instead_of_leaving_the_context_full() {
+    let (home, service, _, server) = fixture("compaction", json!({"*":"allow"})).await;
+    service.close().await.unwrap();
+    let (config, models) = config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers["test"];
+    let mut saved = Session::new(home.path(), &selection, String::new());
+    saved.messages.push(Message::user("start".into()));
+    saved.messages.push(Message {
+        text: "ok".into(),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    saved
+        .messages
+        .push(Message::user("run a long autonomous task".into()));
+    // Only the first two messages predate the tool turn; everything after the last user
+    // message is too large to fit the window together with a following request.
+    for round in 0..20 {
+        saved.messages.push(Message {
+            calls: vec![ToolCall {
+                id: format!("call-{round}"),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+            finished_at: Some(now()),
+            ..Message::assistant()
+        });
+        saved.messages.push(Message {
+            role: "tool".into(),
+            tool_call_id: format!("call-{round}"),
+            text: "line of tool output ".repeat(200),
+            finished_at: Some(now()),
+            ..Message::default()
+        });
+    }
+    let store = Store::new(home.path(), home.path());
+    store.save(&saved).await.unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    service
+        .call("session.resume", json!({"id":saved.id}))
+        .await
+        .unwrap();
+    prompt_and_wait(&service, "continue").await;
+    let snapshot = state(&service).await;
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .any(|i| i.status.as_deref() == Some("compacted"))
+    );
+    // The cut is inside the tool turn, not at the last user message far behind it.
+    let saved = store.load(Some(&saved.id)).await.unwrap().unwrap();
+    assert!(saved.first_kept > 2);
+    assert_ne!(saved.messages[saved.first_kept].role, "tool");
+    assert!(
+        ContextEstimate::new(&saved, &selection, provider).tokens()
+            < selection.model.context_window
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn split_turn_compaction_merges_prefix_summary_and_tracks_files() {
+    let (home, service, mock, server) = fixture("compaction", json!({"*":"allow"})).await;
+    service.close().await.unwrap();
+    let (mut config, models) = config::load(home.path()).await.unwrap();
+    config.compaction.keep_recent_tokens = 1;
+    tokio::fs::write(
+        home.path().join(".config/sparrow/config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .await
+    .unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let mut saved = Session::new(home.path(), &selection, String::new());
+    saved.messages = vec![
+        Message::user("inspect the project".into()),
+        Message {
+            calls: vec![ToolCall {
+                id: "read-1".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            }],
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+        Message {
+            role: "tool".into(),
+            tool_call_id: "read-1".into(),
+            text: "alpha".into(),
+            finished_at: Some(now()),
+            ..Message::default()
+        },
+        Message {
+            calls: vec![ToolCall {
+                id: "edit-1".into(),
+                name: "edit".into(),
+                arguments: r#"{"path":"a.txt","edits":[]}"#.into(),
+            }],
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+        Message {
+            role: "tool".into(),
+            tool_call_id: "edit-1".into(),
+            text: "edited".into(),
+            finished_at: Some(now()),
+            ..Message::default()
+        },
+        Message::user("add a feature".into()),
+        Message {
+            calls: vec![ToolCall {
+                id: "write-1".into(),
+                name: "write".into(),
+                arguments: r#"{"path":"b.txt","content":"b"}"#.into(),
+            }],
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+        Message {
+            role: "tool".into(),
+            tool_call_id: "write-1".into(),
+            text: "written".into(),
+            finished_at: Some(now()),
+            ..Message::default()
+        },
+        Message {
+            text: "done".into(),
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+    ];
+    let id = saved.id.clone();
+    let store = Store::new(home.path(), home.path());
+    store.save(&saved).await.unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    service
+        .call("session.resume", json!({"id": id}))
+        .await
+        .unwrap();
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert_eq!(snapshot.error, None);
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .any(|item| item.status.as_deref() == Some("compacted"))
+    );
+    let saved = store.load(Some(&id)).await.unwrap().unwrap();
+    // The cut lands on the last assistant message and splits the second user span.
+    assert_eq!(saved.first_kept, 8);
+    assert!(saved.summary.contains("Turn Context (split turn)"));
+    assert!(
+        saved
+            .summary
+            .ends_with("\n\n<modified-files>\na.txt\nb.txt\n</modified-files>")
+    );
+    assert!(!saved.summary.contains("<read-files>"));
+    assert_eq!(
+        saved.compaction_details,
+        Some(crate::core::compaction::CompactionDetails {
+            read_files: vec![],
+            modified_files: vec!["a.txt".into(), "b.txt".into()],
+        })
+    );
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].get("tools").is_none());
+    assert!(requests[1].get("tools").is_none());
+    let history = requests[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(history.contains("[User]: inspect the project"));
+    assert!(history.contains(r#"[Assistant tool calls]: read(path="a.txt")"#));
+    assert!(history.contains("[Tool result]: alpha"));
+    assert!(!history.contains("add a feature"));
+    let prefix = requests[1]["messages"][1]["content"].as_str().unwrap();
+    assert!(prefix.contains("# Instructions"));
+    assert!(prefix.contains("[User]: add a feature"));
+    assert!(prefix.contains("write("));
+    assert!(prefix.contains(r#"path="b.txt""#));
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn repeated_compaction_updates_the_previous_summary_and_carries_file_lists() {
+    let (home, service, mock, server) = fixture("compaction", json!({"*":"allow"})).await;
+    service.close().await.unwrap();
+    let (mut config, models) = config::load(home.path()).await.unwrap();
+    config.compaction.keep_recent_tokens = 1;
+    tokio::fs::write(
+        home.path().join(".config/sparrow/config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .await
+    .unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let mut saved = Session::new(home.path(), &selection, String::new());
+    saved.summary = "old checkpoint".into();
+    saved.compaction_details = Some(crate::core::compaction::CompactionDetails {
+        read_files: vec![],
+        modified_files: vec!["old.txt".into()],
+    });
+    saved.messages = vec![
+        Message::user("first".into()),
+        Message {
+            calls: vec![ToolCall {
+                id: "edit-1".into(),
+                name: "edit".into(),
+                arguments: r#"{"path":"old-history.txt","edits":[]}"#.into(),
+            }],
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+        Message {
+            role: "tool".into(),
+            tool_call_id: "edit-1".into(),
+            text: "edited".into(),
+            finished_at: Some(now()),
+            ..Message::default()
+        },
+        Message {
+            text: "ok".into(),
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+        Message::user("next".into()),
+        Message {
+            text: "done".into(),
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+    ];
+    let id = saved.id.clone();
+    let store = Store::new(home.path(), home.path());
+    store.save(&saved).await.unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    service
+        .call("session.resume", json!({"id": id}))
+        .await
+        .unwrap();
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    assert_eq!(state(&service).await.error, None);
+    let saved = store.load(Some(&id)).await.unwrap().unwrap();
+    assert_eq!(saved.first_kept, 5);
+    assert_eq!(
+        saved.compaction_details,
+        Some(crate::core::compaction::CompactionDetails {
+            read_files: vec![],
+            modified_files: vec!["old-history.txt".into(), "old.txt".into()],
+        })
+    );
+    let requests = mock.requests.lock().await;
+    let history = requests[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(history.contains("<previous-summary>\nold checkpoint\n</previous-summary>"));
+    assert!(history.contains("Update the existing structured summary with new information"));
+    assert!(history.contains("[User]: first"));
+    let prefix = requests[1]["messages"][1]["content"].as_str().unwrap();
+    assert!(prefix.contains("[User]: next"));
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn automatic_compaction_skips_when_the_keep_budget_covers_the_whole_context() {
+    let (home, service, mock, server) = fixture("compaction", json!({"*":"allow"})).await;
+    service.close().await.unwrap();
+    let (mut config, models) = config::load(home.path()).await.unwrap();
+    // The keep budget covers everything, so pi has no cut point: automatic
+    // compaction must skip instead of failing the turn.
+    config.compaction.keep_recent_tokens = 1_000_000;
+    tokio::fs::write(
+        home.path().join(".config/sparrow/config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .await
+    .unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers["test"];
+    let mut saved = Session::new(home.path(), &selection, String::new());
+    saved.messages.push(Message::user("x".repeat(16_000)));
+    let mut usage = ContextEstimate::new(&saved, &selection, provider).measurement();
+    usage.prompt_tokens = 11_000;
+    saved.messages.push(Message {
+        text: "ok".into(),
+        tokens: Some(11_000),
+        context_usage: Some(usage),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    let store = Store::new(home.path(), home.path());
+    store.save(&saved).await.unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    service
+        .call("session.resume", json!({"id":saved.id}))
+        .await
+        .unwrap();
+    prompt_and_wait(&service, "continue").await;
+    let snapshot = state(&service).await;
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .all(|item| item.status.as_deref() != Some("compacted"))
+    );
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn manual_compaction_fails_when_the_keep_budget_covers_the_whole_context() {
+    let (home, service, mock, server) = fixture("normal", json!({"*":"allow"})).await;
+    prompt_and_wait(&service, "first").await;
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert!(
+        snapshot
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("No conversation to compact")
+    );
+    let saved = Store::new(home.path(), home.path())
+        .load(None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.first_kept, 0);
+    assert!(saved.summary.is_empty());
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
 }

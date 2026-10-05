@@ -128,6 +128,9 @@ pub struct Session {
     pub summary: String,
     #[serde(default)]
     pub first_kept: usize,
+    /// File lists carried cumulatively across compactions (pi's `CompactionDetails`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_details: Option<super::compaction::CompactionDetails>,
     #[serde(default)]
     pub notices: Vec<(usize, ConversationItem)>,
 }
@@ -153,6 +156,7 @@ impl Session {
             context_changes: vec![],
             summary: String::new(),
             first_kept: 0,
+            compaction_details: None,
             notices: vec![],
         }
     }

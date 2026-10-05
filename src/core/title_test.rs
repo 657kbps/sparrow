@@ -143,7 +143,7 @@ impl Fixture {
         tokio::fs::write(directory.join("config.json"), serde_json::to_vec(&json!({
             "defaultProvider":"main", "defaultModel":"agent", "defaultThinkingLevel":"high",
             "auxiliaryModel":auxiliary, "modelThinkingLevels":{"aux/title":"max"}, "permission":{"*":"allow"},
-            "compaction":{"enabled":false}
+            "compaction":{"enabled":false, "keepRecentTokens":1}
         })).unwrap()).await.unwrap();
         tokio::fs::write(directory.join("models.json"), serde_json::to_vec(&json!({"providers":{
             "main":{"api":"openai-completions", "baseUrl":format!("{url}/main/v1"), "apiKey":"main-test-key",

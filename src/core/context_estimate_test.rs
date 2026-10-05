@@ -90,7 +90,7 @@ fn large_context_requires_verified_usage_to_avoid_early_compaction_or_short_outp
         selection.model.context_window - estimate.tokens()
     );
     assert!(body["max_tokens"].as_u64().unwrap() > 69_000);
-    assert!(estimate.message_tokens(session.messages.last().unwrap()) < 60);
+    assert!(estimate.scale(estimate.message_bytes(session.messages.last().unwrap())) < 60);
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn prompt_usage_not_total_calibrates_the_actual_sent_context_and_recent_budget()
         prompt_tokens + (output_bytes * prompt_tokens).div_ceil(anchor.input_bytes)
     );
     assert_eq!(
-        estimate.message_tokens(message),
+        estimate.scale(estimate.message_bytes(message)),
         (output_bytes * prompt_tokens).div_ceil(anchor.input_bytes)
     );
     assert!(estimate.tokens() < session.tokens().unwrap());
