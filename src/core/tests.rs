@@ -6,6 +6,8 @@ mod compaction_test;
 mod completion_test;
 #[path = "dynamic_tools_test.rs"]
 mod dynamic_tools_test;
+#[path = "network_retry_test.rs"]
+mod network_retry_test;
 #[path = "persistence_test.rs"]
 mod persistence_test;
 #[path = "reload_test.rs"]
@@ -140,9 +142,79 @@ async fn mock(
             .body(body)
             .unwrap();
     }
+    if !summary && mode == "retry-timeout-success" && count < 2 {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
+    if !summary && mode == "retry-http-error" {
+        return (axum::http::StatusCode::UNAUTHORIZED, "private-server-error").into_response();
+    }
+    if !summary && mode == "retry-eof-success" && count < 2 {
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            "data: {\"choices\":[{\"delta\":{\"content\":\"discarded answer\"}}]}\n\n",
+        )
+            .into_response();
+    }
+    if !summary && mode == "retry-open" && count > 0 {
+        return axum::response::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from_stream(
+                futures_util::stream::pending::<Result<&str, std::io::Error>>(),
+            ))
+            .unwrap();
+    }
+    if !summary && (state.mode == "invalid-stream-json" || (mode == "retry-invalid" && count > 0)) {
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            "data: {private-prompt\n\n",
+        )
+            .into_response();
+    }
+    if (!summary
+        && (state.mode == "truncated-stream"
+            || (mode == "retry-success" && count < 2)
+            || (mode == "retry-third-success" && count < 3)
+            || (matches!(mode, "retry-open" | "retry-invalid") && count == 0)
+            || (mode == "tool-retry-success" && matches!(count, 1 | 2))))
+        || (summary && mode == "summary-retry-success" && count < 3)
+    {
+        use futures_util::StreamExt;
+        let json_body = state.mode.starts_with("json-");
+        let first = futures_util::stream::once(async move {
+            let payload = if summary {
+                json!({"choices":[{"delta":{"content":"discarded summary"}}]})
+            } else {
+                json!({"choices":[{"delta":{"content":"partial answer","reasoning_content":"discarded reasoning","tool_calls":[{"index":0,"id":"discarded-call","function":{"name":"write","arguments":"{\"path\":\"should-not-run.txt\",\"content\":\"bad\"}"}}]}}],"usage":{"prompt_tokens":500,"completion_tokens":499,"total_tokens":999}})
+            };
+            Ok::<_, std::io::Error>(if json_body {
+                "{\"choices\":[".into()
+            } else {
+                format!("data: {payload}\n\n")
+            })
+        });
+        let tail = futures_util::stream::once(async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Err::<String, _>(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "mock reset",
+            ))
+        });
+        return axum::response::Response::builder()
+            .header(
+                "content-type",
+                if json_body {
+                    "application/json"
+                } else {
+                    "text/event-stream"
+                },
+            )
+            .body(axum::body::Body::from_stream(first.chain(tail)))
+            .unwrap();
+    }
     let mut data = if (matches!(
         mode,
         "tool"
+            | "tool-retry-success"
             | "mcp-connect"
             | "tool-length"
             | "tool-filtered"
@@ -393,6 +465,50 @@ async fn fixture_with_permission_timeout(
     initialize(&service).await;
     (home, service, mock_state, server)
 }
+#[tokio::test]
+async fn generation_failures_expose_causes_without_polluting_session_messages() {
+    for mode in ["invalid-stream-json", "truncated-stream"] {
+        let (home, service, _, server) = fixture(mode, json!({"*":"allow"})).await;
+        service
+            .call("agent.prompt", json!({"text":"hello"}))
+            .await
+            .unwrap();
+        wait_idle(&service).await;
+        let state = state(&service).await;
+        let error = state.error.as_deref().unwrap();
+        if mode == "invalid-stream-json" {
+            assert!(
+                error.starts_with("Invalid JSON in model stream:"),
+                "{error}"
+            );
+            assert!(error.contains("key must be a string"), "{error}");
+        } else {
+            assert!(
+                error.contains("Invalid model event stream: Model stream read failed:"),
+                "{error}"
+            );
+            assert!(
+                error.contains("Failed to read model response body"),
+                "{error}"
+            );
+            assert!(error.contains("error decoding response body"), "{error}");
+            assert!(state.items.iter().any(|item| item.text == "partial answer"));
+        }
+        assert!(!error.contains("private-prompt"), "{error}");
+        let saved = super::session::Store::new(home.path(), home.path())
+            .load(None)
+            .await
+            .unwrap()
+            .unwrap();
+        let messages = serde_json::to_string(&saved.messages).unwrap();
+        assert!(!messages.contains(error));
+        assert!(!messages.contains("private-prompt"));
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
 #[tokio::test]
 async fn streamed_tool_loop_usage_and_saved_recovery() {
     let (home, service, mock, server) = fixture("tool", json!({"*":"allow"})).await;

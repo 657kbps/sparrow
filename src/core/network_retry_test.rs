@@ -1,0 +1,364 @@
+use super::*;
+use crate::protocol::{ConversationItem, ItemKind};
+use std::{sync::atomic::Ordering, time::Duration};
+
+fn retries(state: &crate::protocol::AgentState) -> Vec<&ConversationItem> {
+    state
+        .items
+        .iter()
+        .filter(|item| {
+            item.kind == ItemKind::Notice
+                && matches!(item.status.as_deref(), Some("retrying" | "retryError"))
+        })
+        .collect()
+}
+
+async fn wait_retry(service: &Service, attempt: usize) -> crate::protocol::AgentState {
+    let mut changes = service.subscribe();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = state(service).await;
+            if retries(&state).len() == attempt
+                && retries(&state).last().unwrap().status.as_deref() == Some("retrying")
+            {
+                return state;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn stream_retries_show_progress_then_remove_notices_and_failed_fragments() {
+    let (home, service, mock, server) = fixture("retry-success", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"hello"}))
+        .await
+        .unwrap();
+    for attempt in 1..=2 {
+        let state = wait_retry(&service, attempt).await;
+        assert!(state.busy);
+        assert!(state.error.is_none());
+        let notices = retries(&state);
+        assert_eq!(
+            notices.last().unwrap().text,
+            format!("Network error, retrying automatically ({attempt}/3)...")
+        );
+        assert!(notices.last().unwrap().started_at.is_some());
+        assert!(notices.last().unwrap().finished_at.is_none());
+        for notice in &notices[..attempt - 1] {
+            assert_eq!(notice.status.as_deref(), Some("retryError"));
+            assert!(notice.finished_at.is_some());
+        }
+        let saved = super::super::session::Store::new(home.path(), home.path())
+            .load(None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&saved)
+                .unwrap()
+                .contains("retrying automatically")
+        );
+    }
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+    assert!(retries(&snapshot).is_empty());
+    assert_eq!(snapshot.context_tokens, Some(40));
+    assert_eq!(
+        snapshot
+            .items
+            .iter()
+            .filter(|item| item.kind == ItemKind::Assistant)
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+        ["done"]
+    );
+    assert!(!home.path().join("should-not-run.txt").exists());
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests.windows(2).all(|pair| pair[0] == pair[1]));
+    drop(requests);
+    let saved = super::super::session::Store::new(home.path(), home.path())
+        .load(None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.messages.len(), 2);
+    let text = serde_json::to_string(&saved).unwrap();
+    for discarded in [
+        "retrying automatically",
+        "discarded reasoning",
+        "partial answer",
+        "discarded-call",
+    ] {
+        assert!(!text.contains(discarded), "{discarded}");
+    }
+    assert_eq!(
+        saved.messages[1].usage.as_ref().unwrap().total_tokens,
+        Some(40)
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn the_third_retry_can_succeed_for_json_timeouts_and_unfinished_sse() {
+    for mode in [
+        "retry-third-success",
+        "json-retry-success",
+        "retry-timeout-success",
+        "retry-eof-success",
+    ] {
+        let (home, service, mock, server) = fixture(mode, json!({"*":"allow"})).await;
+        if mode == "retry-timeout-success" {
+            let path = home.path().join(".config/sparrow/config.json");
+            let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            config["agent"] = json!({"requestTimeoutMs":100});
+            std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+            service.call("agent.reload", json!({})).await.unwrap();
+        }
+        service
+            .call("agent.prompt", json!({"text":"hello"}))
+            .await
+            .unwrap();
+        wait_idle(&service).await;
+        let state = state(&service).await;
+        assert!(state.error.is_none(), "{mode}: {:?}", state.error);
+        assert!(retries(&state).is_empty(), "{mode}");
+        assert_eq!(
+            mock.count.load(Ordering::Relaxed),
+            if mode == "retry-third-success" { 4 } else { 3 },
+            "{mode}"
+        );
+        assert!(state.items.iter().any(|item| item.text == "done"), "{mode}");
+        assert!(
+            !state
+                .items
+                .iter()
+                .any(|item| item.text.contains("discarded")),
+            "{mode}"
+        );
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn exhausted_retries_keep_three_failed_notices_but_not_on_session_resume() {
+    let (home, service, mock, server) = fixture("truncated-stream", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"hello"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert_eq!(mock.count.load(Ordering::Relaxed), 4);
+    assert!(
+        snapshot
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("failed after 3 automatic retries")
+    );
+    let notices = retries(&snapshot);
+    assert_eq!(notices.len(), 3);
+    for (index, notice) in notices.iter().enumerate() {
+        assert_eq!(notice.status.as_deref(), Some("retryError"));
+        assert!(notice.text.contains(&format!("({}/3)", index + 1)));
+        assert!(notice.finished_at.is_some());
+    }
+    assert!(!home.path().join("should-not-run.txt").exists());
+    let path = super::super::session::Store::new(home.path(), home.path());
+    let saved = path.load(None).await.unwrap().unwrap();
+    assert!(
+        !serde_json::to_string(&saved)
+            .unwrap()
+            .contains("retrying automatically")
+    );
+    // Reopening even the same session clears runtime-only notices.
+    service
+        .call("session.resume", json!({"id":snapshot.session_id}))
+        .await
+        .unwrap();
+    assert!(retries(&state(&service).await).is_empty());
+    service.close().await.unwrap();
+    let restored = Service::new(home.path().into(), home.path().into()).unwrap();
+    restored
+        .call("agent.initialize", json!({"resume":true}))
+        .await
+        .unwrap();
+    assert!(retries(&state(&restored).await).is_empty());
+    restored.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cancellation_during_backoff_or_a_retry_stops_immediately() {
+    for in_flight in [false, true] {
+        let (_home, service, mock, server) = fixture("retry-open", json!({"*":"allow"})).await;
+        service
+            .call("agent.prompt", json!({"text":"hello"}))
+            .await
+            .unwrap();
+        wait_retry(&service, 1).await;
+        if in_flight {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while mock.count.load(Ordering::Relaxed) < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            service.call("agent.cancel", json!({})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let state = state(&service).await;
+        assert!(!state.busy);
+        assert!(state.error.is_none());
+        assert_eq!(
+            mock.count.load(Ordering::Relaxed),
+            if in_flight { 2 } else { 1 }
+        );
+        assert_eq!(retries(&state).len(), 1);
+        assert_eq!(retries(&state)[0].status.as_deref(), Some("retryError"));
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn permanent_errors_are_not_retried_even_after_a_network_failure() {
+    for mode in ["retry-http-error", "invalid-stream-json", "retry-invalid"] {
+        let (_home, service, mock, server) = fixture(mode, json!({"*":"allow"})).await;
+        service
+            .call("agent.prompt", json!({"text":"hello"}))
+            .await
+            .unwrap();
+        wait_idle(&service).await;
+        let state = state(&service).await;
+        let after_network = mode == "retry-invalid";
+        assert!(state.error.is_some());
+        assert_eq!(
+            mock.count.load(Ordering::Relaxed),
+            if after_network { 2 } else { 1 }
+        );
+        assert_eq!(retries(&state).len(), usize::from(after_network));
+        assert!(!state.error.as_deref().unwrap().contains("private-"));
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn connection_failures_get_exactly_three_retries() {
+    let (home, service, mock, server) = fixture("retry-success", json!({"*":"allow"})).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let path = home.path().join(".config/sparrow/models.json");
+    let mut models: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    models["providers"]["test"]["baseUrl"] = json!(format!("http://{address}/private-endpoint"));
+    std::fs::write(path, serde_json::to_vec(&models).unwrap()).unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    service
+        .call("agent.prompt", json!({"text":"hello"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let state = state(&service).await;
+    assert_eq!(retries(&state).len(), 3);
+    let error = state.error.as_deref().unwrap();
+    assert!(
+        error.contains("Model request failed after 3 automatic retries"),
+        "{error}"
+    );
+    assert!(error.contains("Connection refused"), "{error}");
+    assert!(!error.contains("private-endpoint"), "{error}");
+    assert_eq!(mock.count.load(Ordering::Relaxed), 0);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn compaction_retries_use_fresh_summary_buffers_and_ephemeral_notices() {
+    let (home, service, mock, server) =
+        fixture("summary-retry-success", json!({"*":"allow"})).await;
+    prompt_and_wait(&service, "first").await;
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_retry(&service, 1).await;
+    wait_idle(&service).await;
+    let state = state(&service).await;
+    assert!(state.error.is_none(), "{:?}", state.error);
+    assert!(retries(&state).is_empty());
+    assert_eq!(mock.count.load(Ordering::Relaxed), 4);
+    let requests = mock.requests.lock().await;
+    assert!(requests[1..].windows(2).all(|pair| pair[0] == pair[1]));
+    drop(requests);
+    let saved = super::super::session::Store::new(home.path(), home.path())
+        .load(None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.summary, "summary");
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(saved.first_kept, 1);
+    assert!(
+        !serde_json::to_string(&saved)
+            .unwrap()
+            .contains("retrying automatically")
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn retrying_a_later_model_request_never_reexecutes_completed_tools() {
+    let (home, service, mock, server) = fixture("tool-retry-success", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"create file"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    assert!(state(&service).await.error.is_none());
+    assert_eq!(mock.count.load(Ordering::Relaxed), 4);
+    let saved = super::super::session::Store::new(home.path(), home.path())
+        .load(None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved
+            .messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("created.txt")).unwrap(),
+        "hello"
+    );
+    assert!(!home.path().join("should-not-run.txt").exists());
+    let requests = mock.requests.lock().await;
+    assert!(requests[1..].windows(2).all(|pair| pair[0] == pair[1]));
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}

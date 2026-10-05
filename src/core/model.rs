@@ -190,6 +190,10 @@ where
     )
     .await
 }
+pub(super) fn is_network_error(error: &anyhow::Error) -> bool {
+    error.is::<transport::NetworkFailure>()
+}
+
 pub fn apply_event(message: &mut Message, event: &StreamEvent) -> Result<()> {
     if (matches!(event, StreamEvent::Text(text) if !text.is_empty())
         || matches!(event, StreamEvent::ToolCall { .. } | StreamEvent::Finish(_)))

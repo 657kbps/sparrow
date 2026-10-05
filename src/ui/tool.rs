@@ -12,6 +12,26 @@ pub fn is_tool(item: &ConversationItem) -> bool {
     matches!(item.kind, ItemKind::ToolCall | ItemKind::ToolResult)
 }
 
+pub fn is_retry(item: &ConversationItem) -> bool {
+    item.kind == ItemKind::Notice
+        && matches!(item.status.as_deref(), Some("retrying" | "retryError"))
+}
+
+pub fn retry_heading(item: &ConversationItem, width: u16, now: u64) -> Line<'static> {
+    let symbol = if item.status.as_deref() == Some("retrying") {
+        thinking::spinner(now.saturating_sub(item.started_at.unwrap_or(0)))
+    } else {
+        "×"
+    };
+    ellipsize(
+        Line::from(vec![
+            Span::styled(format!("{symbol} "), Theme::tool_name()),
+            Span::styled(markdown::sanitize(&item.text), Theme::tool_command()),
+        ]),
+        width,
+    )
+}
+
 pub fn finished(item: &ConversationItem) -> bool {
     matches!(item.status.as_deref(), Some("success" | "error"))
         || (item.kind == ItemKind::ToolResult
@@ -129,6 +149,39 @@ mod tests {
         serde_json::from_value(json!({"kind":"toolCall", "text":"", "toolName":"bash",
             "command":"git log", "status":status, "startedAt":100}))
         .unwrap()
+    }
+
+    #[test]
+    fn retry_headings_reuse_tool_styles_and_thinking_spinner_then_show_a_cross() {
+        let mut notice: ConversationItem = serde_json::from_value(json!({
+            "kind":"notice", "text":"Network error, retrying automatically (1/3)...",
+            "status":"retrying", "startedAt":100
+        }))
+        .unwrap();
+        assert!(is_retry(&notice));
+        assert!(!is_tool(&notice));
+        for index in 0..10 {
+            let now = 100 + index * 80;
+            let line = retry_heading(&notice, 80, now);
+            assert_eq!(
+                line.to_string(),
+                format!("{} {}", thinking::spinner(index * 80), notice.text)
+            );
+            assert_eq!(line.spans[0].style, Theme::tool_name());
+            assert_eq!(line.spans[1].style, Theme::tool_command());
+        }
+        notice.status = Some("retryError".into());
+        assert_eq!(
+            retry_heading(&notice, 80, 100).to_string(),
+            format!("× {}", notice.text)
+        );
+        assert_eq!(
+            retry_heading(&notice, 80, 100),
+            retry_heading(&notice, 80, 900)
+        );
+        for width in 0..80 {
+            assert!(retry_heading(&notice, width, 100).width() <= usize::from(width));
+        }
     }
 
     #[test]

@@ -53,7 +53,11 @@ impl MessageBlock {
 
     /// Spinner ticks update only the single-line heading, never the cached body.
     pub fn update_clock(&mut self, now: u64) {
-        if compaction::is_compaction(&self.item) {
+        if tool::is_retry(&self.item) {
+            if self.item.status.as_deref() == Some("retrying") {
+                self.heading = Some(tool::retry_heading(&self.item, self.width, now));
+            }
+        } else if compaction::is_compaction(&self.item) {
             self.heading = Some(compaction::heading(&self.item, self.width, now));
         } else if self.item.kind == ItemKind::Thinking {
             self.heading = Some(Line::from(thinking::heading(
@@ -102,6 +106,8 @@ fn heading(item: &ConversationItem, expanded: bool, width: u16, now: u64) -> Opt
         Some(Line::from(thinking::heading(item, expanded, now)))
     } else if tool::is_tool(item) {
         Some(tool::heading(item, expanded, width, now))
+    } else if tool::is_retry(item) {
+        Some(tool::retry_heading(item, width, now))
     } else if compaction::is_compaction(item) {
         Some(compaction::heading(item, width, now))
     } else {
@@ -114,6 +120,7 @@ fn item_style(item: &ConversationItem) -> ratatui::style::Style {
         ItemKind::User => Theme::user(),
         ItemKind::Thinking => Theme::thinking(),
         ItemKind::ToolCall | ItemKind::ToolResult => Theme::tool(),
+        ItemKind::Notice if tool::is_retry(item) => Theme::tool(),
         ItemKind::Notice if compaction::is_compaction(item) => Theme::style(Role::Compaction),
         ItemKind::Notice if help::is_help(item) => Theme::text(),
         ItemKind::Notice => Theme::error(),

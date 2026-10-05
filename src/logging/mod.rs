@@ -199,6 +199,11 @@ pub(crate) fn redact(text: &str) -> String {
     }
 }
 
+/// Keep every cause for diagnostics, using the same secret redaction as log fields.
+pub(crate) fn error(error: &anyhow::Error) -> String {
+    redact(&format!("{error:#}"))
+}
+
 pub(crate) fn file_path() -> Option<PathBuf> {
     LOGGER.get().map(|logger| logger.file.clone())
 }
@@ -238,6 +243,22 @@ mod tests {
             assert_eq!(result.is_err(), panic);
             assert!(!path.exists(), "temporary log home was not cleaned up");
         }
+    }
+
+    #[test]
+    fn error_details_preserve_the_complete_cause_chain() {
+        let cause = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "Connection reset by peer",
+        );
+        let error = anyhow::Error::new(cause)
+            .context("Failed to read model response body")
+            .context("Invalid model event stream");
+        assert_eq!(
+            super::error(&error),
+            "Invalid model event stream: Failed to read model response body: Connection reset by peer"
+        );
+        assert_eq!(super::error(&anyhow::anyhow!("plain error")), "plain error");
     }
 
     #[test]
@@ -322,7 +343,10 @@ mod tests {
             .unwrap()
             .secrets
             .push("sensitive-key".into());
-        logger.write(Level::Error, "failed sensitive-key", json!({"apiKey": "sensitive-key", "nested": {"token": "private"}, "error": "sensitive-key", "prompt": "private input"}));
+        let error = anyhow::anyhow!("connection reset sensitive-key")
+            .context("Failed to read model response body")
+            .context("Invalid model event stream");
+        logger.write(Level::Error, "failed sensitive-key", json!({"apiKey": "sensitive-key", "nested": {"token": "private"}, "error": super::error(&error), "prompt": "private input"}));
         let text = fs::read_to_string(&logger.file).unwrap();
         assert!(!text.contains("sensitive-key") && !text.contains("private"));
         assert_eq!(logger.file.extension().unwrap(), "log");
@@ -335,6 +359,7 @@ mod tests {
             std::process::id()
         )));
         assert!(text.contains("nested.token=\"[REDACTED]\""));
+        assert!(text.contains("Invalid model event stream: Failed to read model response body: connection reset [REDACTED]"));
         assert!(
             !text.contains("test-run"),
             "run ID is only in the file name"

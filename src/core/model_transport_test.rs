@@ -94,6 +94,90 @@ async fn transport_errors_are_reported_without_echoing_provider_secrets() {
 }
 
 #[tokio::test]
+async fn truncated_http_bodies_preserve_network_causes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for streaming in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = Provider {
+            api: "openai-completions".into(),
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            api_key: None,
+            compat: Default::default(),
+            models: vec![],
+        };
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            let (kind, body) = if streaming {
+                (
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                )
+            } else {
+                ("application/json", "{\"choices\":[")
+            };
+            // EOF before Content-Length is fulfilled causes a real HTTP body error.
+            socket.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len() + 32,
+            ).as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let error = tokio::time::timeout(Duration::from_secs(3), consume(&provider))
+            .await
+            .unwrap()
+            .unwrap_err();
+        server.await.unwrap();
+        let details = crate::logging::error(&error);
+        assert!(
+            details.contains("Failed to read model response body"),
+            "{details}"
+        );
+        assert!(
+            details.contains("error decoding response body"),
+            "{details}"
+        );
+        assert!(
+            details.contains("end of file")
+                || details.contains("incomplete")
+                || details.contains("closed"),
+            "{details}"
+        );
+        if streaming {
+            assert!(
+                details.starts_with("Invalid model event stream: Model stream read failed:"),
+                "{details}"
+            );
+        }
+        assert!(!details.contains("partial"), "{details}");
+    }
+}
+
+#[tokio::test]
+async fn connection_failures_keep_causes_but_do_not_echo_request_urls() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = Provider {
+        api: "openai-completions".into(),
+        base_url: format!(
+            "http://{}/private-url-secret",
+            listener.local_addr().unwrap()
+        ),
+        api_key: None,
+        compat: Default::default(),
+        models: vec![],
+    };
+    drop(listener);
+    let error = consume(&provider).await.unwrap_err();
+    let details = crate::logging::error(&error);
+    assert!(details.starts_with("Model connection failed:"), "{details}");
+    assert!(details.contains("Connection refused"), "{details}");
+    assert!(!details.contains("private-url-secret"), "{details}");
+    assert!(!details.contains("http://"), "{details}");
+}
+
+#[tokio::test]
 async fn parser_bounds_unterminated_events_and_nonstream_responses() {
     for (kind, body, expected) in [
         (

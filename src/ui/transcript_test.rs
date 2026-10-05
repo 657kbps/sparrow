@@ -53,6 +53,39 @@ fn hidden_worktree_notices_preserve_local_message_order_and_core_history() {
 }
 
 #[test]
+fn retry_notices_animate_without_expansion_and_disappear_after_success() {
+    let mut state = app().state;
+    state.items = vec![
+        serde_json::from_value(json!({"kind":"notice", "text":"Network error, retrying automatically (1/3)...", "status":"retryError", "startedAt":100})).unwrap(),
+        serde_json::from_value(json!({"kind":"notice", "text":"Network error, retrying automatically (2/3)...", "status":"retrying", "startedAt":100})).unwrap(),
+    ];
+    let mut cache = TranscriptCache::default();
+    let mut scroll = 0;
+    let area = Rect::new(0, 0, 80, 18);
+    cache.update_at(&state, area, &mut scroll, 100);
+    let failed = cache.blocks[0].heading.clone();
+    let running = cache.blocks[1].heading.clone();
+    let ends = cache.ends.clone();
+    assert_eq!(cache.active, [1]);
+    for block in &cache.blocks {
+        assert_eq!(block.height(), 2);
+        assert_eq!(block.rows(), 0);
+        assert!(!block.expanded);
+    }
+    cache.update_at(&state, area, &mut scroll, 180);
+    assert_eq!(cache.blocks[0].heading, failed);
+    assert_ne!(cache.blocks[1].heading, running);
+    assert_eq!(cache.ends, ends);
+    state.items = vec![item("assistant", "done")];
+    cache.invalidate();
+    cache.update_at(&state, area, &mut scroll, 260);
+    assert_eq!(cache.blocks.len(), 1);
+    assert_eq!(cache.blocks[0].item.text, "done");
+    assert!(cache.active.is_empty());
+    assert_eq!(scroll, 0);
+}
+
+#[test]
 fn binary_search_matches_linear_visibility_and_ignores_large_offscreen_histories() {
     let mut state = app().state;
     state.items = (0..10_000).map(|_| item("user", "short")).collect();

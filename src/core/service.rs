@@ -99,6 +99,8 @@ struct Active {
     mcp: Arc<Manager>,
     busy: bool,
     error: Option<String>,
+    // Display-only notices: excluded from Session, saved history, and model inputs.
+    retry_notices: Vec<(usize, crate::protocol::ConversationItem)>,
     permission: Option<PendingPermission>,
     grants: HashSet<String>,
     cancel: CancellationToken,
@@ -181,7 +183,11 @@ impl Service {
             restored_input: active.session.restored_input.clone(),
             revision: *self.shared.changes.borrow(),
             busy: active.busy,
-            items: active.session.items(),
+            items: if active.retry_notices.is_empty() {
+                active.session.items()
+            } else {
+                active.session.items_with_notices(&active.retry_notices)
+            },
             model_name: active.selection.model.name.clone(),
             thinking_level: active.selection.thinking.clone(),
             context_window: active.selection.model.context_window,
@@ -336,6 +342,7 @@ impl Service {
             mcp,
             busy: false,
             error: None,
+            retry_notices: Vec::new(),
             permission: None,
             grants: HashSet::new(),
             cancel: CancellationToken::new(),
@@ -463,14 +470,26 @@ impl Service {
                 if worktree_failed {
                     service.fail_worktree(active, &result, cancel.is_cancelled());
                 }
-                if let Err(error) = result
+                if let Err(error) = &result
                     && !cancel.is_cancelled()
                     && !worktree_failed
                 {
-                    active.error = Some(logging::redact(&error.to_string()));
+                    let error = logging::error(error);
+                    log(
+                        Level::Warn,
+                        "Generation failed",
+                        json!({"sessionId":active.session.id,"error":error}),
+                    );
+                    active.error = Some(error);
                 }
                 active.permission = None;
                 let finished_at = now();
+                for (_, notice) in &mut active.retry_notices {
+                    if notice.status.as_deref() == Some("retrying") {
+                        notice.status = Some("retryError".into());
+                        notice.finished_at = Some(finished_at);
+                    }
+                }
                 // A failure before creating an assistant message still has an end time.
                 if !manual_compaction
                     && !worktree_failed
@@ -641,7 +660,7 @@ impl Service {
             }
             self.compact(&selection, &provider, &config, cancel, false)
                 .await?;
-            let body = {
+            let (body, message_index) = {
                 let mut data = self.shared.data.lock().await;
                 let active = data.as_mut().context("Agent unavailable")?;
                 let estimate = model::ContextEstimate::new(&active.session, &selection, &provider);
@@ -652,6 +671,7 @@ impl Service {
                 let body = model::request(&active.session, &selection, &provider);
                 let mut message = Message::assistant();
                 message.context_usage = Some(estimate.measurement());
+                let message_index = active.session.messages.len();
                 active.session.messages.push(message);
                 log(
                     Level::Info,
@@ -661,40 +681,46 @@ impl Service {
                         "provider":selection.provider,"model":selection.model.id,"protocol":provider.api,
                     }),
                 );
-                body
+                (body, message_index)
             };
-            let mut last_update = Instant::now();
-            let finish_reason = model::stream(
-                &self.shared.client,
-                &provider,
-                body,
-                Duration::from_millis(config.agent.request_timeout_ms),
-                cancel,
-                |chunk| {
-                    let service = self.clone();
-                    let refresh = last_update.elapsed() >= Duration::from_millis(33);
-                    if refresh {
-                        last_update = Instant::now();
-                    }
+            let finish_reason = self
+                .retry_model(message_index, cancel, || {
+                    // Replay the identical request, not a continuation containing
+                    // failed text, usage, provider state or partial tool calls.
+                    let body = body.clone();
+                    let provider = &provider;
                     async move {
-                        let mut data = service.shared.data.lock().await;
-                        let active = data.as_mut().context("Agent unavailable")?;
-                        model::apply_event(
-                            active
-                                .session
-                                .messages
-                                .last_mut()
-                                .context("Missing assistant message")?,
-                            &chunk,
-                        )?;
-                        if refresh {
-                            service.changed();
-                        }
-                        Ok(())
+                        let mut last_update = Instant::now();
+                        model::stream(
+                            &self.shared.client,
+                            provider,
+                            body,
+                            Duration::from_millis(config.agent.request_timeout_ms),
+                            cancel,
+                            |chunk| {
+                                let service = self.clone();
+                                let refresh = last_update.elapsed() >= Duration::from_millis(33);
+                                if refresh {
+                                    last_update = Instant::now();
+                                }
+                                async move {
+                                    let mut data = service.shared.data.lock().await;
+                                    let active = data.as_mut().context("Agent unavailable")?;
+                                    model::apply_event(
+                                        &mut active.session.messages[message_index],
+                                        &chunk,
+                                    )?;
+                                    if refresh {
+                                        service.changed();
+                                    }
+                                    Ok(())
+                                }
+                            },
+                        )
+                        .await
                     }
-                },
-            )
-            .await?;
+                })
+                .await?;
             match finish_reason {
                 model::FinishReason::Stop | model::FinishReason::ToolCalls => {}
                 model::FinishReason::Length => bail!(
@@ -1395,6 +1421,7 @@ impl Service {
         active.mcp.close().await;
         active.mcp = manager;
         active.session = next;
+        active.retry_notices.clear();
         active.selection = selection;
         active.grants.clear();
         active.error = None;
@@ -1541,7 +1568,7 @@ impl Service {
         if !force && !config.compaction.enabled {
             return Ok(());
         }
-        let (body, cut, notice_index) = {
+        let (body, cut, notice_index, at) = {
             let mut data = self.shared.data.lock().await;
             let active = data.as_mut().context("Agent unavailable")?;
             let estimate = model::ContextEstimate::new(&active.session, selection, provider);
@@ -1636,16 +1663,19 @@ impl Service {
                 .await
                 .context("Cannot save session before compacting context")?;
             self.changed();
-            (body, cut, active.session.notices.len() - 1)
+            (body, cut, active.session.notices.len() - 1, at)
         };
-        let result = model::summarize(
-            &self.shared.client,
-            provider,
-            body,
-            Duration::from_millis(config.agent.request_timeout_ms),
-            cancel,
-        )
-        .await;
+        let result = self
+            .retry_model(at, cancel, || {
+                model::summarize(
+                    &self.shared.client,
+                    provider,
+                    body.clone(),
+                    Duration::from_millis(config.agent.request_timeout_ms),
+                    cancel,
+                )
+            })
+            .await;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Agent unavailable")?;
         let notice = &mut active.session.notices[notice_index].1;
@@ -1714,6 +1744,8 @@ fn available_tools(config: &Config, manager: &Manager) -> Result<Vec<registry::D
     declarations.extend(manager.declarations());
     registry::configured(declarations, config)
 }
+#[path = "model_retry.rs"]
+mod model_retry;
 #[path = "worktree_service.rs"]
 mod worktree_service;
 

@@ -241,9 +241,22 @@ impl Session {
             .or_else(|| boundary.is_none().then_some(0))
     }
     pub fn items(&self) -> Vec<ConversationItem> {
-        let mut items = Vec::with_capacity(self.messages.len());
+        self.items_with_notices(&[])
+    }
+
+    /// Merge runtime-only notices for display without changing persisted history.
+    pub fn items_with_notices(
+        &self,
+        transient: &[(usize, ConversationItem)],
+    ) -> Vec<ConversationItem> {
+        let mut items = Vec::with_capacity(self.messages.len() + transient.len());
         for (index, message) in self.messages.iter().enumerate() {
-            for (_, notice) in self.notices.iter().filter(|(at, _)| *at == index) {
+            for (_, notice) in self
+                .notices
+                .iter()
+                .chain(transient)
+                .filter(|(at, _)| *at == index)
+            {
                 items.push(notice.clone());
             }
             match message.role.as_str() {
@@ -319,6 +332,7 @@ impl Session {
         for (_, notice) in self
             .notices
             .iter()
+            .chain(transient)
             .filter(|(at, _)| *at == self.messages.len())
         {
             items.push(notice.clone());

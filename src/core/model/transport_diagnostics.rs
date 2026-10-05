@@ -194,11 +194,37 @@ impl Diagnostics {
     pub fn log(&self, level: Level, message: &str) {
         log(level, message, self.snapshot());
     }
+    fn error_snapshot(&self, error: &anyhow::Error) -> Value {
+        let mut fields = self.snapshot();
+        fields["error"] = json!(crate::logging::error(error));
+        fields
+    }
+    pub fn log_error(&self, message: &str, error: &anyhow::Error) {
+        log(Level::Warn, message, self.error_snapshot(error));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interruption_diagnostics_include_causes_and_request_metadata() {
+        let diagnostics = Diagnostics::new("openai-completions", "test-model".into());
+        diagnostics.headers(200, Some("gateway-123"));
+        diagnostics.phase("reading_body");
+        diagnostics.bytes(512);
+        let error = anyhow::anyhow!("Connection reset by peer")
+            .context("Failed to read model response body")
+            .context("Invalid model event stream");
+        let snapshot = diagnostics.error_snapshot(&error);
+        assert_eq!(snapshot["error"], crate::logging::error(&error));
+        assert_eq!(snapshot["phase"], "reading_body");
+        assert_eq!(snapshot["httpStatus"], 200);
+        assert_eq!(snapshot["gatewayRequestId"], "gateway-123");
+        assert_eq!(snapshot["receivedBytes"], 512);
+        assert!(snapshot["requestId"].as_str().is_some());
+    }
 
     #[test]
     fn diagnostics_count_fragments_without_retaining_sensitive_data() {

@@ -122,6 +122,7 @@ impl TranscriptCache {
                     item.kind,
                     ItemKind::Thinking | ItemKind::ToolCall | ItemKind::ToolResult
                 ))
+                || (tool::is_retry(item) && item.status.as_deref() == Some("retrying"))
                 || (compaction::is_compaction(item)
                     && matches!(
                         item.status.as_deref(),

@@ -2,7 +2,7 @@
 use super::{protocol::PreparedCall, types::*};
 use crate::{core::config::Provider, logging::Level};
 use anyhow::{Context, Result, ensure};
-use eventsource_stream::Eventsource;
+use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
 use serde_json::Value;
 #[path = "transport_diagnostics.rs"]
@@ -13,6 +13,51 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const EVENT_LIMIT: usize = 2 * 1024 * 1024;
 pub(super) const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Typed retry eligibility: never infer network failures from error text.
+#[derive(Debug)]
+pub(super) enum NetworkFailure {
+    Connection,
+    HeadersTimeout,
+    Body,
+    IncompleteStream,
+}
+
+impl std::fmt::Display for NetworkFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Connection => "Model connection failed",
+            Self::HeadersTimeout => "Model request timed out",
+            Self::Body => "Failed to read model response body",
+            Self::IncompleteStream => "Model stream ended before completion",
+        })
+    }
+}
+
+fn connection_error(error: reqwest::Error) -> anyhow::Error {
+    let retryable = !error.is_builder() && !error.is_redirect();
+    let error = anyhow::Error::new(error.without_url());
+    if retryable {
+        error.context(NetworkFailure::Connection)
+    } else {
+        error.context("Model connection failed")
+    }
+}
+
+fn stream_error(error: EventStreamError<anyhow::Error>) -> anyhow::Error {
+    match error {
+        // EventStreamError does not expose its transport error through source().
+        // Unwrap it so the network error chain remains available to the UI/log.
+        EventStreamError::Transport(error) => error.context("Model stream read failed"),
+        EventStreamError::Utf8(error) => {
+            anyhow::Error::new(error.utf8_error()).context("Model stream is not valid UTF-8")
+        }
+        // nom's Display includes the input. Only expose the parser's error code.
+        EventStreamError::Parser(error) => {
+            anyhow::anyhow!("Invalid model SSE framing ({:?})", error.code)
+        }
+    }
+}
 
 pub async fn run<F, Fut>(
     client: &reqwest::Client,
@@ -38,8 +83,8 @@ where
         progress.phase("waiting_headers");
         let response = tokio::time::timeout(timeout, request.send())
             .await
-            .context("Model request timed out")?
-            .context("Model connection failed")?;
+            .context(NetworkFailure::HeadersTimeout)?
+            .map_err(connection_error)?;
         progress.headers(
             response.status().as_u16(),
             response
@@ -65,7 +110,9 @@ where
             let mut bytes = Vec::new();
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
+                let chunk = chunk
+                    .map_err(reqwest::Error::without_url)
+                    .context(NetworkFailure::Body)?;
                 progress.bytes(chunk.len());
                 ensure!(
                     bytes.len() + chunk.len() <= RESPONSE_LIMIT,
@@ -90,12 +137,15 @@ where
             }
             progress.transport_end("http_eof");
         } else {
+            let mut transport_done = false;
             let mut event_bytes = 0usize;
             let mut total = 0usize;
             let mut newline = false;
             let received = progress.clone();
             let bounded = response.bytes_stream().map(move |chunk| -> Result<_> {
-                let chunk = chunk?;
+                let chunk = chunk
+                    .map_err(reqwest::Error::without_url)
+                    .context(NetworkFailure::Body)?;
                 received.bytes(chunk.len());
                 total += chunk.len();
                 ensure!(total <= RESPONSE_LIMIT, "Model response exceeds 8 MiB");
@@ -119,8 +169,11 @@ where
             let events = bounded.eventsource();
             tokio::pin!(events);
             while let Some(event) = events.next().await {
-                let event = event.context("Invalid model event stream")?;
+                let event = event
+                    .map_err(stream_error)
+                    .context("Invalid model event stream")?;
                 if event.data.trim() == "[DONE]" {
+                    transport_done = true;
                     progress.transport_end("sse_done");
                     break;
                 }
@@ -171,6 +224,9 @@ where
                 }
             }
             progress.http_eof_if_unset();
+            if !transport_done && finish.is_none() {
+                return Err(anyhow::Error::msg(NetworkFailure::IncompleteStream));
+            }
         }
         // [DONE] is transport framing, not evidence of a completed generation.
         progress.phase("validating_completion");
@@ -194,17 +250,64 @@ where
             _ = heartbeat.tick() => diagnostics.log(Level::Info, "Model stream progress"),
         }
     };
-    diagnostics.log(
-        if result.is_ok() {
-            Level::Info
-        } else {
-            Level::Warn
-        },
-        if result.is_ok() {
-            "Model request finished"
-        } else {
-            "Model request interrupted"
-        },
-    );
+    match &result {
+        Ok(_) => diagnostics.log(Level::Info, "Model request finished"),
+        Err(error) => diagnostics.log_error("Model request interrupted", error),
+    }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_typed_network_failures_are_retryable() {
+        for failure in [
+            NetworkFailure::Connection,
+            NetworkFailure::HeadersTimeout,
+            NetworkFailure::Body,
+            NetworkFailure::IncompleteStream,
+        ] {
+            let error = anyhow::anyhow!("underlying cause")
+                .context(failure)
+                .context("Invalid model event stream");
+            assert!(crate::core::model::is_network_error(&error));
+        }
+        for message in [
+            "Model request timed out",
+            "Connection reset by peer",
+            "Model API returned a stream error",
+            "Invalid JSON in model stream",
+            "Model stream event exceeds 2 MiB",
+            "Generation cancelled",
+        ] {
+            assert!(!crate::core::model::is_network_error(&anyhow::anyhow!(
+                message
+            )));
+        }
+    }
+
+    #[test]
+    fn sse_errors_preserve_network_causes_without_echoing_invalid_bytes() {
+        let cause = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "Connection reset by peer",
+        );
+        let error = stream_error(EventStreamError::Transport(anyhow::Error::new(cause)))
+            .context("Invalid model event stream");
+        assert!(crate::logging::error(&error).ends_with("Connection reset by peer"));
+        assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
+
+        let invalid = String::from_utf8(b"private-prompt\xff".to_vec()).unwrap_err();
+        let error =
+            stream_error(EventStreamError::Utf8(invalid)).context("Invalid model event stream");
+        let details = crate::logging::error(&error);
+        assert!(
+            details.contains("Model stream is not valid UTF-8"),
+            "{details}"
+        );
+        assert!(details.contains("invalid utf-8 sequence"), "{details}");
+        assert!(!details.contains("private-prompt"), "{details}");
+    }
 }

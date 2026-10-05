@@ -60,6 +60,24 @@ fn generation_errors_are_recorded_once_per_failure_and_survive_successful_operat
 }
 
 #[test]
+fn generation_error_causes_are_visible_in_the_transcript() {
+    let mut app = app();
+    let mut state = app.state.clone();
+    let error = anyhow::anyhow!("Connection reset by peer")
+        .context("Failed to read model response body")
+        .context("Invalid model event stream");
+    state.error = Some(crate::logging::error(&error));
+    app.update(Update::State(state));
+    let text = super::render_test::rendered_screen(&mut app);
+    assert!(text.contains("Invalid model event stream"), "{text}");
+    assert!(
+        text.contains("Failed to read model response body"),
+        "{text}"
+    );
+    assert!(text.contains("Connection reset by peer"), "{text}");
+}
+
+#[test]
 fn initial_errors_are_visible_and_session_changes_clear_old_diagnostics() {
     let mut state = app().state;
     state.error = Some("Initial error".into());
