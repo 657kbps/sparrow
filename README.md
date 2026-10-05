@@ -1,0 +1,213 @@
+# Sparrow
+
+Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs the core engine and terminal interface in a single process, streaming calls to OpenAI-compatible LLM APIs to help you read and write code, run commands, and manage projects.
+
+## Features
+
+- **Terminal-native TUI** — Full-featured terminal interface built on Ratatui + Crossterm with keyboard shortcuts, Markdown rendering, and syntax highlighting.
+- **Multi-model, multi-protocol** — Supports both OpenAI Chat Completions and OpenAI Responses protocols, connecting to DeepSeek, OpenAI, Xiaomi MiMo, and other providers.
+- **Built-in tools** — Five tools out of the box: `read`, `write`, `edit`, `bash`, and `mcp`. The model can read and write files, run shell commands, and interact with MCP servers directly.
+- **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), dynamically discovering and invoking third-party tools.
+- **Permission control** — Configurable permission system with allow / ask / deny policies for file access, command execution, and MCP calls, with glob pattern matching.
+- **Session management** — Automatically persists conversation history. Resume the last session with `--resume` or start a new one.
+- **Context compaction** — Automatically compacts context in long conversations, retaining recent content within the token budget.
+- **Thinking levels** — Per-model reasoning depth configuration (off / minimal / low / medium / high / max), switchable at runtime.
+- **Image support** — Paste and send images in conversations with automatic format detection and resizing per model limits.
+- **Custom prompts** — Drop Markdown files into `~/.config/sparrow/prompts/` or `.sparrow/prompts/` to register them as slash commands.
+- **Worktree isolation** — The `/worktree` command runs changes in an isolated Git worktree.
+- **JSON-RPC service** — Start in headless mode with `--rpc` and integrate with external programs over HTTP JSON-RPC.
+
+## Quick Start
+
+### Requirements
+
+- Rust ≥ 1.90 (2024 edition)
+- Linux / macOS terminal
+
+### Build
+
+```bash
+cargo build --release --locked
+```
+
+The binary is located at `target/release/sparrow`.
+
+### Configuration
+
+On first run Sparrow generates default configuration files under `~/.config/sparrow/`. You can also create them manually using the examples in `assets/`:
+
+- **`config.json`** — Default model, thinking level, timeouts, permission rules, and other global settings.
+- **`models.json`** — Model providers, API endpoints, keys, and model definitions.
+
+Example:
+
+```jsonc
+// models.json — configure a provider with an OpenAI-compatible API
+{
+  "providers": {
+    "deepseek": {
+      "api": "openai-completions",
+      "baseUrl": "http://localhost:33000/v1",
+      "apiKey": "$SPARROW_API_KEY",
+      "models": [
+        {
+          "id": "deepseek-flash",
+          "name": "deepseek-flash",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 384000,
+          "maxTokens": 384000
+        }
+      ]
+    }
+  }
+}
+```
+
+API keys can be written directly in the config or referenced from environment variables with the `$ENV_VAR` syntax.
+
+### Usage
+
+```bash
+# Launch the terminal UI (new session by default)
+sparrow
+
+# Resume the previous session
+sparrow --resume
+
+# Start in JSON-RPC service mode
+sparrow --rpc --port 8080
+```
+
+## Keyboard Shortcuts
+
+| Key                       | Action                            |
+| ------------------------- | --------------------------------- |
+| `Enter`                   | Send message                      |
+| `Shift+Enter` / `Ctrl+J` | New line                          |
+| `Ctrl+V`                  | Paste text or image               |
+| `Ctrl+C`                  | Copy and clear input              |
+| `↑` / `↓`                | Input history                     |
+| `Ctrl+P`                  | Switch model                      |
+| `Shift+Tab`               | Cycle thinking level              |
+| `Ctrl+R`                  | Session list                      |
+| `` Ctrl+` ``              | MCP servers panel                 |
+| `Esc`                     | Close popup / cancel generation   |
+| `PageUp` / `PageDown`     | Scroll messages                   |
+| `Alt+↓` / `Alt+↑`        | Jump to bottom / previous message |
+| `Ctrl+D`                  | Exit                              |
+
+## Slash Commands
+
+Type `/` in the input box to open the command menu:
+
+| Command      | Description                          |
+| ------------ | ------------------------------------ |
+| `/help`      | Show keyboard shortcut help          |
+| `/compact`   | Compact the current conversation     |
+| `/new`       | Start a new session                  |
+| `/resume`    | Resume a previous session            |
+| `/reload`    | Reload configuration and prompts     |
+| `/mcp`       | Open the MCP servers panel           |
+| `/worktree`  | Run changes in an isolated worktree  |
+| `/custom`    | User-defined prompt template command |
+
+## MCP Servers
+
+Configure MCP servers in `.sparrow/mcp.json` at the project root or globally at `~/.config/sparrow/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"]
+    },
+    "remote": {
+      "url": "http://localhost:3000/mcp",
+      "type": "streamable-http"
+    }
+  }
+}
+```
+
+The model discovers, lists, and calls server-provided tools automatically through the built-in `mcp` tool gateway.
+
+## Permission System
+
+The `permission` field in `config.json` controls tool-call permissions with fine-grained, glob-based rules:
+
+```jsonc
+{
+  "permission": {
+    "*": "ask",                    // default: require confirmation
+    "read": {
+      "*": "allow",               // allow file reads by default
+      "*.env": "deny"             // deny reading .env files
+    },
+    "bash": {
+      "*": "ask",
+      "git status": "allow",      // auto-allow git status
+      "rm *": "deny"              // deny rm commands
+    }
+  }
+}
+```
+
+Three policies: `allow` (auto-approve), `ask` (prompt for confirmation), `deny` (silently reject).
+
+## Project Structure
+
+```
+src/
+├── main.rs            # Entry point: Tokio runtime and startup
+├── core/              # Core engine
+│   ├── config.rs      #   Configuration loading and model selection
+│   ├── model/         #   Model requests, protocol adapters, and streaming
+│   ├── service.rs     #   Agent loop: prompt → generation → tool calls
+│   ├── session.rs     #   Session state and persistence
+│   ├── tools.rs       #   Built-in tool implementations (read/write/edit/bash/mcp)
+│   ├── mcp.rs         #   MCP server lifecycle management
+│   ├── permissions/   #   Permission rule engine
+│   ├── prompts.rs     #   Custom prompt template loading
+│   ├── registry.rs    #   Tool declaration registry
+│   ├── context.rs     #   Context change tracking
+│   └── worktree.rs    #   Git worktree isolation
+├── protocol/          # Shared data types between core, UI, and RPC
+├── ui/                # Terminal UI (Ratatui + Crossterm)
+│   ├── app.rs         #   Application state and event loop
+│   ├── keyboard.rs    #   Keyboard event handling
+│   ├── render.rs      #   Conversation and tool-call rendering
+│   ├── markdown.rs    #   Markdown rendering
+│   ├── slash.rs       #   Slash command menu
+│   └── ...
+├── rpc/               # Optional HTTP JSON-RPC service (Axum)
+├── runtime/           # CLI argument parsing and run-mode dispatch
+├── logging/           # Structured logging with sensitive-data redaction
+assets/                # Embedded config templates
+tests/                 # Integration tests
+vendor/                # Locally patched third-party dependencies
+```
+
+## Development
+
+```bash
+# Type-check
+cargo check --all-targets --locked
+
+# Run tests
+cargo test --locked
+
+# Format check
+cargo fmt --check
+
+# Lint
+cargo clippy --all-targets --locked -- -D warnings
+
+# Release build
+cargo build --release --locked
+```
+
+## License
+
+[ISC License](LICENSE)
