@@ -156,6 +156,9 @@ The `permission` field in `config.json` controls tool-call permissions with fine
 
 Three policies: `allow` (auto-approve), `ask` (prompt for confirmation), `deny` (silently reject).
 
+The rule engine and the shell-command analysis pipeline follow [pi-permission-system](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-permission-system):
+the last matching rule decides, the most restrictive rule wins across surfaces (`deny` > `ask` > `allow`), every command in a shell chain is evaluated on its own, and anything the analyzer cannot prove — an unparseable command, or an indirection wrapper such as `sudo` or `bash -c` — fails closed to `ask` rather than running ungated.
+
 ## Project Structure
 
 ```
