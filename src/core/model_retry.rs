@@ -1,5 +1,6 @@
 //! Session-visible retries live in Active, never in persisted model context.
 use super::*;
+use crate::protocol::ConversationItem;
 use std::future::Future;
 
 const MAX_RETRIES: usize = 3;
@@ -32,6 +33,7 @@ impl Service {
             .filter(|message| message.role == "assistant")
             .cloned();
         let mut attempt = 0;
+        let mut notices: Vec<ConversationItem> = Vec::new();
         loop {
             let result = operation().await;
             let mut data = self.shared.data.lock().await;
@@ -45,7 +47,16 @@ impl Service {
                         json!({"sessionId":active.session.id,"messageIndex":at,"attempt":attempt}),
                     );
                 } else if let Err(error) = &result {
-                    if let Some((_, notice)) =
+                    if !cancel.is_cancelled() {
+                        if let Some(notice) = notices.last_mut() {
+                            notice.status = Some("retryError".into());
+                            notice.finished_at = Some(now());
+                        }
+                        active.retry_notices.retain(|(index, _)| *index != at);
+                        active
+                            .retry_notices
+                            .extend(notices.iter().cloned().map(|notice| (at, notice)));
+                    } else if let Some((_, notice)) =
                         active
                             .retry_notices
                             .iter_mut()
@@ -91,7 +102,11 @@ impl Service {
             );
             notice.status = Some("retrying".into());
             notice.started_at = Some(now());
-            active.retry_notices.push((at, notice));
+            notices.push(notice.clone());
+            active.retry_notices.retain(|(index, _)| *index != at);
+            active
+                .retry_notices
+                .extend(notices.iter().cloned().map(|notice| (at, notice)));
             log(
                 Level::Warn,
                 "Model retry scheduled",

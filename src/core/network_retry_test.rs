@@ -295,6 +295,48 @@ async fn connection_failures_get_exactly_three_retries() {
 }
 
 #[tokio::test]
+async fn retry_notices_are_cleared_while_attempt_is_streaming_reasoning() {
+    let (_home, service, _mock, server) =
+        fixture("retry-reasoning-stream", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"hello"}))
+        .await
+        .unwrap();
+
+    // Poll until the streaming reasoning chunk is applied
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let state = state(&service).await;
+            if let Some(msg) = state
+                .items
+                .iter()
+                .find(|i| i.kind == ItemKind::Thinking)
+                && msg.text.contains("thinking about it")
+            {
+                // When assistant is streaming reasoning during retry attempt, retry notices must be cleared!
+                assert!(
+                    retries(&state).is_empty(),
+                    "Expected retry notices to be cleared while streaming reasoning, but found: {:?}",
+                    retries(&state)
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    wait_idle(&service).await;
+    let state = state(&service).await;
+    assert!(retries(&state).is_empty());
+    assert!(state.error.is_none());
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn compaction_retries_use_fresh_summary_buffers_and_ephemeral_notices() {
     let (home, service, mock, server) =
         fixture("summary-retry-success", json!({"*":"allow"})).await;

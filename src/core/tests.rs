@@ -172,11 +172,30 @@ async fn mock(
         )
             .into_response();
     }
+    if !summary && mode == "retry-reasoning-stream" && count == 1 {
+        use futures_util::StreamExt;
+        let first = futures_util::stream::once(async move {
+            let payload = json!({"choices":[{"delta":{"reasoning_content":"thinking about it"}}]});
+            Ok::<_, std::io::Error>(format!("data: {payload}\n\n"))
+        });
+        let second = futures_util::stream::once(async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let payload = json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":10,"total_tokens":40}});
+            Ok::<_, std::io::Error>(format!("data: {payload}\n\ndata: [DONE]\n\n"))
+        });
+        return axum::response::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from_stream(first.chain(second)))
+            .unwrap();
+    }
     if (!summary
         && (state.mode == "truncated-stream"
             || (mode == "retry-success" && count < 2)
             || (mode == "retry-third-success" && count < 3)
-            || (matches!(mode, "retry-open" | "retry-invalid") && count == 0)
+            || (matches!(
+                mode,
+                "retry-open" | "retry-invalid" | "retry-reasoning-stream"
+            ) && count == 0)
             || (mode == "tool-retry-success" && matches!(count, 1 | 2))))
         || (summary && mode == "summary-retry-success" && count < 3)
     {

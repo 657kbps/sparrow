@@ -732,11 +732,20 @@ impl Service {
                                 async move {
                                     let mut data = service.shared.data.lock().await;
                                     let active = data.as_mut().context("Agent unavailable")?;
+                                    let cleared_retries = if !active.retry_notices.is_empty() {
+                                        let before = active.retry_notices.len();
+                                        active
+                                            .retry_notices
+                                            .retain(|(index, _)| *index != message_index);
+                                        active.retry_notices.len() < before
+                                    } else {
+                                        false
+                                    };
                                     model::apply_event(
                                         &mut active.session.messages[message_index],
                                         &chunk,
                                     )?;
-                                    if refresh {
+                                    if refresh || cleared_retries {
                                         service.changed();
                                     }
                                     Ok(())
