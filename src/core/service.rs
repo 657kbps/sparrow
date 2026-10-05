@@ -1391,9 +1391,6 @@ impl Service {
         ensure!(!active.busy, "Wait for the active operation to finish");
         active.session.select(&active.selection);
         active.store.save(&active.session).await?;
-        if id.is_none() {
-            worktree::available(&self.shared.cwd, None).await?;
-        }
         let mut next = match id {
             Some(id) => active
                 .store
@@ -1401,7 +1398,16 @@ impl Service {
                 .await?
                 .context("Session does not exist")?,
             None => {
-                let mut session = Session::new(&self.shared.cwd, &active.selection, String::new());
+                // A new session continues in the current session's working
+                // directory instead of the program startup directory. When the
+                // current directory cannot host a session, fall back to the
+                // startup directory so /new still escapes a missing workspace.
+                let mut cwd = PathBuf::from(&active.session.cwd);
+                if !usable_directory(&self.shared.home, &cwd).await {
+                    cwd.clone_from(&self.shared.cwd);
+                    worktree::available(&cwd, None).await?;
+                }
+                let mut session = Session::new(&cwd, &active.selection, String::new());
                 session.owner.clone_from(&active.session.owner);
                 session
             }
@@ -1760,6 +1766,16 @@ fn restored_selection(config: &Config, models: &Models, session: &Session) -> Re
     } else {
         models.default_selection(config)
     }
+}
+// Mirrors the directory checks of prepare_environment: a new session may only
+// inherit the current directory when its preparation would not report a
+// directory error.
+async fn usable_directory(home: &Path, cwd: &Path) -> bool {
+    let Ok(identity) = worktree::origin_identity(home, cwd).await else {
+        return false;
+    };
+    worktree::available(cwd, identity.as_deref()).await.is_ok()
+        && instructions(home, cwd).await.is_ok()
 }
 async fn instructions(home: &Path, cwd: &Path) -> Result<String> {
     let mut sections = vec![];

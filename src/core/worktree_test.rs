@@ -282,7 +282,7 @@ async fn successful_switch_preserves_dirty_original_and_uses_new_tools_and_histo
 }
 
 #[tokio::test]
-async fn repeated_switches_share_one_store_resume_actual_branch_and_new_uses_startup() {
+async fn repeated_switches_share_one_store_resume_actual_branch_and_new_uses_current_directory() {
     let (home, repo, service, _, server) = repo_fixture("worktree").await;
     prompt(&service, "/worktree first task").await;
     let first = PathBuf::from(state(&service).await.cwd);
@@ -297,7 +297,8 @@ async fn repeated_switches_share_one_store_resume_actual_branch_and_new_uses_sta
     service.call("agent.reload", json!({})).await.unwrap();
     assert_eq!(state(&service).await.cwd, second.to_string_lossy());
     service.call("session.new", json!({})).await.unwrap();
-    assert_eq!(state(&service).await.cwd, repo.to_string_lossy());
+    // A new session continues in the current session's working directory.
+    assert_eq!(state(&service).await.cwd, second.to_string_lossy());
     service
         .call("session.resume", json!({"id":id}))
         .await
@@ -318,7 +319,7 @@ async fn repeated_switches_share_one_store_resume_actual_branch_and_new_uses_sta
             panic!();
         }
         restarted.call("session.new", json!({})).await.unwrap();
-        assert_eq!(state(&restarted).await.cwd, startup.to_string_lossy());
+        assert_eq!(state(&restarted).await.cwd, second.to_string_lossy());
         if startup == &second {
             prompt(&restarted, "a normal request").await;
         }
@@ -934,6 +935,8 @@ async fn missing_or_replaced_worktree_preserves_history_blocks_tasks_and_allows_
     let state_before = state(&service).await;
     let target = PathBuf::from(&state_before.cwd);
     service.call("session.new", json!({})).await.unwrap();
+    // A new session continues in the current session's working directory.
+    assert_eq!(state(&service).await.cwd, state_before.cwd);
     // Move instead of deleting the workspace: its association is now unavailable.
     std::fs::rename(&target, target.with_file_name("retained-backup")).unwrap();
     service
@@ -1455,6 +1458,11 @@ done
             .parse()
             .unwrap()
     }
+    prompt(&service, "repository session").await;
+    let repository_session = state(&service).await.session_id;
+    service.call("session.new", json!({})).await.unwrap();
+    // A new session continues in the current session's working directory.
+    assert_eq!(state(&service).await.cwd, repo.to_string_lossy());
     connect(&service).await;
     let old = [pid(&repo), pid(&repo.join("environment")), pid(&absolute)];
     prompt(&service, "/worktree title task").await;
@@ -1483,7 +1491,10 @@ done
         pid(&target.join("environment")),
         pid(&absolute),
     ];
-    service.call("session.new", json!({})).await.unwrap();
+    service
+        .call("session.resume", json!({"id":repository_session}))
+        .await
+        .unwrap();
     for id in switched {
         assert_ne!(unsafe { libc::kill(id, 0) }, 0);
     }
