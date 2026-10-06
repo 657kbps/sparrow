@@ -369,7 +369,6 @@ fn reference_layout_has_status_inside_input_path_below_and_no_hints_or_welcome()
 fn newlines_grow_the_editor_immediately_without_hiding_previous_text() {
     for key in [
         KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
         KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
     ] {
         let mut app = app();

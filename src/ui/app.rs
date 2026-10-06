@@ -55,6 +55,7 @@ pub struct App {
     pub state: AgentState,
     pub editor: Draft,
     pub(super) input_history: InputHistory,
+    pub(super) queue: super::message_queue::MessageQueue,
     /// Monotonic paste IDs; the editor owns the hidden content of its draft.
     pub(super) pastes: Pastes,
     pub(super) slash: super::slash::Menu,
@@ -93,6 +94,7 @@ impl App {
             state,
             editor: editor(),
             input_history: InputHistory::default(),
+            queue: super::message_queue::MessageQueue::default(),
             pastes: Pastes::default(),
             slash: super::slash::Menu::default(),
             git_branch: None,
@@ -145,7 +147,11 @@ impl App {
     fn apply_action(&mut self, action: Action, state: AgentState) {
         if matches!(
             action,
-            Action::Prompt | Action::Compact | Action::Reload | Action::Session
+            Action::Prompt
+                | Action::QueuedPrompt
+                | Action::Compact
+                | Action::Reload
+                | Action::Session
         ) {
             self.slash = super::slash::Menu::default();
         }
@@ -154,6 +160,10 @@ impl App {
                 self.pending_prompt = false;
                 self.editor = editor();
                 self.input_history.reset();
+            }
+            Action::QueuedPrompt => {
+                self.pending_prompt = false;
+                self.queue.accepted();
             }
             Action::Reload => {
                 self.pending_reload = false;
@@ -164,6 +174,7 @@ impl App {
             Action::Mcp => self.mcp_pending = false,
             Action::Session => {
                 self.pending_reset = false;
+                self.queue = super::message_queue::MessageQueue::default();
                 self.editor = editor();
                 self.input_history.reset();
                 self.scroll_from_bottom = 0;
@@ -210,6 +221,10 @@ impl App {
     fn operation_failed(&mut self, action: Option<Action>, error: String) {
         match action {
             Some(Action::Prompt | Action::Compact) => self.pending_prompt = false,
+            Some(Action::QueuedPrompt) => {
+                self.pending_prompt = false;
+                self.queue.failed();
+            }
             Some(Action::Session) => self.pending_reset = false,
             Some(Action::Reload) => self.pending_reload = false,
             Some(Action::Permission) => {
@@ -240,7 +255,10 @@ impl App {
     }
 
     fn set_state(&mut self, state: AgentState, action: Option<Action>) {
-        let prompt_accepted = matches!(action, Some(Action::Prompt | Action::Compact));
+        let prompt_accepted = matches!(
+            action,
+            Some(Action::Prompt | Action::QueuedPrompt | Action::Compact)
+        );
         let new_session = state.session_id != self.state.session_id;
         let worktree_created = state.items.iter().position(|item| {
             !new_session
@@ -330,6 +348,7 @@ impl App {
             new_session || prompt_accepted || self.state.error.as_ref() != Some(error)
         });
         if new_session {
+            self.queue = super::message_queue::MessageQueue::default();
             self.slash = super::slash::Menu::default();
             self.input_history.reset();
             self.mcp_pending = false;
@@ -387,8 +406,9 @@ impl App {
         }
         if (new_session
             || action == Some(Action::Session)
-            || prompt_accepted
-            || state.restored_input != self.state.restored_input)
+            || matches!(action, Some(Action::Prompt | Action::Compact))
+            || (action != Some(Action::QueuedPrompt)
+                && state.restored_input != self.state.restored_input))
             && let Some(input) = &state.restored_input
         {
             self.editor = editor();

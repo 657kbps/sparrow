@@ -79,7 +79,7 @@ pub fn validate(method: &str, params: Option<Value>) -> Result<Value, RpcError> 
             require(p.protocol_version == PROTOCOL_VERSION)?;
             let _ = p.resume;
         }
-        "agent.prompt" => {
+        "agent.prompt" | "agent.steer" => {
             let p: Prompt = parse(&params)?;
             require(!p.text.trim().is_empty() && p.text.encode_utf16().count() <= 1_000_000)?;
         }
@@ -153,6 +153,10 @@ mod tests {
             ("agent.compact", json!({"force":true})),
             ("session.resume", json!({"id":"../file"})),
             ("agent.prompt", json!({"text":" "})),
+            ("agent.steer", json!({"text":" "})),
+            ("agent.steer", json!({"text":"next", "extra":true})),
+            ("agent.steer", json!({})),
+            ("agent.steer", json!({"text":123})),
             (
                 "permission.respond",
                 json!({"id":uuid::Uuid::new_v4().to_string(),"decision":"allow_once","reason":"because"}),
@@ -160,6 +164,7 @@ mod tests {
         ] {
             assert_eq!(validate(method, Some(params)).unwrap_err().code, -32602);
         }
+        assert!(validate("agent.steer", Some(json!({"text":"next"}))).is_ok());
         assert!(validate("agent.state", None).is_ok());
         assert!(validate("agent.compact", None).is_ok());
         assert!(validate("agent.reload", None).is_ok());

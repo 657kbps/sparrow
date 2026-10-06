@@ -10,6 +10,19 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
         }
         return key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL);
     }
+    // Queue controls also work while a tool is waiting for permission.
+    if matches!(app.screen, Screen::Conversation)
+        && key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('o') | KeyCode::Up | KeyCode::Down)
+    {
+        match key.code {
+            KeyCode::Char('o') => app.queue.expanded = !app.queue.expanded,
+            KeyCode::Down => app.restore_last_queued(),
+            KeyCode::Up => app.send_first_queued(commands, true),
+            _ => unreachable!(),
+        }
+        return false;
+    }
     if app.state.permission_request.is_some() {
         if key.kind == KeyEventKind::Repeat && app.permission.reason.is_none() {
             return false;
@@ -155,11 +168,8 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
                 .saturating_sub(usize::from(SCROLL_LINES));
         }
         KeyCode::End if ctrl => app.scroll_from_bottom = 0,
-        KeyCode::Enter
-            if key
-                .modifiers
-                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
-        {
+        KeyCode::Enter if key.modifiers == KeyModifiers::ALT => submit(app, commands, true),
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
             if !app.input_pending() {
                 app.input_history.reset();
                 app.editor.insert_newline();
@@ -171,7 +181,7 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
                 app.editor.insert_newline();
             }
         }
-        KeyCode::Enter => submit(app, commands),
+        KeyCode::Enter => submit(app, commands, false),
         KeyCode::Up if key.modifiers.is_empty() && !app.input_pending() => {
             if app.editor.screen_cursor().row == 0 {
                 if app.editor.cursor().1 == 0 || app.input_history.browsing() {
@@ -214,8 +224,18 @@ fn jump(app: &mut App, code: KeyCode) -> bool {
     }
 }
 
-fn submit(app: &mut App, commands: &mpsc::Sender<Command>) {
+fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
+    if app.input_pending() {
+        return;
+    }
     let text = app.editor.expanded_text();
+    if steer {
+        if !text.trim().is_empty() && app.send(commands, Command::Steer(text)) {
+            app.pending_prompt = true;
+            app.scroll_from_bottom = 0;
+        }
+        return;
+    }
     // /worktree is recognized by core only at the start of the original input.
     let action = super::slash::action(text.trim());
     if matches!(
@@ -242,6 +262,10 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>) {
         }
     } else if action == Some(SlashAction::New) {
         app.request_session(commands, Command::NewSession);
+    } else if (app.busy() || !app.queue.messages.is_empty())
+        && !matches!(action, Some(SlashAction::Compact | SlashAction::Reload))
+    {
+        app.enqueue_input();
     } else if app.busy() {
         app.record_error("Generation is running. Wait or press Esc to cancel.".into());
     } else if !text.trim().is_empty() {

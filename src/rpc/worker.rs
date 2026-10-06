@@ -20,6 +20,14 @@ impl Request {
             Some(Command::Prompt(text)) => {
                 ("agent.prompt", json!({"text": text}), Some(Action::Prompt))
             }
+            Some(Command::Steer(text)) => {
+                ("agent.steer", json!({"text": text}), Some(Action::Prompt))
+            }
+            Some(Command::QueuedPrompt { text, steer }) => (
+                if steer { "agent.steer" } else { "agent.prompt" },
+                json!({"text": text}),
+                Some(Action::QueuedPrompt),
+            ),
             Some(Command::Compact) => ("agent.compact", json!({}), Some(Action::Compact)),
             Some(Command::Reload) => ("agent.reload", json!({}), Some(Action::Reload)),
             Some(Command::Cancel) => ("agent.cancel", json!({}), Some(Action::Selection)),
@@ -163,6 +171,26 @@ mod tests {
             "contextTokens": 0, "error": null,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn steer_and_queued_prompts_use_distinct_acknowledgements() {
+        let request = Request::from_command(Some(Command::Steer("now".into())));
+        assert_eq!(request.method, "agent.steer");
+        assert_eq!(request.params, json!({"text": "now"}));
+        assert_eq!(request.action, Some(Action::Prompt));
+        for steer in [false, true] {
+            let request = Request::from_command(Some(Command::QueuedPrompt {
+                text: "next".into(),
+                steer,
+            }));
+            assert_eq!(
+                request.method,
+                if steer { "agent.steer" } else { "agent.prompt" }
+            );
+            assert_eq!(request.params, json!({"text": "next"}));
+            assert_eq!(request.action, Some(Action::QueuedPrompt));
+        }
     }
 
     #[test]

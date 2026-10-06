@@ -48,19 +48,21 @@ fn help_is_a_local_command_available_while_generating_and_does_not_touch_core_st
 }
 
 #[test]
-fn help_has_aligned_columns_neutral_colors_and_fits_the_standard_message_viewport() {
+fn help_has_aligned_columns_neutral_colors_and_includes_queue_shortcuts() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = app();
     app.editor.insert_str("/help");
     press(&mut app, &tx, KeyCode::Enter);
-    let terminal = draw(&mut app, 80, 24);
+    let terminal = draw(&mut app, 80, 32);
     let screen = text(&terminal);
     let title = screen
         .lines()
         .position(|line| line.contains("Keyboard shortcuts"))
         .unwrap() as u16;
     assert!(title < app.message_area.bottom());
-    assert!(screen.contains("Ctrl+D"));
+    for key in ["Ctrl+D", "Alt+Enter", "Ctrl+O", "Ctrl+↓", "Ctrl+↑"] {
+        assert!(screen.contains(key));
+    }
     let mut column = None;
     for description in [
         "Send message",

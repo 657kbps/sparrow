@@ -99,7 +99,27 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         return (None, vec![area]);
     }
 
-    let layout = InputLayout::new(area, editor_rows(&app.editor, area.width), app.welcome());
+    let mut layout = InputLayout::new(area, editor_rows(&app.editor, area.width), app.welcome());
+    let queue_height = app.queue.height().min(layout.transcript.height);
+    // The expanded queue's heading separates it from the transcript. Keep one
+    // blank row before the input panel, shrinking it on short terminals to
+    // prioritize queue content and retain a transcript row when possible.
+    let spacing = if queue_height > 0 {
+        layout.transcript.height.saturating_sub(queue_height + 1)
+    } else {
+        0
+    };
+    let bottom_gap = spacing.min(1);
+    layout.transcript.height = layout
+        .transcript
+        .height
+        .saturating_sub(queue_height + bottom_gap);
+    let queue_area = Rect::new(
+        layout.transcript.x,
+        layout.transcript.bottom(),
+        layout.transcript.width,
+        queue_height,
+    );
     super::slash::sync(app);
     app.message_area = layout.transcript;
     app.cache.update_with_local_messages(
@@ -114,6 +134,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     if !layout.header.is_empty() {
         super::logo::draw(frame, layout.header);
     }
+    app.queue.draw(frame, queue_area);
     let cursor = layout.draw(frame, app);
     let mut selectable = layout.selectable();
     // The popup covers messages without changing their viewport or scroll anchor.

@@ -18,6 +18,8 @@ mod prompts_test;
 mod reload_test;
 #[path = "responses_test.rs"]
 mod responses_test;
+#[path = "steer_test.rs"]
+mod steer_test;
 #[path = "tool_batch_test.rs"]
 mod tool_batch_test;
 #[path = "worktree_test.rs"]
@@ -268,6 +270,7 @@ async fn mock(
     {
         json!({"error":{"message":"mock ordinary request failure"}})
     } else if state.mode == "slow"
+        || (state.mode == "steer-slow-first" && count == 0)
         || (summary && state.mode == "slow-summary")
         || (state.mode == "compaction-slow-next" && count >= 2 && !summary)
         || (matches!(mode, "tool-checkpoint" | "tool-error-checkpoint") && count >= 1)

@@ -205,7 +205,7 @@ fn edits_pastes_and_copying_exit_history_browsing() {
     for event in [
         Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
         Event::Paste("x".into()),
-        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
     ] {
         let mut app = history_app();
         press(&mut app, &tx, KeyCode::Up);

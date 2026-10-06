@@ -32,6 +32,9 @@ mod mcp;
 mod mcp_test;
 mod message;
 mod message_layout;
+mod message_queue;
+#[cfg(test)]
+mod message_queue_test;
 mod message_view;
 mod mouse;
 mod overlays;

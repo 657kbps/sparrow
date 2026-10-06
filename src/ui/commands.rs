@@ -3,6 +3,11 @@ use crate::protocol::{AgentState, PermissionDecision, SessionSummary};
 /// Local UI/worker messages. Explicit acknowledgements never confuse polls with submitted input.
 pub(crate) enum Command {
     Prompt(String),
+    Steer(String),
+    QueuedPrompt {
+        text: String,
+        steer: bool,
+    },
     Compact,
     Reload,
     Cancel,
@@ -27,6 +32,7 @@ pub(crate) enum Command {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Action {
     Prompt,
+    QueuedPrompt,
     Compact,
     Reload,
     Session,

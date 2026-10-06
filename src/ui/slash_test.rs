@@ -237,7 +237,7 @@ fn menu_is_hidden_for_plain_text_arguments_multiline_overlays_and_pending_input(
 }
 
 #[test]
-fn filtering_resets_selection_and_modified_enter_still_inserts_newline() {
+fn filtering_resets_selection_and_shift_enter_still_inserts_newline() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();
     app.editor.insert_str("/");
@@ -246,7 +246,7 @@ fn filtering_resets_selection_and_modified_enter_still_inserts_newline() {
     press(&mut app, &tx, KeyCode::Tab);
     assert_eq!(app.editor.lines(), &["/new"]);
     app.handle(
-        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
         &tx,
     );
     assert_eq!(app.editor.lines().join("\n"), "/new\n");

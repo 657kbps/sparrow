@@ -205,14 +205,15 @@ impl Service {
                 self.initialize(params["resume"].as_bool().unwrap_or(false))
                     .await?
             }
-            "agent.prompt" => {
-                self.start_job(Job::Prompt(
-                    params["text"]
-                        .as_str()
-                        .context("Missing prompt text")?
-                        .into(),
-                ))
-                .await?
+            "agent.prompt" | "agent.steer" => {
+                let text = params["text"].as_str().context("Missing prompt text")?;
+                ensure!(!text.trim().is_empty(), "Prompt text is empty");
+                if method == "agent.steer" {
+                    // Hold the operation lock across cancellation and restart. The old
+                    // job repairs interrupted tool calls and saves before the new turn.
+                    self.cancel().await?;
+                }
+                self.start_job(Job::Prompt(text.into())).await?
             }
             "agent.compact" => self.start_job(Job::Compact).await?,
             "agent.cancel" => self.cancel().await?,

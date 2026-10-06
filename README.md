@@ -83,7 +83,11 @@ sparrow --rpc --port 8080
 
 | Key                       | Action                            |
 | ------------------------- | --------------------------------- |
-| `Enter`                   | Send message                      |
+| `Enter`                   | Send message / queue while busy   |
+| `Alt+Enter`               | Cancel current task and send now  |
+| `Ctrl+O`                  | Expand / collapse message queue   |
+| `Ctrl+↓`                  | Restore last queued message to input |
+| `Ctrl+↑`                  | Cancel task and send first queued message |
 | `Shift+Enter` / `Ctrl+J` | New line                          |
 | `Ctrl+V`                  | Paste text or image               |
 | `Ctrl+C`                  | Copy and clear input              |
@@ -96,6 +100,29 @@ sparrow --rpc --port 8080
 | `PageUp` / `PageDown`     | Scroll messages                   |
 | `Alt+↓` / `Alt+↑`        | Jump to bottom / previous message |
 | `Ctrl+D`                  | Exit                              |
+
+### Message Queue
+
+While a task is running (including tool calls), Enter queues messages in FIFO order.
+After the entire task finishes, the first queued message starts automatically. Alt+Enter
+uses **Steer** instead: it cancels the current generation and tool calls, waits for their
+cleanup, then sends the input immediately. Other queued messages remain in order.
+
+The queue appears between the transcript and input as a borderless, indented list,
+with one blank row before the input panel (reduced in short terminals). It is
+collapsed by default as `[+] 2 messages queued`, without a trailing rule or shortcut
+hint. Ctrl+O expands it under a `[-] -----` heading whose rule fills the available
+width. Below the heading are at most four single-line previews, indented four
+columns to align with the start of the rule: for longer queues, the first two
+messages, `⋮  N more`, and the last message.
+Long previews end with an ellipsis.
+Ctrl+↓ removes the last message and replaces the input with its complete draft;
+Ctrl+↑ removes and immediately steers with the first message.
+
+The queue is local to the current TUI session and is cleared when switching sessions.
+If submitting a queued message fails, it stays at the front and automatic sending pauses;
+use Ctrl+↑ to retry immediately, or Enter to add another message and resume the queue.
+Shift+Enter and Ctrl+J still insert newlines.
 
 ## Slash Commands
 
