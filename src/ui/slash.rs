@@ -84,11 +84,15 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
     },
 ];
 
+/// The built-in action a submitted line starts with. The line may continue
+/// with more input; that trailing text is ignored so `/compact now` still
+/// compacts. The name must end at a word boundary so longer names (`/helper`,
+/// `/compactor`) and prompt templates keep their arguments and go to the core.
 pub(super) fn action(text: &str) -> Option<Action> {
-    COMMANDS
-        .iter()
-        .find(|entry| entry.name == text)
-        .map(|entry| entry.action)
+    COMMANDS.iter().find_map(|entry| {
+        let rest = text.strip_prefix(entry.name)?;
+        (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(entry.action)
+    })
 }
 
 #[derive(Default)]

@@ -236,7 +236,9 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
         }
         return;
     }
-    // /worktree is recognized by core only at the start of the original input.
+    // Built-in commands run on their name alone and ignore trailing input;
+    // /worktree keeps its arguments because core recognizes it only at the
+    // start of the original input.
     let action = super::slash::action(text.trim());
     if matches!(
         action,

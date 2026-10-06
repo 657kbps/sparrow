@@ -294,13 +294,9 @@ fn wheel_event_bursts_are_not_multiplied_and_reversals_are_not_dropped() {
 
 #[test]
 fn removed_slash_commands_are_sent_as_normal_text() {
-    for text in [
-        "/quit",
-        "/compact later",
-        "/Compact",
-        "/help later",
-        "/Help",
-    ] {
+    // Only input no built-in command starts with stays a message: removed
+    // commands, wrong casing and names that merely share a prefix.
+    for text in ["/quit", "/quit now", "/Compact", "/Help", "/helper"] {
         let (tx, mut rx) = mpsc::channel(8);
         let mut app = App::new(state());
         app.editor.insert_str(text);

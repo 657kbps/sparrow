@@ -587,6 +587,112 @@ fn ui_commands_open_overlays_without_submitting_prompts_even_while_generating() 
 }
 
 #[test]
+fn builtin_commands_execute_directly_and_ignore_trailing_input() {
+    for text in ["/mcp now", " /mcp now ", "/mcp\nnow"] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.editor.insert_str(text);
+        press(&mut app, &tx, KeyCode::Enter);
+        assert!(matches!(app.screen, Screen::Mcp { .. }), "{text:?}");
+        assert!(rx.try_recv().is_err(), "{text:?}");
+        assert_eq!(app.editor.lines(), &[""], "{text:?}");
+    }
+    for text in ["/resume later", " /resume later ", "/resume\nlater"] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.editor.insert_str(text);
+        press(&mut app, &tx, KeyCode::Enter);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Command::ListSessions),
+            "{text:?}"
+        );
+        assert!(
+            matches!(app.screen, Screen::Sessions { loading: true, .. }),
+            "{text:?}"
+        );
+        assert_eq!(app.editor.lines(), &[""], "{text:?}");
+    }
+    for text in ["/help me", "/help\nme"] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.editor.insert_str(text);
+        press(&mut app, &tx, KeyCode::Enter);
+        assert!(rx.try_recv().is_err(), "{text:?}");
+        assert!(
+            super::help::is_help(&app.help.as_ref().unwrap().item),
+            "{text:?}"
+        );
+        assert_eq!(app.editor.lines(), &[""], "{text:?}");
+    }
+    for text in ["/new session", "/new\nsession"] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.editor.insert_str(text);
+        press(&mut app, &tx, KeyCode::Enter);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Command::NewSession),
+            "{text:?}"
+        );
+        assert!(app.input_pending(), "{text:?}");
+    }
+    for text in ["/compact later", "/compact\nlater", "   /compact 123"] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.editor.insert_str(text);
+        press(&mut app, &tx, KeyCode::Enter);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Command::Compact),
+            "{text:?}"
+        );
+        assert!(app.pending_prompt, "{text:?}");
+    }
+    for text in ["/reload please", "/reload\nplease"] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.editor.insert_str(text);
+        press(&mut app, &tx, KeyCode::Enter);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Command::Reload),
+            "{text:?}"
+        );
+        assert!(app.pending_reload, "{text:?}");
+    }
+}
+
+#[test]
+fn lookalike_names_and_template_arguments_still_submit_the_full_text() {
+    for text in [
+        "/helper",
+        "/compactor",
+        "/compact-notes",
+        "/reload_files now",
+        "/newer",
+    ] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.editor.insert_str(text);
+        press(&mut app, &tx, KeyCode::Enter);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Command::Prompt(sent) if sent == text),
+            "{text:?}"
+        );
+    }
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.prompts = vec![PromptCommand {
+        name: "/review".into(),
+        description: "Review staged changes".into(),
+        argument_hint: Some("[focus]".into()),
+    }];
+    app.editor.insert_str("/review focus");
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Prompt(sent) if sent == "/review focus"
+    ));
+}
+
+#[test]
 fn ui_commands_do_not_open_overlays_while_input_acknowledgements_are_pending() {
     for text in ["/mcp", "/resume"] {
         for pending in 0..3 {
