@@ -120,7 +120,7 @@ pub fn list_row(title: &str, date: &str, width: u16) -> String {
 }
 
 /// Cuts `text` to `width` columns and marks the cut with `...`.
-fn ellipsis(text: &str, width: usize) -> String {
+pub fn ellipsis(text: &str, width: usize) -> String {
     if UnicodeWidthStr::width(text) <= width {
         return text.to_owned();
     }

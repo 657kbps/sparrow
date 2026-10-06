@@ -65,12 +65,16 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(delta.into());
         }
         Screen::Mcp {
-            scroll,
-            follow_selection,
+            selected,
+            follow,
+            reveal,
             ..
         } => {
-            *scroll = scroll.saturating_add_signed((-delta).into());
-            *follow_selection = false;
+            *selected = selected
+                .saturating_add_signed(if delta > 0 { -1 } else { 1 })
+                .min(app.state.mcp_servers.len().saturating_sub(1));
+            *follow = true;
+            *reveal = true;
         }
         Screen::Sessions {
             entries, selected, ..

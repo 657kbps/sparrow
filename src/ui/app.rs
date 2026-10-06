@@ -6,7 +6,7 @@ use super::{
     render::TranscriptCache,
     terminal_integration::Notification,
 };
-use crate::protocol::{AgentState, ConversationItem, ItemKind, SessionSummary};
+use crate::protocol::{AgentState, ConversationItem, ItemKind, McpStatus, SessionSummary};
 use crossterm::event::{Event, KeyEventKind};
 use ratatui::layout::Rect;
 use std::collections::HashSet;
@@ -17,8 +17,15 @@ pub enum Screen {
     Mcp {
         selected: usize,
         expanded: HashSet<String>,
+        /// Line of the first content row visible in the list viewport.
         scroll: usize,
-        follow_selection: bool,
+        /// Content rows the viewport last showed; the PageUp/PageDown step.
+        rows: usize,
+        /// Keep the selected server's header in view; paging parks the
+        /// viewport instead, until the selection moves again.
+        follow: bool,
+        /// Reveal the whole selected block once, after a move or a toggle.
+        reveal: bool,
     },
     Sessions {
         entries: Vec<SessionSummary>,
@@ -297,12 +304,27 @@ impl App {
         {
             self.selection.clear();
         }
+        // `selected` indexes the list order, not the state's config order.
+        let selected_server = match &self.screen {
+            Screen::Mcp { selected, .. } => super::mcp::name_at(&self.state.mcp_servers, *selected),
+            _ => None,
+        };
         if let Screen::Mcp {
             selected, expanded, ..
         } = &mut self.screen
         {
-            *selected = (*selected).min(state.mcp_servers.len().saturating_sub(1));
-            expanded.retain(|name| state.mcp_servers.iter().any(|server| &server.name == name));
+            // The list groups servers by status, so a status change can move
+            // the selected server: follow the name, not the index.
+            let fallback = (*selected).min(state.mcp_servers.len().saturating_sub(1));
+            *selected = selected_server
+                .and_then(|name| super::mcp::position(&state.mcp_servers, &name))
+                .unwrap_or(fallback);
+            expanded.retain(|name| {
+                state
+                    .mcp_servers
+                    .iter()
+                    .any(|server| &server.name == name && server.status != McpStatus::Disabled)
+            });
         }
         let new_error = state.error.clone().filter(|error| {
             new_session || prompt_accepted || self.state.error.as_ref() != Some(error)
