@@ -16,6 +16,7 @@ use super::{
     config::{self, Config, Models, Selection},
     mcp::{self, Manager},
     model,
+    process::ChildProcesses,
     prompts::{self, PromptTemplate},
     registry,
     session::{Message, Session, Store, item, now, repair_calls},
@@ -70,6 +71,8 @@ struct Shared {
     changes: watch::Sender<u64>,
     catalog_changes: watch::Sender<u64>,
     closing: AtomicBool,
+    exit: CancellationToken,
+    processes: ChildProcesses,
     titles: TitleManager,
     job_cancel: std::sync::Mutex<CancellationToken>,
     client: reqwest::Client,
@@ -97,6 +100,8 @@ impl Service {
                 changes,
                 catalog_changes: watch::channel(0).0,
                 closing: AtomicBool::new(false),
+                exit: CancellationToken::new(),
+                processes: ChildProcesses::default(),
                 titles: TitleManager::default(),
                 job_cancel: std::sync::Mutex::new(CancellationToken::new()),
                 client: reqwest::Client::builder()
@@ -158,6 +163,14 @@ impl Service {
     }
     // The same command boundary is used by in-process TUI and authenticated RPC.
     pub async fn call(&self, method: &str, params: Value) -> Result<Response> {
+        self.shared
+            .processes
+            .clone()
+            .scope(self.call_inner(method, params))
+            .await
+    }
+
+    async fn call_inner(&self, method: &str, params: Value) -> Result<Response> {
         ensure!(
             !self.shared.closing.load(Ordering::Relaxed),
             "Core is shutting down"
@@ -187,11 +200,11 @@ impl Service {
             let service = self.clone();
             // The commit owns the operation lock even if an RPC client disconnects.
             // Shutdown waits for it; dropping the caller cannot leave MCP half replaced.
-            return tokio::spawn(async move {
+            return tokio::spawn(self.shared.processes.clone().scope(async move {
                 let _operation = operation;
                 service.reload().await?;
                 Ok(Response::State(Box::new(service.state().await?)))
-            })
+            }))
             .await
             .context("Configuration reload task failed")?;
         }
@@ -273,7 +286,7 @@ impl Service {
         let (config, models) = config::load(&self.shared.home).await?;
         let mut selection = models.default_selection(&config)?;
         let owner = worktree::owner(&self.shared.home, &self.shared.cwd).await?;
-        let store = Store::new(&self.shared.home, &owner);
+        let store = Store::new(&self.shared.home, &owner).with_shutdown(self.shared.exit.clone());
         let mut session = if resume {
             store.load(None).await?
         } else {
@@ -421,7 +434,7 @@ impl Service {
         let cancel = active.cancel.clone();
         let (done, completion) = watch::channel(false);
         active.job_done = completion;
-        let job = tokio::spawn(async move {
+        let job = tokio::spawn(self.shared.processes.clone().scope(async move {
             let started = Instant::now();
             use futures_util::FutureExt;
             let result = std::panic::AssertUnwindSafe(async {
@@ -487,7 +500,9 @@ impl Service {
                     }
                 }
                 active.session.select(&active.selection);
-                if let Err(error) = active.store.save(&active.session).await {
+                if !service.shared.exit.is_cancelled()
+                    && let Err(error) = active.store.save(&active.session).await
+                {
                     active.error = Some(format!("Cannot save session: {error}"));
                 }
                 active.busy = false;
@@ -499,7 +514,7 @@ impl Service {
                 json!({"durationMs":started.elapsed().as_millis(),"cancelled":cancel.is_cancelled(),"manualCompaction":manual_compaction}),
             );
             let _ = done.send(true);
-        });
+        }));
         active.job = Some(job);
         self.changed();
         Ok(())
@@ -532,7 +547,9 @@ impl Service {
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Agent unavailable")?;
         active.session.select(&active.selection);
-        active.store.save(&active.session).await?;
+        if !self.shared.exit.is_cancelled() {
+            active.store.save(&active.session).await?;
+        }
         self.changed();
         Ok(())
     }
@@ -721,6 +738,20 @@ impl Service {
         self.changed();
         Ok(())
     }
+    // UI exit abandons unsaved state. Signal without async locks: a request may
+    // hold them while its blocking writer or a remote operation is stalled.
+    pub(crate) fn request_exit(&self) {
+        self.shared.closing.store(true, Ordering::Relaxed);
+        self.shared.exit.cancel();
+        self.shared.titles.cancel();
+        self.shared.job_cancel.lock().unwrap().cancel();
+    }
+
+    pub(crate) fn force_exit(&self) {
+        self.request_exit();
+        self.shared.processes.terminate();
+    }
+
     pub async fn close(&self) -> Result<()> {
         self.shared.closing.store(true, Ordering::Relaxed);
         self.shared.titles.cancel();
@@ -790,4 +821,188 @@ async fn instructions(home: &Path, cwd: &Path) -> Result<String> {
         }
     }
     Ok(sections.join("\n\n"))
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use crate::{rpc::run_worker, ui::Command};
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn ui_exit_keeps_the_last_checkpoint_without_saving_unsaved_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let service = Service::new(home.path().into(), home.path().into()).unwrap();
+        service.call("agent.initialize", json!({})).await.unwrap();
+        let store = {
+            let mut data = service.shared.data.lock().await;
+            let active = data.as_mut().unwrap();
+            active
+                .session
+                .messages
+                .push(Message::user("persisted".into()));
+            active.store.save(&active.session).await.unwrap();
+            active
+                .session
+                .messages
+                .push(Message::user("discarded".into()));
+            active.store.clone()
+        };
+        let (_commands, command_rx) = mpsc::channel(8);
+        let (updates, update_rx) = mpsc::channel(1);
+        drop(update_rx);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_worker(service, command_rx, updates),
+        )
+        .await
+        .unwrap();
+
+        let saved = store.load(None).await.unwrap().unwrap();
+        assert_eq!(saved.messages.len(), 1);
+        assert_eq!(saved.messages[0].text, "persisted");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_deadline_kills_mcp_descendants_even_while_session_lock_is_held() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".config/sparrow")).unwrap();
+        let script = r#"
+printf '%s' "$$" > mcp.pid
+(while [ ! -f release ]; do sleep 0.01; done; touch late) &
+while IFS= read -r request; do
+    id_pattern='"id":([0-9]+|"[^"]+")'
+    [[ $request =~ $id_pattern ]] || continue
+    id=${BASH_REMATCH[1]}
+    if [[ $request == *'"method":"initialize"'* ]]; then
+        version_pattern='"protocolVersion":"([^"]+)"'
+        [[ $request =~ $version_pattern ]] || exit 1
+        result='{"protocolVersion":"'${BASH_REMATCH[1]}'","capabilities":{"tools":{}},"serverInfo":{"name":"exit-test","version":"1"}}'
+    elif [[ $request == *'"method":"tools/list"'* ]]; then
+        result='{"tools":[]}'
+    else
+        continue
+    fi
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+wait
+"#;
+        std::fs::write(
+            home.path().join(".config/sparrow/mcp.json"),
+            serde_json::to_vec(&json!({
+                "mcpServers":{"local":{"command":"bash","args":["-c",script]}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let service = Service::new(home.path().into(), home.path().into()).unwrap();
+        service.call("agent.initialize", json!({})).await.unwrap();
+        service
+            .call("mcp.discover", json!({"server":"local"}))
+            .await
+            .unwrap();
+        let mut changes = service.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while service.state().await.unwrap().mcp_servers[0].status
+                != crate::protocol::McpStatus::Connected
+            {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let pid: i32 = std::fs::read_to_string(home.path().join("mcp.pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let data = service.shared.data.lock().await;
+        let manager = data.as_ref().unwrap().mcp.clone();
+        let (_commands, command_rx) = mpsc::channel(8);
+        let (updates, update_rx) = mpsc::channel(1);
+        drop(update_rx);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_worker(service.clone(), command_rx, updates),
+        )
+        .await
+        .unwrap();
+
+        // SDK transport cleanup cannot acquire the held session lock. The exit
+        // deadline must still kill both the MCP server and its background shell.
+        std::fs::write(home.path().join("release"), "go").unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!home.path().join("late").exists());
+        drop(data);
+        tokio::time::timeout(Duration::from_secs(2), manager.close())
+            .await
+            .unwrap();
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "MCP server was not reaped"
+        );
+    }
+
+    #[tokio::test]
+    async fn ui_disconnect_cancels_pending_request_and_bounds_cleanup_without_saving() {
+        let home = tempfile::tempdir().unwrap();
+        let service = Service::new(home.path().into(), home.path().into()).unwrap();
+        service.call("agent.initialize", json!({})).await.unwrap();
+
+        // Hold the session lock to gate the request before its first snapshot write.
+        let mut data = service.shared.data.lock().await;
+        let active = data.as_mut().unwrap();
+        active
+            .session
+            .messages
+            .push(Message::user("original".into()));
+        let original_id = active.session.id.clone();
+        let store = active.store.clone();
+        let mut target = active.session.clone();
+        target.id = uuid::Uuid::new_v4().to_string();
+        target.messages = vec![Message::user("target".into())];
+        store.save(&target).await.unwrap();
+        store.save(&active.session).await.unwrap();
+
+        let (commands, command_rx) = mpsc::channel(8);
+        let (updates, update_rx) = mpsc::channel(1);
+        commands
+            .send(Command::ResumeSession(target.id.clone()))
+            .await
+            .unwrap();
+        let generation_cancel = service.shared.job_cancel.lock().unwrap().clone();
+        let worker = run_worker(service.clone(), command_rx, updates);
+        tokio::pin!(worker);
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        // The request has acquired the operation lock and is waiting for our gate.
+        assert!(service.shared.operations.try_lock().is_err());
+
+        drop(update_rx);
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert!(service.shared.closing.load(Ordering::Relaxed));
+        assert!(service.shared.exit.is_cancelled());
+        assert!(generation_cancel.is_cancelled());
+        // Keep the gate locked: neither the abandoned request nor cleanup may
+        // require it to be released before the worker's exit deadline.
+        tokio::time::timeout(Duration::from_secs(2), &mut worker)
+            .await
+            .expect("UI exit waited for the pending request");
+        drop(data);
+
+        assert_eq!(service.state().await.unwrap().session_id, original_id);
+        assert!(store.save(&target).await.is_err());
+        assert!(
+            store
+                .set_title(&original_id, "discarded".into())
+                .await
+                .is_err()
+        );
+        let saved = store.load(None).await.unwrap().unwrap();
+        assert_eq!(saved.id, original_id);
+        assert_eq!(saved.messages[0].text, "original");
+        assert!(saved.title.is_none());
+        let original = store.load(Some(&original_id)).await.unwrap().unwrap();
+        assert_eq!(original.messages[0].text, "original");
+    }
 }

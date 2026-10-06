@@ -140,7 +140,13 @@ pub(crate) async fn run_worker(
             },
         };
         let update = tokio::select! {
-            _ = updates.closed() => break,
+            biased;
+            _ = updates.closed() => {
+                // Disable commits before dropping the request's locks: its blocking
+                // writer may keep running, but exit must not wait for it.
+                service.request_exit();
+                break;
+            },
             update = polling.request(&service, Request::from_command(command)) => update,
         };
         if let Some(update) = update {
@@ -150,13 +156,21 @@ pub(crate) async fn run_worker(
             }
         }
     }
-    if let Err(error) = service.close().await {
-        log(
+    service.request_exit();
+    // Give cancelled processes/connections a short cleanup window, not an
+    // unbounded wait for disk I/O or an owned request such as configuration reload.
+    match tokio::time::timeout(std::time::Duration::from_secs(1), service.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log(
             Level::Error,
             "Core shutdown failed",
             json!({"error":error.to_string()}),
-        );
+        ),
+        Err(_) => log(Level::Warn, "Core shutdown cleanup timed out", json!({})),
     }
+    // Cancellation may be stuck behind I/O or a session lock, and SDK-owned
+    // tasks may outlive close(). Kill any remaining groups before returning.
+    service.force_exit();
 }
 
 #[cfg(test)]

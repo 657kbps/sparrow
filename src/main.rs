@@ -22,7 +22,9 @@ fn main() -> ExitCode {
         }
     };
     let code = runtime.block_on(run());
-    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    // Async shutdown already handles resource cleanup. Abandoned blocking I/O
+    // cannot be aborted and must not add another wait to UI exit.
+    runtime.shutdown_timeout(std::time::Duration::ZERO);
     code
 }
 

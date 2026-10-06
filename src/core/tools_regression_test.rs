@@ -190,6 +190,40 @@ async fn bash_cancellation_works_with_open_and_closed_output_pipes() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn exit_deadline_kills_bash_children_without_polling_the_tool() {
+    let root = tempfile::tempdir().unwrap();
+    let processes = crate::core::process::ChildProcesses::default();
+    let cancel = CancellationToken::new();
+    let mut operation = Box::pin(processes.clone().scope(bash(
+        BashArgs {
+            command: "(while [ ! -f release ]; do sleep 0.01; done; touch late) & printf ready > started; wait".into(),
+            timeout: Some(60.0),
+        },
+        root.path(),
+        &cancel,
+    )));
+    tokio::select! {
+        result = &mut operation => panic!("Bash finished before release: {:?}", result.err()),
+        ready = tokio::time::timeout(Duration::from_secs(3), async {
+            while !root.path().join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => ready.unwrap(),
+    }
+    // The tool future is deliberately not polled during forced termination.
+    // A cancellation branch or kill_on_drop would not be enough here.
+    processes.terminate();
+    std::fs::write(root.path().join("release"), "go").unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_error);
+    assert!(!root.path().join("late").exists());
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bash_cancellation_terminates_descendants_not_only_the_shell() {

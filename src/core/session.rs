@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 
 pub fn now() -> u64 {
@@ -380,10 +383,14 @@ pub fn tool_command(name: &str, args: &Value) -> String {
         _ => args.to_string(),
     }
 }
+type WritePermit = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 #[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
     cwd: String,
+    shutdown: Option<CancellationToken>,
+    writer_order: Arc<tokio::sync::Mutex<()>>,
 }
 impl Store {
     pub fn new(home: &Path, cwd: &Path) -> Self {
@@ -392,7 +399,28 @@ impl Store {
         Self {
             directory: home.join(".local/share/sparrow/sessions").join(&hash[..24]),
             cwd,
+            shutdown: None,
+            writer_order: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+    pub(super) fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+    // One permit spans the entire save (snapshot + latest pointer), or a title's
+    // read/modify/write. Each worker owns a clone until its disk operation finishes,
+    // so abandoning the request cannot release write ordering prematurely.
+    async fn write_permit(&self) -> Result<WritePermit> {
+        let lock = self.writer_order.clone().lock_owned();
+        let permit = match &self.shutdown {
+            Some(shutdown) => tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => anyhow::bail!("Session writer stopped for exit"),
+                permit = lock => permit,
+            },
+            None => lock.await,
+        };
+        Ok(Arc::new(permit))
     }
     pub async fn save(&self, session: &Session) -> Result<()> {
         self.save_inner(session, None).await
@@ -409,6 +437,12 @@ impl Store {
         session: &Session,
         cancel: Option<&CancellationToken>,
     ) -> Result<()> {
+        ensure!(
+            self.shutdown
+                .as_ref()
+                .is_none_or(|token| !token.is_cancelled()),
+            "Session writer stopped for exit"
+        );
         if !session.messages.iter().any(|m| m.role == "user") && session.notices.is_empty() {
             return Ok(());
         }
@@ -416,6 +450,7 @@ impl Store {
             session.owner == self.cwd || (session.owner.is_empty() && session.cwd == self.cwd),
             "Session ownership directory mismatch"
         );
+        let permit = self.write_permit().await?;
         tokio::fs::create_dir_all(&self.directory).await?;
         #[cfg(unix)]
         {
@@ -427,29 +462,59 @@ impl Store {
         if cancel.is_some() {
             // A worktree switch uses the snapshot as its commit point: no fallible
             // pointer write may follow it. Its pending snapshot already exists.
-            atomic_json(&pointer, &session.id).await?;
+            atomic_json_guarded(
+                &pointer,
+                session.id.clone(),
+                None,
+                self.shutdown.as_ref(),
+                Some(permit.clone()),
+            )
+            .await?;
         }
         atomic_json_guarded(
             &self.directory.join(format!("{}.json", session.id)),
-            session,
+            session.clone(),
             cancel,
+            self.shutdown.as_ref(),
+            Some(permit.clone()),
         )
         .await?;
         if cancel.is_none() {
             // Preserve the existing pointer on ordinary snapshot-write failures.
-            atomic_json(&pointer, &session.id).await?;
+            atomic_json_guarded(
+                &pointer,
+                session.id.clone(),
+                None,
+                self.shutdown.as_ref(),
+                Some(permit),
+            )
+            .await?;
         }
         Ok(())
     }
-    // Caller serializes this with active-session saves. Updating an inactive session
-    // must preserve its current history and must not move the latest-session pointer.
+    // Order the read with saves too: an abandoned worker may still be committing
+    // history. Updating a title must preserve it and not move the latest pointer.
     pub async fn set_title(&self, id: &str, title: String) -> Result<()> {
+        ensure!(
+            self.shutdown
+                .as_ref()
+                .is_none_or(|token| !token.is_cancelled()),
+            "Session writer stopped for exit"
+        );
+        let permit = self.write_permit().await?;
         let mut session = self.read(id).await?;
         if session.title.is_some() {
             return Ok(());
         }
         session.title = Some(title);
-        atomic_json(&self.directory.join(format!("{id}.json")), &session).await
+        atomic_json_guarded(
+            &self.directory.join(format!("{id}.json")),
+            session,
+            None,
+            self.shutdown.as_ref(),
+            Some(permit),
+        )
+        .await
     }
     pub async fn load(&self, id: Option<&str>) -> Result<Option<Session>> {
         let id = match id {
@@ -610,25 +675,52 @@ impl Store {
         Ok(summaries)
     }
 }
-// Stream JSON straight into a private temporary file instead of allocating a second full snapshot.
-pub async fn atomic_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    atomic_json_guarded(path, value, None).await
+// The worker owns a stable snapshot. Stream it into a private temporary file rather
+// than allocating a full JSON buffer, and keep serialization and disk I/O off Tokio's
+// event-loop thread. Running blocking tasks cannot be aborted; an exiting store
+// cancels its commit instead of waiting for the worker.
+pub async fn atomic_json<T: Serialize + Send + 'static>(path: &Path, value: T) -> Result<()> {
+    atomic_json_guarded(path, value, None, None, None).await
 }
-async fn atomic_json_guarded<T: Serialize>(
+async fn atomic_json_guarded<T: Serialize + Send + 'static>(
     path: &Path,
-    value: &T,
+    value: T,
     cancel: Option<&CancellationToken>,
+    shutdown: Option<&CancellationToken>,
+    permit: Option<WritePermit>,
 ) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.as_file().sync_all()?;
-    // A cancelled worktree operation must not rename a completed snapshot over its pending one.
     ensure!(
-        cancel.is_none_or(|token| !token.is_cancelled()),
-        "Worktree creation cancelled before session commit"
+        shutdown.is_none_or(|token| !token.is_cancelled()),
+        "Session writer stopped for exit"
     );
-    file.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    let path = path.to_owned();
+    let cancel = cancel.cloned();
+    let shutdown = shutdown.cloned();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
+        {
+            use std::io::Write;
+            let mut writer = std::io::BufWriter::new(&mut file);
+            serde_json::to_writer(&mut writer, &value)?;
+            writer.flush()?;
+        }
+        file.as_file().sync_all()?;
+        ensure!(
+            shutdown.as_ref().is_none_or(|token| !token.is_cancelled()),
+            "Session writer stopped for exit"
+        );
+        // Check in the worker after fsync, not before scheduling it: cancellation
+        // during serialization or disk I/O must leave the pending snapshot intact.
+        ensure!(
+            cancel.as_ref().is_none_or(|token| !token.is_cancelled()),
+            "Worktree creation cancelled before session commit"
+        );
+        file.persist(&path).map_err(|e| e.error)?;
+        Ok(())
+    })
+    .await
+    .context("Session writer failed")?
 }
 pub fn repair_calls(session: &mut Session, interrupted_at: u64) {
     let messages = &mut session.messages;
@@ -691,6 +783,320 @@ fn read_snapshot(path: &Path) -> Result<Session> {
 mod tests {
     use super::*;
     use crate::core::config;
+
+    struct GatedJson<T> {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        value: T,
+    }
+    impl<T: Serialize> Serialize for GatedJson<T> {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            self.started
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(std::thread::current().id())
+                .unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(serde::ser::Error::custom)?;
+            self.value.serialize(serializer)
+        }
+    }
+
+    async fn abandon_store_write<T: Serialize + Send + 'static>(
+        store: &Store,
+        path: &Path,
+        value: T,
+    ) -> std::sync::mpsc::Sender<()> {
+        let (started, receiver) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let value = GatedJson {
+            started: std::sync::Mutex::new(Some(started)),
+            release: std::sync::Mutex::new(wait),
+            value,
+        };
+        let permit = store.write_permit().await.unwrap();
+        let mut writer = Box::pin(atomic_json_guarded(
+            path,
+            value,
+            None,
+            store.shutdown.as_ref(),
+            Some(permit),
+        ));
+        assert!(futures_util::poll!(&mut writer).is_pending());
+        receiver.await.unwrap();
+        drop(writer);
+        assert!(
+            store.writer_order.try_lock().is_err(),
+            "Worker lost its write permit"
+        );
+        release
+    }
+
+    async fn store_fixture(home: &Path) -> (Store, Session) {
+        let (config, models) = config::load(home).await.unwrap();
+        let mut session = Session::new(
+            home,
+            &models.default_selection(&config).unwrap(),
+            String::new(),
+        );
+        session.messages.push(Message::user("original".into()));
+        let store = Store::new(home, home);
+        store.save(&session).await.unwrap();
+        (store, session)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn abandoned_store_writers_cannot_overwrite_newer_snapshots_or_latest_pointers() {
+        for pointer in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let (store, mut older) = store_fixture(home.path()).await;
+            older
+                .messages
+                .push(Message::user("older checkpoint".into()));
+            let path = if pointer {
+                store.directory.join("latest.json")
+            } else {
+                store.directory.join(format!("{}.json", older.id))
+            };
+            let value = if pointer {
+                json!(older.id)
+            } else {
+                json!(&older)
+            };
+            // Simulate a disconnected request while its writer is serializing.
+            // No exit token is cancelled: the worker must finish in write order.
+            let release = abandon_store_write(&store, &path, value).await;
+            let mut newer = older.clone();
+            if pointer {
+                newer.id = uuid::Uuid::new_v4().to_string();
+            }
+            newer
+                .messages
+                .push(Message::user("newest checkpoint".into()));
+            let next_store = store.clone();
+            let mut next = Box::pin(next_store.save(&newer));
+            assert!(futures_util::poll!(&mut next).is_pending());
+            assert_eq!(store.read(&older.id).await.unwrap().messages.len(), 1);
+
+            release.send(()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut next)
+                .await
+                .unwrap()
+                .unwrap();
+            let saved = store.load(None).await.unwrap().unwrap();
+            assert_eq!(saved.id, newer.id);
+            assert_eq!(saved.messages.len(), 3);
+            assert_eq!(saved.messages[2].text, "newest checkpoint");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn title_update_reads_history_after_an_abandoned_writer_finishes() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, mut older) = store_fixture(home.path()).await;
+        let mut latest = older.clone();
+        latest.id = uuid::Uuid::new_v4().to_string();
+        store.save(&latest).await.unwrap();
+        older
+            .messages
+            .push(Message::user("committed before title".into()));
+        let path = store.directory.join(format!("{}.json", older.id));
+        let release = abandon_store_write(&store, &path, older.clone()).await;
+        let next_store = store.clone();
+        let mut title = Box::pin(next_store.set_title(&older.id, "new title".into()));
+        assert!(futures_util::poll!(&mut title).is_pending());
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut title)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let saved = store.read(&older.id).await.unwrap();
+        assert_eq!(saved.messages.len(), 2);
+        assert_eq!(saved.messages[1].text, "committed before title");
+        assert_eq!(saved.title.as_deref(), Some("new title"));
+        assert_eq!(store.load(None).await.unwrap().unwrap().id, latest.id);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn exit_cancels_waiting_writers_without_waiting_for_the_order_permit() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, mut older) = store_fixture(home.path()).await;
+        let shutdown = CancellationToken::new();
+        let store = store.with_shutdown(shutdown.clone());
+        older
+            .messages
+            .push(Message::user("abandoned checkpoint".into()));
+        let path = store.directory.join(format!("{}.json", older.id));
+        let release = abandon_store_write(&store, &path, older.clone()).await;
+        let next_store = store.clone();
+        let mut next = Box::pin(next_store.save(&older));
+        assert!(futures_util::poll!(&mut next).is_pending());
+        shutdown.cancel();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), &mut next)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("stopped for exit"));
+
+        // The old serializer is still blocked. Exit rejects queued saves without
+        // waiting for it, and its eventual commit must also be cancelled.
+        assert_eq!(read_snapshot(&path).unwrap().messages.len(), 1);
+        release.send(()).unwrap();
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.writer_order.clone().lock_owned(),
+        )
+        .await
+        .unwrap();
+        drop(permit);
+        assert_eq!(read_snapshot(&path).unwrap().messages.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn atomic_writer_keeps_event_loop_live_and_checks_cancellation_after_serializing() {
+        for cancelled in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("snapshot.json");
+            std::fs::write(&path, b"\"original\"").unwrap();
+            let cancel = CancellationToken::new();
+            let (started, receiver) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let text = "large snapshot\n".repeat(10_000);
+            let value = GatedJson {
+                started: std::sync::Mutex::new(Some(started)),
+                release: std::sync::Mutex::new(wait),
+                value: text.clone(),
+            };
+            let event_thread = std::thread::current().id();
+            let (saved, ()) = tokio::join!(
+                atomic_json_guarded(&path, value, Some(&cancel), None, None),
+                async {
+                    let worker_thread = receiver.await.unwrap();
+                    assert_ne!(worker_thread, event_thread);
+                    // A timer must fire while the serializer is blocked on another thread.
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    assert_eq!(std::fs::read(&path).unwrap(), b"\"original\"");
+                    if cancelled {
+                        cancel.cancel();
+                    }
+                    release.send(()).unwrap();
+                }
+            );
+            let bytes = std::fs::read(&path).unwrap();
+            if cancelled {
+                assert!(
+                    saved
+                        .unwrap_err()
+                        .to_string()
+                        .contains("cancelled before session commit")
+                );
+                assert_eq!(bytes, b"\"original\"");
+            } else {
+                saved.unwrap();
+                assert_eq!(serde_json::from_slice::<String>(&bytes).unwrap(), text);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(
+                        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                }
+            }
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn exiting_store_prevents_an_abandoned_writer_from_committing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snapshot.json");
+        std::fs::write(&path, b"\"original\"").unwrap();
+        let shutdown = CancellationToken::new();
+        let (started, receiver) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let value = GatedJson {
+            started: std::sync::Mutex::new(Some(started)),
+            release: std::sync::Mutex::new(wait),
+            value: "abandoned snapshot".to_owned(),
+        };
+        let mut writer = Box::pin(atomic_json_guarded(
+            &path,
+            value,
+            None,
+            Some(&shutdown),
+            None,
+        ));
+        assert!(futures_util::poll!(&mut writer).is_pending());
+        receiver.await.unwrap();
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+
+        // Exit does not await the blocked serializer. Its token still prevents
+        // the detached worker from replacing a snapshot once it is released.
+        shutdown.cancel();
+        drop(writer);
+        assert_eq!(std::fs::read(&path).unwrap(), b"\"original\"");
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while std::fs::read_dir(directory.path()).unwrap().count() != 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"\"original\"");
+    }
+
+    #[tokio::test]
+    async fn failed_serialization_preserves_snapshot_and_removes_temporary_file() {
+        struct InvalidJson;
+        impl Serialize for InvalidJson {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut sequence = serializer.serialize_seq(None)?;
+                sequence.serialize_element(&"partial output")?;
+                Err(serde::ser::Error::custom("serialization failed"))
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snapshot.json");
+        std::fs::write(&path, b"\"original\"").unwrap();
+        let error = atomic_json(&path, InvalidJson).await.unwrap_err();
+        assert!(error.to_string().contains("serialization failed"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"\"original\"");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn atomic_writer_reports_worker_panics() {
+        struct PanickingJson;
+        impl Serialize for PanickingJson {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                _: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                panic!("serializer panicked");
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snapshot.json");
+        let error = atomic_json(&path, PanickingJson).await.unwrap_err();
+        assert_eq!(error.to_string(), "Session writer failed");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
     #[tokio::test]
     async fn saves_only_nonempty_sessions_and_skips_corruption() {
         let home = tempfile::tempdir().unwrap();

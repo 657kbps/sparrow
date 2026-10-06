@@ -1,4 +1,4 @@
-use super::permissions::resolve;
+use super::{permissions::resolve, process::ChildProcesses};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -404,19 +404,6 @@ async fn edit(
         args.path
     )))
 }
-struct ProcessGroup {
-    pid: Option<u32>,
-}
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.pid {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
-    }
-}
 struct OutputBuffer {
     tail: VecDeque<u8>,
     bytes: usize,
@@ -487,7 +474,8 @@ async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn().context("Cannot start bash")?;
-    let mut group = Some(ProcessGroup { pid: child.id() });
+    let mut group =
+        Some(ChildProcesses::current().register(child.id().context("Missing bash process ID")?)?);
     let mut stdout = child.stdout.take().context("Missing stdout")?;
     let mut stderr = child.stderr.take().context("Missing stderr")?;
     let mut output = OutputBuffer::new()?;

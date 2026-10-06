@@ -1,4 +1,4 @@
-use super::{config::Timeouts, model, permissions, session::atomic_json};
+use super::{config::Timeouts, model, permissions, process::ChildProcesses, session::atomic_json};
 use anyhow::{Context, Result, ensure};
 use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
@@ -94,8 +94,8 @@ pub(super) async fn git(
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn().context("Cannot start git")?;
-    #[cfg(unix)]
-    let process_group = child.id().context("Missing git process ID")?;
+    let group =
+        ChildProcesses::current().register(child.id().context("Missing git process ID")?)?;
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let mut out = Vec::new();
@@ -113,11 +113,7 @@ pub(super) async fn git(
             error: String::from_utf8_lossy(&err).trim().into(),
         }),
         Err(error) => {
-            #[cfg(unix)]
-            // The process group was created exclusively for this command.
-            unsafe {
-                libc::kill(-(process_group as i32), libc::SIGKILL);
-            }
+            drop(group);
             let _ = child.kill().await;
             let _ = child.wait().await;
             Err(error)
@@ -351,7 +347,7 @@ pub(super) async fn register(home: &Path, cwd: &Path, owner: &str, identity: &st
     tokio::fs::create_dir_all(path.parent().unwrap()).await?;
     atomic_json(
         &path,
-        &Origin {
+        Origin {
             path: cwd.to_string_lossy().into_owned(),
             owner: owner.into(),
             identity: identity.into(),
@@ -476,6 +472,67 @@ async fn branch_name(
     .await
     .context("Branch name generation timed out")?
     .context("Branch name generation failed")
+}
+
+#[cfg(all(test, unix))]
+mod process_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn dropping_git_request_terminates_hooks_and_their_children() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let hooks = root.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\n(while [ ! -f release ]; do sleep 0.01; done; touch late) &\nprintf ready > started\nwait\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cancel = CancellationToken::new();
+        let mut operation = Box::pin(git(
+            root.path(),
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=hooks",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "test",
+            ],
+            &cancel,
+        ));
+        tokio::select! {
+            result = &mut operation => panic!("Git finished before its hook was released: {:?}", result.err()),
+            ready = tokio::time::timeout(Duration::from_secs(3), async {
+                while !root.path().join("started").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }) => ready.unwrap(),
+        }
+        // Dropping the async request (not just cancelling its token) must kill
+        // the whole process group before any hook can continue its side effects.
+        drop(operation);
+        std::fs::write(root.path().join("release"), "go").unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!root.path().join("late").exists());
+    }
 }
 
 #[cfg(test)]

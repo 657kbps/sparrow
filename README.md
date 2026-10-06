@@ -79,6 +79,10 @@ sparrow --resume
 sparrow --rpc --port 8080
 ```
 
+### Exiting the terminal UI
+
+Exiting cancels active work immediately and skips the final session save. Resuming uses the last persisted checkpoint, so in-flight output may be lost. Sparrow allows up to one second for process and connection cleanup, then forcibly terminates any remaining owned process groups (including bash children, Git hooks, and stdio MCP servers). Cancelling generation without exiting and switching sessions retain their normal save behavior.
+
 ## Keyboard Shortcuts
 
 | Key                       | Action                            |

@@ -1,0 +1,137 @@
+//! Process-group ownership for cancellation and bounded UI shutdown.
+//! The task-local scope associates short-lived bash/Git commands with one Service.
+//! MCP transports capture that registry explicitly because their tasks outlive calls.
+use anyhow::{Result, bail};
+use std::{
+    collections::HashSet,
+    future::Future,
+    sync::{Arc, Mutex},
+};
+
+tokio::task_local! {
+    static CURRENT: ChildProcesses;
+}
+
+#[derive(Default)]
+struct State {
+    stopped: bool,
+    groups: HashSet<u32>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ChildProcesses {
+    state: Arc<Mutex<State>>,
+}
+impl ChildProcesses {
+    pub fn current() -> Self {
+        CURRENT.try_with(Clone::clone).unwrap_or_default()
+    }
+
+    pub async fn scope<F: Future>(self, future: F) -> F::Output {
+        CURRENT.scope(self, future).await
+    }
+
+    pub fn register(&self, pid: u32) -> Result<ProcessGroup> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
+            kill_group(pid);
+            bail!("Child processes stopped for exit");
+        }
+        state.groups.insert(pid);
+        Ok(ProcessGroup {
+            pid,
+            processes: self.clone(),
+        })
+    }
+
+    // No async/session locks or grace period here. Call at the exit deadline even
+    // if an operation is stalled in disk I/O and cannot poll its cancellation.
+    pub fn terminate(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopped = true;
+        for pid in state.groups.drain() {
+            kill_group(pid);
+        }
+    }
+}
+
+pub(super) struct ProcessGroup {
+    pid: u32,
+    processes: ChildProcesses,
+}
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let mut state = self
+            .processes
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Forced exit already removed the PID. Never signal it again after a
+        // subsequent await/reap, when the OS might have reused it.
+        if state.groups.remove(&self.pid) {
+            kill_group(self.pid);
+        }
+    }
+}
+
+fn kill_group(pid: u32) {
+    #[cfg(unix)]
+    // Registrations own exclusively-created process groups, never the parent's.
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+    // On other platforms the existing Child kill_on_drop still handles leaders;
+    // process-tree termination requires a platform-specific ownership mechanism.
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{process::Stdio, time::Duration};
+    use tokio::process::Command;
+
+    fn child() -> tokio::process::Child {
+        Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn forced_exit_is_scoped_rejects_new_children_and_does_not_resignal_old_pids() {
+        let first = ChildProcesses::default();
+        let second = ChildProcesses::default();
+        let mut a = child();
+        let mut b = child();
+        let a_group = first.register(a.id().unwrap()).unwrap();
+        let b_group = second.register(b.id().unwrap()).unwrap();
+
+        first.terminate();
+        tokio::time::timeout(Duration::from_secs(2), a.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(b.try_wait().unwrap().is_none());
+        assert!(first.state.lock().unwrap().groups.is_empty());
+        drop(a_group);
+
+        let mut late = child();
+        assert!(first.register(late.id().unwrap()).is_err());
+        tokio::time::timeout(Duration::from_secs(2), late.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(b_group);
+        tokio::time::timeout(Duration::from_secs(2), b.wait())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

@@ -1,13 +1,16 @@
-use super::registry::{Declaration, Target};
 use super::tools::ToolOutput;
+use super::{
+    process::{ChildProcesses, ProcessGroup},
+    registry::{Declaration, Target},
+};
 use crate::protocol::{McpServerState, McpStatus};
 use anyhow::{Context, Result, bail, ensure};
 use rmcp::{
     RoleClient, ServiceExt,
     model::{CallToolRequestParams, Tool},
-    service::RunningService,
+    service::{RunningService, RxJsonRpcMessage, TxJsonRpcMessage},
     transport::{
-        StreamableHttpClientTransport, TokioChildProcess,
+        StreamableHttpClientTransport, TokioChildProcess, Transport,
         streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
@@ -162,7 +165,39 @@ pub struct Manager {
     idle: Duration,
     changes: watch::Sender<u64>,
     closing: CancellationToken,
+    processes: ChildProcesses,
 }
+
+// Tie the process-group guard to the actual transport lifetime, including failed
+// handshakes and SDK-owned background tasks. kill_on_drop alone only kills the leader.
+struct StdioTransport {
+    group: Option<ProcessGroup>,
+    transport: TokioChildProcess,
+}
+impl Transport<RoleClient> for StdioTransport {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleClient>,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.transport.send(item)
+    }
+
+    fn receive(
+        &mut self,
+    ) -> impl std::future::Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
+        self.transport.receive()
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        let result = self.transport.close().await;
+        // No reaped PID survives a later await; terminate any remaining descendants.
+        drop(self.group.take());
+        result
+    }
+}
+
 pub fn changed(changes: &watch::Sender<u64>) {
     changes.send_modify(|revision| *revision += 1);
 }
@@ -250,6 +285,7 @@ impl Manager {
             idle: Duration::from_millis(config.settings.idle_timeout_ms),
             changes,
             closing: CancellationToken::new(),
+            processes: ChildProcesses::current(),
         }))
     }
     pub fn snapshots(&self) -> Vec<McpServerState> {
@@ -488,12 +524,22 @@ impl Manager {
                 process.env_clear();
             }
             process.envs(&definition.env);
+            #[cfg(unix)]
+            process.process_group(0);
             // The SDK overrides Command stdio; its default stderr inherits the TUI terminal.
             // Configure the transport builder so server/package-manager diagnostics stay off-screen.
             let (transport, _) = TokioChildProcess::builder(process)
                 .stderr(std::process::Stdio::null())
                 .spawn()?;
-            Ok(().serve(transport).await?)
+            let group = self
+                .processes
+                .register(transport.id().context("Missing MCP process ID")?)?;
+            Ok(()
+                .serve(StdioTransport {
+                    group: Some(group),
+                    transport,
+                })
+                .await?)
         } else {
             ensure!(
                 definition.transport.as_deref() != Some("sse"),
