@@ -436,6 +436,7 @@ impl Service {
         active.job_done = completion;
         let job = tokio::spawn(self.shared.processes.clone().scope(async move {
             let started = Instant::now();
+            let started_at = now();
             use futures_util::FutureExt;
             let result = std::panic::AssertUnwindSafe(async {
                 if let Some(input) = worktree_input {
@@ -498,6 +499,13 @@ impl Service {
                         notice.text = "Context compaction interrupted".into();
                         notice.finished_at = Some(finished_at);
                     }
+                }
+                if !manual_compaction && result.is_ok() && !cancel.is_cancelled() {
+                    let mut worked = item(ItemKind::Notice, "Worked for".into());
+                    worked.status = Some("worked".into());
+                    worked.started_at = Some(started_at);
+                    worked.finished_at = Some(finished_at.max(started_at));
+                    active.session.notices.push((active.session.messages.len(), worked));
                 }
                 active.session.select(&active.selection);
                 if !service.shared.exit.is_cancelled()

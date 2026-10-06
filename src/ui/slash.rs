@@ -1,12 +1,11 @@
-use super::{App, Screen, input::draft as editor, theme::Theme};
+use super::{App, Screen, candidate_menu::CandidateMenu, input::draft as editor};
 use crate::protocol::PromptCommand;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
-    layout::{Alignment, Margin, Rect},
-    style::{Modifier, Style},
+    layout::{Alignment, Rect},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph},
+    widgets::Paragraph,
 };
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -184,17 +183,15 @@ impl Menu {
         desired.clamp(MIN_NAME_WIDTH, cap)
     }
 
-    pub fn area(&self, transcript: Rect) -> Rect {
+    /// Bottom-anchored inside the region: the popup ends at the input panel and
+    /// overlays the working band as its own layer instead of stacking above it.
+    pub fn area(&self, region: Rect) -> Rect {
         let count = self.matches().len();
-        let height = if count == 0 {
-            0
-        } else {
-            (count as u16 + 1).min(transcript.height)
-        };
+        let height = CandidateMenu::height(count).min(region.height);
         Rect::new(
-            transcript.x,
-            transcript.bottom().saturating_sub(height),
-            transcript.width,
+            region.x,
+            region.bottom().saturating_sub(height),
+            region.width,
             height,
         )
     }
@@ -208,47 +205,20 @@ impl Menu {
             self.marquee = None;
             return;
         }
-        frame.render_widget(Clear, area);
-        frame.render_widget(Block::default().style(Theme::panel()), area);
-        if area.height > 1 {
-            let style = Style::default()
-                .fg(Theme::panel()
-                    .bg
-                    .expect("input background must be resolved"))
-                .bg(Theme::text()
-                    .bg
-                    .expect("surface background must be defined"));
-            frame.render_widget(
-                Paragraph::new("▄".repeat(usize::from(area.width))).style(style),
-                Rect::new(area.x, area.y, area.width, 1),
-            );
-        }
+        let menu = CandidateMenu::draw(frame, area);
         let entries = self.matches();
         let name_width = self.name_width(area.width);
         let mut animating = false;
-        let rows = usize::from(area.height.saturating_sub(1).max(1));
+        let rows = usize::from(menu.rows.height);
         let offset = self.selected.saturating_add(1).saturating_sub(rows);
         for (index, entry) in entries.iter().enumerate().skip(offset).take(rows) {
-            let row = Rect::new(
-                area.x,
-                area.y + u16::from(area.height > 1) + (index - offset) as u16,
-                area.width,
-                1,
-            );
             let selected = index == self.selected;
-            let style = if selected {
-                Theme::selected()
-            } else {
-                Theme::panel()
+            let Some(row) = menu.row(frame, index - offset, selected) else {
+                continue;
             };
-            frame.render_widget(Block::default().style(style), row);
-            let name_style = if selected {
-                style.add_modifier(Modifier::BOLD)
-            } else {
-                style
-            };
-            let description_style = if selected { style } else { Theme::muted() };
-            let content = row.inner(Margin::new(super::HORIZONTAL_PADDING, 0));
+            let name_style = row.primary;
+            let description_style = row.secondary;
+            let content = row.content;
             // Built-in keyboard shortcuts keep their right-aligned slot. Template
             // hints and descriptions instead share one continuous text viewport.
             let trailing = entry
@@ -422,7 +392,7 @@ pub(super) fn visible(app: &App) -> bool {
 
 pub(super) fn popup(app: &App) -> Rect {
     if visible(app) {
-        app.slash.area(app.message_area)
+        app.slash.area(app.menu_region)
     } else {
         Rect::default()
     }

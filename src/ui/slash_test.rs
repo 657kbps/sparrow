@@ -326,20 +326,30 @@ fn menu_floats_over_messages_without_changing_viewport_height_or_scroll_anchor()
     let baseline = draw(&mut app).backend().buffer().clone();
     let viewport = app.message_area;
     assert_eq!(app.scroll_from_bottom, 17);
-    press(&mut app, &tx, KeyCode::Char('r'));
+    press(&mut app, &tx, KeyCode::Backspace);
+    press(&mut app, &tx, KeyCode::Char('/'));
     let terminal = draw(&mut app);
     let menu = super::slash::popup(&app);
     assert_eq!(app.message_area, viewport);
     assert_eq!(app.scroll_from_bottom, 17);
-    assert_eq!(menu.bottom(), viewport.bottom());
+    // The popup ends at the input panel and covers the working band below the
+    // viewport on its own layer instead of stacking above it.
+    assert_eq!(menu.bottom(), viewport.bottom() + 2);
     for y in viewport.y..menu.y {
         for x in viewport.x..viewport.right() {
             assert_eq!(terminal.backend().buffer()[(x, y)], baseline[(x, y)]);
         }
     }
-    for y in menu.y + 1..menu.bottom() {
+    for y in menu.y + 1..viewport.bottom() {
         assert!(baseline[(60, y)].symbol() == "X");
         assert_eq!(terminal.backend().buffer()[(60, y)].symbol(), " ");
+    }
+    // The working band sits behind the popup's last rows, hidden, not below the menu.
+    for y in viewport.bottom()..menu.bottom() {
+        assert_eq!(
+            terminal.backend().buffer()[(2, y)].bg,
+            super::theme::Theme::panel().bg.unwrap()
+        );
     }
     press(&mut app, &tx, KeyCode::Esc);
     let terminal = draw(&mut app);
@@ -350,6 +360,54 @@ fn menu_floats_over_messages_without_changing_viewport_height_or_scroll_anchor()
             assert_eq!(terminal.backend().buffer()[(x, y)], baseline[(x, y)]);
         }
     }
+}
+
+#[test]
+fn menu_overlays_the_working_band_on_a_layer_above_it() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.busy = true;
+    app.state.items = vec![long_message()];
+    app.editor.insert_str("queued message");
+    press(&mut app, &tx, KeyCode::Enter);
+    app.editor.insert_str("/");
+    let terminal = draw(&mut app);
+    let menu = super::slash::popup(&app);
+    let heading = app.queue.heading_area;
+    // The popup is glued to the input panel and its rows cover the working band
+    // (the sweep and the queue heading) instead of stacking above it.
+    assert_eq!(heading.y, app.message_area.bottom());
+    assert_eq!(menu.bottom(), app.message_area.bottom() + 2);
+    assert!(menu.contains((heading.x, heading.y).into()));
+    assert!(!screen(&terminal).contains("messages queued"));
+    // Clicks on the covered band row belong to the popup layer, not the hidden heading.
+    mouse(
+        &mut app,
+        &tx,
+        MouseEventKind::Down(MouseButton::Left),
+        heading.x,
+        heading.y,
+    );
+    mouse(
+        &mut app,
+        &tx,
+        MouseEventKind::Up(MouseButton::Left),
+        heading.x,
+        heading.y,
+    );
+    assert!(!app.queue.expanded);
+    // Dismissing the menu reveals the band and restores its click target.
+    press(&mut app, &tx, KeyCode::Esc);
+    assert!(screen(&draw(&mut app)).contains("messages queued"));
+    mouse(
+        &mut app,
+        &tx,
+        MouseEventKind::Up(MouseButton::Left),
+        heading.x,
+        heading.y,
+    );
+    assert!(app.queue.expanded);
 }
 
 #[test]

@@ -636,11 +636,12 @@ async fn a_successful_creation_drops_superseded_failure_notices() {
             .any(|item| item.status.as_deref() == Some("worktreeError"))
     );
     let snapshot = saved(home.path(), &repo).await;
-    assert_eq!(snapshot.notices.len(), 1);
+    assert_eq!(snapshot.notices.len(), 2);
     assert_eq!(
         snapshot.notices[0].1.status.as_deref(),
         Some("worktreeCreated")
     );
+    assert_eq!(snapshot.notices[1].1.status.as_deref(), Some("worked"));
     assert_eq!(snapshot.messages.len(), 2);
     assert_eq!(snapshot.messages[0].text, "title task");
     app.update(crate::ui::Update::Applied(
@@ -822,7 +823,7 @@ async fn successful_creation_clears_preparation_notices_but_keeps_conversation_h
         };
         if established {
             historical.text = "HISTORICAL_NOTICE".into();
-            session.notices.push((0, historical.clone()));
+            session.notices.insert(0, (0, historical.clone()));
             let mut compacted = historical.clone();
             compacted.text = "Context compacted".into();
             compacted.status = Some("compacted".into());

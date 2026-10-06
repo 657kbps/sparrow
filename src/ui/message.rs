@@ -1,5 +1,5 @@
 use super::{
-    compaction, help, markdown,
+    compaction, display, help, markdown,
     message_layout::MessageLayout,
     theme::{Role, Theme},
     thinking, tool,
@@ -38,7 +38,7 @@ impl MessageBlock {
         let body = if heading.is_some() && !expanded {
             MessageLayout::default()
         } else {
-            MessageLayout::new(message_content(item, body_width, expanded), body_width)
+            MessageLayout::new(message_content(item, body_width, expanded, now), body_width)
         };
         Self {
             item: item.clone(),
@@ -65,20 +65,6 @@ impl MessageBlock {
                 self.expanded,
                 now,
             )));
-        } else if tool::is_tool(&self.item)
-            && self.item.status.as_deref() == Some("running")
-            // At three columns or less, the heading contains only ellipsis dots.
-            && self.width > 3
-            && let Some(span) = self
-                .heading
-                .as_mut()
-                .and_then(|line| line.spans.first_mut())
-            && let Some(first) = span.content.chars().next()
-        {
-            span.content.to_mut().replace_range(
-                ..first.len_utf8(),
-                thinking::spinner(now.saturating_sub(self.item.started_at.unwrap_or(0))),
-            );
         }
     }
 
@@ -123,13 +109,28 @@ fn item_style(item: &ConversationItem) -> ratatui::style::Style {
         ItemKind::Notice if tool::is_retry(item) => Theme::tool(),
         ItemKind::Notice if compaction::is_compaction(item) => Theme::style(Role::Compaction),
         ItemKind::Notice if help::is_help(item) => Theme::text(),
+        ItemKind::Notice if item.status.as_deref() == Some("worked") => {
+            Theme::text().fg(ratatui::style::Color::Indexed(7))
+        }
         ItemKind::Notice => Theme::error(),
         _ => Theme::style(Role::Assistant),
     }
 }
 
-fn message_content(item: &ConversationItem, width: u16, expanded: bool) -> Text<'static> {
+fn message_content(item: &ConversationItem, width: u16, expanded: bool, now: u64) -> Text<'static> {
     match item.kind {
+        ItemKind::Notice if item.status.as_deref() == Some("worked") => {
+            let duration = thinking::duration(
+                item.finished_at
+                    .unwrap_or(0)
+                    .saturating_sub(item.started_at.unwrap_or(0)),
+            );
+            let completed = item
+                .finished_at
+                .map(|finished| format!(" at {}", display::completion_date(finished, now)))
+                .unwrap_or_default();
+            Text::from(format!("Worked for {duration}{completed}"))
+        }
         ItemKind::Notice if item.status.as_deref() == Some("worktreeError") => {
             Text::from(markdown::sanitize(item.output.as_deref().unwrap_or("")))
         }

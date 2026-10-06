@@ -9,8 +9,11 @@ use unicode_width::UnicodeWidthStr;
 const STATUS: &str = "uiHelp";
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Enter", "Send message / queue while busy"),
-    ("Alt+Enter", "Cancel current task and send now"),
-    ("Ctrl+O", "Expand / collapse message queue"),
+    (
+        "Alt+Enter",
+        "Cancel task and send input / selected queued message",
+    ),
+    ("Ctrl+O", "Open / close queued message list"),
     ("Ctrl+↓", "Move last queued message to input"),
     ("Ctrl+↑", "Cancel task and send first queued message"),
     ("Shift+Enter / Ctrl+J", "New line"),

@@ -644,7 +644,20 @@ async fn unanswered_permissions_time_out_and_continue_without_executing_the_tool
         let snapshot = state(&service).await;
         assert_eq!(snapshot.error, None);
         assert!(snapshot.permission_request.is_none());
-        assert_eq!(snapshot.items.last().unwrap().text, "done");
+        assert_eq!(
+            snapshot
+                .items
+                .iter()
+                .rev()
+                .find(|item| item.kind == crate::protocol::ItemKind::Assistant)
+                .unwrap()
+                .text,
+            "done"
+        );
+        assert_eq!(
+            snapshot.items.last().unwrap().status.as_deref(),
+            Some("worked")
+        );
         assert!(
             snapshot
                 .items
@@ -1079,6 +1092,42 @@ async fn batch_session_approval_skips_remaining_calls_matching_the_same_rule() {
 }
 
 #[tokio::test]
+async fn completed_rounds_persist_work_duration_without_sending_it_to_the_model() {
+    let (home, service, mock, server) = fixture("repeated-tool", json!({"*":"allow"})).await;
+    for prompt in ["first", "second"] {
+        prompt_and_wait(&service, prompt).await;
+    }
+    let snapshot = state(&service).await;
+    let notices: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter(|item| item.status.as_deref() == Some("worked"))
+        .collect();
+    assert_eq!(notices.len(), 2);
+    for notice in &notices {
+        assert!(notice.finished_at.unwrap() >= notice.started_at.unwrap());
+    }
+    let store = super::session::Store::new(home.path(), home.path());
+    let saved = store
+        .load(Some(&snapshot.session_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let first = notices[0];
+    assert!(first.started_at.unwrap() <= saved.messages[1].started_at);
+    assert!(first.finished_at.unwrap() >= saved.messages[3].finished_at.unwrap());
+    assert_eq!(saved.items(), snapshot.items);
+    assert!(mock.requests.lock().await.iter().all(|request| {
+        !serde_json::to_string(request)
+            .unwrap()
+            .contains("Worked for")
+    }));
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn tool_continuation_can_finish_after_more_than_256_rounds() {
     let (_home, service, mock, server) = fixture("many-tools", json!({"*":"allow"})).await;
     service
@@ -1090,7 +1139,20 @@ async fn tool_continuation_can_finish_after_more_than_256_rounds() {
     let snapshot = state(&service).await;
     assert_eq!(snapshot.error, None);
     assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 261);
-    assert_eq!(snapshot.items.last().unwrap().text, "done");
+    assert_eq!(
+        snapshot
+            .items
+            .iter()
+            .rev()
+            .find(|item| item.kind == crate::protocol::ItemKind::Assistant)
+            .unwrap()
+            .text,
+        "done"
+    );
+    assert_eq!(
+        snapshot.items.last().unwrap().status.as_deref(),
+        Some("worked")
+    );
     assert_eq!(
         snapshot
             .items
@@ -1151,7 +1213,8 @@ async fn manual_compaction_ignores_automatic_settings_and_preserves_saved_histor
         before
             .items
             .iter()
-            .all(|i| i.kind != crate::protocol::ItemKind::Notice)
+            .all(|i| i.kind != crate::protocol::ItemKind::Notice
+                || i.status.as_deref() == Some("worked"))
     );
     crate::rpc::dispatch(&service, "agent.compact", None)
         .await

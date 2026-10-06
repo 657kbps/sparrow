@@ -7,6 +7,37 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
     }
     let position = (mouse.column, mouse.row).into();
     let over_menu = super::slash::popup(app).contains(position);
+    // The popup is a layer above the working band: clicks on covered band rows
+    // belong to the popup, not to the hidden hit targets underneath it.
+    if !over_menu
+        && matches!(app.screen, Screen::Conversation)
+        && (app.queue.heading_area.contains(position) || app.queue.list_area.contains(position))
+    {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                app.selection.clear();
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                app.selection.clear();
+                if app.queue.heading_area.contains(position) {
+                    app.toggle_queue();
+                } else {
+                    app.queue.click(mouse.row);
+                }
+                return;
+            }
+            MouseEventKind::ScrollUp if app.queue.expanded => {
+                app.queue.select(-1);
+                return;
+            }
+            MouseEventKind::ScrollDown if app.queue.expanded => {
+                app.queue.select(1);
+                return;
+            }
+            _ => {}
+        }
+    }
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) if over_menu => app.selection.clear(),
         MouseEventKind::Down(MouseButton::Left) => app.selection.start(position),

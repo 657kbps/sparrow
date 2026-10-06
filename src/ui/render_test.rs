@@ -933,7 +933,7 @@ fn markdown_updates_in_place_while_thinking_stays_collapsed() {
     );
 }
 #[test]
-fn tool_headers_show_spinner_and_hide_unfinished_output() {
+fn tool_headers_show_static_tilde_and_hide_unfinished_output() {
     let mut app = app();
     app.state.items = vec![serde_json::from_value(json!({ "kind":"toolCall", "text":"", "toolName":"bash", "command":"date", "output":"line\n".repeat(100), "status":"error" })).unwrap()];
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -958,10 +958,109 @@ fn tool_headers_show_spinner_and_hide_unfinished_output() {
     assert!(screen(&terminal).contains("Bash date"));
     assert!(!screen(&terminal).contains("$ Bash"));
     assert!(!screen(&terminal).contains("Running for"));
-    assert!(
-        ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-            .contains(&terminal.backend().buffer()[(2, 0)].symbol())
-    );
+    assert_eq!(terminal.backend().buffer()[(2, 0)].symbol(), "~");
+}
+
+#[test]
+fn worked_duration_follows_the_final_reply_in_ansi_seven_and_uses_thought_formatting() {
+    for (elapsed, label) in [(5_000, "5.0s"), (141_000, "2m21s"), (3_660_000, "1h1m")] {
+        let mut app = app();
+        let finished = super::display::now_ms();
+        app.state.items = vec![
+            item("assistant", "final reply"),
+            serde_json::from_value(json!({
+                "kind":"notice", "text":"Worked for", "status":"worked",
+                "startedAt":finished - elapsed, "finishedAt":finished
+            }))
+            .unwrap(),
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let text = screen(&terminal);
+        let worked = format!(
+            "Worked for {label} at {}",
+            super::display::completion_date(finished, super::display::now_ms())
+        );
+        assert!(text.find("final reply").unwrap() < text.find(&worked).unwrap());
+        let buffer = terminal.backend().buffer();
+        let y = (0..24)
+            .find(|&y| {
+                (0..80)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains(&worked)
+            })
+            .unwrap();
+        for x in 2..2 + worked.len() as u16 {
+            assert_eq!(buffer[(x, y)].fg, Color::Indexed(7));
+        }
+    }
+}
+
+#[test]
+fn working_band_sweeps_one_grapheme_and_shows_aborted_in_the_warning_color() {
+    let mut app = app();
+    app.state.busy = true;
+    app.working.begin(super::display::now_ms());
+    let row_of = |terminal: &Terminal<TestBackend>| {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .find(|&y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("...")
+            })
+            .unwrap()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let y = row_of(&terminal);
+    let buffer = terminal.backend().buffer();
+    // The sweep starts on the spinner: it is bright while the verb stays gray.
+    assert_eq!(buffer[(2, y)].fg, super::theme::Theme::text().fg.unwrap());
+    assert_eq!(buffer[(3, y)].fg, super::theme::Theme::muted().fg.unwrap());
+    assert_eq!(buffer[(5, y)].fg, super::theme::Theme::muted().fg.unwrap());
+    // The sweep never reverses, even when the spinner plays backwards.
+    for (elapsed, column) in [(100, 3), (200, 4), (300, 5)] {
+        app.working
+            .begin(super::display::now_ms().saturating_sub(elapsed));
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(
+            buffer[(column, y)].fg,
+            super::theme::Theme::text().fg.unwrap(),
+            "elapsed={elapsed}"
+        );
+        assert_eq!(
+            buffer[(column + 1, y)].fg,
+            super::theme::Theme::muted().fg.unwrap(),
+            "elapsed={elapsed}"
+        );
+    }
+    app.working.abort();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = screen(&terminal);
+    assert!(text.contains("x Aborted"));
+    let y = text
+        .lines()
+        .position(|line| line.contains("x Aborted"))
+        .unwrap() as u16;
+    let buffer = terminal.backend().buffer();
+    for x in 2..2 + "x Aborted".len() as u16 {
+        assert_eq!(
+            buffer[(x, y)].fg,
+            super::theme::Theme::warning().fg.unwrap()
+        );
+    }
 }
 
 #[test]

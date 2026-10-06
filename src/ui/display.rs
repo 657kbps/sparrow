@@ -97,7 +97,28 @@ pub fn session_date(updated: f64, now: DateTime<Local>) -> String {
         if minutes < 60 {
             return plural(minutes, "minute");
         }
-        // Older today: the clock time is more useful than "3 hours ago".
+        // Older today falls through to the shared calendar/clock format.
+    }
+    calendar_date(date, now)
+}
+
+/// Completion labels always show a clock time, even for very recent work.
+/// Calendar-day rules are shared with session dates and use the local timezone.
+pub fn completion_date(finished: u64, now: u64) -> String {
+    match (local_time(finished), local_time(now)) {
+        (Some(date), Some(now)) => calendar_date(date, now),
+        _ => "Unknown date".into(),
+    }
+}
+
+pub fn local_time(milliseconds: u64) -> Option<DateTime<Local>> {
+    Local
+        .timestamp_millis_opt(i64::try_from(milliseconds).ok()?)
+        .single()
+}
+
+fn calendar_date(date: DateTime<Local>, now: DateTime<Local>) -> String {
+    if date.date_naive() == now.date_naive() {
         return date.format("%H:%M").to_string();
     }
     if Some(date.date_naive()) == now.date_naive().pred_opt() {
@@ -303,6 +324,56 @@ mod tests {
         );
         assert_eq!(session_date(f64::NAN, now), "Unknown date");
         assert_eq!(session_date(f64::INFINITY, now), "Unknown date");
+    }
+
+    #[test]
+    fn completion_dates_use_clock_time_and_calendar_days_not_relative_minutes() {
+        let finished = Local
+            .with_ymd_and_hms(2026, 10, 6, 22, 21, 0)
+            .single()
+            .unwrap();
+        let timestamp = finished.timestamp_millis() as u64;
+        for (year, month, day, hour, minute, expected) in [
+            (2026, 10, 6, 22, 21, "22:21"),
+            (2026, 10, 6, 22, 22, "22:21"),
+            (2026, 10, 6, 23, 59, "22:21"),
+            (2026, 10, 7, 0, 0, "Yesterday 22:21"),
+            (2026, 10, 8, 0, 0, "2026/10/06 22:21"),
+            (2027, 1, 1, 0, 0, "2026/10/06 22:21"),
+        ] {
+            let now = Local
+                .with_ymd_and_hms(year, month, day, hour, minute, 0)
+                .single()
+                .unwrap();
+            assert_eq!(
+                completion_date(timestamp, now.timestamp_millis() as u64),
+                expected
+            );
+            if now.date_naive() != finished.date_naive() {
+                assert_eq!(
+                    completion_date(timestamp, now.timestamp_millis() as u64),
+                    session_date(timestamp as f64, now)
+                );
+            }
+        }
+        assert_eq!(completion_date(u64::MAX, timestamp), "Unknown date");
+        assert_eq!(completion_date(timestamp, u64::MAX), "Unknown date");
+        // Yesterday is a calendar-day comparison, including across a year boundary.
+        let midnight = Local
+            .with_ymd_and_hms(2027, 1, 1, 0, 0, 0)
+            .single()
+            .unwrap();
+        let previous = Local
+            .with_ymd_and_hms(2026, 12, 31, 23, 59, 0)
+            .single()
+            .unwrap();
+        assert_eq!(
+            completion_date(
+                previous.timestamp_millis() as u64,
+                midnight.timestamp_millis() as u64
+            ),
+            "Yesterday 23:59"
+        );
     }
 
     #[test]

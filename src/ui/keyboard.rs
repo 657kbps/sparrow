@@ -10,13 +10,46 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
         }
         return key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL);
     }
-    // Queue controls also work while a tool is waiting for permission.
+    // Queue navigation takes precedence over history, submission and permission keys.
+    if matches!(app.screen, Screen::Conversation) {
+        if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
+            app.toggle_queue();
+            return false;
+        }
+        if app.queue.expanded {
+            match key.code {
+                KeyCode::Esc => app.close_queue(),
+                KeyCode::Up => app.queue.select(-1),
+                KeyCode::Down => app.queue.select(1),
+                KeyCode::Enter if key.modifiers == KeyModifiers::ALT => {
+                    app.steer_selected(commands);
+                }
+                KeyCode::Enter if key.modifiers.is_empty() => {
+                    if app.queue.editing.is_some() {
+                        app.save_queued();
+                    } else {
+                        app.edit_queued();
+                    }
+                }
+                KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => {}
+                KeyCode::Char('v')
+                    if app.queue.editing.is_some()
+                        && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    app.request_clipboard_paste();
+                }
+                _ if app.queue.editing.is_some() => conversation(app, key, commands),
+                _ => {}
+            }
+            return key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL);
+        }
+    }
+    // Legacy queue controls also work while a tool is waiting for permission.
     if matches!(app.screen, Screen::Conversation)
         && key.modifiers == KeyModifiers::CONTROL
-        && matches!(key.code, KeyCode::Char('o') | KeyCode::Up | KeyCode::Down)
+        && matches!(key.code, KeyCode::Up | KeyCode::Down)
     {
         match key.code {
-            KeyCode::Char('o') => app.queue.expanded = !app.queue.expanded,
             KeyCode::Down => app.restore_last_queued(),
             KeyCode::Up => app.send_first_queued(commands, true),
             _ => unreachable!(),
@@ -146,7 +179,7 @@ fn overlay(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> bo
 }
 
 fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) {
-    if super::slash::handle(app, key) {
+    if !app.queue.expanded && app.queue.editing.is_none() && super::slash::handle(app, key) {
         return;
     }
     if key.modifiers == KeyModifiers::ALT && jump(app, key.code) {
@@ -155,7 +188,15 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Esc if app.busy() => {
-            app.send(commands, Command::Cancel);
+            // The warning band reports the abort only once the command is queued,
+            // generation was running, and nothing queued takes over immediately.
+            // An auto-sent queue message would otherwise flash the warning first.
+            if app.send(commands, Command::Cancel)
+                && app.state.busy
+                && app.queue.messages.is_empty()
+            {
+                app.working.abort();
+            }
         }
         KeyCode::PageUp => {
             app.scroll_from_bottom = app
@@ -182,7 +223,9 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
             }
         }
         KeyCode::Enter => submit(app, commands, false),
-        KeyCode::Up if key.modifiers.is_empty() && !app.input_pending() => {
+        KeyCode::Up
+            if key.modifiers.is_empty() && !app.input_pending() && app.queue.editing.is_none() =>
+        {
             if app.editor.screen_cursor().row == 0 {
                 if app.editor.cursor().1 == 0 || app.input_history.browsing() {
                     app.input_history
@@ -194,7 +237,9 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
                 app.editor.input(key);
             }
         }
-        KeyCode::Down if key.modifiers.is_empty() && !app.input_pending() => {
+        KeyCode::Down
+            if key.modifiers.is_empty() && !app.input_pending() && app.queue.editing.is_none() =>
+        {
             let before = app.editor.cursor();
             app.editor.input(key);
             if app.editor.cursor() == before && app.input_history.browsing() {
@@ -232,6 +277,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
     if steer {
         if !text.trim().is_empty() && app.send(commands, Command::Steer(text)) {
             app.pending_prompt = true;
+            app.begin_working();
             app.scroll_from_bottom = 0;
         }
         return;
@@ -282,6 +328,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
                 app.pending_reload = true;
             } else {
                 app.pending_prompt = true;
+                app.begin_working();
                 app.scroll_from_bottom = 0;
             }
         }

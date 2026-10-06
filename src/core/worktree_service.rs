@@ -224,7 +224,7 @@ impl Service {
                 has_conversation && (*position < at
                     // Compaction notices carry context-usage boundaries and
                     // belong to the existing conversation, not preparation.
-                    || matches!(notice.status.as_deref(), Some("compacting" | "compacted" | "compactionError")))
+                    || matches!(notice.status.as_deref(), Some("compacting" | "compacted" | "compactionError" | "worked")))
             });
             next.cwd = path.to_string_lossy().into_owned();
             next.worktree_identity = Some(identity);

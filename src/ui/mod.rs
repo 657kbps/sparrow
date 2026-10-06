@@ -3,6 +3,7 @@ pub(super) const HORIZONTAL_PADDING: u16 = 2;
 mod app;
 #[cfg(test)]
 mod app_test;
+mod candidate_menu;
 mod clipboard;
 mod commands;
 mod compaction;
@@ -68,6 +69,7 @@ mod tool;
 #[cfg(test)]
 mod tool_layout_test;
 mod transcript;
+mod working;
 
 const SCROLL_LINES: u16 = 6;
 

@@ -107,6 +107,94 @@ fn running_thinking_recomputes_its_inline_timer_on_every_tick() {
 }
 
 #[test]
+fn completed_work_dates_age_at_midnight_without_state_updates_and_reflow_the_cache() {
+    use chrono::{Local, TimeZone};
+    let finished = Local
+        .with_ymd_and_hms(2026, 10, 6, 22, 21, 0)
+        .single()
+        .unwrap()
+        .timestamp_millis() as u64;
+    let before_midnight = Local
+        .with_ymd_and_hms(2026, 10, 6, 23, 59, 59)
+        .single()
+        .unwrap()
+        .timestamp_millis() as u64;
+    let yesterday = Local
+        .with_ymd_and_hms(2026, 10, 7, 0, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp_millis() as u64;
+    let older = Local
+        .with_ymd_and_hms(2026, 10, 8, 0, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp_millis() as u64;
+    let mut state = app().state;
+    state.items = vec![
+        item("user", &"history\n".repeat(12)),
+        serde_json::from_value(json!({
+            "kind":"notice", "text":"Worked for", "status":"worked",
+            "startedAt":finished - 141_000, "finishedAt":finished
+        }))
+        .unwrap(),
+    ];
+    for width in [80, 30] {
+        let area = Rect::new(0, 0, width, 6);
+        let mut cache = TranscriptCache::default();
+        let mut scroll = 0;
+        cache.update_at(&state, area, &mut scroll, before_midnight);
+        let history = cache.blocks[0].body.lines.as_ptr();
+        let today_body = cache.blocks[1].body.lines.as_ptr();
+        cache.update_at(&state, area, &mut scroll, before_midnight + 500);
+        assert_eq!(cache.blocks[1].body.lines.as_ptr(), today_body);
+        scroll = 4;
+        for (now, expected) in [
+            (before_midnight, "Worked for 2m21s at 22:21"),
+            (yesterday, "Worked for 2m21s at Yesterday 22:21"),
+            (older, "Worked for 2m21s at 2026/10/06 22:21"),
+        ] {
+            let previous_total = cache.total;
+            let previous_scroll = scroll;
+            cache.update_at(&state, area, &mut scroll, now);
+            let expected_body = super::super::message_layout::MessageLayout::new(
+                ratatui::text::Text::from(expected),
+                width - HORIZONTAL_PADDING * 2,
+            );
+            assert_eq!(cache.blocks[1].body.lines, expected_body.lines);
+            assert_eq!(cache.blocks[0].body.lines.as_ptr(), history);
+            assert_eq!(
+                cache.total,
+                cache.blocks.iter().map(MessageBlock::height).sum::<usize>()
+            );
+            assert_eq!(cache.ends.last(), Some(&cache.total));
+            assert_eq!(scroll, previous_scroll + cache.total - previous_total);
+            assert!(!cache.dirty);
+        }
+        // Restoring a session uses its persisted finish time, not the resume time.
+        let mut resumed = TranscriptCache::default();
+        resumed.update_at(&state, area, &mut 0, older);
+        assert_eq!(resumed.blocks[1].body.lines, cache.blocks[1].body.lines);
+    }
+}
+
+#[test]
+fn work_finishing_after_midnight_uses_the_finish_date_not_the_start_date() {
+    use chrono::{Local, TimeZone};
+    let finished = Local
+        .with_ymd_and_hms(2026, 10, 7, 0, 1, 0)
+        .single()
+        .unwrap()
+        .timestamp_millis() as u64;
+    let worked = serde_json::from_value(json!({
+        "kind":"notice", "text":"Worked for", "status":"worked",
+        "startedAt":finished - 141_000, "finishedAt":finished
+    }))
+    .unwrap();
+    let block = MessageBlock::new(&worked, 80, false, finished);
+    assert_eq!(block.body.lines[0].to_string(), "Worked for 2m21s at 00:01");
+}
+
+#[test]
 fn binary_search_matches_linear_visibility_and_ignores_large_offscreen_histories() {
     let mut state = app().state;
     state.items = (0..10_000).map(|_| item("user", "short")).collect();
@@ -227,7 +315,7 @@ fn idle_scroll_and_clock_ticks_reuse_cached_body_and_height_index() {
     assert_eq!(cache.blocks[1].body.lines.as_ptr(), output);
     assert!(cache.blocks[1].body.lines.is_empty());
     assert_eq!(cache.blocks[1].rows(), 0);
-    assert_ne!(cache.blocks[1].heading, tool_heading);
+    assert_eq!(cache.blocks[1].heading, tool_heading);
     assert_ne!(cache.blocks[2].heading, thinking);
     assert_ne!(cache.blocks[3].heading, compaction_heading);
     assert_eq!(cache.blocks[3].height(), 2);

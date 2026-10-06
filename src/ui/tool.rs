@@ -38,7 +38,7 @@ pub fn finished(item: &ConversationItem) -> bool {
             && !matches!(item.status.as_deref(), Some("pending" | "running")))
 }
 
-pub fn heading(item: &ConversationItem, expanded: bool, width: u16, now: u64) -> Line<'static> {
+pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -> Line<'static> {
     let tool_name = markdown::sanitize(item.tool_name.as_deref().unwrap_or("Tool"));
     let mut chars = tool_name.chars();
     let name = if tool_name.eq_ignore_ascii_case("mcp") {
@@ -53,12 +53,7 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, now: u64) ->
         .replace('\n', " ")
         .trim()
         .to_owned();
-    let prefix = if item.status.as_deref() == Some("running") {
-        format!(
-            "{} ",
-            thinking::spinner(now.saturating_sub(item.started_at.unwrap_or(0)))
-        )
-    } else if finished(item) {
+    let prefix = if finished(item) {
         format!(
             "{} ",
             if expanded {
@@ -200,14 +195,16 @@ mod tests {
                 "- Bash git log"
             );
         }
-        for (index, frame) in ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-            .iter()
-            .enumerate()
-        {
-            assert_eq!(
-                heading(&item("running"), false, 80, 100 + index as u64 * 80).to_string(),
-                format!("{frame} Bash git log")
-            );
+        for name in ["bash", "write", "read", "edit", "mcp"] {
+            for status in ["pending", "running"] {
+                let mut tool = item(status);
+                tool.tool_name = Some(name.into());
+                let title = heading(&tool, false, 80, 100);
+                assert!(title.to_string().starts_with("~ "));
+                for now in [180, 420, 1000] {
+                    assert_eq!(heading(&tool, false, 80, now), title);
+                }
+            }
         }
     }
 
@@ -342,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_spinner_updates_match_fresh_titles_at_every_width() {
+    fn cached_static_tool_titles_match_fresh_titles_at_every_width() {
         use crate::ui::message::MessageBlock;
         let mut item = item("running");
         item.command = Some("git log 中文 e\u{301} 👩‍💻 👍🏽 🇨🇳 --format='a  b'".into());

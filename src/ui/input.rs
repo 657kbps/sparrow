@@ -265,6 +265,15 @@ fn context_label(app: &App) -> Line<'static> {
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+    if app.queue.expanded || app.queue.editing.is_some() {
+        let hint = if app.queue.editing.is_some() {
+            "Up/Down: select  Esc: cancel  Enter: save"
+        } else {
+            "Up/Down: select  Esc: close  Alt+Enter: steer  Enter: edit"
+        };
+        frame.render_widget(Paragraph::new(hint).style(Theme::muted()), area);
+        return;
+    }
     let state = &app.state;
     let thinking = if state.thinking_level == "off" {
         String::new()

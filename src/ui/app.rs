@@ -56,6 +56,7 @@ pub struct App {
     pub editor: Draft,
     pub(super) input_history: InputHistory,
     pub(super) queue: super::message_queue::MessageQueue,
+    pub(super) working: super::working::Working,
     /// Monotonic paste IDs; the editor owns the hidden content of its draft.
     pub(super) pastes: Pastes,
     pub(super) slash: super::slash::Menu,
@@ -78,6 +79,10 @@ pub struct App {
     pending_reset: bool,
     pub screen: Screen,
     pub message_area: Rect,
+    /// Region the slash candidate popup may cover: the transcript plus the
+    /// working band, ending at the input panel. The popup overlays the band on
+    /// its own layer instead of stacking above it.
+    pub(super) menu_region: Rect,
     pub(super) cache: TranscriptCache,
     pub selection: super::selection::Selection,
     pub clipboard: Option<String>,
@@ -95,6 +100,7 @@ impl App {
             editor: editor(),
             input_history: InputHistory::default(),
             queue: super::message_queue::MessageQueue::default(),
+            working: super::working::Working::default(),
             pastes: Pastes::default(),
             slash: super::slash::Menu::default(),
             git_branch: None,
@@ -112,6 +118,7 @@ impl App {
             pending_reset: false,
             screen: Screen::Conversation,
             message_area: Rect::default(),
+            menu_region: Rect::default(),
             cache: TranscriptCache::default(),
             selection: super::selection::Selection::default(),
             clipboard: None,
@@ -128,6 +135,9 @@ impl App {
         }
         if let Some(error) = initial_error {
             app.record_error(error);
+        }
+        if app.state.busy {
+            app.working.begin(super::display::now_ms());
         }
         app
     }
@@ -359,6 +369,7 @@ impl App {
             self.diagnostics.clear();
             self.help = None;
             self.connection_error = None;
+            self.working.begin(super::display::now_ms());
         } else {
             if let Some(created_index) = worktree_created {
                 // Remove preparation messages at the current boundary, but
@@ -414,6 +425,7 @@ impl App {
             self.editor = editor();
             self.insert_paste(input);
         }
+        self.working.observe(&self.state, &state);
         self.state = state;
         self.cache.invalidate();
         if let Some(error) = new_error {
@@ -529,6 +541,17 @@ impl App {
 
     pub fn busy(&self) -> bool {
         self.state.busy || self.input_pending()
+    }
+
+    /// The band above the input shows the running animation, or the last abort
+    /// message until the next turn or session replaces it.
+    pub(super) fn working_visible(&self) -> bool {
+        self.state.busy || self.pending_prompt || self.working.is_aborted()
+    }
+
+    /// Restart the animation with a new verb at the start of a submitted turn.
+    pub(super) fn begin_working(&mut self) {
+        self.working.begin(super::display::now_ms());
     }
 
     /// An empty conversation shows the wordmark until the first prompt or local message.

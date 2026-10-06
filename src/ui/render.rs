@@ -69,15 +69,29 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
 
 fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Rect>) {
     let area = frame.area();
+    app.queue.heading_area = Rect::default();
+    app.queue.list_area = Rect::default();
+    app.menu_region = Rect::default();
     frame.render_widget(Block::default().style(Theme::text()), area);
-    if app.state.permission_request.is_some() && !app.permission.pending {
+    if app.state.permission_request.is_some() && !app.permission.pending && !app.queue.expanded {
         let input = InputLayout::new(area, editor_rows(&app.editor, area.width), false);
         let popup = PermissionLayout::new(app, area, input.panel.height);
-        let transcript = Rect::new(
+        let mut transcript = Rect::new(
             area.x,
             area.y,
             area.width,
             popup.area.y.saturating_sub(area.y),
+        );
+        let band_height = u16::from(transcript.height > 1);
+        // The message blocks end with their own blank row, so the band follows the
+        // viewport directly and only reserves one blank row below it.
+        let gap_below = u16::from(transcript.height.saturating_sub(band_height) > 1);
+        transcript.height = transcript.height.saturating_sub(band_height + gap_below);
+        let band = Rect::new(
+            area.x + area.width.min(super::HORIZONTAL_PADDING),
+            transcript.bottom(),
+            area.width.saturating_sub(super::HORIZONTAL_PADDING * 2),
+            band_height,
         );
         app.message_area = transcript;
         app.cache.update_with_local_messages(
@@ -88,6 +102,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             &mut app.scroll_from_bottom,
         );
         app.cache.draw(frame, transcript, app.scroll_from_bottom);
+        draw_working_band(frame, app, band);
         input.draw_directory(frame, app);
         let selectable = vec![transcript, popup.selectable(), input.directory];
         return (popup.draw(frame, app), selectable);
@@ -100,27 +115,52 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     }
 
     let mut layout = InputLayout::new(area, editor_rows(&app.editor, area.width), app.welcome());
-    let queue_height = app.queue.height().min(layout.transcript.height);
-    // The expanded queue's heading separates it from the transcript. Keep one
-    // blank row before the input panel, shrinking it on short terminals to
-    // prioritize queue content and retain a transcript row when possible.
-    let spacing = if queue_height > 0 {
-        layout.transcript.height.saturating_sub(queue_height + 1)
+    let working = app.working_visible();
+    let has_status = working || !app.queue.messages.is_empty();
+    let available = layout.transcript.height;
+    // Message blocks end with their own blank row, so the band sits directly on
+    // the viewport and only reserves one blank row below it. Short terminals
+    // shrink the queue list first, then that gap, never the input panel.
+    let status_height = u16::from(has_status && available > 0);
+    let queue_height = app
+        .queue
+        .height()
+        .min(available.saturating_sub(status_height + 1));
+    let bottom_gap = if has_status {
+        u16::from(available.saturating_sub(status_height + queue_height) > 1)
     } else {
         0
     };
-    let bottom_gap = spacing.min(1);
-    layout.transcript.height = layout
-        .transcript
-        .height
-        .saturating_sub(queue_height + bottom_gap);
+    layout.transcript.height = available.saturating_sub(status_height + queue_height + bottom_gap);
+    let status_area = Rect::new(
+        layout.transcript.x + layout.transcript.width.min(super::HORIZONTAL_PADDING),
+        layout.transcript.bottom(),
+        layout
+            .transcript
+            .width
+            .saturating_sub(super::HORIZONTAL_PADDING * 2),
+        status_height,
+    );
     let queue_area = Rect::new(
         layout.transcript.x,
-        layout.transcript.bottom(),
+        status_area.bottom() + bottom_gap,
         layout.transcript.width,
         queue_height,
     );
-    super::slash::sync(app);
+    if !app.queue.expanded && app.queue.editing.is_none() {
+        super::slash::sync(app);
+    } else {
+        app.slash = super::slash::Menu::default();
+    }
+    // The candidate popup floats over the transcript and the working band and
+    // ends at the input panel: it is a layer above the band, never stacked on
+    // top of it. Only the queue list (which replaces the menu) owns its rows.
+    app.menu_region = Rect::new(
+        layout.transcript.x,
+        layout.transcript.y,
+        layout.transcript.width,
+        layout.panel.y.saturating_sub(layout.transcript.y),
+    );
     app.message_area = layout.transcript;
     app.cache.update_with_local_messages(
         &app.state,
@@ -134,14 +174,54 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     if !layout.header.is_empty() {
         super::logo::draw(frame, layout.header);
     }
+    draw_working_band(frame, app, status_area);
     app.queue.draw(frame, queue_area);
     let cursor = layout.draw(frame, app);
     let mut selectable = layout.selectable();
     // The popup covers messages without changing their viewport or scroll anchor.
-    selectable[0].height = selectable[0]
-        .height
-        .saturating_sub(super::slash::popup(app).height);
+    // Its rows below the viewport hide the working band instead, so only the
+    // covered transcript rows leave the selectable region.
+    let popup = super::slash::popup(app);
+    if !popup.is_empty() {
+        selectable[0].height = popup
+            .y
+            .saturating_sub(selectable[0].y)
+            .min(selectable[0].height);
+    }
     (cursor, selectable)
+}
+
+fn draw_working_band(frame: &mut Frame, app: &mut App, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let heading = app.queue.heading();
+    let heading_width = if app.queue.messages.is_empty() {
+        0
+    } else {
+        (heading.len() as u16).min(area.width)
+    };
+    if heading_width > 0 {
+        let right = Rect::new(area.right() - heading_width, area.y, heading_width, 1);
+        frame.render_widget(
+            Paragraph::new(heading).style(Theme::text().fg(Color::Cyan)),
+            right,
+        );
+        app.queue.heading_area = right;
+    }
+    if app.working_visible() {
+        let left = Rect::new(
+            area.x,
+            area.y,
+            area.width
+                .saturating_sub(heading_width + u16::from(heading_width > 0)),
+            1,
+        );
+        frame.render_widget(
+            Paragraph::new(app.working.line(super::display::now_ms())),
+            left,
+        );
+    }
 }
 
 fn draw_menu(frame: &mut Frame, app: &mut App) {

@@ -1,5 +1,5 @@
 use super::{
-    HORIZONTAL_PADDING, app::LocalMessage, compaction, message::MessageBlock,
+    HORIZONTAL_PADDING, app::LocalMessage, compaction, display, message::MessageBlock,
     message_view::MessageView, tool,
 };
 use crate::protocol::{AgentState, ConversationItem, ItemKind};
@@ -24,6 +24,8 @@ pub(super) struct TranscriptCache {
     total: usize,
     viewport: usize,
     width: u16,
+    /// Relative completion labels must age even when no state update arrives.
+    day: Option<chrono::NaiveDate>,
     expanded: HashSet<usize>,
     toggle_regions: Vec<(Rect, usize)>,
 }
@@ -76,8 +78,10 @@ impl TranscriptCache {
             *scroll = 0;
         }
         let width = area.width.saturating_sub(HORIZONTAL_PADDING * 2).max(1);
+        let day = display::local_time(now).map(|date| date.date_naive());
+        let day_changed = self.day != day;
         let mut first_changed = self.blocks.len();
-        if self.dirty || !same || self.width != width {
+        if self.dirty || !same || self.width != width || day_changed {
             let items = display_items(&state.items, diagnostics, help);
             self.expanded.retain(|index| {
                 items.get(*index).is_some_and(|item| {
@@ -90,7 +94,7 @@ impl TranscriptCache {
                         })
                 })
             });
-            first_changed = self.update_blocks(&items, width, now);
+            first_changed = self.update_blocks(&items, width, now, day_changed);
             self.dirty = false;
         }
         for &index in &self.active {
@@ -111,9 +115,16 @@ impl TranscriptCache {
         self.total = total;
         self.viewport = usize::from(area.height);
         self.width = width;
+        self.day = day;
     }
 
-    fn update_blocks(&mut self, items: &[&ConversationItem], width: u16, now: u64) -> usize {
+    fn update_blocks(
+        &mut self,
+        items: &[&ConversationItem],
+        width: u16,
+        now: u64,
+        day_changed: bool,
+    ) -> usize {
         let mut first_changed = self.blocks.len().min(items.len());
         self.active.clear();
         for (index, &item) in items.iter().enumerate() {
@@ -133,7 +144,12 @@ impl TranscriptCache {
             }
             let expanded = self.expanded.contains(&index);
             let changed = self.blocks.get(index).is_none_or(|block| {
-                block.item != *item || block.width != width || block.expanded != expanded
+                block.item != *item
+                    || block.width != width
+                    || block.expanded != expanded
+                    || (day_changed
+                        && item.kind == ItemKind::Notice
+                        && item.status.as_deref() == Some("worked"))
             });
             if changed {
                 let block = MessageBlock::new(item, width, expanded, now);

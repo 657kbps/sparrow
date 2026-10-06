@@ -337,3 +337,75 @@ fn alt_down_jumps_to_bottom_and_alt_up_walks_back_over_only_user_and_agent_messa
     press_alt(&mut app, &tx, KeyCode::Down);
     assert_eq!(app.scroll_from_bottom, 0);
 }
+
+#[test]
+fn escape_aborts_only_running_generation_and_the_band_clears_on_the_next_turn() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    // Idle: Esc is not an abort and must not reserve the band.
+    press(&mut app, &tx, KeyCode::Esc);
+    assert!(rx.try_recv().is_err());
+    assert!(!app.working_visible());
+    assert!(!app.working.is_aborted());
+    // Running: the abort is reported by the working band.
+    app.state.busy = true;
+    app.working.begin(1_000);
+    press(&mut app, &tx, KeyCode::Esc);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
+    assert!(app.working.is_aborted());
+    assert!(app.working_visible());
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = super::render_test::screen(&terminal);
+    assert!(text.contains("x Aborted"));
+    // The cancelled turn ends; the message stays until the next submission.
+    let mut idle = app.state.clone();
+    idle.busy = false;
+    app.update(Update::State(idle));
+    assert!(app.working.is_aborted());
+    app.editor.insert_str("next");
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(text) if text == "next"));
+    // Submitting restarts the animation immediately; the band never shows stale text.
+    assert!(!app.working.is_aborted());
+    assert!(app.input_pending());
+    assert!(
+        !app.working
+            .line(super::display::now_ms())
+            .to_string()
+            .contains("Aborted")
+    );
+    // The next busy poll anchors the frames, and the sweep starts on the spinner.
+    let mut running = app.state.clone();
+    running.busy = true;
+    app.update(Update::State(running));
+    assert!(!app.working.is_aborted());
+    let line = app.working.line(super::display::now_ms());
+    assert_eq!(line.spans[0].style, super::theme::Theme::text());
+}
+
+#[test]
+fn steering_clears_the_abort_warning_without_showing_it_for_the_new_turn() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.busy = true;
+    app.working.begin(1_000);
+    press(&mut app, &tx, KeyCode::Esc);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
+    assert!(app.working.is_aborted());
+    // A steer takes over immediately, so the warning must not survive into it.
+    app.editor.insert_str("steer instead");
+    press_alt(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Steer(text) if text == "steer instead"));
+    assert!(!app.working.is_aborted());
+    assert!(app.input_pending());
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let text = super::render_test::screen(&terminal);
+    assert!(!text.contains("Aborted"), "{text}");
+    assert!(text.contains("..."), "{text}");
+}

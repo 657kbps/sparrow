@@ -19,9 +19,15 @@ pub fn is_compaction(item: &ConversationItem) -> bool {
         )
 }
 
+pub fn spinner(elapsed: u64) -> &'static str {
+    const FRAMES: [&str; 8] = ["⢹", "⢺", "⢼", "⣸", "⣇", "⡧", "⡗", "⡏"];
+    FRAMES[(elapsed / 80 % FRAMES.len() as u64) as usize]
+}
+
 pub fn heading(item: &ConversationItem, width: u16, now: u64) -> Line<'static> {
     let symbol = match item.status.as_deref() {
-        Some("compacting" | "creatingWorktree") => {
+        Some("compacting") => spinner(now.saturating_sub(item.started_at.unwrap_or(now))),
+        Some("creatingWorktree") => {
             thinking::spinner(now.saturating_sub(item.started_at.unwrap_or(now)))
         }
         Some("compacted" | "worktreeCreated") => "⌘",
@@ -111,7 +117,7 @@ mod tests {
     }
 
     #[test]
-    fn worktree_notices_share_symbols_colors_and_spinner_with_compaction() {
+    fn worktree_notices_keep_their_spinner_and_share_completed_compaction_style() {
         for (worktree, compaction, label) in [
             ("creatingWorktree", "compacting", "Creating worktree"),
             (
@@ -124,10 +130,23 @@ mod tests {
             assert!(is_compaction(&notice));
             for width in [1, 10, 40, 80] {
                 for now in [100, 180, 420] {
-                    assert_eq!(
-                        heading(&notice, width, now),
-                        heading(&item(compaction, label), width, now)
-                    );
+                    if worktree == "creatingWorktree" {
+                        let expected = tool::ellipsize(
+                            Line::from(format!("{} {label}", thinking::spinner(now - 100))),
+                            width,
+                        )
+                        .to_string();
+                        assert!(heading(&notice, width, now).to_string().contains(&expected));
+                        assert_eq!(
+                            heading(&notice, width, now).style,
+                            Theme::style(Role::Compaction)
+                        );
+                    } else {
+                        assert_eq!(
+                            heading(&notice, width, now),
+                            heading(&item(compaction, label), width, now)
+                        );
+                    }
                 }
             }
         }
@@ -141,9 +160,7 @@ mod tests {
     #[test]
     fn running_spinner_ticks_and_finished_divider_stays_still() {
         let running = item("compacting", "Compacting context");
-        for (index, frame) in ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-            .iter()
-            .enumerate()
+        for (index, frame) in ["⢹", "⢺", "⢼", "⣸", "⣇", "⡧", "⡗", "⡏"].iter().enumerate()
         {
             assert!(
                 heading(&running, 80, 100 + index as u64 * 80)

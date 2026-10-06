@@ -450,7 +450,8 @@ fn bottom_overlay_keeps_the_transcript_and_directory_but_covers_the_editor_and_s
     assert!(!output.contains("ModelHidden"));
     assert!(app.permission.area.y > 0);
     assert_eq!(app.permission.area.bottom(), 39);
-    assert_eq!(app.message_area.bottom(), app.permission.area.y);
+    assert_eq!(app.message_area.bottom() + 2, app.permission.area.y);
+    assert!(output.contains("..."));
     assert!(cursor.is_none());
     let bright = ratatui::style::Color::Rgb(224, 224, 224);
     for y in app.permission.area.y..app.permission.area.bottom() - 1 {
