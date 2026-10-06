@@ -82,7 +82,7 @@ async fn discovered_grammar_tools_use_permissions_persist_and_fall_back_after_re
         tokio::fs::write(
             home.path().join(".config/sparrow/mcp.json"),
             serde_json::to_vec(&json!({
-                "mcpServers":{"server":{"url":format!("{base}/mcp")}},"settings":{"timeoutMs":2000}
+                "mcpServers":{"server":{"url":format!("{base}/mcp"),"description":"Echo server purpose"}},"settings":{"timeoutMs":2000}
             }))
             .unwrap(),
         )
@@ -140,11 +140,40 @@ async fn discovered_grammar_tools_use_permissions_persist_and_fall_back_after_re
             state(&service).await.error
         );
         assert_eq!(calls.lock().await.len(), usize::from(action == "approve"));
+        {
+            let captured = requests.lock().await;
+            assert!(
+                captured[0]["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Echo server purpose")
+            );
+            if action == "disable" {
+                // A switch during a permission wait reaches the next tool-loop
+                // request, without changing the request already emitted.
+                let latest = captured[2]["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|item| item["role"] == "developer" || item["role"] == "system")
+                    .unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                assert!(latest.contains("You are a coding assistant"));
+                assert!(!latest.contains("Available MCP servers"));
+                assert!(!latest.contains("Echo server purpose"));
+            }
+        }
         let saved = Store::new(home.path(), home.path())
             .load(None)
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(
+            saved.mcp_catalog_at(saved.messages.len()).is_empty(),
+            action == "disable"
+        );
         let echo = saved
             .messages
             .iter()

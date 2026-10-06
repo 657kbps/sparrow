@@ -1497,6 +1497,60 @@ async fn temporary_permission_grants_are_cleared_on_switch() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn worktree_switch_refreshes_mcp_prompt_catalog_without_rewriting_history() {
+    let (home, repo, service, mock, server) = repo_fixture("worktree").await;
+    let config_path = home.path().join(".config/sparrow/mcp.json");
+    tokio::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({"mcpServers":{
+            "original-server":{"command":"must-not-start", "description":"Original purpose"}
+        }}))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    prompt(&service, "repository session").await;
+    let original = saved(home.path(), &repo).await;
+    assert_eq!(original.initial_mcp_catalog[0].name, "original-server");
+    tokio::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({"mcpServers":{
+            "worktree-server":{"command":"must-not-start", "description":"Worktree purpose"}
+        }}))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    prompt(&service, "/worktree title task").await;
+    let snapshot = saved(home.path(), &repo).await;
+    assert_eq!(snapshot.initial_mcp_catalog[0].name, "original-server");
+    assert_eq!(
+        snapshot.mcp_catalog_at(snapshot.messages.len())[0].name,
+        "worktree-server"
+    );
+    assert!(
+        state(&service)
+            .await
+            .mcp_servers
+            .iter()
+            .all(|server| server.status == crate::protocol::McpStatus::NotConnected)
+    );
+    let requests = mock.requests.lock().await;
+    let text = requests.last().unwrap()["messages"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("Worktree purpose"));
+    assert!(text.contains("baseline instructions"));
+    assert!(text.contains(&snapshot.cwd));
+    assert!(!text.contains("Original purpose"));
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn switching_replaces_stdio_mcp_connections_with_relative_and_absolute_cwds() {
     use crate::protocol::McpStatus;
     let (home, repo, service, _, server) = repo_fixture("worktree").await;

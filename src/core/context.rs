@@ -1,5 +1,5 @@
 //! Instruction and tool changes are anchored between messages, not mixed into UI history.
-use super::{registry::Declaration, session::Session, tools};
+use super::{mcp::PromptServer, registry::Declaration, session::Session, tools};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -9,6 +9,8 @@ pub struct Change {
     pub at: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_catalog: Option<Vec<PromptServer>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<Declaration>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -79,6 +81,29 @@ impl Session {
     }
     pub fn current_tools(&self) -> Vec<Declaration> {
         self.tools_at(self.messages.len())
+    }
+    pub fn mcp_catalog_at(&self, at: usize) -> &[PromptServer] {
+        self.context_changes
+            .iter()
+            .rev()
+            .find(|change| change.at <= at && change.mcp_catalog.is_some())
+            .and_then(|change| change.mcp_catalog.as_deref())
+            .unwrap_or(&self.initial_mcp_catalog)
+    }
+    pub fn sync_mcp_catalog(&mut self, catalog: Vec<PromptServer>) -> bool {
+        if self.mcp_catalog_at(self.messages.len()) == catalog {
+            return false;
+        }
+        if self.messages.is_empty() {
+            self.initial_mcp_catalog = catalog;
+        } else {
+            self.context_changes.push(Change {
+                at: self.messages.len(),
+                mcp_catalog: Some(catalog),
+                ..Change::default()
+            });
+        }
+        true
     }
     pub fn sync_instructions(&mut self, instructions: String) -> bool {
         if self.instructions == instructions {

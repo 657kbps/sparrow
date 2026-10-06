@@ -33,6 +33,8 @@ use tokio_util::sync::CancellationToken;
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct Definition {
     command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     inherit_env: bool,
@@ -47,6 +49,7 @@ impl Default for Definition {
     fn default() -> Self {
         Self {
             command: None,
+            description: None,
             args: vec![],
             env: BTreeMap::new(),
             inherit_env: true,
@@ -143,6 +146,15 @@ struct Entry {
     cancel: Mutex<CancellationToken>,
     idle_cancel: Mutex<CancellationToken>,
 }
+/// Prompt-safe configuration metadata, never connection settings or live status.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptServer {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 pub struct Manager {
     entries: BTreeMap<String, Arc<Entry>>,
     cwd: PathBuf,
@@ -246,11 +258,36 @@ impl Manager {
             .map(|e| e.snapshot.lock().unwrap().clone())
             .collect()
     }
+    /// Reading the directory never connects a server or loads tool schemas.
+    pub fn prompt_catalog(&self) -> Vec<PromptServer> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.enabled.load(Ordering::Relaxed))
+            .map(|(name, entry)| PromptServer {
+                name: name.clone(),
+                description: entry.definition.description.as_ref().and_then(|text| {
+                    let text: String = text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .take(200)
+                        .collect();
+                    (!text.is_empty()).then_some(text)
+                }),
+            })
+            .collect()
+    }
     fn source(entry: &Entry) -> String {
+        // Descriptions are prompt metadata, not connection identity. Keep old
+        // fingerprints compatible and allow description-only edits on resume.
+        let mut definition = entry.definition.clone();
+        definition.description = None;
         format!(
             "{:x}",
             Sha256::digest(
-                serde_json::to_vec(&entry.definition).expect("MCP definitions are serializable")
+                serde_json::to_vec(&definition).expect("MCP definitions are serializable")
             )
         )
     }
@@ -845,6 +882,9 @@ fn replace_tools(entry: &Entry, tools: Vec<Tool>) {
     *cached = tools;
 }
 
+#[cfg(test)]
+#[path = "mcp_prompt_test.rs"]
+mod prompt_tests;
 #[cfg(test)]
 #[path = "mcp_registry_test.rs"]
 mod registry_tests;

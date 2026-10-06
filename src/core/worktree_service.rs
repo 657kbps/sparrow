@@ -36,6 +36,7 @@ impl Service {
             );
         }
         let manager = Manager::load(&self.shared.home, cwd, self.shared.changes.clone()).await?;
+        session.sync_mcp_catalog(manager.prompt_catalog());
         Ok((manager, error))
     }
 
@@ -229,6 +230,7 @@ impl Service {
             next.worktree_identity = Some(identity);
             next.git_branch = Some(branch.clone());
             next.sync_instructions(instructions);
+            next.sync_mcp_catalog(manager.prompt_catalog());
             next.sync_tools(available_tools(&active.config, &manager)?);
             next.restored_input = None;
             next.workspace_changes.push(WorkspaceChange {

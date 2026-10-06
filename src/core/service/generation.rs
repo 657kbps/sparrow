@@ -1,6 +1,6 @@
 //! Foreground model/tool turn loop. The selection and configuration are fixed
 //! for the entire job, even if the UI cycles its live selection meanwhile.
-use super::{Service, available_tools};
+use super::{Service, sync_model_context};
 use crate::{
     core::{
         config::Selection,
@@ -42,15 +42,12 @@ impl Service {
             {
                 let mut data = self.shared.data.lock().await;
                 let active = data.as_mut().context("Agent unavailable")?;
-                if active
-                    .session
-                    .sync_tools(available_tools(&config, &manager)?)
-                {
+                if sync_model_context(&mut active.session, &config, &manager)? {
                     active
                         .store
                         .save(&active.session)
                         .await
-                        .context("Cannot save tool declaration changes")?;
+                        .context("Cannot save MCP context changes")?;
                 }
             }
             self.compact(&selection, &provider, &config, cancel, false)
@@ -58,6 +55,16 @@ impl Service {
             let (body, message_index) = {
                 let mut data = self.shared.data.lock().await;
                 let active = data.as_mut().context("Agent unavailable")?;
+                // Compaction can await a model while runtime MCP switches or
+                // discovery finish. Sync again under the request-building lock
+                // so the estimate and emitted request see the same latest context.
+                if sync_model_context(&mut active.session, &config, &manager)? {
+                    active
+                        .store
+                        .save(&active.session)
+                        .await
+                        .context("Cannot save MCP context changes")?;
+                }
                 let estimate = model::ContextEstimate::new(&active.session, &selection, &provider);
                 ensure!(
                     estimate.tokens() < selection.model.context_window,

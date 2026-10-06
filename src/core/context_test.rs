@@ -140,7 +140,12 @@ fn legacy_sessions_use_current_instructions_without_inventing_history() {
     let mut session = fixture();
     session.messages.push(Message::user("first".into()));
     let mut document = serde_json::to_value(&session).unwrap();
-    for key in ["initial_instructions", "initial_tools", "context_changes"] {
+    for key in [
+        "initial_instructions",
+        "initial_mcp_catalog",
+        "initial_tools",
+        "context_changes",
+    ] {
         document.as_object_mut().unwrap().shift_remove(key);
     }
     let mut session: Session = serde_json::from_value(document).unwrap();
@@ -151,6 +156,15 @@ fn legacy_sessions_use_current_instructions_without_inventing_history() {
     assert_eq!(session.instructions_at(1), "new");
     assert_eq!(session.context_changes.len(), 1);
     assert!(!session.sync_instructions("new".into()));
+    assert!(session.mcp_catalog_at(0).is_empty());
+    let catalog = vec![super::super::mcp::PromptServer {
+        name: "configured".into(),
+        description: None,
+    }];
+    assert!(session.sync_mcp_catalog(catalog.clone()));
+    assert!(session.mcp_catalog_at(0).is_empty());
+    assert_eq!(session.mcp_catalog_at(1), catalog);
+    assert!(!session.sync_mcp_catalog(catalog));
 }
 #[tokio::test]
 async fn recovery_preserves_context_change_positions_and_grammar_metadata() {
@@ -184,6 +198,11 @@ async fn recovery_preserves_context_change_positions_and_grammar_metadata() {
         },
     );
     session.sync_tools(registry::configured(tools::definitions(), &config).unwrap());
+    let catalog = vec![super::super::mcp::PromptServer {
+        name: "configured".into(),
+        description: Some("Useful metadata".into()),
+    }];
+    session.sync_mcp_catalog(catalog.clone());
     session.messages.push(Message::user("second".into()));
     session.first_kept = 2;
     repair_calls(&mut session, 1);
@@ -199,6 +218,8 @@ async fn recovery_preserves_context_change_positions_and_grammar_metadata() {
     assert_eq!(restored.messages.len(), 4);
     assert_eq!(restored.current_tools(), session.current_tools());
     assert_eq!(restored.instructions_at(3), "new");
+    assert!(restored.mcp_catalog_at(2).is_empty());
+    assert_eq!(restored.mcp_catalog_at(3), catalog);
     assert_eq!(
         restored.context_changes.len(),
         session.context_changes.len()

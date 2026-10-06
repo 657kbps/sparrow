@@ -635,10 +635,12 @@ impl Service {
         let previous_context = (
             active.session.instructions.clone(),
             active.session.initial_instructions.clone(),
+            active.session.initial_mcp_catalog.clone(),
             active.session.initial_tools.clone(),
             active.session.context_changes.clone(),
         );
         active.session.sync_instructions(instructions);
+        active.session.sync_mcp_catalog(manager.prompt_catalog());
         active.session.sync_tools(declarations);
         active.session.select(&selection);
         if let Err(error) = active.store.save(&active.session).await {
@@ -650,6 +652,7 @@ impl Service {
             (
                 active.session.instructions,
                 active.session.initial_instructions,
+                active.session.initial_mcp_catalog,
                 active.session.initial_tools,
                 active.session.context_changes,
             ) = previous_context;
@@ -733,6 +736,12 @@ impl Service {
         result
     }
 }
+fn sync_model_context(session: &mut Session, config: &Config, manager: &Manager) -> Result<bool> {
+    let tools_changed = session.sync_tools(available_tools(config, manager)?);
+    let catalog_changed = session.sync_mcp_catalog(manager.prompt_catalog());
+    Ok(tools_changed || catalog_changed)
+}
+
 fn available_tools(config: &Config, manager: &Manager) -> Result<Vec<registry::Declaration>> {
     let mut declarations = tools::definitions();
     declarations.extend(manager.declarations());

@@ -114,24 +114,29 @@ Type `/` in the input box to open the command menu:
 
 ## MCP Servers
 
-Configure MCP servers in `.sparrow/mcp.json` at the project root or globally at `~/.config/sparrow/mcp.json`:
+Configure MCP servers in `~/.config/sparrow/mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "filesystem": {
       "command": "npx",
+      "description": "Read and manage files in the configured directory",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"]
     },
     "remote": {
       "url": "http://localhost:3000/mcp",
-      "type": "streamable-http"
+      "type": "http"
     }
   }
 }
 ```
 
-The model discovers, lists, and calls server-provided tools automatically through the built-in `mcp` tool gateway.
+Enabled server names and optional `description` metadata are included in the system prompt before the first model request. Descriptions are normalized and limited to 200 characters. Disabled servers, connection settings, credentials, live status, and full tool schemas are not included in this directory. Listing a server does not verify its connection or grant permission to call it.
+
+Servers remain lazy: the model discovers, lists, and calls server-provided tools through the built-in `mcp` gateway, which loads selected tool schemas on demand. Use `mcp({})` for live connection status; idle disconnects and failures do not remove enabled servers from the prompt directory.
+
+After editing, adding, or removing servers in `mcp.json`, run `/reload` while the agent is idle. Invalid reloads preserve the previous configuration. Runtime enable/disable actions in `/mcp` take effect in the next model request, including follow-up requests in a tool loop; they do not rewrite a request already in flight or persist the switch to `mcp.json`. Restoring a session or switching workspaces refreshes the directory from configuration. There is no automatic file watching or remote tool-change notification handling.
 
 ## Permission System
 
