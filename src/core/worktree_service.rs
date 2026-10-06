@@ -251,7 +251,7 @@ impl Service {
             )?;
             active.session = next;
             active.prompts = prompts;
-            active.session_rules.clear();
+            active.permissions.rules.clear();
             active.directory_error = None;
             active.error = None;
             if first_message {

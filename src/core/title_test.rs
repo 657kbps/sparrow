@@ -1,11 +1,17 @@
 use super::*;
+use crate::core::{service::Response, session::Session};
 use axum::{
     body::{Body, Bytes},
     extract::State,
     http::{HeaderMap, Uri},
     response::Response as HttpResponse,
 };
+use serde_json::Value;
 use std::{convert::Infallible, sync::atomic::AtomicUsize};
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 struct Mock {
     requests: Mutex<Vec<(String, String, Value)>>,
@@ -224,7 +230,7 @@ impl Fixture {
     }
     async fn finished_titles(&self) {
         tokio::time::timeout(Duration::from_secs(3), async {
-            while !self.service.shared.title_jobs.lock().await.is_empty() {
+            while !self.service.shared.titles.jobs.lock().await.is_empty() {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
@@ -351,7 +357,7 @@ async fn title_uses_only_the_first_user_message_with_a_separate_tool_free_model(
     }
     drop(requests);
     f.service.call("agent.cancel", json!({})).await.unwrap();
-    assert_eq!(f.service.shared.title_jobs.lock().await.len(), 1);
+    assert_eq!(f.service.shared.titles.jobs.lock().await.len(), 1);
     f.mock.permits.add_permits(1);
     tokio::time::timeout(Duration::from_secs(3), catalog.changed())
         .await
@@ -386,7 +392,7 @@ async fn title_uses_only_the_first_user_message_with_a_separate_tool_free_model(
         resumed.state().await.unwrap().session_title,
         "修复首轮请求问题"
     );
-    assert!(resumed.shared.title_jobs.lock().await.is_empty());
+    assert!(resumed.shared.titles.jobs.lock().await.is_empty());
     resumed.close().await.unwrap();
     f.stop().await;
 }
@@ -492,7 +498,7 @@ async fn exit_interrupts_titles_and_resume_retries_only_the_original_first_messa
         .await
         .unwrap()
         .unwrap();
-    assert!(f.service.shared.title_jobs.lock().await.is_empty());
+    assert!(f.service.shared.titles.jobs.lock().await.is_empty());
     assert_eq!(f.saved(Some(&id)).await.title, None);
     f.wait_count(&f.mock.cancelled, 1).await;
     f.mock.outcome.store(0, Ordering::Relaxed);
@@ -515,7 +521,7 @@ async fn exit_interrupts_titles_and_resume_retries_only_the_original_first_messa
     drop(requests);
     f.mock.permits.add_permits(1);
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !resumed.shared.title_jobs.lock().await.is_empty() {
+        while !resumed.shared.titles.jobs.lock().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
@@ -555,7 +561,7 @@ async fn reload_enabling_auxiliary_model_generates_missing_title_from_the_first_
         assert_eq!(after.error, None);
         // Reloading again while the title is in flight must not duplicate it.
         f.service.call("agent.reload", json!({})).await.unwrap();
-        assert_eq!(f.service.shared.title_jobs.lock().await.len(), 1);
+        assert_eq!(f.service.shared.titles.jobs.lock().await.len(), 1);
         assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 1);
         let requests = f.mock.requests.lock().await;
         let body = &requests
@@ -576,7 +582,7 @@ async fn reload_enabling_auxiliary_model_generates_missing_title_from_the_first_
         );
         // An existing title must remain untouched by subsequent reloads.
         f.service.call("agent.reload", json!({})).await.unwrap();
-        assert!(f.service.shared.title_jobs.lock().await.is_empty());
+        assert!(f.service.shared.titles.jobs.lock().await.is_empty());
         assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 1);
         assert_eq!(f.mock.main_calls.load(Ordering::Relaxed), 2);
         f.stop().await;
@@ -588,17 +594,17 @@ async fn reload_does_not_generate_titles_without_a_first_user_message_or_auxilia
     for auxiliary in [None, Some("")] {
         let f = Fixture::new(auxiliary, false, 0).await;
         f.service.call("agent.reload", json!({})).await.unwrap();
-        assert!(f.service.shared.title_jobs.lock().await.is_empty());
+        assert!(f.service.shared.titles.jobs.lock().await.is_empty());
         f.prompt("first user").await;
         f.service.call("agent.reload", json!({})).await.unwrap();
-        assert!(f.service.shared.title_jobs.lock().await.is_empty());
+        assert!(f.service.shared.titles.jobs.lock().await.is_empty());
         assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 0);
         assert_eq!(f.saved(None).await.title, None);
         f.stop().await;
     }
     let f = Fixture::new(Some("aux/title"), false, 0).await;
     f.service.call("agent.reload", json!({})).await.unwrap();
-    assert!(f.service.shared.title_jobs.lock().await.is_empty());
+    assert!(f.service.shared.titles.jobs.lock().await.is_empty());
     assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 0);
     f.stop().await;
 }
@@ -646,7 +652,7 @@ async fn reload_keeps_an_inflight_title_on_its_original_provider_even_if_removed
         f.service.state().await.unwrap().session_id,
         before.session_id
     );
-    assert_eq!(f.service.shared.title_jobs.lock().await.len(), 1);
+    assert_eq!(f.service.shared.titles.jobs.lock().await.len(), 1);
     assert_eq!(f.mock.cancelled.load(Ordering::Relaxed), 0);
     assert_eq!(
         f.service
@@ -679,12 +685,12 @@ async fn shutdown_cancels_titles_for_both_active_and_inactive_sessions() {
     f.service.call("session.new", json!({})).await.unwrap();
     f.prompt("second session").await;
     f.wait_count(&f.mock.waiting, 2).await;
-    assert_eq!(f.service.shared.title_jobs.lock().await.len(), 2);
+    assert_eq!(f.service.shared.titles.jobs.lock().await.len(), 2);
     tokio::time::timeout(Duration::from_millis(500), f.service.close())
         .await
         .unwrap()
         .unwrap();
-    assert!(f.service.shared.title_jobs.lock().await.is_empty());
+    assert!(f.service.shared.titles.jobs.lock().await.is_empty());
     f.wait_count(&f.mock.cancelled, 2).await;
     assert_eq!(f.saved(Some(&old)).await.title, None);
     assert_eq!(f.saved(None).await.title, None);
@@ -719,7 +725,7 @@ async fn failed_first_reply_still_titles_the_session_from_the_first_message() {
         .call("session.resume", json!({"id":id}))
         .await
         .unwrap();
-    assert!(f.service.shared.title_jobs.lock().await.is_empty());
+    assert!(f.service.shared.titles.jobs.lock().await.is_empty());
     assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 1);
     f.stop().await;
 }
@@ -797,7 +803,7 @@ async fn disabled_auxiliary_model_does_not_send_requests() {
     for auxiliary in [None, Some("")] {
         let f = Fixture::new(auxiliary, false, 0).await;
         f.prompt("fallback title").await;
-        assert!(f.service.shared.title_jobs.lock().await.is_empty());
+        assert!(f.service.shared.titles.jobs.lock().await.is_empty());
         assert_eq!(f.mock.auxiliary_calls.load(Ordering::Relaxed), 0);
         assert_eq!(f.saved(None).await.title(), "fallback title");
         f.stop().await;
