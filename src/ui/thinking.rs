@@ -25,7 +25,8 @@ pub fn spinner(elapsed: u64) -> &'static str {
 pub fn heading(item: &ConversationItem, expanded: bool, now: u64) -> String {
     let start = item.started_at.unwrap_or(now);
     if item.status.as_deref() == Some("running") {
-        format!("{} Thinking", spinner(now.saturating_sub(start)))
+        let elapsed = now.saturating_sub(start);
+        format!("{} Thought · {}", spinner(elapsed), duration(elapsed))
     } else {
         format!(
             "{} Thought · {}",
@@ -39,16 +40,44 @@ pub fn heading(item: &ConversationItem, expanded: bool, now: u64) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn spinner_uses_all_ten_frames_every_eighty_milliseconds() {
-        let item: ConversationItem = serde_json::from_value(
+    fn running() -> ConversationItem {
+        serde_json::from_value(
             serde_json::json!({"kind":"thinking","text":"","status":"running","startedAt":100}),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn spinner_uses_all_ten_frames_every_eighty_milliseconds() {
+        let item = running();
         for index in 0..20 {
+            let elapsed = index * 80;
             assert_eq!(
-                heading(&item, false, 100 + index * 80),
-                format!("{} Thinking", FRAMES[index as usize % 10])
+                heading(&item, false, 100 + elapsed),
+                format!(
+                    "{} Thought · {}",
+                    FRAMES[index as usize % 10],
+                    duration(elapsed)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn the_live_timer_ticks_with_the_thought_label() {
+        let item = running();
+        for (elapsed, timer) in [
+            (0, "0.1s"),
+            (1_000, "1.0s"),
+            (59_900, "59.9s"),
+            (60_000, "1m0s"),
+            (92_000, "1m32s"),
+            (3_600_000, "1h0m"),
+            (10_200_000, "2h50m"),
+        ] {
+            assert_eq!(
+                heading(&item, false, 100 + elapsed),
+                format!("{} Thought · {timer}", spinner(elapsed))
             );
         }
     }
@@ -69,6 +98,7 @@ mod tests {
             (59900, "59.9s"),
             (60000, "1m0s"),
             (63000, "1m3s"),
+            (92000, "1m32s"),
             (110999, "1m50s"),
             (120000, "2m0s"),
             (3599999, "59m59s"),
@@ -76,6 +106,7 @@ mod tests {
             (3660000, "1h1m"),
             (7200000, "2h0m"),
             (9720000, "2h42m"),
+            (10200000, "2h50m"),
             (9759999, "2h42m"),
         ] {
             assert_eq!(duration(time), text);

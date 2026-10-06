@@ -86,6 +86,27 @@ fn retry_notices_animate_without_expansion_and_disappear_after_success() {
 }
 
 #[test]
+fn running_thinking_recomputes_its_inline_timer_on_every_tick() {
+    let mut state = app().state;
+    state.items = vec![
+        serde_json::from_value(
+            json!({"kind":"thinking", "text":"", "status":"running", "startedAt":100}),
+        )
+        .unwrap(),
+    ];
+    let mut cache = TranscriptCache::default();
+    let mut scroll = 0;
+    let area = Rect::new(0, 0, 80, 18);
+    cache.update_at(&state, area, &mut scroll, 1_100);
+    assert_eq!(cache.active, [0]);
+    let first = cache.blocks[0].heading.clone().unwrap().to_string();
+    assert_eq!(first, "⠹ Thought · 1.0s");
+    cache.update_at(&state, area, &mut scroll, 2_100);
+    let second = cache.blocks[0].heading.clone().unwrap().to_string();
+    assert_eq!(second, "⠴ Thought · 2.0s");
+}
+
+#[test]
 fn binary_search_matches_linear_visibility_and_ignores_large_offscreen_histories() {
     let mut state = app().state;
     state.items = (0..10_000).map(|_| item("user", "short")).collect();

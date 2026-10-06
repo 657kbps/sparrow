@@ -20,6 +20,40 @@ fn expand(app: &mut super::App) {
 }
 
 #[test]
+fn running_thinking_shows_the_live_timer_inline_with_the_thought_label() {
+    let mut app = app();
+    let now = super::display::now_ms();
+    app.state.items = vec![
+        serde_json::from_value(json!({
+            "kind":"thinking", "text":"private", "status":"running", "startedAt":now
+        }))
+        .unwrap(),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    // Two blank columns, the spinner, then the label and timer on the same line.
+    assert_ne!(buffer[(2, 0)].symbol(), " ");
+    assert_eq!(buffer[(3, 0)].symbol(), " ");
+    for (index, character) in "Thought · ".chars().enumerate() {
+        assert_eq!(
+            buffer[(4 + index as u16, 0)].symbol(),
+            character.to_string()
+        );
+    }
+    // The timer follows the divider instead of sitting at the right edge.
+    let timer = (14..18)
+        .map(|x| buffer[(x, 0)].symbol())
+        .collect::<String>();
+    assert!(timer.ends_with('s') && timer.contains('.'), "{timer}");
+    assert_eq!(buffer[(77, 0)].symbol(), " ");
+    assert_eq!(buffer[(78, 0)].symbol(), " ");
+    assert_eq!(buffer[(79, 0)].symbol(), " ");
+}
+
+#[test]
 fn body_wraps_at_the_width_remaining_after_the_wider_border_gap() {
     let mut app = app();
     app.state.items =
