@@ -265,6 +265,13 @@ fn context_label(app: &App) -> Line<'static> {
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+    if app.rewind.is_some() {
+        frame.render_widget(
+            Paragraph::new("Up/Down: select  Esc: close  Enter: rewind").style(Theme::muted()),
+            area,
+        );
+        return;
+    }
     if app.queue.expanded || app.queue.editing.is_some() {
         let hint = if app.queue.editing.is_some() {
             "Up/Down: select  Esc: cancel  Enter: save"

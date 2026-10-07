@@ -17,6 +17,7 @@ pub(super) enum Action {
     New,
     Compact,
     Reload,
+    Rewind,
     Mcp,
     Resume,
     Help,
@@ -68,6 +69,12 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
         description: "Reload configuration and instructions",
         shortcut: None,
         action: Action::Reload,
+    },
+    SlashCommand {
+        name: "/rewind",
+        description: "Rewind to an earlier message",
+        shortcut: Some("Esc Esc"),
+        action: Action::Rewind,
     },
     SlashCommand {
         name: "/mcp",
@@ -398,6 +405,7 @@ pub(super) fn visible(app: &App) -> bool {
     matches!(app.screen, Screen::Conversation)
         && app.state.permission_request.is_none()
         && !app.input_pending()
+        && app.rewind.is_none()
 }
 
 pub(super) fn popup(app: &App) -> Rect {

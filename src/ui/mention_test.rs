@@ -341,6 +341,8 @@ async fn escape_closes_the_menu_without_cancelling_generation() {
     app.update(Update::State(app.state.clone()));
     assert!(!menu_shown(&mut app));
     press(&mut app, &tx, KeyCode::Esc);
+    assert!(rx.try_recv().is_err());
+    app.tick(std::time::Instant::now() + super::rewind::TAP_WINDOW, &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
 }
 
@@ -353,6 +355,8 @@ async fn escape_still_cancels_generation_when_nothing_matches() {
     app.editor.insert_str("@zzz");
     assert!(!menu_shown(&mut app));
     press(&mut app, &tx, KeyCode::Esc);
+    assert!(rx.try_recv().is_err());
+    app.tick(std::time::Instant::now() + super::rewind::TAP_WINDOW, &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     assert_eq!(app.editor.lines(), &["@zzz"]);
 }

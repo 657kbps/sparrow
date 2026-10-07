@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> bool {
     if app.worktree_creation().is_some() {
         if key.code == KeyCode::Esc {
-            app.send(commands, Command::Cancel);
+            app.escape(std::time::Instant::now());
         }
         return key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL);
     }
@@ -179,6 +179,11 @@ fn overlay(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> bo
 }
 
 fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) {
+    // The rewind picker is modal while open: it owns every key but the
+    // shortcuts that run before the conversation handler.
+    if super::rewind::handle(app, key, commands) {
+        return;
+    }
     if !app.queue.expanded && app.queue.editing.is_none() {
         // Only one candidate menu can be up: the slash query and the `@` token
         // are mutually exclusive inside a draft.
@@ -191,17 +196,10 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Esc if app.busy() => {
-            // The warning band reports the abort only once the command is queued,
-            // generation was running, and nothing queued takes over immediately.
-            // An auto-sent queue message would otherwise flash the warning first.
-            if app.send(commands, Command::Cancel)
-                && app.state.busy
-                && app.queue.messages.is_empty()
-            {
-                app.working.abort();
-            }
-        }
+        // A lone press arms the deferred abort; a second press inside the
+        // double-tap window opens the rewind picker instead, so pressing Esc
+        // twice never interrupts the conversation.
+        KeyCode::Esc => app.escape(std::time::Instant::now()),
         KeyCode::PageUp => {
             app.scroll_from_bottom = app
                 .scroll_from_bottom
@@ -292,7 +290,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
     let action = super::slash::action(text.trim());
     if matches!(
         action,
-        Some(SlashAction::Mcp | SlashAction::Resume | SlashAction::Help)
+        Some(SlashAction::Mcp | SlashAction::Resume | SlashAction::Help | SlashAction::Rewind)
     ) && !app.input_pending()
     {
         let opened = match action {
@@ -304,6 +302,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
                 app.show_help();
                 true
             }
+            Some(SlashAction::Rewind) => super::rewind::open(app),
             _ => list_sessions(app, commands),
         };
         if opened {

@@ -27,6 +27,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl +`", "MCP servers"),
     ("", ""),
     ("Esc", "Close popup / cancel generation"),
+    ("Esc Esc", "Rewind to an earlier message"),
     ("PageUp / PageDown", "Scroll messages"),
     ("Alt+↓ / Alt+↑", "Jump to bottom / previous message"),
     ("Ctrl+D", "Exit"),

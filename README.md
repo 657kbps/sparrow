@@ -101,6 +101,7 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 | `Ctrl+R`                  | Session list                      |
 | `` Ctrl+` ``              | MCP servers panel                 |
 | `Esc`                     | Close popup / cancel generation   |
+| `Esc Esc`                 | Rewind to an earlier message      |
 | `PageUp` / `PageDown`     | Scroll messages                   |
 | `Alt+↓` / `Alt+↑`        | Jump to bottom / previous message |
 | `Ctrl+D`                  | Exit                              |
@@ -135,6 +136,7 @@ Type `/` in the input box to open the command menu:
 | Command      | Description                          |
 | ------------ | ------------------------------------ |
 | `/help`      | Show keyboard shortcut help          |
+| `/rewind`    | Rewind the conversation to an earlier message |
 | `/compact`   | Compact the current conversation     |
 | `/new`       | Start a new session                  |
 | `/resume`    | Resume a previous session            |

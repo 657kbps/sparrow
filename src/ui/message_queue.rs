@@ -124,6 +124,8 @@ impl MessageQueue {
 
 impl App {
     pub(super) fn toggle_queue(&mut self) {
+        // The queue list and the rewind picker share the popup region.
+        self.rewind = None;
         if self.queue.expanded {
             self.close_queue();
         } else if !self.queue.messages.is_empty() {

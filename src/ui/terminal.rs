@@ -152,6 +152,7 @@ async fn run_terminal(
     let mut git_task = Some(Box::pin(super::git::branch(git_cwd.clone())));
     loop {
         app.drain_queue(commands);
+        app.tick(std::time::Instant::now(), commands);
         if git_cwd != app.state.cwd {
             git_cwd = app.state.cwd.clone();
             app.git_branch = None;

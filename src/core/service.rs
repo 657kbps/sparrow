@@ -230,6 +230,10 @@ impl Service {
             }
             "agent.compact" => self.start_job(Job::Compact).await?,
             "agent.cancel" => self.cancel().await?,
+            "agent.rewind" => {
+                let index = params["index"].as_u64().context("Missing rewind index")? as usize;
+                self.rewind(index).await?
+            }
             "session.new" => self.replace(None).await?,
             "session.delete" => {
                 let id = params["id"].as_str().context("Missing session ID")?;
@@ -571,6 +575,59 @@ impl Service {
         active.session.select(&active.selection);
         if !self.shared.exit.is_cancelled() {
             active.store.save(&active.session).await?;
+        }
+        self.changed();
+        Ok(())
+    }
+    /// Drop the conversation from one user message onward: the record rewinds
+    /// to before it. Workspace and file state are left untouched, and the
+    /// rollback is persisted immediately so it cannot be undone by a restart.
+    async fn rewind(&self, user: usize) -> Result<()> {
+        let busy = {
+            let data = self.shared.data.lock().await;
+            let active = data.as_ref().context("Initialize the agent first")?;
+            ensure!(
+                active.session.worktree_attempt.is_none(),
+                "Wait for worktree creation to finish"
+            );
+            // Reject an invalid target before cancellation can interrupt tools
+            // or persist repairs to an otherwise unchanged conversation.
+            ensure!(
+                active
+                    .session
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == "user")
+                    .nth(user)
+                    .is_some(),
+                "Message not found"
+            );
+            active.busy
+        };
+        if busy {
+            // The running turn is exactly what the rewind removes, so it is
+            // cancelled first and its repairs are discarded with the rest.
+            self.cancel().await?;
+        }
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Agent unavailable")?;
+        let cut = active
+            .session
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.role == "user")
+            .nth(user)
+            .map(|(index, _)| index)
+            .context("Message not found")?;
+        let previous = active.session.clone();
+        active.session.rewind_to(cut);
+        active.retry_notices.clear();
+        active.permissions.pending = None;
+        active.error = None;
+        if let Err(error) = active.store.save_rewound(&active.session).await {
+            active.session = previous;
+            return Err(error).context("Cannot save rewound session");
         }
         self.changed();
         Ok(())

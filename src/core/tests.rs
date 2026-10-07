@@ -18,6 +18,8 @@ mod prompts_test;
 mod reload_test;
 #[path = "responses_test.rs"]
 mod responses_test;
+#[path = "rewind_test.rs"]
+mod rewind_test;
 #[path = "steer_test.rs"]
 mod steer_test;
 #[path = "tool_batch_test.rs"]

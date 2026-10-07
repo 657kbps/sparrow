@@ -9,6 +9,11 @@ fn press(app: &mut App, tx: &mpsc::Sender<Command>, code: KeyCode) {
     assert!(!app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), tx));
 }
 
+/// Settle the double-tap window so a lone Esc press runs its deferred abort.
+fn settle(app: &mut App, tx: &mpsc::Sender<Command>) {
+    app.tick(std::time::Instant::now() + super::rewind::TAP_WINDOW, tx);
+}
+
 fn screen(terminal: &Terminal<TestBackend>) -> String {
     terminal
         .backend()
@@ -49,6 +54,7 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
         "/reload",
         "/mcp",
         "/resume",
+        "/rewind",
         "/help",
         "/worktree",
     ] {
@@ -70,6 +76,7 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
             "/new",
             "/reload",
             "/resume",
+            "/rewind",
             "/worktree"
         ]
     );
@@ -102,7 +109,8 @@ fn arrows_wrap_tab_completes_without_sending_and_enter_executes_selection() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();
     app.editor.insert_str("/");
-    press(&mut app, &tx, KeyCode::Up); // Wrap to /worktree, then navigate to /reload.
+    press(&mut app, &tx, KeyCode::Up); // Wrap to /worktree, then walk to /reload.
+    press(&mut app, &tx, KeyCode::Up);
     press(&mut app, &tx, KeyCode::Up);
     press(&mut app, &tx, KeyCode::Up);
     press(&mut app, &tx, KeyCode::Tab);
@@ -187,6 +195,7 @@ fn escape_closes_menu_without_losing_input_and_editing_reopens_it() {
     assert_eq!(app.editor.lines(), &["/n"]);
     assert!(!menu_shown(&mut app));
     press(&mut app, &tx, KeyCode::Esc);
+    settle(&mut app, &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
 }
 
@@ -208,6 +217,7 @@ fn escape_prioritizes_the_open_menu_over_cancelling_generation() {
         app.update(Update::State(app.state.clone()));
         assert!(!menu_shown(&mut app));
         press(&mut app, &tx, KeyCode::Esc);
+        settle(&mut app, &tx);
         assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     }
 }
@@ -220,6 +230,7 @@ fn escape_still_cancels_generation_when_there_are_no_command_candidates() {
     app.editor.insert_str("/unknown");
     assert!(!menu_shown(&mut app));
     press(&mut app, &tx, KeyCode::Esc);
+    settle(&mut app, &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     assert_eq!(app.editor.lines(), &["/unknown"]);
 }
@@ -276,18 +287,18 @@ fn menu_has_no_hint_footer_and_selection_uses_light_gray_with_dark_text() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = app();
     app.editor.insert_str("/");
-    for selected in 0..7 {
+    for selected in 0..8 {
         let terminal = draw(&mut app);
         let text = screen(&terminal);
         assert!(!text.contains("Tab complete"));
         assert!(!text.contains("Enter run"));
         assert!(!text.contains("Esc close"));
         let menu = app.slash.area(ratatui::layout::Rect::new(0, 0, 80, 18));
-        assert_eq!(menu.height, 8); // A half-block edge and seven commands, no footer.
+        assert_eq!(menu.height, 9); // A half-block edge and eight commands, no footer.
         assert_eq!(menu.bottom(), app.message_area.bottom());
         assert!(text.lines().nth(17).unwrap().contains("/worktree"));
         let buffer = terminal.backend().buffer();
-        for index in 0..7 {
+        for index in 0..8 {
             for x in 0..80 {
                 let cell = &buffer[(x, menu.y + 1 + index)];
                 if index == selected {
@@ -579,7 +590,7 @@ fn menu_layout_handles_tiny_terminals_and_scrolls_selection_into_view() {
             if width == 80 && height == 9 {
                 assert!(screen(&terminal).contains("/worktree"));
                 assert!(!screen(&terminal).contains("/new"));
-                assert!(screen(&terminal).contains("/resume"));
+                assert!(screen(&terminal).contains("/rewind"));
             }
         }
     }

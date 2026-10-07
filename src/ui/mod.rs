@@ -58,6 +58,9 @@ mod permission_test;
 mod render;
 #[cfg(test)]
 pub(crate) mod render_test;
+mod rewind;
+#[cfg(test)]
+mod rewind_test;
 mod selection;
 mod slash;
 #[cfg(test)]

@@ -22,6 +22,7 @@ pub(crate) const RESERVED_COMMANDS: &[&str] = &[
     "/new",
     "/reload",
     "/resume",
+    "/rewind",
     "/worktree",
 ];
 

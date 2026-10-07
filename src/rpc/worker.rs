@@ -57,6 +57,11 @@ impl Request {
             Some(Command::DeleteSession(id)) => {
                 ("session.delete", json!({"id": id}), Some(Action::Catalog))
             }
+            Some(Command::Rewind { index }) => (
+                "agent.rewind",
+                json!({"index": index}),
+                Some(Action::Rewind),
+            ),
             Some(Command::CycleModel) => ("model.cycle", json!({}), Some(Action::Selection)),
             Some(Command::CycleThinking) => ("thinking.cycle", json!({}), Some(Action::Selection)),
             Some(Command::ListSessions) => ("session.list", json!({}), Some(Action::Catalog)),

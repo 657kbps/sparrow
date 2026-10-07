@@ -227,7 +227,15 @@ fn draw_working_band(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_menu(frame: &mut Frame, app: &mut App) {
-    // Draw last, above messages, selection highlights and notices.
+    // Draw last, above messages, selection highlights and notices. The rewind
+    // picker and the slash popup never show at the same time.
+    let area = super::rewind::popup(app);
+    if !area.is_empty() {
+        if let Some(menu) = app.rewind.as_mut() {
+            menu.draw(frame, area);
+        }
+        return;
+    }
     let area = super::slash::popup(app);
     if !area.is_empty() {
         app.slash.draw(frame, area);
@@ -236,9 +244,13 @@ fn draw_menu(frame: &mut Frame, app: &mut App) {
     }
 }
 
-/// The candidate popup currently on screen. Slash commands and `@` file
-/// mentions share the menu layer and placement, and never show at once.
+/// The candidate popup currently on screen. Rewind, slash commands and `@`
+/// file mentions share the menu layer and placement, and never show at once.
 pub(super) fn menu_popup(app: &App) -> Rect {
+    let rewind = super::rewind::popup(app);
+    if !rewind.is_empty() {
+        return rewind;
+    }
     let slash = super::slash::popup(app);
     if slash.is_empty() {
         super::mention::popup(app)

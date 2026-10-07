@@ -91,6 +91,7 @@ fn worktree_creation_keeps_cancel_and_exit_but_disables_hidden_controls() {
         Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
         &tx,
     );
+    settle(&mut app, &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     app.screen = Screen::Sessions {
         entries: vec![],
@@ -103,6 +104,7 @@ fn worktree_creation_keeps_cancel_and_exit_but_disables_hidden_controls() {
         Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
         &tx,
     );
+    settle(&mut app, &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     app.screen = Screen::Conversation;
     for (code, modifiers) in [
@@ -309,6 +311,11 @@ fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
     Event::Key(KeyEvent::new(code, modifiers))
 }
 
+/// Settle the double-tap window so a lone Esc press runs its deferred abort.
+fn settle(app: &mut App, tx: &mpsc::Sender<Command>) {
+    app.tick(std::time::Instant::now() + super::rewind::TAP_WINDOW, tx);
+}
+
 #[test]
 fn submits_once_preserves_failed_drafts_and_clears_acknowledged_input() {
     let (tx, mut rx) = mpsc::channel(8);
@@ -362,6 +369,7 @@ fn compact_is_submitted_once_without_a_prompt_and_preserves_rejected_input() {
     assert!(rx.try_recv().is_err());
     assert_eq!(app.editor.lines().join("\n"), "/compact");
     app.handle(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    settle(&mut app, &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
 }
 
@@ -666,6 +674,7 @@ fn handles_newlines_scroll_cancel_and_exit() {
     assert_eq!(app.scroll_from_bottom, 0);
     app.state.busy = true;
     assert!(!app.handle(key(KeyCode::Esc, KeyModifiers::NONE), &tx));
+    settle(&mut app, &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     app.state.busy = false;
     assert!(!app.handle(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));

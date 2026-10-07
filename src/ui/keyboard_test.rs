@@ -9,6 +9,11 @@ fn press(app: &mut App, tx: &mpsc::Sender<Command>, code: KeyCode) {
     assert!(!app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), tx));
 }
 
+/// Settle the double-tap window so a lone Esc press runs its deferred abort.
+fn settle(app: &mut App, tx: &mpsc::Sender<Command>) {
+    app.tick(std::time::Instant::now() + super::rewind::TAP_WINDOW, tx);
+}
+
 fn copy(app: &mut App, tx: &mpsc::Sender<Command>) {
     assert!(!app.handle(
         Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
@@ -63,6 +68,7 @@ fn ctrl_c_copies_the_entire_draft_and_clears_only_on_success_without_cancelling(
     copy(&mut app, &tx);
     assert!(app.clipboard.is_none());
     press(&mut app, &tx, KeyCode::Esc);
+    settle(&mut app, &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
 }
 
@@ -344,6 +350,7 @@ fn escape_aborts_only_running_generation_and_the_band_clears_on_the_next_turn() 
     let mut app = app();
     // Idle: Esc is not an abort and must not reserve the band.
     press(&mut app, &tx, KeyCode::Esc);
+    settle(&mut app, &tx);
     assert!(rx.try_recv().is_err());
     assert!(!app.working_visible());
     assert!(!app.working.is_aborted());
@@ -351,6 +358,7 @@ fn escape_aborts_only_running_generation_and_the_band_clears_on_the_next_turn() 
     app.state.busy = true;
     app.working.begin(1_000);
     press(&mut app, &tx, KeyCode::Esc);
+    settle(&mut app, &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     assert!(app.working.is_aborted());
     assert!(app.working_visible());
@@ -426,6 +434,7 @@ fn steering_clears_the_abort_warning_without_showing_it_for_the_new_turn() {
     app.state.busy = true;
     app.working.begin(1_000);
     press(&mut app, &tx, KeyCode::Esc);
+    settle(&mut app, &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     assert!(app.working.is_aborted());
     // A steer takes over immediately, so the warning must not survive into it.

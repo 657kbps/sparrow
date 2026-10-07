@@ -1,0 +1,231 @@
+//! Rewind: pick one of the session's sent messages and roll the conversation
+//! record back to before it. Also owns the double-Esc gesture that opens the
+//! picker, which defers the lone-Esc abort so the pair never interrupts.
+use super::{App, Command, Screen, candidate_menu::CandidateMenu};
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+/// Two presses inside this window open the picker. A lone press arms the
+/// generation abort for the same window, so pressing Esc twice never
+/// interrupts the conversation.
+pub(super) const TAP_WINDOW: Duration = Duration::from_millis(300);
+/// Key auto-repeat arrives much faster than a deliberate second press.
+const REPEAT_GAP: Duration = Duration::from_millis(60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tap {
+    Single,
+    Double,
+}
+
+/// Esc press tracking shared by the abort and the rewind gesture.
+#[derive(Default)]
+pub(super) struct EscTap {
+    last: Option<Instant>,
+    abort: Option<Instant>,
+}
+
+impl EscTap {
+    pub(super) fn press(&mut self, now: Instant, busy: bool) -> Tap {
+        if let Some(last) = self.last {
+            let gap = now.saturating_duration_since(last);
+            if gap < REPEAT_GAP {
+                // Auto-repeat of one held key: extend the chain so the repeats
+                // can never accumulate into a double press.
+                self.last = Some(now);
+                return Tap::Single;
+            }
+            if gap < TAP_WINDOW {
+                self.last = None;
+                self.abort = None;
+                return Tap::Double;
+            }
+        }
+        self.last = Some(now);
+        if busy && self.abort.is_none() {
+            self.abort = Some(now);
+        }
+        Tap::Single
+    }
+
+    /// The operation ended or was replaced. Keep the double-tap gesture, but
+    /// never let its deferred abort interrupt the next operation.
+    pub(super) fn disarm_abort(&mut self) {
+        self.abort = None;
+    }
+
+    /// True when a lone press's abort is due, now that no second press came.
+    pub(super) fn tick(&mut self, now: Instant) -> bool {
+        let mut due = false;
+        if self
+            .abort
+            .is_some_and(|at| now.saturating_duration_since(at) >= TAP_WINDOW)
+        {
+            self.abort = None;
+            due = true;
+        }
+        if self
+            .last
+            .is_some_and(|at| now.saturating_duration_since(at) >= TAP_WINDOW)
+        {
+            self.last = None;
+        }
+        due
+    }
+}
+
+/// One rewind target: a user message as the transcript shows it.
+struct Entry {
+    /// Position among user messages; the rewind request argument.
+    index: usize,
+    /// The message as it would refill the input box.
+    text: String,
+    preview: String,
+}
+
+pub(super) struct Menu {
+    /// Newest first: the usual rewind target is the latest message.
+    entries: Vec<Entry>,
+    selected: usize,
+}
+
+impl Menu {
+    fn new(items: &[crate::protocol::ConversationItem]) -> Option<Self> {
+        use crate::protocol::ItemKind;
+        let mut entries = Vec::new();
+        for text in items
+            .iter()
+            .filter(|item| item.kind == ItemKind::User)
+            .map(|item| &item.text)
+        {
+            entries.push(Entry {
+                index: entries.len(),
+                preview: super::markdown::sanitize(
+                    &text.split_whitespace().collect::<Vec<_>>().join(" "),
+                ),
+                text: text.clone(),
+            });
+        }
+        entries.reverse();
+        (!entries.is_empty()).then_some(Self {
+            entries,
+            selected: 0,
+        })
+    }
+}
+
+/// Open the picker over the conversation. Refused while the conversation
+/// cannot rewind right now: nothing sent yet, or input and screens in use.
+pub(super) fn open(app: &mut App) -> bool {
+    if !matches!(app.screen, Screen::Conversation)
+        || app.input_pending()
+        || app.state.permission_request.is_some()
+        || app.worktree_creation().is_some()
+        || app.queue.expanded
+        || app.queue.editing.is_some()
+    {
+        return false;
+    }
+    let Some(menu) = Menu::new(&app.state.items) else {
+        app.show_notice("No sent messages to rewind", Instant::now());
+        return false;
+    };
+    app.rewind = Some(menu);
+    app.slash = super::slash::Menu::default();
+    app.input_history.reset();
+    true
+}
+
+/// Returns true while the picker consumes the key; it is modal.
+pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> bool {
+    if app.rewind.is_none() {
+        return false;
+    }
+    let step = match key.code {
+        KeyCode::Up => -1,
+        KeyCode::Down => 1,
+        KeyCode::Esc => {
+            app.rewind = None;
+            return true;
+        }
+        KeyCode::Enter => {
+            select(app, commands);
+            return true;
+        }
+        _ => {
+            // Typing must not refill the hidden draft the picker replaces.
+            return true;
+        }
+    };
+    if key.modifiers.is_empty()
+        && let Some(menu) = app.rewind.as_mut()
+    {
+        let count = menu.entries.len() as isize;
+        menu.selected = (menu.selected as isize + step).rem_euclid(count) as usize;
+    }
+    true
+}
+
+fn select(app: &mut App, commands: &mpsc::Sender<Command>) {
+    let Some(menu) = app.rewind.take() else {
+        return;
+    };
+    let entry = &menu.entries[menu.selected.min(menu.entries.len() - 1)];
+    let text = entry.text.clone();
+    let index = entry.index;
+    // The chosen message refills the input box, ready to edit or resend.
+    app.editor = super::input::draft();
+    app.insert_paste(&text);
+    app.slash = super::slash::Menu::default();
+    app.scroll_from_bottom = 0;
+    app.send(commands, Command::Rewind { index });
+}
+
+fn visible(app: &App) -> bool {
+    matches!(app.screen, Screen::Conversation)
+        && app.state.permission_request.is_none()
+        && !app.input_pending()
+}
+
+/// Bottom-anchored inside the region, with the same ten-entry height cap as
+/// the `@` file menu. Short terminals further shrink the viewport.
+pub(super) fn popup(app: &App) -> Rect {
+    if app.rewind.is_none() || !visible(app) {
+        return Rect::default();
+    }
+    let entries = app.rewind.as_ref().map_or(0, |menu| menu.entries.len());
+    let height = CandidateMenu::height(entries).min(app.menu_region.height);
+    Rect::new(
+        app.menu_region.x,
+        app.menu_region.bottom().saturating_sub(height),
+        app.menu_region.width,
+        height,
+    )
+}
+
+impl Menu {
+    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        if area.is_empty() {
+            return;
+        }
+        let chrome = CandidateMenu::draw(frame, area);
+        let rows = usize::from(chrome.rows.height);
+        // The viewport follows the selection, keeping it on the last visible row
+        // while walking past the bottom edge.
+        let offset = self.selected.saturating_add(1).saturating_sub(rows);
+        for (index, entry) in self.entries.iter().enumerate().skip(offset).take(rows) {
+            let Some(row) = chrome.row(frame, index - offset, index == self.selected) else {
+                continue;
+            };
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    super::slash::fit_detail(&entry.preview, usize::from(row.content.width), None),
+                    row.primary,
+                )),
+                row.content,
+            );
+        }
+    }
+}

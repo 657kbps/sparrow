@@ -525,6 +525,8 @@ fn escape_with_queued_messages_hands_over_without_flashing_the_abort_warning() {
     queue(&mut app, &tx, "first");
     queue(&mut app, &tx, "second");
     press(&mut app, &tx, KeyCode::Esc, KeyModifiers::NONE);
+    // The abort is deferred to rule out a double press opening the rewind picker.
+    app.tick(std::time::Instant::now() + super::rewind::TAP_WINDOW, &tx);
     // The current turn still stops, but the next queued message takes over at once.
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     assert!(!app.working.is_aborted());

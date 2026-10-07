@@ -25,6 +25,11 @@ pub(crate) enum Command {
     ListSessions,
     ResumeSession(String),
     DeleteSession(String),
+    /// Rewind the conversation to before the `index`-th user message (0-based,
+    /// counting user messages only). Not undoable.
+    Rewind {
+        index: usize,
+    },
     CycleModel,
     CycleThinking,
     Exit,
@@ -36,6 +41,7 @@ pub(crate) enum Action {
     QueuedPrompt,
     Compact,
     Reload,
+    Rewind,
     Session,
     Selection,
     Catalog,

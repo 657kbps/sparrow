@@ -349,6 +349,35 @@ impl Session {
         }
         items
     }
+
+    /// Roll the conversation back to everything before message `cut`: the
+    /// selected message and all later turns leave the record. Only recorded
+    /// conversation state is rewound; the workspace and files stay as they are.
+    pub fn rewind_to(&mut self, cut: usize) {
+        self.messages.truncate(cut);
+        // Records anchored after the cut described the removed turns. Anchors at
+        // the cut stay: they rendered before the selected message and keep that
+        // position when its turn returns.
+        self.notices.retain(|(at, _)| *at <= cut);
+        self.context_changes.retain(|change| change.at <= cut);
+        // Rewind the transcript, not the loaded project rules. Re-anchor any
+        // removed instruction update so future requests use the current rules
+        // while retained messages keep their historical instructions.
+        if self.instructions_at(self.messages.len()) != self.instructions {
+            self.context_changes.push(super::context::Change {
+                at: self.messages.len(),
+                instructions: Some(self.instructions.clone()),
+                ..Default::default()
+            });
+        }
+        self.workspace_changes.retain(|change| change.at <= cut);
+        if cut <= self.first_kept {
+            // The summary would otherwise describe the rewound conversation.
+            self.first_kept = 0;
+            self.summary.clear();
+            self.compaction_details = None;
+        }
+    }
 }
 pub fn item(kind: ItemKind, text: String) -> ConversationItem {
     ConversationItem {
@@ -423,19 +452,25 @@ impl Store {
         Ok(Arc::new(permit))
     }
     pub async fn save(&self, session: &Session) -> Result<()> {
-        self.save_inner(session, None).await
+        self.save_inner(session, None, false).await
     }
     pub async fn save_cancellable(
         &self,
         session: &Session,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.save_inner(session, Some(cancel)).await
+        self.save_inner(session, Some(cancel), false).await
+    }
+    /// A rewind persists its truncated record even when it emptied the
+    /// conversation: the saved snapshot must not outlive the rolled-back history.
+    pub async fn save_rewound(&self, session: &Session) -> Result<()> {
+        self.save_inner(session, None, true).await
     }
     async fn save_inner(
         &self,
         session: &Session,
         cancel: Option<&CancellationToken>,
+        force: bool,
     ) -> Result<()> {
         ensure!(
             self.shutdown
@@ -443,7 +478,10 @@ impl Store {
                 .is_none_or(|token| !token.is_cancelled()),
             "Session writer stopped for exit"
         );
-        if !session.messages.iter().any(|m| m.role == "user") && session.notices.is_empty() {
+        if !force
+            && !session.messages.iter().any(|m| m.role == "user")
+            && session.notices.is_empty()
+        {
             return Ok(());
         }
         ensure!(

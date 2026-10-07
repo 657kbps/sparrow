@@ -41,6 +41,13 @@ struct Prompt {
 struct Resume {
     id: String,
 }
+/// Rewinds to before one user message. The index counts user messages only
+/// (`agent.state` items with kind `user`), so notice drift cannot move it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rewind {
+    index: usize,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Server {
@@ -109,6 +116,10 @@ pub fn validate(method: &str, params: Option<Value>) -> Result<Value, RpcError> 
                 )?;
             }
             require(params.get("reason").is_none_or(Value::is_string))?;
+        }
+        "agent.rewind" => {
+            let p: Rewind = parse(&params)?;
+            let _ = p.index;
         }
         "agent.state" | "agent.cancel" | "agent.compact" | "agent.reload" | "session.new"
         | "session.list" | "model.cycle" | "thinking.cycle" => {

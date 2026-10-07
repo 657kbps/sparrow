@@ -61,6 +61,10 @@ pub struct App {
     pub(super) pastes: Pastes,
     pub(super) slash: super::slash::Menu,
     pub(super) mention: super::mention::Menu,
+    /// Open rewind picker; modal over the conversation while set.
+    pub(super) rewind: Option<super::rewind::Menu>,
+    /// Double-Esc gesture state and the abort it defers.
+    pub(super) esc: super::rewind::EscTap,
     pub(super) git_branch: Option<String>,
     /// Columns of the path label hidden on the right; zero keeps the leaf visible.
     pub(super) path_scroll: usize,
@@ -111,6 +115,8 @@ impl App {
             pastes: Pastes::default(),
             slash: super::slash::Menu::default(),
             mention: super::mention::Menu::default(),
+            rewind: None,
+            esc: super::rewind::EscTap::default(),
             git_branch: None,
             path_scroll: 0,
             path_limit: 0,
@@ -171,6 +177,7 @@ impl App {
                 | Action::QueuedPrompt
                 | Action::Compact
                 | Action::Reload
+                | Action::Rewind
                 | Action::Session
         ) {
             self.slash = super::slash::Menu::default();
@@ -191,6 +198,12 @@ impl App {
                 self.editor = editor();
                 self.input_history.reset();
                 self.show_notice("Configuration reloaded", std::time::Instant::now());
+            }
+            Action::Rewind => {
+                // The chosen message already refilled the input box.
+                self.rewind = None;
+                self.input_history.reset();
+                self.scroll_from_bottom = 0;
             }
             Action::Mcp => self.mcp_pending = false,
             Action::Session => {
@@ -290,6 +303,14 @@ impl App {
             Some(Action::Prompt | Action::QueuedPrompt | Action::Compact)
         );
         let new_session = state.session_id != self.state.session_id;
+        if new_session {
+            self.esc = super::rewind::EscTap::default();
+        } else if (self.state.busy && !state.busy)
+            || matches!(action, Some(Action::Session | Action::Rewind))
+            || (prompt_accepted && !state.busy)
+        {
+            self.esc.disarm_abort();
+        }
         let worktree_created = state.items.iter().position(|item| {
             !new_session
                 && item.kind == ItemKind::Notice
@@ -324,6 +345,7 @@ impl App {
         // The prompt acknowledgement may already be idle for a very fast response.
         // Polls alone must not interpret startup/session restoration as completion.
         if !new_session
+            && action != Some(Action::Rewind)
             && (self.state.busy || prompt_accepted)
             && !state.busy
             && state.error.is_none()
@@ -381,6 +403,7 @@ impl App {
             self.queue = super::message_queue::MessageQueue::default();
             self.slash = super::slash::Menu::default();
             self.mention = super::mention::Menu::default();
+            self.rewind = None;
             self.input_history.reset();
             self.mcp_pending = false;
             self.confirm = None;
@@ -578,7 +601,41 @@ impl App {
 
     /// Restart the animation with a new verb at the start of a submitted turn.
     pub(super) fn begin_working(&mut self) {
+        self.esc.disarm_abort();
         self.working.begin(super::display::now_ms());
+    }
+
+    /// One Esc press. A second press inside the double-tap window opens the
+    /// rewind picker and never interrupts; a lone press arms the abort, which
+    /// [`Self::tick`] fires once the window has passed.
+    pub(super) fn escape(&mut self, now: std::time::Instant) {
+        if self.esc.press(now, self.busy()) == super::rewind::Tap::Double {
+            super::rewind::open(self);
+        }
+    }
+
+    /// Driven by the terminal redraw tick: settles deferred Esc aborts.
+    pub(super) fn tick(&mut self, now: std::time::Instant, commands: &mpsc::Sender<Command>) {
+        if self.esc.tick(now) {
+            self.fire_abort(commands);
+        }
+    }
+
+    fn fire_abort(&mut self, commands: &mpsc::Sender<Command>) {
+        if !self.busy() {
+            return;
+        }
+        if self.worktree_creation().is_some() {
+            self.send(commands, Command::Cancel);
+        } else if self.send(commands, Command::Cancel)
+            && self.state.busy
+            && self.queue.messages.is_empty()
+        {
+            // The warning band reports the abort only once the command is queued,
+            // generation was running, and nothing queued takes over immediately.
+            // An auto-sent queue message would otherwise flash the warning first.
+            self.working.abort();
+        }
     }
 
     /// An empty conversation shows the wordmark until the first prompt or local message.
@@ -650,6 +707,7 @@ impl App {
             Event::Paste(text)
                 if matches!(self.screen, Screen::Conversation)
                     && !self.input_pending()
+                    && self.rewind.is_none()
                     && self.state.permission_request.is_none()
                     && self.worktree_creation().is_none() =>
             {
