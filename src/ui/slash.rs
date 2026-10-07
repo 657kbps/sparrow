@@ -101,6 +101,14 @@ pub(super) fn action(text: &str) -> Option<Action> {
     })
 }
 
+/// Commands the menu must never send on their own: selecting one only completes
+/// the name, because the user still has to type the required trailing input.
+fn needs_input(name: &str) -> bool {
+    COMMANDS
+        .iter()
+        .any(|entry| entry.name == name && entry.action == Action::Worktree)
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     query: Option<String>,
@@ -416,7 +424,9 @@ pub(super) fn popup(app: &App) -> Rect {
     }
 }
 
-/// Returns true when the menu consumes the key. Enter still uses the normal submission path.
+/// Returns true when the menu consumes the key. Enter falls through to the
+/// normal submission path, except when it only completes a command that still
+/// needs trailing input.
 pub(super) fn handle(app: &mut App, key: KeyEvent) -> bool {
     sync(app);
     if !visible(app) || !key.modifiers.is_empty() {
@@ -454,14 +464,18 @@ pub(super) fn handle(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Tab | KeyCode::Enter => {
             let name = entries[app.slash.selected].name.clone();
             // Keep exact commands intact (including their editor undo history).
-            if app.editor.lines()[0] != name {
+            let typed = app.editor.lines()[0] == name;
+            if !typed {
                 app.editor = editor();
                 app.editor.insert_str(&name);
                 app.input_history.reset();
             }
             sync(app);
             app.slash.dismissed = true;
-            return key.code == KeyCode::Tab;
+            // Selecting a command that needs trailing input only completes its
+            // name like Tab; sending it empty is meaningless. A fully typed line
+            // still submits through the normal path.
+            return key.code == KeyCode::Tab || (!typed && needs_input(&name));
         }
         _ => return false,
     }

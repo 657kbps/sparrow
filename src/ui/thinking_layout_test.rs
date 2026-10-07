@@ -20,7 +20,7 @@ fn expand(app: &mut super::App) {
 }
 
 #[test]
-fn running_thinking_shows_the_live_timer_inline_with_the_thought_label() {
+fn running_thinking_shows_the_live_timer_inline_with_the_thinking_label() {
     let mut app = app();
     let now = super::display::now_ms();
     app.state.items = vec![
@@ -37,14 +37,14 @@ fn running_thinking_shows_the_live_timer_inline_with_the_thought_label() {
     // Two blank columns, the spinner, then the label and timer on the same line.
     assert_ne!(buffer[(2, 0)].symbol(), " ");
     assert_eq!(buffer[(3, 0)].symbol(), " ");
-    for (index, character) in "Thought · ".chars().enumerate() {
+    for (index, character) in "Thinking · ".chars().enumerate() {
         assert_eq!(
             buffer[(4 + index as u16, 0)].symbol(),
             character.to_string()
         );
     }
     // The timer follows the divider instead of sitting at the right edge.
-    let timer = (14..18)
+    let timer = (15..19)
         .map(|x| buffer[(x, 0)].symbol())
         .collect::<String>();
     assert!(timer.ends_with('s') && timer.contains('.'), "{timer}");
@@ -99,8 +99,12 @@ fn only_the_actual_padding_edges_use_half_lines_not_the_viewport_cutoffs() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert_eq!(screen(&terminal).matches('╵').count(), 1);
-    assert_eq!(terminal.backend().buffer()[(2, 16)].symbol(), "╵");
+    // The expansion keeps the heading on its row: the real padding edge above the
+    // body uses `╷` while the viewport cutoff at the bottom stays a full `│`.
+    assert_eq!(screen(&terminal).matches('╷').count(), 1);
+    assert_eq!(terminal.backend().buffer()[(2, 1)].symbol(), "╷");
+    assert_eq!(terminal.backend().buffer()[(2, 17)].symbol(), "│");
+    assert!(!screen(&terminal).contains('╵'));
     app.scroll_from_bottom = 20;
     terminal
         .draw(|frame| render::render(frame, &mut app))

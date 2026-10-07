@@ -290,15 +290,15 @@ fn jump_app(
     let mut app = app();
     app.state.items = vec![
         item("user", "first user\nline\nline\nline"),
-        item("assistant", "first reply\nline\nline\nline\nline"),
+        item("assistant", "first reply\n\nline\n\nline\n\nline\n\nline"),
         serde_json::from_value(
             serde_json::json!({"kind":"toolCall", "text":"", "toolName":"bash",
             "output":"output\n".repeat(8), "status":"success"}),
         )
         .unwrap(),
-        item("assistant", "second reply\nline\nline\nline\nline"),
+        item("assistant", "second reply\n\nline\n\nline\n\nline\n\nline"),
         item("user", "second user\nline\nline\nline"),
-        item("assistant", "third reply\nline\nline\nline\nline"),
+        item("assistant", "third reply\n\nline\n\nline\n\nline\n\nline"),
     ];
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
@@ -308,15 +308,15 @@ fn jump_app(
 }
 
 #[test]
-fn alt_down_jumps_to_bottom_and_alt_up_walks_back_over_only_user_and_agent_messages() {
+fn alt_down_jumps_to_bottom_and_alt_up_walks_back_over_turn_boundaries() {
     let (mut app, mut terminal, tx, _rx) = jump_app(80, 12);
     // Start scrolled up somewhere in the middle.
     app.scroll_from_bottom = 20;
     press_alt(&mut app, &tx, KeyCode::Down);
     assert_eq!(app.scroll_from_bottom, 0);
 
-    // Walk upward. Each Alt+Up moves to the previous user/assistant message and
-    // stops changing once the first message is reached.
+    // Walk upward. Each Alt+Up moves to the previous user message or turn-final
+    // agent message and stops changing once the first message is reached.
     let mut scrolls = vec![app.scroll_from_bottom];
     for _ in 0..10 {
         press_alt(&mut app, &tx, KeyCode::Up);
@@ -330,6 +330,14 @@ fn alt_down_jumps_to_bottom_and_alt_up_walks_back_over_only_user_and_agent_messa
     for pair in scrolls.windows(2) {
         assert!(pair[1] >= pair[0], "{scrolls:?}");
     }
+    // The two intermediate agent replies are not landing points: the walk stops
+    // at one boundary per turn plus the earliest user message.
+    let landed: std::collections::BTreeSet<usize> = scrolls
+        .iter()
+        .copied()
+        .filter(|scroll| *scroll > 0)
+        .collect();
+    assert_eq!(landed.len(), 3, "{scrolls:?}");
     // It settles (stays put) once it reaches the earliest message.
     assert_eq!(
         scrolls[scrolls.len() - 1],

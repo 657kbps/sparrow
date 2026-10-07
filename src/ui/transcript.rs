@@ -28,6 +28,10 @@ pub(super) struct TranscriptCache {
     day: Option<chrono::NaiveDate>,
     expanded: HashSet<usize>,
     toggle_regions: Vec<(Rect, usize)>,
+    /// A toggle inserts or removes rows below the clicked name. The next reflow
+    /// keeps the viewport top even while pinned to the bottom, so the name never
+    /// jumps on screen.
+    anchor: bool,
 }
 
 impl TranscriptCache {
@@ -103,13 +107,14 @@ impl TranscriptCache {
         self.update_ends(first_changed);
         let total = self.ends.last().copied().unwrap_or(0);
 
-        if *scroll > 0 && same && self.width == width {
+        if (*scroll > 0 || self.anchor) && same && self.width == width {
             *scroll = scroll
                 .saturating_add(total)
                 .saturating_add(self.viewport)
                 .saturating_sub(self.total)
                 .saturating_sub(usize::from(area.height));
         }
+        self.anchor = false;
         *scroll = (*scroll).min(total.saturating_sub(usize::from(area.height)));
         self.session.clone_from(&state.session_id);
         self.total = total;
@@ -186,37 +191,45 @@ impl TranscriptCache {
         from..to
     }
 
-    /// Scroll offset (lines from the bottom) that puts the User or Assistant
-    /// message before the current one at the top of the viewport. Returns `None`
-    /// when there is no earlier message to jump to.
+    /// Scroll offset (lines from the bottom) that puts the message before the
+    /// current one at the top of the viewport. Returns `None` when there is no
+    /// earlier message to jump to.
     pub fn jump_to_prev_message(&self, scroll: usize, area: Rect) -> Option<usize> {
         let (_current, previous) = self.message_tops(scroll, area);
         previous.map(|top| self.scroll_for_top(top, area))
     }
 
-    /// Current message is the User or Assistant block whose top row is nearest to
-    /// the viewport top. Returns the top row of the current message and of the
-    /// nearest User/Assistant message strictly above it.
+    /// Jump targets are the user message and the ending message of every agent
+    /// turn: the last agent message before the next user message. Intermediate
+    /// agent messages, tool blocks and the notices that trail the ending message
+    /// are skipped. Returns the top row of the current target and of the nearest
+    /// target strictly above it.
     fn message_tops(&self, scroll: usize, area: Rect) -> (Option<usize>, Option<usize>) {
         let start = self
             .total
             .saturating_sub(scroll)
             .saturating_sub(usize::from(area.height));
-        // Top rows of all User/Assistant blocks in ascending order.
-        let tops: Vec<usize> = self
-            .ends
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &end)| {
-                let top = if index == 0 { 0 } else { self.ends[index - 1] };
-                (top < end
-                    && matches!(
-                        self.blocks[index].item.kind,
-                        ItemKind::User | ItemKind::Assistant
-                    ))
-                .then_some(top)
-            })
-            .collect();
+        let mut tops: Vec<usize> = Vec::new();
+        let mut ending = None;
+        for (index, block) in self.blocks.iter().enumerate() {
+            let top = if index == 0 { 0 } else { self.ends[index - 1] };
+            if top >= self.ends[index] {
+                continue;
+            }
+            match block.item.kind {
+                ItemKind::User => {
+                    if let Some(last) = ending.take() {
+                        tops.push(last);
+                    }
+                    tops.push(top);
+                }
+                ItemKind::Assistant => ending = Some(top),
+                _ => {}
+            }
+        }
+        if let Some(last) = ending {
+            tops.push(last);
+        }
         // The current message is the one whose top is nearest to the viewport top.
         // On a tie the earlier message wins, so a message sitting exactly at the top
         // edge stays current.
@@ -249,6 +262,7 @@ impl TranscriptCache {
             if !self.expanded.remove(index) {
                 self.expanded.insert(*index);
             }
+            self.anchor = true;
             self.invalidate();
         }
     }

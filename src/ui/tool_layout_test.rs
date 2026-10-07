@@ -198,6 +198,56 @@ fn unfinished_tools_are_not_clickable_and_completed_tools_keep_expansion_until_a
 }
 
 #[test]
+fn expanding_a_tool_keeps_its_name_row_while_the_details_unfold_below() {
+    let mut app = app();
+    app.state.items = vec![
+        serde_json::from_value(json!({"kind":"user","text":"USER\n".repeat(40)})).unwrap(),
+        serde_json::from_value(json!({"kind":"toolCall", "text":"","toolName":"bash",
+            "command":"git log", "output":"OUT\n".repeat(10), "status":"success"}))
+        .unwrap(),
+        serde_json::from_value(json!({"kind":"assistant","text":"AFTER"})).unwrap(),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    // Pinned to the bottom of a transcript taller than the viewport.
+    assert_eq!(app.scroll_from_bottom, 0);
+    let before = screen(&terminal);
+    let name_row = before
+        .lines()
+        .position(|line| line.contains("$ Bash git log"))
+        .unwrap();
+    click(&mut app, 4, name_row as u16);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    // The name keeps its row and the details unfold right below it.
+    let after = screen(&terminal);
+    assert!(
+        after
+            .lines()
+            .nth(name_row)
+            .unwrap()
+            .contains("- Bash git log")
+    );
+    assert!(after.lines().nth(name_row + 1).unwrap().contains("╷"));
+    assert!(after.lines().nth(name_row + 2).unwrap().contains("OUT"));
+    // Collapsing brings the name back to the same row again.
+    click(&mut app, 4, name_row as u16);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(
+        screen(&terminal)
+            .lines()
+            .nth(name_row)
+            .unwrap()
+            .contains("$ Bash git log")
+    );
+}
+
+#[test]
 fn expanded_results_are_plain_text_and_can_scroll_through_all_rows() {
     let mut app = app();
     let output = (0..100)
@@ -216,13 +266,15 @@ fn expanded_results_are_plain_text_and_can_scroll_through_all_rows() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("row-099 **literal** `code`"));
-    let last_row = screen(&terminal)
-        .lines()
-        .position(|line| line.contains("row-099"))
-        .unwrap() as u16;
-    assert_eq!(terminal.backend().buffer()[(2, last_row)].symbol(), "│");
-    assert_eq!(screen(&terminal).matches('╷').count(), 0);
+    // The details unfold below the name, which keeps its row on screen.
+    let text = screen(&terminal);
+    assert!(text.lines().next().unwrap().contains("- Bash git log"));
+    assert!(text.contains("row-000 **literal** `code`"));
+    assert!(!text.contains("row-099"));
+    assert_eq!(text.matches('╷').count(), 1);
+    assert_eq!(terminal.backend().buffer()[(2, 1)].symbol(), "╷");
+    assert_eq!(terminal.backend().buffer()[(2, 17)].symbol(), "│");
+    assert!(!text.contains('╵'));
     app.scroll_from_bottom = 20;
     terminal
         .draw(|frame| render::render(frame, &mut app))

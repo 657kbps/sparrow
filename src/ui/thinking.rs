@@ -26,7 +26,7 @@ pub fn heading(item: &ConversationItem, expanded: bool, now: u64) -> String {
     let start = item.started_at.unwrap_or(now);
     if item.status.as_deref() == Some("running") {
         let elapsed = now.saturating_sub(start);
-        format!("{} Thought · {}", spinner(elapsed), duration(elapsed))
+        format!("{} Thinking · {}", spinner(elapsed), duration(elapsed))
     } else {
         format!(
             "{} Thought · {}",
@@ -55,7 +55,7 @@ mod tests {
             assert_eq!(
                 heading(&item, false, 100 + elapsed),
                 format!(
-                    "{} Thought · {}",
+                    "{} Thinking · {}",
                     FRAMES[index as usize % 10],
                     duration(elapsed)
                 )
@@ -64,7 +64,7 @@ mod tests {
     }
 
     #[test]
-    fn the_live_timer_ticks_with_the_thought_label() {
+    fn the_live_timer_ticks_with_the_thinking_label() {
         let item = running();
         for (elapsed, timer) in [
             (0, "0.1s"),
@@ -77,9 +77,18 @@ mod tests {
         ] {
             assert_eq!(
                 heading(&item, false, 100 + elapsed),
-                format!("{} Thought · {timer}", spinner(elapsed))
+                format!("{} Thinking · {timer}", spinner(elapsed))
             );
         }
+    }
+
+    #[test]
+    fn finished_thoughts_drop_the_progress_tense() {
+        let mut item = running();
+        item.status = Some("success".into());
+        item.finished_at = Some(2_100);
+        assert_eq!(heading(&item, false, 3_000), "+ Thought · 2.0s");
+        assert_eq!(heading(&item, true, 3_000), "- Thought · 2.0s");
     }
 
     #[test]

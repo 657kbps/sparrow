@@ -34,7 +34,6 @@ const VERBS: &[&str] = &[
     "Channelling",
     "Choreographing",
     "Churning",
-    "Clauding",
     "Coalescing",
     "Cogitating",
     "Combobulating",
@@ -72,6 +71,7 @@ const VERBS: &[&str] = &[
     "Flowing",
     "Flummoxing",
     "Fluttering",
+    "Flying",
     "Forging",
     "Forming",
     "Frolicking",
@@ -169,7 +169,6 @@ const VERBS: &[&str] = &[
     "Symbioting",
     "Synthesizing",
     "Tempering",
-    "Thinking",
     "Thundering",
     "Tinkering",
     "Tomfoolering",
@@ -297,6 +296,13 @@ pub(super) fn spinner(elapsed: u64) -> &'static str {
 mod tests {
     use super::*;
     use crate::ui::render_test::app;
+
+    #[test]
+    fn verbs_never_reuse_thinking_labels_and_include_flying() {
+        assert!(VERBS.contains(&"Flying"));
+        assert!(!VERBS.contains(&"Thinking"));
+        assert!(!VERBS.contains(&"Clauding"));
+    }
 
     #[test]
     fn spinner_alternates_every_hundred_ms_and_repeats_the_endpoints() {

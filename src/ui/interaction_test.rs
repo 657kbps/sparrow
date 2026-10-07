@@ -223,6 +223,13 @@ fn expanded_thinking_body_collapses_even_when_the_header_is_scrolled_out() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
+    // The header keeps its row while the body unfolds below it.
+    assert!(screen(&terminal).contains("Thought content"));
+    assert!(screen(&terminal).contains("- Thought ·"));
+    app.scroll_from_bottom = 0;
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
     assert!(screen(&terminal).contains("Thought content"));
     assert!(!screen(&terminal).contains("Thought ·"));
     app.handle(
@@ -312,7 +319,7 @@ fn thinking_lifecycle_and_tool_titles_follow_the_confirmed_design() {
     let running = screen(&terminal);
     // The live timer follows the label on the same line, spinner included.
     let heading = running.lines().next().unwrap().trim_end();
-    assert!(heading.contains(" Thought · "));
+    assert!(heading.contains(" Thinking · "));
     assert!(heading.ends_with('s'));
     assert!(!running.contains("+ Thought") && !running.contains("- Thought"));
     app.state.items[0].status = Some("success".into());

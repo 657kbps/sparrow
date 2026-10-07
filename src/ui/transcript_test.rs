@@ -100,10 +100,10 @@ fn running_thinking_recomputes_its_inline_timer_on_every_tick() {
     cache.update_at(&state, area, &mut scroll, 1_100);
     assert_eq!(cache.active, [0]);
     let first = cache.blocks[0].heading.clone().unwrap().to_string();
-    assert_eq!(first, "⠹ Thought · 1.0s");
+    assert_eq!(first, "⠹ Thinking · 1.0s");
     cache.update_at(&state, area, &mut scroll, 2_100);
     let second = cache.blocks[0].heading.clone().unwrap().to_string();
-    assert_eq!(second, "⠴ Thought · 2.0s");
+    assert_eq!(second, "⠴ Thinking · 2.0s");
 }
 
 #[test]
@@ -222,64 +222,42 @@ fn binary_search_matches_linear_visibility_and_ignores_large_offscreen_histories
 }
 
 #[test]
-fn jump_to_prev_message_lands_on_each_user_or_agent_top_and_skips_tool_blocks() {
+fn jump_to_prev_message_walks_user_messages_and_each_turns_final_message() {
     let mut state = app().state;
+    let mut worked = item("notice", "Worked for 1.0s");
+    worked.status = Some("worked".into());
     state.items = vec![
-        item("user", "one\n1"),
-        item("assistant", "two\n2"),
+        item("user", "A\nline\nline\nline"),
+        item("assistant", "B"),
         serde_json::from_value(json!({"kind":"toolCall", "text":"", "toolName":"bash",
-            "output":"out\n".repeat(6), "status":"success"}))
+            "output":"out\n".repeat(4), "status":"success"}))
         .unwrap(),
-        item("assistant", "three\n3"),
-        item("user", "four\n4"),
+        item("assistant", "C"),
+        item("assistant", "D"),
+        worked,
+        item("user", "E\nline\nline\nline"),
+        item("assistant", "F"),
+        item("assistant", "G\n\nG\n\nG\n\nG\n\nG"),
     ];
     let mut cache = TranscriptCache::default();
     let mut scroll = 0;
-    let area = Rect::new(0, 0, 40, 6);
+    let area = Rect::new(0, 0, 40, 8);
     cache.update_at(&state, area, &mut scroll, 0);
-    assert_eq!(cache.total, cache.ends.last().copied().unwrap());
-
-    // Top of each user/agent block in document order.
-    let tops: Vec<usize> = cache
-        .ends
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &end)| {
-            let top = if index == 0 { 0 } else { cache.ends[index - 1] };
-            (top < end
-                && matches!(
-                    cache.blocks[index].item.kind,
-                    ItemKind::User | ItemKind::Assistant
-                ))
-            .then_some(top)
-        })
-        .collect();
-    assert_eq!(tops.len(), 4);
-
-    // From the bottom, walking up lands on user/agent tops and then stops at the first.
-    let mut scroll = 0;
-    let mut landed: Vec<usize> = Vec::new();
-    while let Some(next) = cache.jump_to_prev_message(scroll, area) {
-        assert!(next > scroll, "{landed:?}");
-        scroll = next;
-        landed.push(scroll);
+    let top = |index: usize| if index == 0 { 0 } else { cache.ends[index - 1] };
+    // A and E are user messages; D and G close their turns. B, C and F are
+    // intermediate agent messages and the notice trails the ending message:
+    // all four are skipped, so each jump lands on the target before them.
+    let targets = [top(0), top(4), top(6), top(8)];
+    for pair in targets.windows(2).rev() {
+        assert_eq!(
+            cache.jump_to_prev_message(cache.scroll_for_top(pair[1], area), area),
+            Some(cache.scroll_for_top(pair[0], area)),
+        );
     }
-    assert!(!landed.is_empty());
-    // The final resting scroll puts the earliest message top at the viewport top.
-    assert_eq!(landed.last(), Some(&cache.scroll_for_top(tops[0], area)));
-    // Each step moves up to exactly one earlier message top: no skips, no repeats.
-    let indices: Vec<usize> = landed
-        .iter()
-        .map(|scroll| {
-            tops.iter()
-                .position(|&top| cache.scroll_for_top(top, area) == *scroll)
-                .expect("landing is a user/agent message top")
-        })
-        .collect();
-    for pair in indices.windows(2) {
-        assert_eq!(pair[1] + 1, pair[0], "{indices:?}");
-    }
-    assert_eq!(*indices.last().unwrap(), 0, "{indices:?}");
+    assert_eq!(
+        cache.jump_to_prev_message(cache.scroll_for_top(targets[0], area), area),
+        None
+    );
 }
 
 #[test]

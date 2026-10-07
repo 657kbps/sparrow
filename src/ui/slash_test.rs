@@ -179,6 +179,39 @@ fn paging_moves_the_selection_and_spares_the_message_list() {
 }
 
 #[test]
+fn enter_on_worktree_selection_completes_the_name_but_never_sends_it_empty() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    press(&mut app, &tx, KeyCode::Char('/'));
+    press(&mut app, &tx, KeyCode::Char('w'));
+    press(&mut app, &tx, KeyCode::Enter);
+    // Selecting /worktree behaves like Tab: the command needs trailing input,
+    // so the menu fills the name and lets the user type the arguments.
+    assert_eq!(app.editor.lines(), &["/worktree"]);
+    assert!(rx.try_recv().is_err());
+    assert!(!menu_shown(&mut app));
+    app.editor.insert_str(" fix the bug");
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(
+        matches!(rx.try_recv().unwrap(), Command::Prompt(text) if text == "/worktree fix the bug")
+    );
+}
+
+#[test]
+fn typed_worktree_lines_still_submit_directly() {
+    for text in ["/worktree", "/worktree fix the bug", "/worktrees"] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.editor.insert_str(text);
+        press(&mut app, &tx, KeyCode::Enter);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Command::Prompt(sent) if sent == text),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
 fn escape_closes_menu_without_losing_input_and_editing_reopens_it() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();
