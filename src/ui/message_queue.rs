@@ -129,6 +129,7 @@ impl App {
         } else if !self.queue.messages.is_empty() {
             self.queue.expanded = true;
             self.slash = super::slash::Menu::default();
+            self.mention = super::mention::Menu::default();
             self.selection.clear();
         }
     }
@@ -152,6 +153,7 @@ impl App {
             self.queue.editing = Some(self.queue.selected);
             self.input_history.reset();
             self.slash = super::slash::Menu::default();
+            self.mention = super::mention::Menu::default();
         }
     }
 
@@ -178,6 +180,7 @@ impl App {
         self.queue.paused = false;
         self.input_history.reset();
         self.slash = super::slash::Menu::default();
+        self.mention = super::mention::Menu::default();
     }
 
     pub(super) fn restore_last_queued(&mut self) {
@@ -189,6 +192,7 @@ impl App {
             self.editor = draft;
             self.input_history.reset();
             self.slash = super::slash::Menu::default();
+            self.mention = super::mention::Menu::default();
         }
     }
 

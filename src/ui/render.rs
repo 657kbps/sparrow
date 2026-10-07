@@ -149,8 +149,10 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     );
     if !app.queue.expanded && app.queue.editing.is_none() {
         super::slash::sync(app);
+        super::mention::sync(app);
     } else {
         app.slash = super::slash::Menu::default();
+        app.mention = super::mention::Menu::default();
     }
     // The candidate popup floats over the transcript and the working band and
     // ends at the input panel: it is a layer above the band, never stacked on
@@ -181,7 +183,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     // The popup covers messages without changing their viewport or scroll anchor.
     // Its rows below the viewport hide the working band instead, so only the
     // covered transcript rows leave the selectable region.
-    let popup = super::slash::popup(app);
+    let popup = menu_popup(app);
     if !popup.is_empty() {
         selectable[0].height = popup
             .y
@@ -227,7 +229,22 @@ fn draw_working_band(frame: &mut Frame, app: &mut App, area: Rect) {
 fn draw_menu(frame: &mut Frame, app: &mut App) {
     // Draw last, above messages, selection highlights and notices.
     let area = super::slash::popup(app);
-    app.slash.draw(frame, area);
+    if !area.is_empty() {
+        app.slash.draw(frame, area);
+    } else {
+        app.mention.draw(frame, super::mention::popup(app));
+    }
+}
+
+/// The candidate popup currently on screen. Slash commands and `@` file
+/// mentions share the menu layer and placement, and never show at once.
+pub(super) fn menu_popup(app: &App) -> Rect {
+    let slash = super::slash::popup(app);
+    if slash.is_empty() {
+        super::mention::popup(app)
+    } else {
+        slash
+    }
 }
 
 /// Blank columns added on each side of the toast label.

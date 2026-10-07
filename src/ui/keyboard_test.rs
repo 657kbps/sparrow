@@ -387,6 +387,39 @@ fn escape_aborts_only_running_generation_and_the_band_clears_on_the_next_turn() 
 }
 
 #[test]
+fn session_paging_flips_the_view_and_keeps_the_selection_on_its_row() {
+    use crate::protocol::SessionSummary;
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = app();
+    app.screen = Screen::Sessions {
+        entries: (0..30)
+            .map(|index| SessionSummary {
+                id: format!("id{index:02}"),
+                title: format!("session {index:02}"),
+                updated_at: index as f64,
+            })
+            .collect(),
+        selected: 0,
+        loading: false,
+        scroll: 0,
+        rows: 10,
+    };
+    press(&mut app, &tx, KeyCode::PageDown);
+    press(&mut app, &tx, KeyCode::PageDown);
+    press(&mut app, &tx, KeyCode::PageDown);
+    press(&mut app, &tx, KeyCode::PageUp);
+    let Screen::Sessions {
+        selected, scroll, ..
+    } = &app.screen
+    else {
+        panic!("session list closed");
+    };
+    // The last page parks the selection on the final entry; paging back keeps
+    // it on its screen row, so it lands on the tenth entry of the middle page.
+    assert_eq!((*selected, *scroll), (19, 10));
+}
+
+#[test]
 fn steering_clears_the_abort_warning_without_showing_it_for_the_new_turn() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();

@@ -103,6 +103,24 @@ impl Draft {
         self.edit(|area| area.insert_str(text))
     }
 
+    /// Splice `text` in place of `chars` characters before the cursor, like a
+    /// candidate menu completing its token. The delete and the insert stay
+    /// separate native edits, exactly like a selection replacement.
+    pub(super) fn replace_before_cursor(&mut self, chars: usize, text: &str) -> bool {
+        if chars == 0 && text.is_empty() {
+            return false;
+        }
+        self.edit(|area| {
+            // `TextArea::delete_str` eats characters after the cursor.
+            for _ in 0..chars {
+                area.move_cursor(CursorMove::Back);
+            }
+            let deleted = area.delete_str(chars);
+            let inserted = area.insert_str(text);
+            deleted || inserted
+        })
+    }
+
     pub fn insert_newline(&mut self) {
         self.edit(|area| {
             area.insert_newline();
@@ -456,6 +474,33 @@ mod tests {
         assert!(area.redo());
         assert!(area.redo());
         assert_eq!(area.expanded_text(), "[paste #1 +12 lines]");
+    }
+
+    #[test]
+    fn replace_before_cursor_splices_like_a_selection_replacement() {
+        let mut area = draft();
+        area.insert_str("see @ma");
+        assert!(area.replace_before_cursor(2, "src/main.rs "));
+        assert_eq!(area.lines().join("\n"), "see @src/main.rs ");
+        assert!(!area.replace_before_cursor(0, ""));
+        // The delete and the insert undo separately, then redo.
+        assert!(area.undo());
+        assert_eq!(area.lines().join("\n"), "see @");
+        assert!(area.undo());
+        assert_eq!(area.lines().join("\n"), "see @ma");
+        assert!(area.redo());
+        assert!(area.redo());
+        assert_eq!(area.lines().join("\n"), "see @src/main.rs ");
+    }
+
+    #[test]
+    fn replacing_before_the_cursor_keeps_paste_metadata_attached() {
+        let mut pastes = Pastes::default();
+        let mut area = draft();
+        pastes.insert(&mut area, &text(12));
+        area.insert_str(" @ma");
+        assert!(area.replace_before_cursor(2, "src/ "));
+        assert_eq!(area.expanded_text(), format!("{} @src/ ", text(12)));
     }
 
     #[test]

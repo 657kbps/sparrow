@@ -98,6 +98,12 @@ pub(super) fn action(text: &str) -> Option<Action> {
 pub(super) struct Menu {
     query: Option<String>,
     selected: usize,
+    /// Index of the first entry the viewport shows. Paging moves the viewport
+    /// itself, so the selection can leave its row; arrows pull it back with
+    /// minimum movement.
+    scroll: usize,
+    /// Entry rows the viewport last showed; the PageUp/PageDown step.
+    rows: usize,
     dismissed: bool,
     prompts: Vec<PromptCommand>,
     marquee: Option<Marquee>,
@@ -116,6 +122,7 @@ impl Menu {
             self.prompts = prompts.to_vec();
             self.marquee = None;
             self.selected = 0;
+            self.scroll = 0;
             self.dismissed = false;
         }
         let query = editor.lines().first().filter(|text| {
@@ -128,6 +135,7 @@ impl Menu {
             self.query = query.cloned();
             self.marquee = None;
             self.selected = 0;
+            self.scroll = 0;
             self.dismissed = false;
         }
     }
@@ -210,7 +218,9 @@ impl Menu {
         let name_width = self.name_width(area.width);
         let mut animating = false;
         let rows = usize::from(menu.rows.height);
-        let offset = self.selected.saturating_add(1).saturating_sub(rows);
+        self.rows = rows;
+        self.scroll = super::paging::follow(self.selected, self.scroll, rows, entries.len());
+        let offset = self.scroll;
         for (index, entry) in entries.iter().enumerate().skip(offset).take(rows) {
             let selected = index == self.selected;
             let Some(row) = menu.row(frame, index - offset, selected) else {
@@ -417,6 +427,19 @@ pub(super) fn handle(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Down => {
             app.slash.selected = (app.slash.selected + 1) % entries.len();
+            app.slash.marquee = None;
+        }
+        // Like the session list, and never the message viewport behind the menu.
+        KeyCode::PageUp | KeyCode::PageDown => {
+            let (selected, scroll) = super::paging::page(
+                app.slash.selected,
+                app.slash.scroll,
+                app.slash.rows,
+                entries.len(),
+                key.code == KeyCode::PageDown,
+            );
+            app.slash.selected = selected;
+            app.slash.scroll = scroll;
             app.slash.marquee = None;
         }
         KeyCode::Esc => app.slash.dismissed = true,

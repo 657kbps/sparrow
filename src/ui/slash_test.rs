@@ -153,6 +153,24 @@ fn prefix_selection_routes_all_supported_commands_and_clears_only_on_acknowledge
 }
 
 #[test]
+fn paging_moves_the_selection_and_spares_the_message_list() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.items = vec![long_message()];
+    app.editor.insert_str("/");
+    draw(&mut app);
+    // Seven commands fit one page: the flip parks the selection on the last row.
+    press(&mut app, &tx, KeyCode::PageDown);
+    assert_eq!(app.scroll_from_bottom, 0);
+    press(&mut app, &tx, KeyCode::Tab);
+    assert_eq!(app.editor.lines(), &["/worktree"]);
+    assert!(rx.try_recv().is_err());
+    // Without a candidate menu the keys scroll the message list again.
+    press(&mut app, &tx, KeyCode::PageUp);
+    assert_eq!(app.scroll_from_bottom, usize::from(super::SCROLL_LINES));
+}
+
+#[test]
 fn escape_closes_menu_without_losing_input_and_editing_reopens_it() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();

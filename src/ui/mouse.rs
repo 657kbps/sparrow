@@ -6,7 +6,7 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
         return;
     }
     let position = (mouse.column, mouse.row).into();
-    let over_menu = super::slash::popup(app).contains(position);
+    let over_menu = super::render::menu_popup(app).contains(position);
     // The popup is a layer above the working band: clicks on covered band rows
     // belong to the popup, not to the hidden hit targets underneath it.
     if !over_menu

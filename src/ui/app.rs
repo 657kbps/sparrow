@@ -60,6 +60,7 @@ pub struct App {
     /// Monotonic paste IDs; the editor owns the hidden content of its draft.
     pub(super) pastes: Pastes,
     pub(super) slash: super::slash::Menu,
+    pub(super) mention: super::mention::Menu,
     pub(super) git_branch: Option<String>,
     /// Columns of the path label hidden on the right; zero keeps the leaf visible.
     pub(super) path_scroll: usize,
@@ -103,6 +104,7 @@ impl App {
             working: super::working::Working::default(),
             pastes: Pastes::default(),
             slash: super::slash::Menu::default(),
+            mention: super::mention::Menu::default(),
             git_branch: None,
             path_scroll: 0,
             path_limit: 0,
@@ -164,6 +166,7 @@ impl App {
                 | Action::Session
         ) {
             self.slash = super::slash::Menu::default();
+            self.mention = super::mention::Menu::default();
         }
         match action {
             Action::Prompt | Action::Compact => {
@@ -360,6 +363,7 @@ impl App {
         if new_session {
             self.queue = super::message_queue::MessageQueue::default();
             self.slash = super::slash::Menu::default();
+            self.mention = super::mention::Menu::default();
             self.input_history.reset();
             self.mcp_pending = false;
             if matches!(self.screen, Screen::Mcp { .. }) {
@@ -437,6 +441,7 @@ impl App {
         if self.clipboard_copy_pending {
             self.clipboard_copy_pending = false;
             self.slash = super::slash::Menu::default();
+            self.mention = super::mention::Menu::default();
             self.editor = editor();
             self.input_history.reset();
         }

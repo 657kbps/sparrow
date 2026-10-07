@@ -13,6 +13,9 @@ pub(super) struct CandidateMenu {
     pub rows: Rect,
 }
 
+/// A candidate menu shows at most this many entry rows; scrolling reveals the rest.
+pub const MAX_ROWS: usize = 10;
+
 pub(super) struct CandidateRow {
     pub content: Rect,
     pub primary: Style,
@@ -20,13 +23,14 @@ pub(super) struct CandidateRow {
 }
 
 impl CandidateMenu {
-    /// Preferred height including the edge. A one-row viewport drops the edge
-    /// rather than hiding its only entry; an empty menu reserves no space.
+    /// Preferred height including the edge, showing at most [`MAX_ROWS`]
+    /// entries. A one-row viewport drops the edge rather than hiding its only
+    /// entry; an empty menu reserves no space.
     pub fn height(entries: usize) -> u16 {
         if entries == 0 {
             0
         } else {
-            entries.saturating_add(1).min(usize::from(u16::MAX)) as u16
+            entries.min(MAX_ROWS).saturating_add(1) as u16
         }
     }
 
@@ -124,7 +128,9 @@ mod tests {
     fn empty_and_tiny_menus_keep_rows_and_padding_safe() {
         assert_eq!(CandidateMenu::height(0), 0);
         assert_eq!(CandidateMenu::height(1), 2);
-        assert_eq!(CandidateMenu::height(usize::MAX), u16::MAX);
+        assert_eq!(CandidateMenu::height(10), 11);
+        assert_eq!(CandidateMenu::height(11), 11);
+        assert_eq!(CandidateMenu::height(usize::MAX), 11);
         let mut terminal = Terminal::new(TestBackend::new(4, 4)).unwrap();
         for width in 0..=4 {
             for height in 0..=4 {

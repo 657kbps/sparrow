@@ -31,6 +31,9 @@ mod markdown_emphasis;
 mod mcp;
 #[cfg(test)]
 mod mcp_test;
+mod mention;
+#[cfg(test)]
+mod mention_test;
 mod message;
 mod message_layout;
 mod message_queue;
@@ -39,6 +42,7 @@ mod message_queue_test;
 mod message_view;
 mod mouse;
 mod overlays;
+mod paging;
 #[cfg(test)]
 mod panel_test;
 mod paste;
