@@ -267,7 +267,8 @@ fn context_label(app: &App) -> Line<'static> {
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     if app.rewind.is_some() {
         frame.render_widget(
-            Paragraph::new("Up/Down: select  Esc: close  Enter: rewind").style(Theme::muted()),
+            Paragraph::new("Up/Down: select  PgUp/PgDn: page  Esc: close  Enter: rewind")
+                .style(Theme::muted()),
             area,
         );
         return;

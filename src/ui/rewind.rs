@@ -89,6 +89,10 @@ pub(super) struct Menu {
     /// Newest first: the usual rewind target is the latest message.
     entries: Vec<Entry>,
     selected: usize,
+    /// First visible entry; paging moves the viewport as well as the selection.
+    scroll: usize,
+    /// Entry rows last drawn; paging adapts to the terminal height.
+    rows: usize,
 }
 
 impl Menu {
@@ -112,6 +116,8 @@ impl Menu {
         (!entries.is_empty()).then_some(Self {
             entries,
             selected: 0,
+            scroll: 0,
+            rows: 0,
         })
     }
 }
@@ -143,9 +149,7 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
     if app.rewind.is_none() {
         return false;
     }
-    let step = match key.code {
-        KeyCode::Up => -1,
-        KeyCode::Down => 1,
+    match key.code {
         KeyCode::Esc => {
             app.rewind = None;
             return true;
@@ -154,16 +158,29 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
             select(app, commands);
             return true;
         }
-        _ => {
-            // Typing must not refill the hidden draft the picker replaces.
-            return true;
-        }
-    };
+        _ => {}
+    }
     if key.modifiers.is_empty()
         && let Some(menu) = app.rewind.as_mut()
     {
-        let count = menu.entries.len() as isize;
-        menu.selected = (menu.selected as isize + step).rem_euclid(count) as usize;
+        let count = menu.entries.len();
+        match key.code {
+            KeyCode::Up => menu.selected = (menu.selected + count - 1) % count,
+            KeyCode::Down => menu.selected = (menu.selected + 1) % count,
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let (selected, scroll) = super::paging::page(
+                    menu.selected,
+                    menu.scroll,
+                    menu.rows,
+                    count,
+                    key.code == KeyCode::PageDown,
+                );
+                menu.selected = selected;
+                menu.scroll = scroll;
+            }
+            // Typing must not refill the hidden draft the picker replaces.
+            _ => {}
+        }
     }
     true
 }
@@ -212,9 +229,9 @@ impl Menu {
         }
         let chrome = CandidateMenu::draw(frame, area);
         let rows = usize::from(chrome.rows.height);
-        // The viewport follows the selection, keeping it on the last visible row
-        // while walking past the bottom edge.
-        let offset = self.selected.saturating_add(1).saturating_sub(rows);
+        self.rows = rows;
+        self.scroll = super::paging::follow(self.selected, self.scroll, rows, self.entries.len());
+        let offset = self.scroll;
         for (index, entry) in self.entries.iter().enumerate().skip(offset).take(rows) {
             let Some(row) = chrome.row(frame, index - offset, index == self.selected) else {
                 continue;

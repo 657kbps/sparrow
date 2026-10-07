@@ -80,6 +80,111 @@ fn menu_shows_at_most_ten_messages_and_scrolls_the_selection_into_view() {
 }
 
 #[test]
+fn paging_flips_whole_pages_and_keeps_the_selection_on_its_screen_row() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.items = (0..30)
+        .map(|index| item("user", &format!("message{index:02}")))
+        .collect();
+    assert!(super::rewind::open(&mut app));
+    draw_menu(&mut app, 30);
+    // Move off row zero: paging should preserve this screen row.
+    for _ in 0..2 {
+        press(&mut app, &tx, KeyCode::Down);
+    }
+    draw_menu(&mut app, 30);
+    press(&mut app, &tx, KeyCode::PageDown);
+    let shown = draw_menu(&mut app, 30);
+    assert_eq!(shown.first().unwrap(), "message19");
+    assert_eq!(shown.last().unwrap(), "message10");
+    press(&mut app, &tx, KeyCode::PageDown);
+    let shown = draw_menu(&mut app, 30);
+    assert_eq!(shown.first().unwrap(), "message09");
+    assert_eq!(shown.last().unwrap(), "message00");
+    press(&mut app, &tx, KeyCode::PageUp);
+    assert_eq!(draw_menu(&mut app, 30).first().unwrap(), "message19");
+    assert_eq!(app.scroll_from_bottom, 0);
+    assert!(rx.try_recv().is_err());
+    press(&mut app, &tx, KeyCode::Enter);
+    // Row two of the middle page is the user message with index 17.
+    assert_eq!(app.editor.lines(), &["message17"]);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Rewind { index: 17 }
+    ));
+}
+
+#[test]
+fn paging_clamps_at_boundaries_for_full_partial_and_short_lists() {
+    use KeyCode::{PageDown, PageUp};
+    let cases: &[(usize, &[KeyCode], usize)] = &[
+        (30, &[PageUp, PageUp], 29),
+        (30, &[PageDown, PageDown, PageDown, PageDown], 0),
+        (30, &[PageDown, PageDown, PageDown, PageUp], 10),
+        (23, &[PageDown, PageDown], 9),
+        (23, &[PageDown, PageDown, PageDown], 0),
+        (3, &[PageDown, PageDown], 0),
+        (3, &[PageDown, PageUp, PageUp], 2),
+        (1, &[PageDown, PageUp], 0),
+    ];
+    for &(count, keys, expected) in cases {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.state.items = (0..count)
+            .map(|index| item("user", &format!("message{index:02}")))
+            .collect();
+        assert!(super::rewind::open(&mut app));
+        draw_menu(&mut app, 30);
+        for &key in keys {
+            press(&mut app, &tx, key);
+            let shown = draw_menu(&mut app, 30);
+            assert_eq!(shown.len(), count.min(10));
+            assert_eq!(app.scroll_from_bottom, 0);
+            assert!(rx.try_recv().is_err());
+        }
+        press(&mut app, &tx, KeyCode::Enter);
+        assert_eq!(app.editor.lines(), &[format!("message{expected:02}")]);
+        assert!(
+            matches!(
+                rx.try_recv().unwrap(),
+                Command::Rewind { index } if index == expected
+            ),
+            "count={count}, keys={keys:?}"
+        );
+    }
+}
+
+#[test]
+fn paging_uses_the_visible_row_count_after_terminal_resizes() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.items = (0..40)
+        .map(|index| item("user", &format!("message{index:02}")))
+        .collect();
+    assert!(super::rewind::open(&mut app));
+    let rows = draw_menu(&mut app, 8).len();
+    assert!(rows > 0 && rows < 10);
+    press(&mut app, &tx, KeyCode::PageDown);
+    let shown = draw_menu(&mut app, 8);
+    assert_eq!(shown.first().unwrap(), &format!("message{:02}", 39 - rows));
+    assert_eq!(shown.len(), rows);
+    // Growing the viewport updates the page step to ten, not the old height.
+    assert_eq!(draw_menu(&mut app, 30).len(), 10);
+    press(&mut app, &tx, KeyCode::PageDown);
+    let shown = draw_menu(&mut app, 30);
+    let expected = 39 - rows - 10;
+    assert_eq!(shown.first().unwrap(), &format!("message{expected:02}"));
+    assert_eq!(app.scroll_from_bottom, 0);
+    assert!(rx.try_recv().is_err());
+    press(&mut app, &tx, KeyCode::Enter);
+    assert_eq!(app.editor.lines(), &[format!("message{expected:02}")]);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Rewind { index } if index == expected
+    ));
+}
+
+#[test]
 fn menu_shrinks_to_the_available_height_and_keeps_the_selection_visible() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = app();
