@@ -107,6 +107,81 @@ async fn lazy_credentials_and_session_lifecycle() {
     }
     service.close().await.unwrap();
 }
+#[tokio::test]
+async fn deleting_sessions_removes_snapshots_and_replaces_the_active_one() {
+    let home = tempfile::tempdir().unwrap();
+    let (_, mut models) = super::config::load(home.path()).await.unwrap();
+    for provider in models.providers.values_mut() {
+        provider.api_key = Some("$SPARROW_DEFINITELY_MISSING_KEY_TEST".into());
+    }
+    tokio::fs::write(
+        home.path().join(".config/sparrow/models.json"),
+        serde_json::to_vec(&models).unwrap(),
+    )
+    .await
+    .unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    let store = super::session::Store::new(home.path(), home.path());
+    service
+        .call("agent.prompt", json!({"text":"first"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let original = state(&service).await.session_id;
+    service.call("session.new", json!({})).await.unwrap();
+    service
+        .call("agent.prompt", json!({"text":"second"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let current = state(&service).await.session_id;
+
+    // Deleting an inactive session leaves the active one untouched.
+    if let Response::Sessions(sessions) = service
+        .call("session.delete", json!({"id":original}))
+        .await
+        .unwrap()
+    {
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, current);
+    } else {
+        panic!();
+    }
+    assert_eq!(state(&service).await.session_id, current);
+    assert!(store.load(Some(&original)).await.is_err());
+    assert_eq!(store.load(None).await.unwrap().unwrap().id, current);
+
+    // Deleting the active session starts a fresh one and keeps the file gone:
+    // the switch saves the old snapshot first, so the delete must outlive it.
+    if let Response::Sessions(sessions) = service
+        .call("session.delete", json!({"id":current}))
+        .await
+        .unwrap()
+    {
+        assert!(sessions.is_empty());
+    } else {
+        panic!();
+    }
+    assert_ne!(state(&service).await.session_id, current);
+    assert!(store.load(Some(&current)).await.is_err());
+    assert!(store.load(None).await.unwrap().is_none());
+
+    // Deleting twice stays quiet; malformed IDs are rejected.
+    assert!(
+        service
+            .call("session.delete", json!({"id":original}))
+            .await
+            .is_ok()
+    );
+    assert!(
+        service
+            .call("session.delete", json!({"id":"../etc"}))
+            .await
+            .is_err()
+    );
+    service.close().await.unwrap();
+}
 
 struct MockState {
     count: std::sync::atomic::AtomicUsize,

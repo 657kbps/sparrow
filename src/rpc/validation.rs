@@ -83,7 +83,7 @@ pub fn validate(method: &str, params: Option<Value>) -> Result<Value, RpcError> 
             let p: Prompt = parse(&params)?;
             require(!p.text.trim().is_empty() && p.text.encode_utf16().count() <= 1_000_000)?;
         }
-        "session.resume" => {
+        "session.resume" | "session.delete" => {
             let p: Resume = parse(&params)?;
             require(uuid::Uuid::parse_str(&p.id).is_ok())?;
         }
@@ -152,6 +152,8 @@ mod tests {
             ("agent.reload", json!({"force":true})),
             ("agent.compact", json!({"force":true})),
             ("session.resume", json!({"id":"../file"})),
+            ("session.delete", json!({"id":"../file"})),
+            ("session.delete", json!({})),
             ("agent.prompt", json!({"text":" "})),
             ("agent.steer", json!({"text":" "})),
             ("agent.steer", json!({"text":"next", "extra":true})),
@@ -165,6 +167,13 @@ mod tests {
             assert_eq!(validate(method, Some(params)).unwrap_err().code, -32602);
         }
         assert!(validate("agent.steer", Some(json!({"text":"next"}))).is_ok());
+        assert!(
+            validate(
+                "session.delete",
+                Some(json!({"id": uuid::Uuid::new_v4().to_string()}))
+            )
+            .is_ok()
+        );
         assert!(validate("agent.state", None).is_ok());
         assert!(validate("agent.compact", None).is_ok());
         assert!(validate("agent.reload", None).is_ok());

@@ -294,13 +294,13 @@ fn draw_notice(frame: &mut Frame, app: &mut App) {
     }
 }
 
-/// Blanks the leading half of a double-width symbol that the toast would split.
+/// Blanks the leading half of a double-width symbol that an overlay would split.
 ///
 /// When the toast starts on the trailing half of such a symbol, the terminal keeps painting
 /// the whole glyph over the toast, and the diff never repaints the covered column. Erasing the
 /// leading half turns that column into a plain cell the terminal redraws, so the toast starts
 /// on a clean edge.
-fn erase_split_wide_symbol(buffer: &mut Buffer, x: u16, y: u16) {
+pub(super) fn erase_split_wide_symbol(buffer: &mut Buffer, x: u16, y: u16) {
     if x <= buffer.area.x || !buffer.area.contains((x - 1, y).into()) {
         return;
     }

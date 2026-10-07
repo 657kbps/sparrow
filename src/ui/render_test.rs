@@ -729,8 +729,8 @@ fn session_list_scrolls_only_when_the_selection_reaches_a_visible_edge() {
         scroll: 0,
         rows: 0,
     };
-    // 80x7: two heading rows, three session rows, one blank row, one hint row.
-    let mut terminal = Terminal::new(TestBackend::new(80, 7)).unwrap();
+    // 80x8: two heading rows, three session rows, one blank row, two hint rows.
+    let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
     let text = press(&mut terminal, &mut app, KeyCode::Null);
     assert!(text.contains("Session 0") && text.contains("Session 2"));
     assert!(!text.contains("Session 3"));
@@ -786,7 +786,7 @@ fn selected_session_row_uses_the_picker_highlight_without_bold_text() {
         scroll: 0,
         rows: 0,
     };
-    let mut terminal = Terminal::new(TestBackend::new(80, 6)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 7)).unwrap();
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
@@ -828,8 +828,8 @@ fn session_list_pages_keep_the_selected_row_and_nearest_entry_at_the_ends() {
         scroll: 0,
         rows: 0,
     };
-    // 80x7: two heading rows, three session rows, one blank row, one hint row.
-    let mut terminal = Terminal::new(TestBackend::new(80, 7)).unwrap();
+    // 80x8: two heading rows, three session rows, one blank row, two hint rows.
+    let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
@@ -882,7 +882,7 @@ fn session_rows_mark_title_overflow_and_wrap_the_hint_with_shortcuts_intact() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    // Two heading rows, the entry inset two columns, and one hint row.
+    // Two heading rows, the entry inset two columns, and two hint rows.
     let row = screen(&terminal).lines().nth(2).unwrap().to_owned();
     assert!(row.starts_with("  TT"));
     assert!(row.contains(&format!("{}...", "T".repeat(56))));
@@ -896,9 +896,10 @@ fn session_rows_mark_title_overflow_and_wrap_the_hint_with_shortcuts_intact() {
     let text = screen(&terminal);
     assert!(text.contains("  Up/Down: select  "));
     assert!(text.contains("  PageUp/PageDown: page  "));
+    assert!(text.contains("  Delete: delete  "));
     assert!(text.contains("  Enter: resume  Esc: return  "));
     // One blank row separates the list from the hints.
-    assert!(text.lines().nth(6).unwrap().trim().is_empty());
+    assert!(text.lines().nth(5).unwrap().trim().is_empty());
 }
 
 #[test]

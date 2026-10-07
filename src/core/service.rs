@@ -231,6 +231,20 @@ impl Service {
             "agent.compact" => self.start_job(Job::Compact).await?,
             "agent.cancel" => self.cancel().await?,
             "session.new" => self.replace(None).await?,
+            "session.delete" => {
+                let id = params["id"].as_str().context("Missing session ID")?;
+                self.delete_session(id).await?;
+                let store = self
+                    .shared
+                    .data
+                    .lock()
+                    .await
+                    .as_ref()
+                    .context("Initialize the agent first")?
+                    .store
+                    .clone();
+                return Ok(Response::Sessions(store.list().await?));
+            }
             "session.resume" => {
                 self.replace(Some(params["id"].as_str().context("Missing session ID")?))
                     .await?
@@ -616,6 +630,30 @@ impl Service {
         }
         self.changed();
         Ok(())
+    }
+    // Deleting the active session also replaces it with a fresh one. replace()
+    // saves the old snapshot first, so the delete runs after it and the next
+    // save cannot resurrect the removed file.
+    async fn delete_session(&self, id: &str) -> Result<()> {
+        let active_id = {
+            let data = self.shared.data.lock().await;
+            let active = data.as_ref().context("Initialize the agent first")?;
+            ensure!(!active.busy, "Wait for the active operation to finish");
+            active.session.id.clone()
+        };
+        if active_id == id {
+            self.replace(None).await?;
+        }
+        let store = self
+            .shared
+            .data
+            .lock()
+            .await
+            .as_ref()
+            .context("Initialize the agent first")?
+            .store
+            .clone();
+        store.delete(id).await
     }
     async fn reload(&self) -> Result<()> {
         {

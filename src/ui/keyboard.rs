@@ -113,6 +113,7 @@ fn list_sessions(app: &mut App, commands: &mpsc::Sender<Command>) -> bool {
     if !app.send(commands, Command::ListSessions) {
         return false;
     }
+    app.confirm = None;
     app.screen = Screen::Sessions {
         entries: vec![],
         selected: 0,
@@ -124,6 +125,11 @@ fn list_sessions(app: &mut App, commands: &mpsc::Sender<Command>) -> bool {
 }
 
 fn overlay(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> bool {
+    // The delete confirmation is modal over the sessions list.
+    if app.confirm.is_some() && matches!(app.screen, Screen::Sessions { .. }) {
+        super::confirm::handle(app, code, commands);
+        return true;
+    }
     match &mut app.screen {
         Screen::Sessions {
             entries,
@@ -150,6 +156,14 @@ fn overlay(app: &mut App, code: KeyCode, commands: &mpsc::Sender<Command>) -> bo
             }
             KeyCode::Home => *selected = 0,
             KeyCode::End => *selected = entries.len().saturating_sub(1),
+            KeyCode::Delete => {
+                let opened = entries.get(*selected).map(|entry| {
+                    super::confirm::Confirm::new(entry.id.clone(), entry.title.clone())
+                });
+                if let Some(opened) = opened {
+                    app.confirm = Some(opened);
+                }
+            }
             KeyCode::Enter => {
                 if let Some(entry) = entries.get(*selected) {
                     let id = entry.id.clone();

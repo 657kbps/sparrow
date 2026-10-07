@@ -54,6 +54,9 @@ impl Request {
             Some(Command::ResumeSession(id)) => {
                 ("session.resume", json!({"id": id}), Some(Action::Session))
             }
+            Some(Command::DeleteSession(id)) => {
+                ("session.delete", json!({"id": id}), Some(Action::Catalog))
+            }
             Some(Command::CycleModel) => ("model.cycle", json!({}), Some(Action::Selection)),
             Some(Command::CycleThinking) => ("thinking.cycle", json!({}), Some(Action::Selection)),
             Some(Command::ListSessions) => ("session.list", json!({}), Some(Action::Catalog)),
@@ -205,6 +208,14 @@ mod tests {
             assert_eq!(request.params, json!({"text": "next"}));
             assert_eq!(request.action, Some(Action::QueuedPrompt));
         }
+    }
+
+    #[test]
+    fn deleting_a_session_targets_the_delete_method_and_refreshes_the_catalog() {
+        let request = Request::from_command(Some(Command::DeleteSession("target".into())));
+        assert_eq!(request.method, "session.delete");
+        assert_eq!(request.params, json!({"id": "target"}));
+        assert_eq!(request.action, Some(Action::Catalog));
     }
 
     #[test]

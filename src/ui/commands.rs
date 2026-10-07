@@ -24,6 +24,7 @@ pub(crate) enum Command {
     NewSession,
     ListSessions,
     ResumeSession(String),
+    DeleteSession(String),
     CycleModel,
     CycleThinking,
     Exit,

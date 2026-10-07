@@ -7,6 +7,9 @@ mod candidate_menu;
 mod clipboard;
 mod commands;
 mod compaction;
+mod confirm;
+#[cfg(test)]
+mod confirm_test;
 #[cfg(test)]
 mod diagnostic_test;
 mod display;

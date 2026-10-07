@@ -77,6 +77,12 @@ pub struct App {
     pub(super) pending_reload: bool,
     pub(super) mcp_pending: bool,
     pub(super) permission: super::permission::Dialog,
+    /// Delete confirmation over the sessions list; cleared on every screen change.
+    pub(super) confirm: Option<super::confirm::Confirm>,
+    /// Sessions removed from the list optimistically while their deletion is in
+    /// flight. A catalog snapshot taken before the deletion committed still
+    /// lists them; filtering keeps them from briefly reappearing.
+    pub(super) pending_delete: HashSet<String>,
     pending_reset: bool,
     pub screen: Screen,
     pub message_area: Rect,
@@ -117,6 +123,8 @@ impl App {
             pending_reload: false,
             mcp_pending: false,
             permission: super::permission::Dialog::default(),
+            confirm: None,
+            pending_delete: HashSet::new(),
             pending_reset: false,
             screen: Screen::Conversation,
             message_area: Rect::default(),
@@ -187,6 +195,7 @@ impl App {
             Action::Mcp => self.mcp_pending = false,
             Action::Session => {
                 self.pending_reset = false;
+                self.confirm = None;
                 self.queue = super::message_queue::MessageQueue::default();
                 self.editor = editor();
                 self.input_history.reset();
@@ -201,6 +210,14 @@ impl App {
 
     fn show_sessions(&mut self, entries: Vec<SessionSummary>) {
         self.connection_error = None;
+        // Once a snapshot omits a pending deletion, the removal is committed:
+        // stop filtering the id so later listings stay authoritative.
+        self.pending_delete
+            .retain(|id| entries.iter().any(|entry| &entry.id == id));
+        let entries: Vec<SessionSummary> = entries
+            .into_iter()
+            .filter(|entry| !self.pending_delete.contains(&entry.id))
+            .collect();
         if let Screen::Sessions {
             entries: previous,
             selected,
@@ -366,6 +383,7 @@ impl App {
             self.mention = super::mention::Menu::default();
             self.input_history.reset();
             self.mcp_pending = false;
+            self.confirm = None;
             if matches!(self.screen, Screen::Mcp { .. }) {
                 self.screen = Screen::Conversation;
             }
@@ -516,6 +534,9 @@ impl App {
 
     pub(super) fn record_error(&mut self, error: String) {
         self.notifications.push(Notification::error(&error));
+        // A failed deletion must not stay hidden: the next listing shows the
+        // entry again.
+        self.pending_delete.clear();
         self.diagnostics.push(LocalMessage {
             after: self.state.items.len(),
             worktree_preparation: self.is_worktree_preparation(),
@@ -533,6 +554,7 @@ impl App {
         self.cache.invalidate();
         self.selection.clear();
         self.scroll_from_bottom = 0;
+        self.confirm = None;
         self.screen = Screen::Conversation;
     }
 

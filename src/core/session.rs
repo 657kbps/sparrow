@@ -516,6 +516,31 @@ impl Store {
         )
         .await
     }
+    /// Removes one snapshot and any latest pointer naming it. A missing file
+    /// is not an error: deleting twice stays quiet.
+    pub async fn delete(&self, id: &str) -> Result<()> {
+        ensure!(
+            self.shutdown
+                .as_ref()
+                .is_none_or(|token| !token.is_cancelled()),
+            "Session writer stopped for exit"
+        );
+        uuid::Uuid::parse_str(id).context("Invalid session ID")?;
+        // Order with saves so an in-flight writer cannot land in the middle.
+        let permit = self.write_permit().await?;
+        let pointer = self.directory.join("latest.json");
+        let latest: Option<String> = match tokio::fs::read(&pointer).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        remove_if_present(&self.directory.join(format!("{id}.json"))).await?;
+        if latest.as_deref() == Some(id) {
+            remove_if_present(&pointer).await?;
+        }
+        drop(permit);
+        Ok(())
+    }
     pub async fn load(&self, id: Option<&str>) -> Result<Option<Session>> {
         let id = match id {
             Some(id) => id.to_owned(),
@@ -679,6 +704,13 @@ impl Store {
 // than allocating a full JSON buffer, and keep serialization and disk I/O off Tokio's
 // event-loop thread. Running blocking tasks cannot be aborted; an exiting store
 // cancels its commit instead of waiting for the worker.
+async fn remove_if_present(path: &Path) -> Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
 pub async fn atomic_json<T: Serialize + Send + 'static>(path: &Path, value: T) -> Result<()> {
     atomic_json_guarded(path, value, None, None, None).await
 }
@@ -1122,6 +1154,80 @@ mod tests {
         .unwrap();
         assert_eq!(store.list().await.unwrap().len(), 1);
         assert!(store.load(Some("../etc")).await.is_err());
+    }
+    #[tokio::test]
+    async fn delete_removes_the_snapshot_and_the_matching_latest_pointer() {
+        let home = tempfile::tempdir().unwrap();
+        let (config, models) = config::load(home.path()).await.unwrap();
+        let selection = models.default_selection(&config).unwrap();
+        let store = Store::new(home.path(), home.path());
+        let mut first = Session::new(home.path(), &selection, String::new());
+        first.messages.push(Message::user("first".into()));
+        store.save(&first).await.unwrap();
+        let mut second = Session::new(home.path(), &selection, String::new());
+        second.messages.push(Message::user("second".into()));
+        store.save(&second).await.unwrap();
+        assert_eq!(store.list().await.unwrap().len(), 2);
+
+        // The inactive snapshot goes away while the latest pointer stays.
+        store.delete(&first.id).await.unwrap();
+        let listed = store.list().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, second.id);
+        assert!(store.load(Some(&first.id)).await.is_err());
+        assert_eq!(store.load(None).await.unwrap().unwrap().id, second.id);
+
+        // A repeated delete stays quiet, and an unknown ID is not an error.
+        store.delete(&first.id).await.unwrap();
+        store
+            .delete(&uuid::Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+
+        // Deleting the snapshot the pointer names clears the pointer too.
+        store.delete(&second.id).await.unwrap();
+        assert!(store.list().await.unwrap().is_empty());
+        assert!(store.load(None).await.unwrap().is_none());
+        assert!(store.delete("../etc").await.is_err());
+    }
+    #[tokio::test]
+    async fn delete_preserves_the_snapshot_when_the_latest_pointer_cannot_be_read() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, session) = store_fixture(home.path()).await;
+        let snapshot = store.directory.join(format!("{}.json", session.id));
+        let before = tokio::fs::read(&snapshot).await.unwrap();
+        let pointer = store.directory.join("latest.json");
+        let pointer_bytes = tokio::fs::read(&pointer).await.unwrap();
+        // A directory produces a non-NotFound read error without relying on
+        // permission restrictions that privileged test runners can bypass.
+        tokio::fs::remove_file(&pointer).await.unwrap();
+        tokio::fs::create_dir(&pointer).await.unwrap();
+
+        let error = store.delete(&session.id).await.unwrap_err();
+        assert_ne!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(tokio::fs::read(&snapshot).await.unwrap(), before);
+
+        tokio::fs::remove_dir(&pointer).await.unwrap();
+        tokio::fs::write(&pointer, pointer_bytes).await.unwrap();
+        assert_eq!(store.load(None).await.unwrap().unwrap().id, session.id);
+        store.delete(&session.id).await.unwrap();
+        assert!(store.load(None).await.unwrap().is_none());
+    }
+    #[tokio::test]
+    async fn delete_removes_the_snapshot_when_the_latest_pointer_is_missing() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, session) = store_fixture(home.path()).await;
+        tokio::fs::remove_file(store.directory.join("latest.json"))
+            .await
+            .unwrap();
+
+        store.delete(&session.id).await.unwrap();
+        assert!(store.list().await.unwrap().is_empty());
+        assert!(store.load(None).await.unwrap().is_none());
+        store.delete(&session.id).await.unwrap();
     }
     #[tokio::test]
     async fn round_trips_messages_summary_and_notices_without_a_version() {

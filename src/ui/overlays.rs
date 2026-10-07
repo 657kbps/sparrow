@@ -10,7 +10,8 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-const HINT: &str = "Up/Down: select  PageUp/PageDown: page  Enter: resume  Esc: return";
+const HINT: &str =
+    "Up/Down: select  PageUp/PageDown: page  Delete: delete  Enter: resume  Esc: return";
 
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     if matches!(app.screen, Screen::Mcp { .. }) {
@@ -96,5 +97,9 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             );
         }
         Screen::Conversation | Screen::Mcp { .. } => {}
+    }
+    if matches!(app.screen, Screen::Sessions { .. }) {
+        // The delete confirmation overlays the list on its own layer.
+        super::confirm::render(frame, app, area);
     }
 }
