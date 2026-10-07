@@ -1,4 +1,9 @@
-use super::{config::Timeouts, model, permissions, process::ChildProcesses, session::atomic_json};
+use super::{
+    config::Timeouts,
+    model, permissions,
+    process::{ChildProcesses, isolate_command},
+    session::atomic_json,
+};
 use anyhow::{Context, Result, ensure};
 use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
@@ -91,8 +96,7 @@ pub(super) async fn git(
     ] {
         command.env_remove(key);
     }
-    #[cfg(unix)]
-    command.process_group(0);
+    isolate_command(&mut command);
     let mut child = command.spawn().context("Cannot start git")?;
     let group =
         ChildProcesses::current().register(child.id().context("Missing git process ID")?)?;

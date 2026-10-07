@@ -1,4 +1,7 @@
-use super::{permissions::resolve, process::ChildProcesses};
+use super::{
+    permissions::resolve,
+    process::{ChildProcesses, isolate_command},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -471,8 +474,7 @@ async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
+    isolate_command(&mut command);
     let mut child = command.spawn().context("Cannot start bash")?;
     let mut group =
         Some(ChildProcesses::current().register(child.id().context("Missing bash process ID")?)?);
@@ -538,6 +540,10 @@ pub fn truncate(mut text: String) -> String {
 #[cfg(test)]
 #[path = "tools_regression_test.rs"]
 mod regression_tests;
+
+#[cfg(all(test, unix))]
+#[path = "tools_tty_test.rs"]
+mod tty_tests;
 
 #[cfg(test)]
 mod tests {

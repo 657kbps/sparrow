@@ -1,4 +1,4 @@
-//! Process-group ownership for cancellation and bounded UI shutdown.
+//! Child-session isolation and process-group ownership for cancellation and bounded UI shutdown.
 //! The task-local scope associates short-lived bash/Git commands with one Service.
 //! MCP transports capture that registry explicitly because their tasks outlive calls.
 use anyhow::{Result, bail};
@@ -7,6 +7,27 @@ use std::{
     future::Future,
     sync::{Arc, Mutex},
 };
+
+/// Detach tool/server children from Sparrow's controlling terminal on Unix.
+/// A process group alone is insufficient: interactive shells can still open
+/// /dev/tty and steal the foreground group, suspending the TUI with SIGTTIN.
+/// setsid also creates a group whose ID is the child PID, preserving group cleanup.
+pub(super) fn isolate_command(command: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    // SAFETY: the post-fork hook only calls the async-signal-safe setsid syscall
+    // and retrieves errno on failure. Do not combine this with process_group(0):
+    // a process-group leader cannot create a new session.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
 
 tokio::task_local! {
     static CURRENT: ChildProcesses;
@@ -93,15 +114,30 @@ mod tests {
     use tokio::process::Command;
 
     fn child() -> tokio::process::Child {
-        Command::new("sleep")
+        let mut command = Command::new("sleep");
+        command
             .arg("60")
-            .process_group(0)
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::null());
+        isolate_command(&mut command);
+        command.spawn().unwrap()
+    }
+
+    #[tokio::test]
+    async fn isolated_child_is_session_and_process_group_leader() {
+        let mut child = child();
+        let pid = child.id().unwrap() as libc::pid_t;
+        // SAFETY: querying IDs of the still-running child does not mutate state.
+        unsafe {
+            assert_eq!(libc::getsid(pid), pid);
+            assert_eq!(libc::getpgid(pid), pid);
+            assert_ne!(libc::getsid(0), pid);
+            assert_ne!(libc::getpgrp(), pid);
+        }
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
     }
 
     #[tokio::test]

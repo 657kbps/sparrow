@@ -1,6 +1,6 @@
 use super::tools::ToolOutput;
 use super::{
-    process::{ChildProcesses, ProcessGroup},
+    process::{ChildProcesses, ProcessGroup, isolate_command},
     registry::{Declaration, Target},
 };
 use crate::protocol::{McpServerState, McpStatus};
@@ -524,8 +524,7 @@ impl Manager {
                 process.env_clear();
             }
             process.envs(&definition.env);
-            #[cfg(unix)]
-            process.process_group(0);
+            isolate_command(&mut process);
             // The SDK overrides Command stdio; its default stderr inherits the TUI terminal.
             // Configure the transport builder so server/package-manager diagnostics stay off-screen.
             let (transport, _) = TokioChildProcess::builder(process)

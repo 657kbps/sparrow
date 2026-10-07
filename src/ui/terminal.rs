@@ -22,13 +22,25 @@ use super::{
 use crate::logging::{Level, log};
 use serde_json::json;
 
+#[path = "terminal_job_control.rs"]
+mod job_control;
+use job_control::JobControl;
+
+#[cfg(all(test, unix))]
+#[path = "terminal_job_control_test.rs"]
+mod job_control_tests;
+
 struct TerminalGuard {
+    active: bool,
     keyboard_enhanced: bool,
     integration: Integration,
 }
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        if self.keyboard_enhanced {
+impl TerminalGuard {
+    fn restore(&mut self) {
+        if !std::mem::take(&mut self.active) {
+            return;
+        }
+        if std::mem::take(&mut self.keyboard_enhanced) {
             let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         }
         let _ = execute!(
@@ -36,7 +48,8 @@ impl Drop for TerminalGuard {
             EndSynchronizedUpdate,
             DisableBracketedPaste,
             DisableFocusChange,
-            DisableMouseCapture
+            DisableMouseCapture,
+            crossterm::cursor::Show
         );
         ratatui::restore();
         if let Err(error) = self
@@ -50,6 +63,56 @@ impl Drop for TerminalGuard {
             );
         }
         log(Level::Info, "Terminal restored", json!({}));
+    }
+
+    fn enable_keyboard(&mut self) -> Result<()> {
+        // Restore even if writing the enhancement command fails partway through.
+        self.keyboard_enhanced = true;
+        execute!(
+            std::io::stdout(),
+            EnableFocusChange,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        Ok(())
+    }
+
+    async fn suspend(
+        &mut self,
+        job_control: &JobControl,
+        terminal: &mut ratatui::DefaultTerminal,
+        events: &mut Option<EventStream>,
+    ) -> Result<()> {
+        // Stop the input poller before returning the terminal to the shell.
+        drop(events.take());
+        self.restore();
+        job_control.suspend().await?;
+        // SIGCONT may come from `bg`, not `fg`. suspend waits for foreground
+        // ownership before enabling modes or restarting the input poller.
+        self.active = true;
+        crossterm::terminal::enable_raw_mode()?;
+        execute!(
+            std::io::stdout(),
+            crossterm::terminal::EnterAlternateScreen,
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+            EnableBracketedPaste,
+            EnableMouseCapture
+        )?;
+        self.enable_keyboard()?;
+        self.integration
+            .handle_focus(&crossterm::event::Event::FocusGained);
+        // Discard diff buffers and pick up any size change while stopped. Do
+        // not call try_init again: it would stack another global panic hook.
+        *terminal =
+            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
+        *events = Some(EventStream::new());
+        log(Level::Info, "Terminal resumed", json!({}));
+        Ok(())
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.restore();
     }
 }
 
@@ -78,6 +141,7 @@ pub(crate) async fn run(
 ) -> Result<()> {
     // Restore even if terminal initialization fails partway through.
     let mut guard = TerminalGuard {
+        active: false,
         keyboard_enhanced: false,
         integration: Integration::new(),
     };
@@ -118,6 +182,9 @@ async fn run_terminal(
     updates: &mut mpsc::Receiver<Update>,
     guard: &mut TerminalGuard,
 ) -> Result<()> {
+    // Register before entering raw mode so an external SIGTSTP cannot bypass cleanup.
+    let mut job_control = JobControl::new()?;
+    guard.active = true;
     let mut terminal = ratatui::try_init()?;
     sync_title(&mut guard.integration, &app.state.session_title);
     execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
@@ -135,14 +202,9 @@ async fn run_terminal(
     }
     // Enable focus reports after palette probing, so its parser cannot consume them.
     // Report modified characters such as Ctrl+backtick distinctly.
-    execute!(
-        std::io::stdout(),
-        EnableFocusChange,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )?;
-    guard.keyboard_enhanced = true;
+    guard.enable_keyboard()?;
     log(Level::Info, "Terminal initialized", json!({}));
-    let mut events = EventStream::new();
+    let mut events = Some(EventStream::new());
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let mut paste_task = None;
     let mut paste_session = None;
@@ -174,8 +236,21 @@ async fn run_terminal(
         tokio::select! {
             // Apply a ready focus change before a simultaneous core update.
             biased;
-            event = events.next() => match event {
+            _ = job_control.requested() => {
+                guard.suspend(&job_control, &mut terminal, &mut events).await?;
+            },
+            event = events.as_mut().expect("Active terminal event stream").next() => match event {
                 Some(Ok(event)) => {
+                    // Raw mode disables ISIG, so Ctrl+Z arrives as a key event
+                    // instead of a kernel SIGTSTP. Handle it before any overlays.
+                    if job_control::is_suspend_key(&event) {
+                        if matches!(&event, crossterm::event::Event::Key(key)
+                            if key.kind == crossterm::event::KeyEventKind::Press)
+                        {
+                            guard.suspend(&job_control, &mut terminal, &mut events).await?;
+                        }
+                        continue;
+                    }
                     guard.integration.handle_focus(&event);
                     if app.handle(event, commands) { break; }
                 },
