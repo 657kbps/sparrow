@@ -52,7 +52,10 @@ impl MessageQueue {
     }
 
     pub(super) fn heading(&self) -> String {
-        format!("[+] {} messages queued", self.messages.len())
+        let marker = if self.expanded { "[-]" } else { "[+]" };
+        let count = self.messages.len();
+        let noun = if count == 1 { "message" } else { "messages" };
+        format!("{marker} {count} {noun} queued")
     }
 
     pub(super) fn select(&mut self, delta: isize) {

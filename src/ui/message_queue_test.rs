@@ -34,6 +34,34 @@ fn assert_blank(buffer: &Buffer, y: u16) {
 }
 
 #[test]
+fn queue_heading_counts_singular_messages_and_shows_minus_while_open() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.busy = true;
+    queue(&mut app, &tx, "one");
+    assert_eq!(app.queue.heading(), "[+] 1 message queued");
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let draw = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+        terminal.draw(|frame| render::render(frame, app)).unwrap();
+    };
+    draw(&mut terminal, &mut app);
+    let band = app.queue.heading_area;
+    assert!(row(terminal.backend().buffer(), band.y).contains("[+] 1 message queued"));
+    queue(&mut app, &tx, "two");
+    assert_eq!(app.queue.heading(), "[+] 2 messages queued");
+    open(&mut app, &tx);
+    assert_eq!(app.queue.heading(), "[-] 2 messages queued");
+    draw(&mut terminal, &mut app);
+    assert!(
+        row(terminal.backend().buffer(), app.queue.heading_area.y)
+            .contains("[-] 2 messages queued")
+    );
+    press(&mut app, &tx, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert!(!app.queue.expanded);
+    assert_eq!(app.queue.heading(), "[+] 2 messages queued");
+}
+
+#[test]
 fn busy_input_queues_fifo_and_waits_for_the_entire_task_and_acknowledgement() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();

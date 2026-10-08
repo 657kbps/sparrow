@@ -442,7 +442,7 @@ fn menu_overlays_the_working_band_on_a_layer_above_it() {
     assert_eq!(heading.y, app.message_area.bottom());
     assert_eq!(menu.bottom(), app.message_area.bottom() + 2);
     assert!(menu.contains((heading.x, heading.y).into()));
-    assert!(!screen(&terminal).contains("messages queued"));
+    assert!(!screen(&terminal).contains("message queued"));
     // Clicks on the covered band row belong to the popup layer, not the hidden heading.
     mouse(
         &mut app,
@@ -461,7 +461,7 @@ fn menu_overlays_the_working_band_on_a_layer_above_it() {
     assert!(!app.queue.expanded);
     // Dismissing the menu reveals the band and restores its click target.
     press(&mut app, &tx, KeyCode::Esc);
-    assert!(screen(&draw(&mut app)).contains("messages queued"));
+    assert!(screen(&draw(&mut app)).contains("1 message queued"));
     mouse(
         &mut app,
         &tx,
