@@ -22,6 +22,8 @@ mod compaction_test;
 mod completion_test;
 #[path = "dynamic_tools_test.rs"]
 mod dynamic_tools_test;
+#[path = "invalid_tools_test.rs"]
+mod invalid_tools_test;
 #[path = "mcp_prompt_service_test.rs"]
 mod mcp_prompt_service_test;
 #[path = "network_retry_test.rs"]

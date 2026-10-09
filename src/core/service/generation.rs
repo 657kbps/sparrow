@@ -7,11 +7,38 @@ use crate::core::{
     model,
     session::{Message, ToolCall, now},
 };
-use anyhow::{Context, Result, bail, ensure};
-use rig_agent::run::{AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome};
+use anyhow::{Context, Result, ensure};
+use rig_agent::run::{AgentRun, AgentRunStep, InvalidToolCallAction, ModelTurn, ModelTurnOutcome};
 use rig_core::message::{ToolResultContent, UserContent};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+/// Persist Rig's synthetic tool errors in Session, which drives request history.
+fn tool_feedback(content: &UserContent) -> Result<Message> {
+    let UserContent::ToolResult(result) = content else {
+        anyhow::bail!("Unexpected invalid tool feedback");
+    };
+    let text = result
+        .content
+        .iter()
+        .map(|part| match part {
+            ToolResultContent::Text(text) => Ok(text.text.as_str()),
+            _ => anyhow::bail!("Unexpected invalid tool result content"),
+        })
+        .collect::<Result<Vec<_>>>()?
+        .join("\n");
+    let timestamp = now();
+    Ok(Message {
+        role: "tool".into(),
+        text,
+        tool_call_id: result.call.to_string(),
+        tool_name: result.name.to_string(),
+        is_error: true,
+        started_at: timestamp,
+        finished_at: Some(timestamp),
+        ..Message::default()
+    })
+}
 
 impl Service {
     pub(super) async fn run_job(
@@ -132,14 +159,20 @@ impl Service {
                         .await?;
                     // The Rig service has already rejected truncation/invalid JSON.
                     // Rig validates the actual advertised tool names for this attempt.
-                    let outcome = run.model_response(ModelTurn::from_response_parts(
+                    let mut outcome = run.model_response(ModelTurn::from_response_parts(
                         &response,
                         names.clone(),
                         names,
                     ))?;
-                    if matches!(outcome, ModelTurnOutcome::NeedsResolution(_)) {
-                        run.resolve_unhandled_invalid_tool_call()?;
-                        bail!("Unknown or unadvertised model tool call");
+                    while let ModelTurnOutcome::NeedsResolution(context) = outcome {
+                        // Answer every invalid call with tool feedback, not a job
+                        // failure or a budgeted retry. Never guess a replacement.
+                        let text = format!(
+                            "Unknown or unadvertised tool `{}`. No tools in this turn were executed. Use an exact name from the allowed tools: {:?}. Do not guess or alter MCP tool names; use mcp to discover or describe tools if needed.",
+                            context.tool_name, context.allowed_tools,
+                        );
+                        outcome =
+                            run.resolve_invalid_tool_call(InvalidToolCallAction::skip(text))?;
                     }
                     let mut data = self.shared.data.lock().await;
                     let active = data.as_mut().context("Agent unavailable")?;
@@ -154,20 +187,6 @@ impl Service {
                     self.changed();
                 }
                 AgentRunStep::CallTools { calls } => {
-                    // Fail closed on recovery results: no invalid-call repair is enabled.
-                    ensure!(
-                        calls.iter().all(|call| call.preresolved_result.is_none()),
-                        "Unexpected pre-resolved tool call"
-                    );
-                    let intentions = calls
-                        .iter()
-                        .map(|pending| ToolCall {
-                            id: pending.tool_call.id.to_string(),
-                            name: pending.tool_call.function.name.to_string(),
-                            arguments: serde_json::to_string(&pending.tool_call.function.arguments)
-                                .expect("Serializable tool arguments"),
-                        })
-                        .collect();
                     let first = self
                         .shared
                         .data
@@ -178,10 +197,41 @@ impl Service {
                         .session
                         .messages
                         .len();
-                    // This coordinator retains Sparrow's ordered permission checks,
-                    // conflict dependencies, safe cancellation and durable result writes.
-                    self.execute_tools(intentions, &config, &manager, cancel, &selection.model)
-                        .await?;
+                    if calls.iter().any(|call| call.preresolved_result.is_some()) {
+                        // Rig skips all peers when any call is invalid. Persist all
+                        // feedback without dispatching tools or asking permissions.
+                        let feedback = calls
+                            .iter()
+                            .map(|call| {
+                                tool_feedback(
+                                    call.preresolved_result
+                                        .as_ref()
+                                        .context("Invalid tool turn contains an unresolved peer")?,
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let mut data = self.shared.data.lock().await;
+                        let active = data.as_mut().context("Agent unavailable")?;
+                        active.session.messages.extend(feedback);
+                        active.store.save(&active.session).await?;
+                        self.changed();
+                    } else {
+                        let intentions = calls
+                            .iter()
+                            .map(|pending| ToolCall {
+                                id: pending.tool_call.id.to_string(),
+                                name: pending.tool_call.function.name.to_string(),
+                                arguments: serde_json::to_string(
+                                    &pending.tool_call.function.arguments,
+                                )
+                                .expect("Serializable tool arguments"),
+                            })
+                            .collect();
+                        // Retain ordered permissions, conflict dependencies, safe
+                        // cancellation and durable result writes for real tools.
+                        self.execute_tools(intentions, &config, &manager, cancel, &selection.model)
+                            .await?;
+                    }
                     let data = self.shared.data.lock().await;
                     let active = data.as_ref().context("Agent unavailable")?;
                     let results = calls
