@@ -71,7 +71,9 @@ impl InputLayout {
 
     pub fn selectable(&self) -> Vec<Rect> {
         vec![
-            self.transcript,
+            // The message blocks keep a two-column padding on both sides: like the
+            // editor's own margin, it is not text a selection may reach.
+            self.transcript.inner(Margin::new(HORIZONTAL_PADDING, 0)),
             self.editor.inner(Margin::new(HORIZONTAL_PADDING, 0)),
             self.status,
             self.directory,

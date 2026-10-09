@@ -1,11 +1,13 @@
 use super::{
     compaction, display, help, markdown,
-    message_layout::MessageLayout,
+    message_layout::{Join, MessageLayout},
+    source_map::BlockSource,
     theme::{Role, Theme},
     thinking, tool,
 };
 use crate::protocol::{ConversationItem, ItemKind};
 use ratatui::text::{Line, Text};
+use std::sync::Arc;
 
 pub(super) struct MessageBlock {
     pub item: ConversationItem,
@@ -15,6 +17,8 @@ pub(super) struct MessageBlock {
     pub body_padding: usize,
     pub expanded: bool,
     pub heading: Option<Line<'static>>,
+    /// The text the body was rendered from, when the block has one to copy back.
+    pub source: Option<BlockSource>,
 }
 
 impl MessageBlock {
@@ -35,11 +39,19 @@ impl MessageBlock {
             && (item.kind == ItemKind::Thinking || (tool::is_tool(item) && tool::finished(item)));
         let heading = heading(item, expanded, width, now);
         let body_width = width.saturating_sub(body_inset(item)).max(1);
-        let body = if heading.is_some() && !expanded {
+        // A collapsed block shows its heading alone, so its hidden body must not be
+        // copied either.
+        let hidden = heading.is_some() && !expanded;
+        let body = if hidden {
             MessageLayout::default()
         } else {
-            MessageLayout::new(message_content(item, body_width, expanded, now), body_width)
+            let (content, joins) = message_content(item, body_width, expanded, now);
+            MessageLayout::joined(content, body_width, &joins)
         };
+        let source = (!hidden)
+            .then(|| block_source(item))
+            .flatten()
+            .map(|text| BlockSource::new(text, &body));
         Self {
             item: item.clone(),
             width,
@@ -48,7 +60,14 @@ impl MessageBlock {
             body_padding: usize::from(heading.is_some() && expanded),
             expanded,
             heading,
+            source,
         }
+    }
+
+    /// Whether clicking the block expands or collapses it.
+    pub fn toggleable(&self) -> bool {
+        self.item.kind == ItemKind::Thinking
+            || (tool::is_tool(&self.item) && tool::finished(&self.item))
     }
 
     /// Spinner ticks update only the single-line heading, never the cached body.
@@ -70,6 +89,11 @@ impl MessageBlock {
 
     pub fn line(&self, index: usize) -> &Line<'static> {
         &self.body.lines[index]
+    }
+
+    /// How the body row at `index` continues the row above it.
+    pub fn join(&self, index: usize) -> Join {
+        self.body.join(index)
     }
 
     pub fn style(&self) -> ratatui::style::Style {
@@ -117,8 +141,34 @@ fn item_style(item: &ConversationItem) -> ratatui::style::Style {
     }
 }
 
-fn message_content(item: &ConversationItem, width: u16, expanded: bool, now: u64) -> Text<'static> {
-    match item.kind {
+/// The text a block was rendered from, when it has one of its own: a body the renderer
+/// builds (a duration notice, the shortcut list) has none to copy back.
+///
+/// Its arms mirror [`message_content`], which decides what every kind draws; the two
+/// have to agree, or a copy would restore text the rows never showed.
+fn block_source(item: &ConversationItem) -> Option<Arc<str>> {
+    if help::is_help(item) || item.status.as_deref() == Some("worked") {
+        return None;
+    }
+    let text = match item.kind {
+        ItemKind::Notice if item.status.as_deref() == Some("worktreeError") => {
+            markdown::sanitize(item.output.as_deref().unwrap_or(""))
+        }
+        ItemKind::ToolCall | ItemKind::ToolResult => tool::output(item),
+        _ => markdown::sanitize(&item.text),
+    };
+    let text = text.trim_end();
+    (!text.is_empty()).then(|| Arc::from(text))
+}
+
+/// The rendered body of a message, and how its lines continue the line above.
+fn message_content(
+    item: &ConversationItem,
+    width: u16,
+    expanded: bool,
+    now: u64,
+) -> (Text<'static>, Vec<Join>) {
+    let text = match item.kind {
         ItemKind::Notice if item.status.as_deref() == Some("worked") => {
             let duration = thinking::duration(
                 item.finished_at
@@ -136,9 +186,81 @@ fn message_content(item: &ConversationItem, width: u16, expanded: bool, now: u64
         }
         ItemKind::Notice if help::is_help(item) => help::content(width),
         ItemKind::User | ItemKind::Notice => Text::from(markdown::sanitize(&item.text)),
-        ItemKind::Assistant => markdown::render(&item.text, width),
+        ItemKind::Assistant => return markdown::render_joined(&item.text, width),
         ItemKind::Thinking if expanded => Text::from(markdown::sanitize(&item.text)),
         ItemKind::Thinking => Text::default(),
         ItemKind::ToolCall | ItemKind::ToolResult => Text::from(tool::output(item)),
+    };
+    (text, Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::source_map::Row;
+    use serde_json::json;
+
+    fn source_of(value: serde_json::Value) -> Option<String> {
+        let item: ConversationItem = serde_json::from_value(value).unwrap();
+        block_source(&item).map(|text| text.to_string())
+    }
+
+    #[test]
+    fn a_block_offers_the_text_it_drew_and_nothing_when_the_body_is_generated() {
+        // Markdown keeps its source: the rows drop what the copy has to restore.
+        assert_eq!(
+            source_of(json!({"kind":"assistant","text":"# Title\n\nA **bold** claim.\n"})),
+            Some("# Title\n\nA **bold** claim.".into())
+        );
+        assert_eq!(
+            source_of(json!({"kind":"user","text":"a question"})),
+            Some("a question".into())
+        );
+        assert_eq!(
+            source_of(json!({"kind":"thinking","text":"thoughts"})),
+            Some("thoughts".into())
+        );
+        assert_eq!(
+            source_of(
+                json!({"kind":"toolCall","toolName":"bash","text":"","status":"success",
+                "output":"one\ntwo\n\n"})
+            ),
+            Some("one\ntwo".into())
+        );
+        // A worktree error draws its output, so that is what it copies back, not its title.
+        assert_eq!(
+            source_of(
+                json!({"kind":"notice","status":"worktreeError","text":"Cannot switch",
+                "output":"fatal: no such branch"})
+            ),
+            Some("fatal: no such branch".into())
+        );
+        // The duration notice and the shortcut list are built by the renderer.
+        assert_eq!(
+            source_of(json!({"kind":"notice","text":"","status":"worked",
+                "startedAt":100,"finishedAt":200})),
+            None
+        );
+        assert_eq!(
+            source_of(json!({"kind":"notice","text":"Keyboard shortcuts",
+                "status":"uiHelp"})),
+            None
+        );
+        assert_eq!(source_of(json!({"kind":"notice","text":"   \n"})), None);
+    }
+
+    #[test]
+    fn a_collapsed_block_does_not_offer_the_body_it_hides() {
+        let item: ConversationItem = serde_json::from_value(json!({"kind":"thinking",
+            "text":"a private thought","startedAt":100}))
+        .unwrap();
+        assert!(MessageBlock::new(&item, 40, false, 150).source.is_none());
+        let source = MessageBlock::new(&item, 40, true, 150)
+            .source
+            .expect("an expanded block offers its body");
+        assert!(
+            matches!(source.row(0), Row::Line("a private thought", 1)),
+            "an expanded block offers its body"
+        );
     }
 }

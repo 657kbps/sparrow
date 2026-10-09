@@ -3,16 +3,19 @@ use super::app::{App, Screen};
 pub(super) use super::input::editor_height;
 pub(super) use super::transcript::TranscriptCache;
 use super::{
+    HORIZONTAL_PADDING,
     input::{InputLayout, editor_rows},
+    message_layout::Wraps,
     overlays,
     permission::PermissionLayout,
+    source_map::Blocks,
     theme::{Role, Theme},
     thinking,
 };
 use ratatui::{
     Frame,
     buffer::Buffer,
-    layout::{Alignment, Position, Rect},
+    layout::{Alignment, Margin, Position, Rect},
     style::{Color, Style},
     widgets::{Block, Paragraph},
 };
@@ -65,15 +68,16 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
         app.selection.clear();
     }
 
-    let (cursor, selectable) = render_content(frame, app);
-    app.selection.capture(frame.buffer_mut(), selectable);
+    let (cursor, selectable, drawn) = render_content(frame, app);
+    app.selection
+        .capture(frame.buffer_mut(), selectable, drawn.wraps, drawn.blocks);
     app.selection.highlight(frame.buffer_mut());
     draw_notice(frame, app);
     draw_menu(frame, app);
     cursor
 }
 
-fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Rect>) {
+fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Rect>, Drawn) {
     let area = frame.area();
     app.queue.heading_area = Rect::default();
     app.queue.list_area = Rect::default();
@@ -108,17 +112,23 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             resting,
             &mut app.scroll_from_bottom,
         );
-        app.cache.draw(frame, transcript, app.scroll_from_bottom);
+        let (wraps, blocks) = app.cache.draw(frame, transcript, app.scroll_from_bottom);
         draw_working_band(frame, app, band_area);
         input.draw_directory(frame, app);
-        let selectable = vec![transcript, popup.selectable(), input.directory];
-        return (popup.draw(frame, app), selectable);
+        // The message blocks keep a two-column padding on both sides; it is not text.
+        let selectable = vec![
+            transcript.inner(Margin::new(HORIZONTAL_PADDING, 0)),
+            popup.selectable(),
+            input.directory,
+        ];
+        let cursor = popup.draw(frame, app);
+        return (cursor, selectable, Drawn { wraps, blocks });
     }
     if !matches!(app.screen, Screen::Conversation) {
         app.message_area = Rect::default();
         app.path_area = Rect::default();
         overlays::render(frame, app, area);
-        return (None, vec![area]);
+        return (None, vec![area], Drawn::default());
     }
 
     let mut layout = InputLayout::new(area, editor_rows(&app.editor, area.width), app.welcome());
@@ -168,7 +178,8 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         resting,
         &mut app.scroll_from_bottom,
     );
-    app.cache
+    let (wraps, blocks) = app
+        .cache
         .draw(frame, layout.transcript, app.scroll_from_bottom);
     if !layout.header.is_empty() {
         super::logo::draw(frame, layout.header);
@@ -187,7 +198,15 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             .saturating_sub(selectable[0].y)
             .min(selectable[0].height);
     }
-    (cursor, selectable)
+    (cursor, selectable, Drawn { wraps, blocks })
+}
+
+/// What a frame drew for the selection: how the wrapped rows join back into logical
+/// lines, and the blocks it drew with the rows of their bodies.
+#[derive(Default)]
+struct Drawn {
+    wraps: Wraps,
+    blocks: Blocks,
 }
 
 /// Rows the working band and the queue list take out of the transcript viewport.

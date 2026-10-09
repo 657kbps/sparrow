@@ -1,10 +1,12 @@
 use super::{
-    render,
+    Command, render,
     render_test::{app, screen},
 };
 use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::json;
+use tokio::sync::mpsc;
+
 fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
     Event::Mouse(MouseEvent {
         kind,
@@ -438,4 +440,449 @@ fn tiny_terminals_keep_the_toast_label_on_the_first_row_without_halves() {
         assert_eq!(label.bg, ratatui::style::Color::Rgb(224, 224, 224));
         assert_eq!(label.fg, ratatui::style::Color::Rgb(32, 32, 32));
     }
+}
+
+/// Select the rows of the first message, from its left edge to `to`.
+fn drag_over_message(app: &mut super::App, commands: &mpsc::Sender<Command>, to: u16) {
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, 0),
+        commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 39, to),
+        commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 39, to),
+        commands,
+    );
+}
+
+/// Rows the rendered body of a message needs at the width of a 40 column terminal.
+fn wrapped_rows(source: &str) -> u16 {
+    let (text, joins) = super::markdown::render_joined(source, 36);
+    super::message_layout::MessageLayout::joined(text, 36, &joins)
+        .lines
+        .len() as u16
+}
+
+/// The terminal width is not part of the text: copying a wrapped message must not
+/// keep the breaks and the indentation the wrap added.
+#[test]
+fn copying_a_wrapped_message_joins_the_rows_the_width_split() {
+    let paragraph = "Copy me: the quick brown fox jumps over the lazy dog and keeps running";
+    // The drag starts inside the first row, so no block is selected whole: the copy is
+    // the text the rows show, joined back into the one line the width split.
+    let tail = "the quick brown fox jumps over the lazy dog and keeps running";
+    for (source, from, expected) in [
+        (paragraph.to_owned(), 11, tail.to_owned()),
+        // A long list item wraps with an indented continuation row, which shifts the
+        // columns its text starts at.
+        (format!("- {paragraph}"), 13, tail.to_owned()),
+    ] {
+        let mut app = app();
+        let (commands, _) = tokio::sync::mpsc::channel(8);
+        app.state.items = vec![
+            serde_json::from_value(json!({"kind":"assistant","text":source.clone()})).unwrap(),
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let rows = wrapped_rows(&source);
+        assert!(rows > 1, "the fixture must wrap: {source}");
+        app.handle(
+            mouse(MouseEventKind::Down(MouseButton::Left), from, 0),
+            &commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 39, rows - 1),
+            &commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Up(MouseButton::Left), 39, rows - 1),
+            &commands,
+        );
+        assert_eq!(app.clipboard.take().as_deref(), Some(expected.as_str()));
+    }
+}
+
+#[test]
+fn selecting_a_whole_message_copies_the_text_it_was_written_in() {
+    let source = "# Title\n\nA **bold** claim, an *emphasis* and a [link](https://example.com).";
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    app.state.items =
+        vec![serde_json::from_value(json!({"kind":"assistant","text":source})).unwrap()];
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    // The rows show the rendered text: the markers a copy has to restore are gone.
+    let rows = screen(&terminal);
+    assert!(rows.contains("Title") && !rows.contains("# Title"));
+    assert!(rows.contains("A bold claim") && !rows.contains("**bold**"));
+    let rows = wrapped_rows(source);
+    for (from, to) in [((2, 0), (2, rows)), ((2, 0), (39, rows - 1))] {
+        // The drag a user makes over a message runs down it, from its left edge. Both
+        // the straight drag and the one that ends on the right edge take the message.
+        app.handle(
+            mouse(MouseEventKind::Down(MouseButton::Left), from.0, from.1),
+            &commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Drag(MouseButton::Left), to.0, to.1),
+            &commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Up(MouseButton::Left), to.0, to.1),
+            &commands,
+        );
+        assert_eq!(
+            app.clipboard.take().as_deref(),
+            Some(source),
+            "dragging from {from:?} to {to:?}"
+        );
+    }
+    // The copy says which of the two kinds it was.
+    app.copied(std::time::Instant::now());
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(screen(&terminal).contains("Copied"));
+}
+
+#[test]
+fn a_drag_down_a_reply_copies_it_without_the_message_above_it() {
+    let source = "# Title\n\nA **bold** claim, an *emphasis* and a [link](https://example.com).";
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    app.state.items = vec![
+        serde_json::from_value(json!({"kind":"user","text":"copy me back"})).unwrap(),
+        serde_json::from_value(json!({"kind":"assistant","text":source})).unwrap(),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    // The reply sits below the message that asked for it: start the drag on the reply's
+    // own first row and run it down past the last one.
+    let top = screen(&terminal)
+        .lines()
+        .position(|line| line.contains("Title"))
+        .expect("the reply is on screen") as u16;
+    let last = top + wrapped_rows(source);
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, top),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 2, last),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 2, last),
+        &commands,
+    );
+    assert_eq!(app.clipboard.take().as_deref(), Some(source));
+}
+
+#[test]
+fn selecting_part_of_a_message_copies_those_lines_as_they_were_written() {
+    // The part the user wants sits after a table, which the renderer draws with borders
+    // the text does not have: the lines behind them still have to lead back to the text.
+    let source = "# Report\n\n| step | state |\n| - | - |\n| one | done |\n\n### Detail\n\n- first **item**\n- second `item`\n- third\n";
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    app.state.items =
+        vec![serde_json::from_value(json!({"kind":"assistant","text":source})).unwrap()];
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let rows = screen(&terminal);
+    // The rows show the rendered text: neither the markers nor the table borders of the
+    // text itself reach the screen.
+    assert!(rows.contains("Detail") && !rows.contains("### Detail"));
+    assert!(!rows.contains("| - | - |"));
+    let find = |what: &str| {
+        rows.lines()
+            .position(|line| line.contains(what))
+            .unwrap_or_else(|| panic!("{what:?} is on screen")) as u16
+    };
+    let (from, to) = (find("Detail"), find("third"));
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, from),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 2, to),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 2, to),
+        &commands,
+    );
+    assert_eq!(
+        app.clipboard.take().as_deref(),
+        Some("### Detail\n\n- first **item**\n- second `item`\n- third")
+    );
+    app.copied(std::time::Instant::now());
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(screen(&terminal).contains("Copied"));
+}
+
+#[test]
+fn selecting_a_table_the_width_wrapped_copies_the_rows_it_was_written_as() {
+    // A table the width broke over drawn rows of its own: the borders and the padding the
+    // renderer adds are not text, and the cells come back as the lines they were written as.
+    let source = "| first | second |\n| - | - |\n| a cell long enough to wrap | another cell |\
+\n\nAfter the table **bold** text.";
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    app.state.items =
+        vec![serde_json::from_value(json!({"kind":"assistant","text":source})).unwrap()];
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let rows = screen(&terminal);
+    assert!(
+        !rows.contains("| a cell") && rows.contains("a cell"),
+        "the table is drawn, not written: {rows}"
+    );
+    let find = |what: &str| {
+        rows.lines()
+            .position(|line| line.contains(what))
+            .unwrap_or_else(|| panic!("{what:?} is on screen")) as u16
+    };
+    // The drag starts on the rule the table drew under its header and runs to the text
+    // below the table: the rule stands for the line of the text it was drawn from.
+    let (from, to) = (find("├"), find("After the table"));
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, from),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 39, to),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 39, to),
+        &commands,
+    );
+    assert_eq!(
+        app.clipboard.take().as_deref(),
+        Some(
+            "| - | - |\n| a cell long enough to wrap | another cell |\n\n\
+After the table **bold** text."
+        )
+    );
+}
+
+#[test]
+fn a_selection_that_opens_inside_a_row_keeps_that_row_as_shown() {
+    let source = "# Title\n\nA **bold** claim, an *emphasis* and a [link](https://example.com).";
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    app.state.items =
+        vec![serde_json::from_value(json!({"kind":"assistant","text":source})).unwrap()];
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    // The drag opens inside the heading, so that row is all the copy can take from the
+    // rows: the paragraph below it comes back as the text it was written in.
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 6, 0),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 39, 3),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 39, 3),
+        &commands,
+    );
+    assert_eq!(
+        app.clipboard.take().as_deref(),
+        Some("e\n\nA **bold** claim, an *emphasis* and a [link](https://example.com).")
+    );
+    app.copied(std::time::Instant::now());
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(screen(&terminal).contains("Copied"));
+}
+
+#[test]
+fn a_message_taller_than_the_viewport_still_copies_whole_lines_as_written() {
+    // The rows a viewport shows of a tall message are the rows of the text like any
+    // other: the lines they stand for come back as they were written, not as rendered.
+    let body = (1..=40)
+        .map(|line| format!("- **line {line}**"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = format!("# Title\n\n{body}");
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    app.state.items =
+        vec![serde_json::from_value(json!({"kind":"assistant","text":source})).unwrap()];
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    // The viewport rests on the tail of the conversation, so the message starts above it.
+    drag_over_message(&mut app, &commands, 3);
+    let copied = app.clipboard.take().unwrap();
+    assert!(
+        copied
+            .lines()
+            .all(|line| line.starts_with("- **line ") && line.ends_with("**")),
+        "the lines are copied as they were written: {copied:?}"
+    );
+}
+
+#[test]
+fn dragging_over_a_tool_name_leaves_the_clipboard_alone() {
+    // The name a card is drawn with is Sparrow's label for the call, not the message: it
+    // is not selected and there is nothing to copy, open or closed.
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    app.state.items = vec![
+        serde_json::from_value(json!({"kind":"toolCall","text":"","toolName":"bash",
+            "command":"git log","status":"success","output":"one\ntwo"}))
+        .unwrap(),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    let draw = |app: &mut super::App, terminal: &mut Terminal<TestBackend>| {
+        terminal.draw(|frame| render::render(frame, app)).unwrap();
+    };
+    let drag = |app: &mut super::App, commands, to: u16| {
+        app.handle(
+            mouse(MouseEventKind::Down(MouseButton::Left), 2, 0),
+            commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 39, to),
+            commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Up(MouseButton::Left), 39, to),
+            commands,
+        );
+    };
+    draw(&mut app, &mut terminal);
+    assert!(screen(&terminal).contains("$ Bash git log"));
+    // A drag over the name of the closed card copies nothing.
+    drag(&mut app, &commands, 0);
+    assert!(app.clipboard.is_none(), "the name is not the message");
+    // A click opens the card; a drag over the name still copies nothing.
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 2, 0),
+        &commands,
+    );
+    draw(&mut app, &mut terminal);
+    assert!(screen(&terminal).contains("- Bash git log") && screen(&terminal).contains("one"));
+    drag(&mut app, &commands, 0);
+    assert!(app.clipboard.is_none(), "the name is not the message");
+    // The body the name stands for still is: the drag asks for it through the name.
+    drag(&mut app, &commands, 4);
+    assert_eq!(app.clipboard.take().as_deref(), Some("one\ntwo"));
+}
+
+#[test]
+fn selecting_a_whole_block_copies_its_text_without_the_border() {
+    let output = "first line of output\nsecond line of output";
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    app.state.items = vec![
+        serde_json::from_value(json!({"kind":"toolCall","text":"","toolName":"bash",
+            "command":"git log","status":"success","output":output}))
+        .unwrap(),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 2, 0),
+        &commands,
+    );
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(screen(&terminal).contains("│  first line"));
+    // The heading, the border rows and the padded body all belong to the block: dragging
+    // down the left edge over the border copies the output without any of them.
+    for to in [2, 4] {
+        app.handle(
+            mouse(MouseEventKind::Down(MouseButton::Left), 2, 0),
+            &commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Drag(MouseButton::Left), to, 4),
+            &commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Up(MouseButton::Left), to, 4),
+            &commands,
+        );
+        assert_eq!(app.clipboard.take().as_deref(), Some(output));
+    }
+}
+
+#[test]
+fn the_message_padding_neither_selects_nor_joins_the_copied_text() {
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    app.state.items =
+        vec![serde_json::from_value(json!({"kind":"assistant","text":"select me"})).unwrap()];
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    // A drag that starts in the padding cannot start a selection at all.
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 0, 0),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 1, 3),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 1, 3),
+        &commands,
+    );
+    assert!(app.clipboard.is_none());
+    assert!(!app.selection.is_dragging());
+    // A drag across the row copies the text without the padding columns.
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, 0),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 79, 0),
+        &commands,
+    );
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    for x in [0, 1, 78, 79] {
+        assert!(
+            !terminal.backend().buffer()[(x, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED),
+            "column {x} is padding"
+        );
+    }
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 79, 0),
+        &commands,
+    );
+    assert_eq!(app.clipboard.take().as_deref(), Some("select me"));
 }

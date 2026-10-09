@@ -1,6 +1,12 @@
 use super::{
-    HORIZONTAL_PADDING, app::LocalMessage, compaction, display, message::MessageBlock,
-    message_view::MessageView, tool,
+    HORIZONTAL_PADDING,
+    app::LocalMessage,
+    compaction, display,
+    message::MessageBlock,
+    message_layout::Wraps,
+    message_view::MessageView,
+    source_map::{BlockRows, Blocks},
+    tool,
 };
 use crate::protocol::{AgentState, ConversationItem, ItemKind};
 use ratatui::{
@@ -307,18 +313,47 @@ impl TranscriptCache {
         }
     }
 
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, scroll: usize) {
+    /// Draw the visible rows, report the rows the terminal wrapped inside a logical
+    /// line, and report the visible blocks with the rows of their bodies.
+    ///
+    /// The wraps let copying join a wrapped line back; the blocks let it give the lines
+    /// the selection takes whole back as they were written, and keep the card a block
+    /// draws its body in (its heading, its padding) out of the text.
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, scroll: usize) -> (Wraps, Blocks) {
         self.toggle_regions.clear();
+        let mut wraps = Vec::new();
+        let mut blocks = Vec::new();
         let start = self.start(scroll, usize::from(area.height));
-        for index in self.visible_range(start, usize::from(area.height)) {
+        let height = usize::from(area.height);
+        for index in self.visible_range(start, height) {
             let position = if index == 0 { 0 } else { self.ends[index - 1] };
             let block = &self.blocks[index];
-            if let Some(view) = MessageView::new(area, start, position, block.height())
-                && let Some(region) = view.draw(frame, block)
-            {
+            let Some(view) = MessageView::new(area, start, position, block.height()) else {
+                continue;
+            };
+            let region = view.draw(frame, block, &mut wraps);
+            if block.toggleable() {
                 self.toggle_regions.push((region, index));
             }
+            // The rows of the body inside the block, with the text they were rendered
+            // from: a selection over them copies that text instead of the rows, and the
+            // rows of the card outside them (the heading, the padding) are not text.
+            let padding = block.padding + usize::from(block.heading.is_some()) + block.body_padding;
+            let body = position + padding;
+            let first = body.max(start);
+            let last = (body + block.rows()).min(start + height);
+            // A block a card shows closed has no body rows to take: the rows of its card
+            // are still reported, so a copy leaves them out.
+            if first <= last {
+                blocks.push(BlockRows {
+                    block: region.y..region.y.saturating_add(region.height),
+                    body: area.y + (first - start) as u16..area.y + (last - start) as u16,
+                    first: first - body,
+                    source: block.source.clone(),
+                });
+            }
         }
+        (wraps, blocks)
     }
 }
 

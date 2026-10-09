@@ -1,11 +1,9 @@
 use super::{
     HORIZONTAL_PADDING,
     message::{MessageBlock, body_inset},
-    message_layout::MessageRow,
+    message_layout::{Join, MessageRow, Wraps},
     theme::{Role, Theme},
-    tool,
 };
-use crate::protocol::ItemKind;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -55,7 +53,10 @@ impl MessageView {
             .then(|| self.rect(offset, offset + 1, HORIZONTAL_PADDING, HORIZONTAL_PADDING))
     }
 
-    pub fn draw(&self, frame: &mut Frame, block: &MessageBlock) -> Option<Rect> {
+    /// Draw the block and return the region its rows occupy. The caller decides which
+    /// regions react to a click; the region is also what a copy compares a selection
+    /// against.
+    pub fn draw(&self, frame: &mut Frame, block: &MessageBlock, wraps: &mut Wraps) -> Rect {
         frame.render_widget(
             Block::default().style(block.style()),
             self.rect(self.from, self.to, 0, 0),
@@ -76,14 +77,8 @@ impl MessageView {
                 body_start + block.rows() + block.body_padding,
             );
         }
-        self.draw_body(frame, block, body_start);
-        if block.item.kind == ItemKind::Thinking
-            || (tool::is_tool(&block.item) && tool::finished(&block.item))
-        {
-            Some(self.rect(self.from, self.to, HORIZONTAL_PADDING, HORIZONTAL_PADDING))
-        } else {
-            None
-        }
+        self.draw_body(frame, block, body_start, wraps);
+        self.rect(self.from, self.to, HORIZONTAL_PADDING, HORIZONTAL_PADDING)
     }
 
     /// Both expanded kinds keep a padding row above and below the body, so the top row
@@ -107,7 +102,7 @@ impl MessageView {
         }
     }
 
-    fn draw_body(&self, frame: &mut Frame, block: &MessageBlock, start: usize) {
+    fn draw_body(&self, frame: &mut Frame, block: &MessageBlock, start: usize, wraps: &mut Wraps) {
         let from = self.from.max(start);
         let to = self.to.min(start + block.rows());
         if from >= to {
@@ -116,9 +111,15 @@ impl MessageView {
 
         let inset = HORIZONTAL_PADDING + body_inset(&block.item);
         for offset in from..to {
+            let index = offset - start;
+            let join = block.join(index);
+            if join != Join::Hard {
+                // The terminal wrapped this row inside the logical line above it.
+                wraps.push(((self.area.y + (offset - self.viewport_start) as u16), join));
+            }
             frame.render_widget(
                 MessageRow {
-                    line: block.line(offset - start),
+                    line: block.line(index),
                     style: block.style(),
                 },
                 self.rect(offset, offset + 1, inset, HORIZONTAL_PADDING),

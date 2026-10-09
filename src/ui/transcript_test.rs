@@ -577,7 +577,9 @@ fn viewport_shrink_bounds_slack_and_preserves_scroll_and_expansion_anchors() {
         for _ in 0..2 {
             cache.update_with_local_messages(&state, &[], None, small, 2, &mut scroll);
             terminal
-                .draw(|frame| cache.draw(frame, small, scroll))
+                .draw(|frame| {
+                    cache.draw(frame, small, scroll);
+                })
                 .unwrap();
             assert!(screen(&terminal).contains("TAIL"));
         }

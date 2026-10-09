@@ -39,19 +39,55 @@ use ratatui::{
 };
 use std::collections::VecDeque;
 
+/// How a rendered row continues the row above it, so the rows can be joined back
+/// into the text they came from.
+///
+/// Wrapping is an artefact of the terminal width: a logical line wider than the row
+/// is drawn on several rows. Copying the screen verbatim would insert line breaks
+/// and leading whitespace that the text never had.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum Join {
+    /// A new logical line: the rows are joined with a newline.
+    #[default]
+    Hard,
+    /// A soft wrap that dropped the whitespace separating two words: the rows are
+    /// joined with a single space.
+    Space,
+    /// A soft wrap between characters that need no separator (CJK breaks): the rows
+    /// are joined directly.
+    Glue,
+}
+
 #[derive(Default)]
 pub(super) struct MessageLayout {
     pub lines: Vec<Line<'static>>,
+    /// How each row continues the row above it, aligned with `lines`. The first row
+    /// is always [`Join::Hard`].
+    pub joins: Vec<Join>,
 }
+
+/// The rows one frame drew as a continuation of the row above them: the screen row,
+/// and how it joins that row. The clipboard turns them back into logical lines.
+pub(super) type Wraps = Vec<(u16, Join)>;
 
 impl MessageLayout {
     /// Wrap text into the visual rows it occupies at the given width.
     pub fn new(text: Text<'static>, width: u16) -> Self {
+        Self::joined(text, width, &[])
+    }
+
+    /// Wrap text whose lines already say how they continue the line above them.
+    ///
+    /// Pre-wrapped rows (the indented continuations of a Markdown list item) arrive
+    /// as separate lines and keep the join the wrapper computed for them, so the
+    /// copy sees one logical line instead of the indented rows.
+    pub fn joined(text: Text<'static>, width: u16, joins: &[Join]) -> Self {
         let mut layout = Self::default();
-        for line in &text.lines {
+        for (index, line) in text.lines.iter().enumerate() {
             let alignment = line.alignment.or(text.alignment).unwrap_or(Alignment::Left);
             let style = text.style.patch(line.style);
-            wrap_line(line, text.style, width.max(1), |graphemes| {
+            let join = joins.get(index).copied().unwrap_or(Join::Hard);
+            wrap_line(line, text.style, width.max(1), join, |graphemes, join| {
                 let mut spans: Vec<Span<'static>> = Vec::new();
                 for grapheme in graphemes {
                     if let Some(last) = spans.last_mut()
@@ -65,12 +101,42 @@ impl MessageLayout {
                 layout
                     .lines
                     .push(Line::from(spans).style(style).alignment(alignment));
+                layout.joins.push(join);
             });
         }
         if layout.lines.is_empty() {
             layout.lines.push(Line::default());
+            layout.joins.push(Join::Hard);
         }
         layout
+    }
+
+    /// The lines the body was built from, in order, and the line each row belongs to.
+    ///
+    /// A line wider than the width fills several rows; they are joined back here the
+    /// way a copy joins them, so the text is what the rows stand for.
+    pub fn logical_lines(&self) -> (Vec<String>, Vec<u32>) {
+        let mut lines: Vec<String> = Vec::with_capacity(self.lines.len());
+        let mut rows: Vec<u32> = Vec::with_capacity(self.lines.len());
+        for (index, row) in self.lines.iter().enumerate() {
+            let text = row.to_string();
+            if self.join(index) == Join::Hard || lines.is_empty() {
+                lines.push(text);
+            } else {
+                let line = lines.last_mut().expect("a line was just pushed");
+                if self.join(index) == Join::Space && !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(&text);
+            }
+            rows.push((lines.len() - 1) as u32);
+        }
+        (lines, rows)
+    }
+
+    /// How the row at `index` continues the row above it.
+    pub fn join(&self, index: usize) -> Join {
+        self.joins[index]
     }
 }
 
@@ -118,13 +184,17 @@ impl Widget for MessageRow<'_> {
 /// Match Paragraph's Wrap { trim: false }, emitting each row without a full
 /// message-sized grapheme buffer. Pending storage is limited to one word/row.
 /// Between graphemes, CJK break opportunities end the pending word.
+///
+/// Each row is emitted with the [`Join`] that binds it to the row above: `join` for
+/// the first row of the logical line, then whatever the wrap dropped at the boundary.
 fn wrap_line<'a>(
     line: &'a Line<'_>,
     style: Style,
     width: u16,
-    mut emit: impl FnMut(&[StyledGrapheme<'a>]),
+    join: Join,
+    mut emit: impl FnMut(&[StyledGrapheme<'a>], Join),
 ) {
-    let mut wrapper = Wrapper::new(width);
+    let mut wrapper = Wrapper::new(width, join);
     let mut previous: Option<(char, bool)> = None;
     for grapheme in line.styled_graphemes(style) {
         let whitespace = grapheme.is_whitespace();
@@ -155,10 +225,13 @@ struct Wrapper<'a> {
     /// The pending word contains a CJK grapheme, so CJK rules may split it.
     word_cjk: bool,
     emitted: bool,
+    /// How the row about to be emitted continues the row above it. Set from the
+    /// logical line's join for its first row, then from what each wrap drops.
+    pending: Join,
 }
 
 impl<'a> Wrapper<'a> {
-    fn new(width: u16) -> Self {
+    fn new(width: u16, join: Join) -> Self {
         Self {
             width,
             row: Vec::new(),
@@ -170,6 +243,7 @@ impl<'a> Wrapper<'a> {
             non_whitespace_previous: false,
             word_cjk: false,
             emitted: false,
+            pending: join,
         }
     }
 
@@ -185,10 +259,12 @@ impl<'a> Wrapper<'a> {
     }
 
     /// Emit the pending row, dropping whitespace that fitted in it (ratatui's
-    /// `line_full`/`word_overflow` step).
-    fn flush(&mut self, emit: &mut impl FnMut(&[StyledGrapheme<'a>])) {
+    /// `line_full`/`word_overflow` step). Dropped whitespace is the separator the
+    /// wrap removed, so the next row is joined back with a space.
+    fn flush(&mut self, emit: &mut impl FnMut(&[StyledGrapheme<'a>], Join)) {
         let mut remaining = self.width.saturating_sub(self.row_width);
-        emit(&self.row);
+        let join = std::mem::replace(&mut self.pending, Join::Glue);
+        emit(&self.row, join);
         self.emitted = true;
         self.row.clear();
         self.row_width = 0;
@@ -200,10 +276,15 @@ impl<'a> Wrapper<'a> {
             self.whitespace_width -= space_width;
             remaining -= space_width;
             self.whitespace.pop_front();
+            self.pending = Join::Space;
         }
     }
 
-    fn push(&mut self, grapheme: StyledGrapheme<'a>, emit: &mut impl FnMut(&[StyledGrapheme<'a>])) {
+    fn push(
+        &mut self,
+        grapheme: StyledGrapheme<'a>,
+        emit: &mut impl FnMut(&[StyledGrapheme<'a>], Join),
+    ) {
         let is_whitespace = grapheme.is_whitespace();
         let symbol_width = grapheme.symbol.cell_width();
         if symbol_width > self.width {
@@ -231,6 +312,8 @@ impl<'a> Wrapper<'a> {
         if line_full || word_overflow {
             self.flush(emit);
             if is_whitespace && self.whitespace.is_empty() {
+                // The row is full: this whitespace is the separator the wrap drops.
+                self.pending = Join::Space;
                 return;
             }
             // The row was flushed while a word was still growing. Mixed-width
@@ -258,7 +341,7 @@ impl<'a> Wrapper<'a> {
     /// A CJK break opportunity ends the pending word. A real whitespace reaches
     /// `commit` through `word_found`, which does not check the width of a
     /// one-grapheme word; doing that here keeps wide CJK glyphs inside the row.
-    fn break_at(&mut self, emit: &mut impl FnMut(&[StyledGrapheme<'a>])) {
+    fn break_at(&mut self, emit: &mut impl FnMut(&[StyledGrapheme<'a>], Join)) {
         if self.word.is_empty() {
             return;
         }
@@ -273,7 +356,7 @@ impl<'a> Wrapper<'a> {
         }
     }
 
-    fn finish(mut self, emit: &mut impl FnMut(&[StyledGrapheme<'a>])) {
+    fn finish(mut self, emit: &mut impl FnMut(&[StyledGrapheme<'a>], Join)) {
         // The tail word is appended without another fit check in ratatui. For a
         // CJK word that would let the last wide glyph cross the row edge, so
         // emit the row first and give the word its own row (it always fits one).
@@ -283,14 +366,14 @@ impl<'a> Wrapper<'a> {
             }
             self.commit();
             if !self.row.is_empty() {
-                emit(&self.row);
+                emit(&self.row, self.pending);
             }
             return;
         }
         self.row.extend(self.whitespace);
         self.row.append(&mut self.word);
         if !self.row.is_empty() || !self.emitted {
-            emit(&self.row);
+            emit(&self.row, self.pending);
         }
     }
 }
@@ -513,6 +596,25 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect()
+    }
+
+    fn joins(source: &str, width: u16) -> Vec<Join> {
+        MessageLayout::new(Text::from(source.to_owned()), width).joins
+    }
+
+    #[test]
+    fn rows_say_how_the_wrap_joins_them_back() {
+        // A dropped space between two words: the copy puts one back.
+        assert_eq!(
+            joins("hello world this is a longer sentence", 16),
+            [Join::Hard, Join::Space, Join::Space]
+        );
+        // CJK breaks fall between characters, so nothing is put back.
+        assert_eq!(joins("春眠不觉晓处处闻啼鸟", 11), [Join::Hard, Join::Glue]);
+        // Hard breaks in the source stay newlines even when the row is full.
+        assert_eq!(joins("one\ntwo", 80), [Join::Hard, Join::Hard]);
+        assert_eq!(joins("aaa\nbbb", 3), [Join::Hard, Join::Hard]);
+        assert_eq!(joins("", 10), [Join::Hard]);
     }
 
     #[test]

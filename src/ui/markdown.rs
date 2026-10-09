@@ -1,6 +1,6 @@
 use super::{
     markdown_emphasis,
-    message_layout::MessageLayout,
+    message_layout::{Join, MessageLayout},
     theme::{Role, Theme},
 };
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
@@ -194,7 +194,12 @@ fn alias_languages(source: &str) -> (Cow<'_, str>, Vec<Option<String>>) {
 
 /// Reparse only a changed message. pulldown-cmark accepts incomplete fences and emphasis.
 /// Raw controls are stripped before Markdown parsing; images remain inert text (no fetch).
-pub(super) fn render(source: &str, width: u16) -> Text<'static> {
+///
+/// Rows also carry how each continues the row above it: a long list item is drawn on
+/// several indented rows, and the rows of one wrapped paragraph are separate rows too.
+/// The clipboard needs the joins to put the logical line back instead of copying the
+/// breaks the width added.
+pub(super) fn render_joined(source: &str, width: u16) -> (Text<'static>, Vec<Join>) {
     let clean = sanitize(source);
     let normalized = markdown_emphasis::normalize(&clean);
     let (aliased, fences) = alias_languages(&normalized);
@@ -207,7 +212,9 @@ pub(super) fn render(source: &str, width: u16) -> Text<'static> {
     );
     let mut in_code_block = false;
     let mut fence_index = 0;
-    Text::from(
+    // The rows report their join to the row above as the `flat_map` emits them.
+    let mut joins = Vec::new();
+    let text = Text::from(
         text.lines
             .into_iter()
             .flat_map(|line| {
@@ -285,24 +292,33 @@ pub(super) fn render(source: &str, width: u16) -> Text<'static> {
                 owned.alignment = line.alignment;
                 if let Some(marker) = list_marker {
                     wrap_list_item(owned, marker, width)
+                        .into_iter()
+                        .map(|(line, join)| {
+                            joins.push(join);
+                            line
+                        })
+                        .collect::<Vec<_>>()
                 } else {
+                    joins.push(Join::Hard);
                     vec![owned]
                 }
             })
             .collect::<Vec<_>>(),
-    )
+    );
+    (text, joins)
 }
 
 /// Wrap the body separately so a long first word cannot strand the list marker.
 /// Continuations keep quote prefixes and align with the body, not the marker.
+/// Their join comes from the body wrap, so the clipboard sees one logical line.
 fn wrap_list_item(
     mut line: ratatui::text::Line<'static>,
     marker: usize,
     width: u16,
-) -> Vec<ratatui::text::Line<'static>> {
+) -> Vec<(ratatui::text::Line<'static>, Join)> {
     let prefix_width: usize = line.spans[..=marker].iter().map(|span| span.width()).sum();
     if line.width() <= usize::from(width) || prefix_width >= usize::from(width) {
-        return vec![line];
+        return vec![(line, Join::Hard)];
     }
     let body_width = usize::from(width) - prefix_width;
     // The body wrapper silently drops graphemes wider than its width, so keep the
@@ -312,25 +328,31 @@ fn wrap_list_item(
         .flat_map(|span| span.styled_graphemes(Style::default()))
         .any(|grapheme| usize::from(grapheme.symbol.cell_width()) > body_width)
     {
-        return vec![line];
+        return vec![(line, Join::Hard)];
     }
     let body = line.spans.split_off(marker + 1);
-    let rows = MessageLayout::new(
+    let MessageLayout { lines, joins } = MessageLayout::new(
         Text::from(ratatui::text::Line::from(body).style(line.style)),
         body_width as u16,
     );
-    rows.lines
+    lines
         .into_iter()
         .enumerate()
         .map(|(index, row)| {
             let mut prefix = line.spans.clone();
-            if index > 0 {
+            let join = if index == 0 {
+                Join::Hard
+            } else {
                 prefix[marker].content = " ".repeat(prefix[marker].width()).into();
-            }
+                joins[index]
+            };
             prefix.extend(row.spans);
-            ratatui::text::Line::from(prefix)
-                .style(line.style)
-                .alignment(line.alignment.unwrap_or_default())
+            (
+                ratatui::text::Line::from(prefix)
+                    .style(line.style)
+                    .alignment(line.alignment.unwrap_or_default()),
+                join,
+            )
         })
         .collect()
 }
@@ -428,6 +450,11 @@ fn skip_control_string(chars: &mut Peekable<Chars<'_>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rendered text alone: these tests do not look at the wrap joins.
+    fn render(source: &str, width: u16) -> Text<'static> {
+        render_joined(source, width).0
+    }
 
     /// A fenced block is highlighted only when at least one token style is mapped.
     fn assert_has_token_color(output: &Text<'_>, source: &str) {
