@@ -122,6 +122,7 @@ fn sent_messages_show_reported_context_without_a_marker_and_new_sessions_reset_t
 
 #[test]
 fn cache_hit_rate_is_next_to_context_and_hidden_before_the_conversation_starts() {
+    use super::theme::{Role, Theme};
     let mut app = app();
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     app.state.cache_hit_rate = Some(92.1);
@@ -131,9 +132,9 @@ fn cache_hit_rate_is_next_to_context_and_hidden_before_the_conversation_starts()
     assert!(!screen(&terminal).lines().nth(21).unwrap().contains("92.1%"));
     app.state.items = vec![serde_json::from_value(json!({"kind":"user","text":"sent"})).unwrap()];
     for (tokens, rate, expected) in [
-        (Some(0), Some(92.1), "0.0%/272K · 92.1%"),
-        (Some(27200), Some(0.0), "10.0%/272K · 0.0%"),
-        (None, Some(100.0), "?%/272K · 100.0%"),
+        (Some(0), Some(92.1), "0.0%/272K (92.1%)"),
+        (Some(27200), Some(0.0), "10.0%/272K (0.0%)"),
+        (None, Some(100.0), "?%/272K (100.0%)"),
         (Some(0), None, "0.0%/272K"),
     ] {
         app.state.context_tokens = tokens;
@@ -143,15 +144,33 @@ fn cache_hit_rate_is_next_to_context_and_hidden_before_the_conversation_starts()
             .unwrap();
         let status = screen(&terminal).lines().nth(21).unwrap().to_string();
         assert!(status.contains(expected), "{status}");
-        assert_eq!(status.contains("K ·"), rate.is_some());
+        assert_eq!(status.contains("K ("), rate.is_some());
         assert!(status.contains("Core Model"));
+        let row = terminal.backend().buffer();
+        let label = status.find('%').unwrap() as u16;
+        assert_eq!(
+            Some(row[(label, 21)].fg),
+            Theme::style(Role::Context).fg,
+            "{status}"
+        );
+        if let Some(cache) = status.find(" (") {
+            assert_eq!(
+                Some(row[(cache as u16, 21)].fg),
+                Theme::style(Role::ContextDetail).fg,
+                "{status}"
+            );
+            assert_ne!(
+                Theme::style(Role::ContextDetail).fg,
+                Theme::style(Role::Context).fg
+            );
+        }
     }
     for rate in [f64::NAN, f64::INFINITY, -1.0, 101.0] {
         app.state.cache_hit_rate = Some(rate);
         terminal
             .draw(|frame| render::render(frame, &mut app))
             .unwrap();
-        assert!(!screen(&terminal).lines().nth(21).unwrap().contains("K ·"));
+        assert!(!screen(&terminal).lines().nth(21).unwrap().contains("K ("));
     }
     app.state.items.clear();
     app.state.cache_hit_rate = Some(92.1);

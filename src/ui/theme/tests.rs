@@ -69,6 +69,7 @@ fn compiled_recipes_match_the_approved_export() {
         (Role::ToolCommand, "toolCommand"),
         (Role::Input, "input"),
         (Role::Context, "context"),
+        (Role::ContextDetail, "contextDetail"),
         (Role::Model, "model"),
         (Role::Path, "path"),
         (Role::Notice, "notice"),

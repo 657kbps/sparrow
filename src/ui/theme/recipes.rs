@@ -11,6 +11,7 @@ pub enum Role {
     ToolCommand,
     Input,
     Context,
+    ContextDetail,
     Model,
     Path,
     Notice,
@@ -53,7 +54,7 @@ impl Role {
         match self {
             Self::ThinkingBorder | Self::Compaction => Self::Thinking,
             Self::ToolName | Self::ToolCommand => Self::Tool,
-            Self::Context | Self::Model => Self::Input,
+            Self::Context | Self::ContextDetail | Self::Model => Self::Input,
             Self::Code
             | Self::MarkdownHeading
             | Self::MarkdownStrong
@@ -84,6 +85,7 @@ impl Role {
                 Self::Thinking | Self::Compaction | Self::Tool | Self::ToolName => (Ansi(7), 0.0),
                 Self::ToolCommand => (Ansi(8), 0.0),
                 Self::Context | Self::Model => (Foreground, -0.3),
+                Self::ContextDetail => (Foreground, -0.5),
                 Self::Path => (Foreground, -0.5),
                 Self::Notice => (Ansi(1), 0.0),
                 Self::MarkdownHeading => (Ansi(12), 0.0),

@@ -45,6 +45,10 @@
       "foreground": { "base": "terminal.foreground", "lightness": -0.3 },
       "background": { "base": "inherit", "lightness": 0 }
     },
+    "contextDetail": {
+      "foreground": { "base": "terminal.foreground", "lightness": -0.5 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
     "model": {
       "foreground": { "base": "terminal.foreground", "lightness": -0.3 },
       "background": { "base": "inherit", "lightness": 0 }
