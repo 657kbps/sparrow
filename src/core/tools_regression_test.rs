@@ -267,6 +267,13 @@ async fn exit_deadline_kills_bash_children_without_polling_the_tool() {
 }
 
 #[cfg(target_os = "linux")]
+/// A reaped PID reports ENOENT, or ESRCH when procfs revalidates a `/proc/<pid>/stat`
+/// opened while the task was still alive but reads it after it exited.
+fn process_is_gone(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bash_cancellation_terminates_descendants_not_only_the_shell() {
     let root = tempfile::tempdir().unwrap();
@@ -300,7 +307,7 @@ async fn bash_cancellation_terminates_descendants_not_only_the_shell() {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             match tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) if process_is_gone(&error) => break,
                 Ok(stat)
                     if stat
                         .rsplit_once(") ")
