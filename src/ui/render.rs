@@ -27,6 +27,12 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) {
 }
 
 pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position> {
+    if app.login.is_some() {
+        app.message_area = Rect::default();
+        app.path_area = Rect::default();
+        app.menu_region = Rect::default();
+        return super::login::render(frame, app);
+    }
     if let Some(notice) = app.worktree_creation() {
         let now = super::display::now_ms();
         let elapsed = now.saturating_sub(notice.started_at.unwrap_or(now));

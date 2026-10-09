@@ -1,5 +1,21 @@
 use super::{Response, Service};
 use serde_json::{Value, json};
+
+fn message_text(content: &Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.into();
+    }
+    content
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
 #[path = "compaction_test.rs"]
 mod compaction_test;
 #[path = "completion_test.rs"]
@@ -65,7 +81,11 @@ async fn wait_idle(service: &Service) {
 async fn lazy_credentials_and_session_lifecycle() {
     let home = tempfile::tempdir().unwrap();
     let (_, mut models) = super::config::load(home.path()).await.unwrap();
-    for provider in models.providers.values_mut() {
+    for provider in models
+        .providers
+        .values_mut()
+        .filter(|provider| provider.api != "openai-codex-responses")
+    {
         provider.api_key = Some("$SPARROW_DEFINITELY_MISSING_KEY_TEST".into());
     }
     tokio::fs::write(
@@ -113,7 +133,11 @@ async fn lazy_credentials_and_session_lifecycle() {
 async fn deleting_sessions_removes_snapshots_and_replaces_the_active_one() {
     let home = tempfile::tempdir().unwrap();
     let (_, mut models) = super::config::load(home.path()).await.unwrap();
-    for provider in models.providers.values_mut() {
+    for provider in models
+        .providers
+        .values_mut()
+        .filter(|provider| provider.api != "openai-codex-responses")
+    {
         provider.api_key = Some("$SPARROW_DEFINITELY_MISSING_KEY_TEST".into());
     }
     tokio::fs::write(
@@ -583,20 +607,11 @@ async fn generation_failures_expose_causes_without_polluting_session_messages() 
         let error = state.error.as_deref().unwrap();
         if mode == "invalid-stream-json" {
             assert!(
-                error.starts_with("Invalid JSON in model stream:"),
+                error.starts_with("Rig model request failed (json,"),
                 "{error}"
             );
-            assert!(error.contains("key must be a string"), "{error}");
         } else {
-            assert!(
-                error.contains("Invalid model event stream: Model stream read failed:"),
-                "{error}"
-            );
-            assert!(
-                error.contains("Failed to read model response body"),
-                "{error}"
-            );
-            assert!(error.contains("error decoding response body"), "{error}");
+            assert!(error.contains("Rig model request failed (http,"), "{error}");
             assert!(state.items.iter().any(|item| item.text == "partial answer"));
         }
         assert!(!error.contains("private-prompt"), "{error}");
@@ -960,11 +975,11 @@ async fn compaction_keeps_transcript_and_sends_summary_without_tools() {
     let requests = mock.requests.lock().await;
     assert_eq!(requests.len(), 3);
     assert!(requests[1].get("tools").is_none());
-    assert!(requests[2]["messages"].as_array().unwrap().iter().any(|m| {
-        m["content"]
-            .as_str()
-            .is_some_and(|s| s.contains("compacted into the following summary"))
-    }));
+    assert!(
+        requests[2]["messages"].as_array().unwrap().iter().any(|m| {
+            message_text(&m["content"]).contains("compacted into the following summary")
+        })
+    );
     drop(requests);
     service.close().await.unwrap();
     server.abort();
@@ -1211,7 +1226,20 @@ async fn tool_continuation_can_finish_after_more_than_256_rounds() {
         .call("agent.prompt", json!({"text":"continue until done"}))
         .await
         .unwrap();
-    wait_requests(&mock, 261).await;
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while mock.count.load(std::sync::atomic::Ordering::Relaxed) < 261 {
+            let snapshot = state(&service).await;
+            assert!(
+                snapshot.busy,
+                "Stopped at {} requests: {:?}",
+                mock.count.load(std::sync::atomic::Ordering::Relaxed),
+                snapshot.error
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     wait_idle(&service).await;
     let snapshot = state(&service).await;
     assert_eq!(snapshot.error, None);
@@ -1250,7 +1278,20 @@ async fn unlimited_tool_continuation_remains_cancellable() {
         .call("agent.prompt", json!({"text":"keep working"}))
         .await
         .unwrap();
-    wait_requests(&mock, 270).await;
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while mock.count.load(std::sync::atomic::Ordering::Relaxed) < 270 {
+            let snapshot = state(&service).await;
+            assert!(
+                snapshot.busy,
+                "Stopped at {} requests: {:?}",
+                mock.count.load(std::sync::atomic::Ordering::Relaxed),
+                snapshot.error
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
         service.call("agent.cancel", json!({})),
@@ -1519,7 +1560,6 @@ async fn incomplete_summaries_preserve_previous_context_images_and_usage() {
         "json-summary-filtered",
         "summary-tool",
         "json-summary-tool",
-        "summary-legacy-tool",
         "json-summary-legacy-tool",
         "summary-missing-finish",
         "json-summary-missing-finish",
@@ -1559,9 +1599,26 @@ async fn incomplete_summaries_preserve_previous_context_images_and_usage() {
         server.abort();
         let _ = server.await;
         assert!(snapshot.error.is_some(), "{mode}");
+        // Exhausted retries add runtime notices after the compaction failure.
+        assert!(
+            snapshot
+                .items
+                .iter()
+                .any(|item| item.status.as_deref() == Some("compactionError")),
+            "{mode}"
+        );
+        let retry_notices = snapshot
+            .items
+            .iter()
+            .filter(|item| item.status.as_deref() == Some("retryError"))
+            .count();
         assert_eq!(
-            snapshot.items.last().unwrap().status.as_deref(),
-            Some("compactionError"),
+            retry_notices,
+            if mode.ends_with("missing-finish") && !mode.starts_with("json-") {
+                3
+            } else {
+                0
+            },
             "{mode}"
         );
         assert_eq!(after.summary, before.summary, "{mode}");
@@ -1577,8 +1634,8 @@ async fn incomplete_summaries_preserve_previous_context_images_and_usage() {
 }
 
 #[tokio::test]
-async fn complete_nonstream_summary_is_committed_without_an_extra_reply() {
-    let (home, service, mock, server) = fixture("json-summary-success", json!({"*":"allow"})).await;
+async fn complete_stream_summary_is_committed_without_an_extra_reply() {
+    let (home, service, mock, server) = fixture("summary-success", json!({"*":"allow"})).await;
     allow_short_compaction(&service, home.path()).await;
     prompt_and_wait(&service, "first").await;
     service.call("agent.compact", json!({})).await.unwrap();
@@ -1606,17 +1663,11 @@ async fn complete_nonstream_summary_is_committed_without_an_extra_reply() {
 }
 
 #[tokio::test]
-async fn manual_summary_honors_compatibility_and_fixed_thinking_selection() {
+async fn manual_summary_preserves_fixed_thinking_selection() {
     let (home, service, mock, server) = fixture("slow-summary", json!({"*":"allow"})).await;
     allow_short_compaction(&service, home.path()).await;
     prompt_and_wait(&service, "first").await;
-    let (_, mut models) = super::config::load(home.path()).await.unwrap();
-    let model = &mut models.providers.get_mut("test").unwrap().models[0];
-    model.compat.supports_developer_role = Some(true);
-    model.compat.supports_usage_in_streaming = Some(false);
-    model.compat.supports_store = Some(false);
-    model.compat.max_tokens_field = Some("max_tokens".into());
-    model.compat.thinking_format = Some("qwen".into());
+    let (_, models) = super::config::load(home.path()).await.unwrap();
     tokio::fs::write(
         home.path().join(".config/sparrow/models.json"),
         serde_json::to_vec(&models).unwrap(),
@@ -1632,10 +1683,10 @@ async fn manual_summary_honors_compatibility_and_fixed_thinking_selection() {
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;
-    assert_eq!(request["messages"][0]["role"], "developer");
-    assert_eq!(request["enable_thinking"], false);
+    assert_eq!(request["messages"][0]["role"], "system");
+    assert_eq!(request["reasoning_effort"], "none");
     assert_eq!(request["max_tokens"], 512);
-    for field in ["tools", "max_completion_tokens", "stream_options", "store"] {
+    for field in ["tools", "max_completion_tokens", "store"] {
         assert!(request.get(field).is_none(), "{field}");
     }
 }

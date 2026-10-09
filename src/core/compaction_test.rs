@@ -16,9 +16,6 @@ async fn automatic_compaction_and_output_budget_use_measured_input_after_resume(
         let model = &mut models.providers.get_mut("test").unwrap().models[0];
         model.context_window = 384_000;
         model.max_tokens = 100_000;
-        model
-            .compat
-            .requires_reasoning_content_on_assistant_messages = Some(true);
         for (file, value) in [
             ("config.json", serde_json::to_value(&config).unwrap()),
             ("models.json", serde_json::to_value(&models).unwrap()),
@@ -76,13 +73,11 @@ async fn automatic_compaction_and_output_budget_use_measured_input_after_resume(
         if should_compact {
             assert!(requests[0].get("tools").is_none());
             assert!(requests[1]["messages"].as_array().unwrap().iter().any(|m| {
-                m["content"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("compacted into the following summary"))
+                message_text(&m["content"]).contains("compacted into the following summary")
             }));
         } else {
-            assert_eq!(requests[0]["max_completion_tokens"], 384_000 - estimate);
-            assert!(requests[0]["max_completion_tokens"].as_u64().unwrap() > 69_000);
+            assert_eq!(requests[0]["max_tokens"], 384_000 - estimate);
+            assert!(requests[0]["max_tokens"].as_u64().unwrap() > 69_000);
         }
         drop(requests);
         // The resumed turn persists the new request's own input usage, not summary usage.

@@ -4,6 +4,9 @@ use ratatui_textarea::CursorMove;
 use tokio::sync::mpsc;
 
 pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> bool {
+    if app.login.is_some() {
+        return super::login::handle(app, key, commands);
+    }
     if app.worktree_creation().is_some() {
         if key.code == KeyCode::Esc {
             app.escape(std::time::Instant::now());
@@ -290,12 +293,22 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
     let action = super::slash::action(text.trim());
     if matches!(
         action,
-        Some(SlashAction::Mcp | SlashAction::Resume | SlashAction::Help | SlashAction::Rewind)
+        Some(
+            SlashAction::Mcp
+                | SlashAction::Resume
+                | SlashAction::Help
+                | SlashAction::Rewind
+                | SlashAction::Login
+        )
     ) && !app.input_pending()
     {
         let opened = match action {
             Some(SlashAction::Mcp) => {
                 super::mcp::toggle(app);
+                true
+            }
+            Some(SlashAction::Login) => {
+                super::login::open(app);
                 true
             }
             Some(SlashAction::Help) => {

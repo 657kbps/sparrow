@@ -1,3 +1,4 @@
+mod login;
 mod server;
 mod validation;
 mod worker;

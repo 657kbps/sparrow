@@ -65,7 +65,9 @@ impl Request {
             Some(Command::CycleModel) => ("model.cycle", json!({}), Some(Action::Selection)),
             Some(Command::CycleThinking) => ("thinking.cycle", json!({}), Some(Action::Selection)),
             Some(Command::ListSessions) => ("session.list", json!({}), Some(Action::Catalog)),
-            Some(Command::Exit) => unreachable!("exit is handled by the worker loop"),
+            Some(Command::Exit | Command::Login { .. } | Command::CancelLogin(_)) => {
+                unreachable!("local commands are handled by the worker loop")
+            }
             None => ("agent.state", json!({}), None),
         };
         Self {
@@ -133,13 +135,25 @@ pub(crate) async fn run_worker(
     let mut changes = service.subscribe();
     let mut catalog_changes = service.subscribe_catalog();
     let mut polling = PollState::default();
+    let mut login = super::login::Login::default();
     loop {
         let command = tokio::select! {
             biased;
             _ = updates.closed() => break,
             command = commands.recv() => match command {
                 Some(Command::Exit) | None => break,
+                Some(Command::Login { id, method }) => { login.start(service.auth_home(), id, method); continue; }
+                Some(Command::CancelLogin(id)) => { if login.id == id { login.stop(); } continue; }
                 command => command,
+            },
+            event = login.next(), if login.active() => {
+                if let Some((id, event)) = event {
+                    if matches!(event, crate::core::auth::LoginEvent::Complete) {
+                        service.authentication_changed();
+                    }
+                    if updates.send(Update::Login(id, event)).await.is_err() { break; }
+                }
+                continue;
             },
             result = changes.changed() => { if result.is_err() { break; } None },
             result = catalog_changes.changed() => {
@@ -164,6 +178,7 @@ pub(crate) async fn run_worker(
             }
         }
     }
+    login.stop();
     service.request_exit();
     // Give cancelled processes/connections a short cleanup window, not an
     // unbounded wait for disk I/O or an owned request such as configuration reload.

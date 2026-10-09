@@ -1,6 +1,8 @@
 //! RPC/UI command boundary and foreground job/session lifecycle.
 //! Domain modules share the session lock so durable checkpoints, replacements,
 //! permission replies and background title commits retain their ordering.
+#[path = "catalog_service.rs"]
+mod catalog_service;
 mod compaction;
 mod generation;
 #[path = "model_retry.rs"]
@@ -76,6 +78,9 @@ struct Shared {
     titles: TitleManager,
     job_cancel: std::sync::Mutex<CancellationToken>,
     client: reqwest::Client,
+    models_catalog: super::model_catalog::Catalog,
+    models_catalog_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    models_catalog_wake: tokio::sync::Notify,
 }
 #[derive(Clone)]
 pub struct Service {
@@ -89,6 +94,15 @@ pub enum Response {
 }
 impl Service {
     pub fn new(home: PathBuf, cwd: PathBuf) -> Result<Self> {
+        // Unit tests use local fixtures, never the public catalog. Catalog tests
+        // inject an enabled coordinator and a loopback server explicitly.
+        Self::with_catalog(home, cwd, super::model_catalog::Catalog::new(!cfg!(test))?)
+    }
+    fn with_catalog(
+        home: PathBuf,
+        cwd: PathBuf,
+        models_catalog: super::model_catalog::Catalog,
+    ) -> Result<Self> {
         let cwd = std::fs::canonicalize(cwd).context("Cannot resolve project directory")?;
         let (changes, _) = watch::channel(0);
         Ok(Self {
@@ -104,6 +118,9 @@ impl Service {
                 processes: ChildProcesses::default(),
                 titles: TitleManager::default(),
                 job_cancel: std::sync::Mutex::new(CancellationToken::new()),
+                models_catalog,
+                models_catalog_task: std::sync::Mutex::new(None),
+                models_catalog_wake: tokio::sync::Notify::new(),
                 client: reqwest::Client::builder()
                     .no_proxy()
                     .pool_max_idle_per_host(1)
@@ -111,6 +128,9 @@ impl Service {
                     .build()?,
             }),
         })
+    }
+    pub(crate) fn auth_home(&self) -> &Path {
+        &self.shared.home
     }
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.shared.changes.subscribe()
@@ -140,6 +160,7 @@ impl Service {
             thinking_level: active.selection.thinking.clone(),
             context_window: active.selection.model.context_window,
             context_tokens: active.session.tokens(),
+            cache_hit_rate: active.session.cache_hit_rate(),
             error: active
                 .error
                 .clone()
@@ -344,6 +365,8 @@ impl Service {
         }
         self.changed();
         log(Level::Info, "Agent initialized", json!({"resume":resume}));
+        drop(data);
+        self.schedule_catalog_refresh();
         Ok(())
     }
     async fn start_job(&self, job: Job) -> Result<()> {
@@ -374,10 +397,12 @@ impl Service {
             )
             .await?;
             if active.session.worktree_identity.is_some() {
-                active.session.git_branch = Some(
+                let branch =
                     worktree::branch(Path::new(&active.session.cwd), &CancellationToken::new())
-                        .await?,
-                );
+                        .await?;
+                active
+                    .session
+                    .sync_workspace(active.session.cwd.clone(), Some(branch));
             }
         }
         let previous_input = active.session.restored_input.clone();
@@ -721,6 +746,21 @@ impl Service {
             );
         }
         // Prepare everything before touching the current manager, settings or history.
+        let (config, _) = config::reload(&self.shared.home).await?;
+        // Catalog errors are optional: keep the valid built-in/cached models.
+        if let Err(error) = self
+            .shared
+            .models_catalog
+            .refresh(
+                &self.shared.home,
+                &config.model_catalog,
+                true,
+                &self.shared.exit,
+            )
+            .await
+        {
+            self.log_catalog_failure(&error);
+        }
         let (config, models) = config::reload(&self.shared.home).await?;
         let cwd = PathBuf::from(
             self.shared
@@ -794,6 +834,8 @@ impl Service {
             "Configuration reloaded",
             json!({"modelFallback":model_fallback,"thinkingFallback":thinking_fallback}),
         );
+        drop(data);
+        self.schedule_catalog_refresh();
         Ok(())
     }
 
@@ -804,24 +846,46 @@ impl Service {
             active.session.worktree_attempt.is_none(),
             "Wait for worktree creation to finish"
         );
-        let choices: Vec<_> = active
-            .models
+        let models = &active.models;
+        let config = &active.config;
+        let scoped = models.scoped_selections(config)?;
+        let candidates = if scoped.is_empty() {
+            models
+                .providers
+                .iter()
+                .flat_map(|(provider, value)| {
+                    value
+                        .models
+                        .iter()
+                        .map(move |model| models.select(config, provider, &model.id, None))
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            scoped
+        };
+        let available: std::collections::BTreeSet<_> = models
             .providers
             .iter()
-            .flat_map(|(provider, p)| {
-                p.models
-                    .iter()
-                    .map(move |m| (provider.as_str(), m.id.as_str()))
-            })
+            .filter(|(_, provider)| super::auth::available(provider))
+            .map(|(name, _)| name.as_str())
             .collect();
+        let choices: Vec<_> = candidates
+            .into_iter()
+            .filter(|selection| available.contains(selection.provider.as_str()))
+            .collect();
+        ensure!(
+            !choices.is_empty(),
+            "No authenticated models; run /login or configure provider credentials"
+        );
         let index = choices
             .iter()
-            .position(|(p, m)| *p == active.selection.provider && *m == active.selection.model.id)
+            .position(|selection| {
+                selection.provider == active.selection.provider
+                    && selection.model.id == active.selection.model.id
+            })
+            .map(|index| (index + 1) % choices.len())
             .unwrap_or(0);
-        let (provider, model) = choices[(index + 1) % choices.len()];
-        active.selection = active
-            .models
-            .select(&active.config, provider, model, None)?;
+        active.selection = choices[index].clone();
         self.changed();
         Ok(())
     }
@@ -846,6 +910,7 @@ impl Service {
     pub(crate) fn request_exit(&self) {
         self.shared.closing.store(true, Ordering::Relaxed);
         self.shared.exit.cancel();
+        self.stop_catalog_refresh();
         self.shared.titles.cancel();
         self.shared.job_cancel.lock().unwrap().cancel();
     }
@@ -857,6 +922,7 @@ impl Service {
 
     pub async fn close(&self) -> Result<()> {
         self.shared.closing.store(true, Ordering::Relaxed);
+        self.stop_catalog_refresh();
         self.shared.titles.cancel();
         let _operation = self.shared.operations.lock().await;
         let result = if self.shared.data.lock().await.is_some() {
@@ -877,10 +943,10 @@ fn sync_model_context(session: &mut Session, config: &Config, manager: &Manager)
     Ok(tools_changed || catalog_changed)
 }
 
-fn available_tools(config: &Config, manager: &Manager) -> Result<Vec<registry::Declaration>> {
+fn available_tools(_config: &Config, manager: &Manager) -> Result<Vec<registry::Declaration>> {
     let mut declarations = tools::definitions();
     declarations.extend(manager.declarations());
-    registry::configured(declarations, config)
+    Ok(declarations)
 }
 
 fn restored_selection(config: &Config, models: &Models, session: &Session) -> Result<Selection> {

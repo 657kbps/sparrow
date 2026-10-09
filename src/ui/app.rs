@@ -83,6 +83,7 @@ pub struct App {
     pub(super) permission: super::permission::Dialog,
     /// Delete confirmation over the sessions list; cleared on every screen change.
     pub(super) confirm: Option<super::confirm::Confirm>,
+    pub(super) login: Option<super::login::Dialog>,
     /// Sessions removed from the list optimistically while their deletion is in
     /// flight. A catalog snapshot taken before the deletion committed still
     /// lists them; filtering keeps them from briefly reappearing.
@@ -130,6 +131,7 @@ impl App {
             mcp_pending: false,
             permission: super::permission::Dialog::default(),
             confirm: None,
+            login: None,
             pending_delete: HashSet::new(),
             pending_reset: false,
             screen: Screen::Conversation,
@@ -160,6 +162,11 @@ impl App {
 
     pub fn update(&mut self, update: Update) {
         match update {
+            Update::Login(id, event) => {
+                if self.login.as_ref().is_some_and(|dialog| dialog.id == id) {
+                    super::login::update(self, event);
+                }
+            }
             Update::State(state) => {
                 self.connection_error = None;
                 self.set_state(state, None);
@@ -664,7 +671,10 @@ impl App {
     }
 
     pub(super) fn request_clipboard_paste(&mut self) {
-        if matches!(self.screen, Screen::Conversation) && !self.input_pending() {
+        if self.login.is_none()
+            && matches!(self.screen, Screen::Conversation)
+            && !self.input_pending()
+        {
             self.clipboard_paste_pending = true;
         }
     }
@@ -678,6 +688,13 @@ impl App {
 
     pub(super) fn finish_clipboard_paste(&mut self, result: anyhow::Result<super::paste::Paste>) {
         self.clipboard_paste_pending = false;
+        if self.login.is_some() {
+            if let Ok(super::paste::Paste::Text(text)) = result {
+                // Login never accepts pasted credentials or authorization codes.
+                let _ = text;
+            }
+            return;
+        }
         if !matches!(self.screen, Screen::Conversation) || self.input_pending() {
             return;
         }
@@ -695,6 +712,8 @@ impl App {
             self.selection.clear();
         }
         match event {
+            Event::Paste(_) if self.login.is_some() => {}
+            Event::Mouse(_) if self.login.is_some() => {}
             Event::Mouse(mouse) => super::mouse::handle(self, mouse),
             Event::Paste(text)
                 if self.state.permission_request.is_some() && !self.permission.pending =>

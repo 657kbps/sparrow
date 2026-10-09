@@ -318,6 +318,7 @@ impl Service {
             // Validation and permission failures become model-visible results.
             // The coordinator handles cancellation and persistence failures.
             Err(error) => PreparedToolCall::Rejected(ToolOutput {
+                structured: None,
                 text: logging::redact(&error.to_string()),
                 is_error: true,
                 images: vec![],
@@ -450,6 +451,7 @@ impl Service {
         match result {
             Ok(output) => output,
             Err(error) => ToolOutput {
+                structured: None,
                 text: logging::redact(&error.to_string()),
                 is_error: true,
                 images: vec![],
@@ -464,6 +466,8 @@ impl Service {
         output: ToolOutput,
         images: bool,
     ) -> Result<()> {
+        // Image processing may append text after MCP's first size check.
+        let output = output.limit_structured();
         log(
             Level::Info,
             "Tool result checkpoint started",
@@ -492,6 +496,7 @@ impl Service {
             tools::truncate(output.text)
         };
         message.images = if images { output.images } else { vec![] };
+        message.structured = output.structured;
         message.is_error = output.is_error;
         message.finished_at = Some(now());
         active.session.select(&active.selection);

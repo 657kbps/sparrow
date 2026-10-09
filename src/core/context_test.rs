@@ -1,7 +1,7 @@
 use super::*;
 use crate::core::{
     config::{Config, Models},
-    registry::{self, Grammar},
+    registry,
     session::{Message, Store, ToolCall, repair_calls},
 };
 
@@ -19,7 +19,6 @@ fn mcp_declaration() -> Declaration {
         name: "mcp_searxng_searxng_web_search_67de6cbbfe3a3357e12f".into(),
         description: "Search the web".into(),
         parameters: serde_json::json!({"type":"object","properties":{"query":{"type":"string"}}}),
-        grammar: None,
         target: registry::Target::Mcp {
             server: "searxng".into(),
             tool: "searxng_web_search".into(),
@@ -135,6 +134,96 @@ fn saved_tool_metadata_respects_additions_removals_and_replacements_at_each_posi
     assert_eq!(session.tool_declaration_at(&name, 2), Some(&declaration));
     assert!(session.tool_declaration_at(&name, 3).is_none());
 }
+#[tokio::test]
+async fn workspace_snapshots_survive_resume_and_rewind_without_rewriting_history() {
+    use crate::core::session::WorkspaceChange;
+    let home = tempfile::tempdir().unwrap();
+    let mut session = fixture();
+    session.sync_workspace("/tmp".into(), Some("main".into()));
+    assert!(session.context_changes.is_empty());
+    session.messages.push(Message::user("first".into()));
+    session.messages.push(Message::assistant());
+    session.sync_workspace("/tmp".into(), Some("feature".into()));
+    assert_eq!(session.git_branch_at(1), Some("main"));
+    assert_eq!(session.git_branch_at(2), Some("feature"));
+    let changes = session.context_changes.len();
+    session.sync_workspace("/tmp".into(), Some("feature".into()));
+    assert_eq!(session.context_changes.len(), changes);
+    session.messages.push(Message::user("second".into()));
+    session.sync_workspace("/worktree".into(), None);
+    session.workspace_changes.push(WorkspaceChange {
+        at: 3,
+        from: "/tmp".into(),
+        to: "/worktree".into(),
+        baseline: "commit".into(),
+    });
+    session.messages.push(Message::assistant());
+    assert_eq!(session.cwd_at(2), "/tmp");
+    assert_eq!(session.cwd_at(3), "/worktree");
+    assert_eq!(session.git_branch_at(2), Some("feature"));
+    assert_eq!(session.git_branch_at(3), None);
+    let store = Store::new(home.path(), std::path::Path::new("/tmp"));
+    store.save(&session).await.unwrap();
+    let mut restored = store.load(Some(&session.id)).await.unwrap().unwrap();
+    assert_eq!(restored.cwd_at(0), "/tmp");
+    assert_eq!(restored.git_branch_at(0), Some("main"));
+    assert_eq!(restored.cwd_at(3), "/worktree");
+    assert_eq!(restored.git_branch_at(3), None);
+    restored.rewind_to(2);
+    assert_eq!(restored.cwd, "/worktree");
+    assert_eq!(restored.git_branch, None);
+    assert_eq!(restored.cwd_at(1), "/tmp");
+    assert_eq!(restored.git_branch_at(1), Some("main"));
+    assert_eq!(restored.cwd_at(2), "/worktree");
+    assert_eq!(restored.git_branch_at(2), None);
+    assert!(restored.workspace_changes.is_empty());
+    let changes = restored.context_changes.len();
+    restored.rewind_to(2);
+    assert_eq!(restored.context_changes.len(), changes);
+    restored.rewind_to(0);
+    assert_eq!(restored.cwd_at(0), "/worktree");
+    assert_eq!(restored.git_branch_at(0), None);
+    restored.sync_workspace("/worktree".into(), Some("after-rewind".into()));
+    assert_eq!(restored.git_branch_at(0), Some("after-rewind"));
+}
+
+#[test]
+fn legacy_workspace_history_keeps_known_directories_without_inventing_branches() {
+    use crate::core::session::WorkspaceChange;
+    let mut session = fixture();
+    session.messages = vec![
+        Message::user("first".into()),
+        Message::assistant(),
+        Message::user("second".into()),
+        Message::assistant(),
+    ];
+    session.cwd = "/worktree".into();
+    session.git_branch = Some("current".into());
+    session.workspace_changes.push(WorkspaceChange {
+        at: 2,
+        from: "/tmp".into(),
+        to: "/worktree".into(),
+        baseline: "commit".into(),
+    });
+    let mut document = serde_json::to_value(&session).unwrap();
+    document
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("initial_workspace");
+    let mut session: Session = serde_json::from_value(document).unwrap();
+    session.sync_workspace(session.cwd.clone(), session.git_branch.clone());
+    assert_eq!(session.cwd_at(0), "/tmp");
+    assert_eq!(session.cwd_at(2), "/worktree");
+    assert_eq!(session.git_branch_at(0), None);
+    assert_eq!(session.git_branch_at(2), None);
+    assert_eq!(session.git_branch_at(4), Some("current"));
+    assert!(session.workspace_context_at(0).is_empty());
+    assert!(session.workspace_context_at(2).contains("commit"));
+    assert_eq!(session.context_changes.len(), 1);
+    session.sync_workspace(session.cwd.clone(), session.git_branch.clone());
+    assert_eq!(session.context_changes.len(), 1);
+}
+
 #[test]
 fn legacy_sessions_use_current_instructions_without_inventing_history() {
     let mut session = fixture();
@@ -188,16 +277,9 @@ async fn recovery_preserves_context_change_positions_and_grammar_metadata() {
         ..Message::default()
     });
     session.sync_instructions("new".into());
-    let mut config = Config::default();
-    config.tool_grammars.insert(
-        "read".into(),
-        Grammar {
-            syntax: "regex".into(),
-            definition: "[\\s\\S]+".into(),
-            input_property: "path".into(),
-        },
-    );
-    session.sync_tools(registry::configured(tools::definitions(), &config).unwrap());
+    let mut declarations = tools::definitions();
+    declarations[0].description = "Updated description".into();
+    session.sync_tools(declarations);
     let catalog = vec![super::super::mcp::PromptServer {
         name: "configured".into(),
         description: Some("Useful metadata".into()),
@@ -210,8 +292,8 @@ async fn recovery_preserves_context_change_positions_and_grammar_metadata() {
     assert!(session.context_changes.iter().all(|change| change.at == 3));
     assert_eq!(session.instructions_at(2), "old");
     assert_eq!(session.instructions_at(3), "new");
-    assert!(session.tools_at(2)[0].grammar.is_none());
-    assert!(session.tools_at(3)[0].grammar.is_some());
+    assert_ne!(session.tools_at(2)[0].description, "Updated description");
+    assert_eq!(session.tools_at(3)[0].description, "Updated description");
     let store = Store::new(home.path(), home.path());
     store.save(&session).await.unwrap();
     let restored = store.load(Some(&session.id)).await.unwrap().unwrap();

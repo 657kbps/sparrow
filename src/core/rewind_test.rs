@@ -118,7 +118,7 @@ async fn rewind_keeps_reloaded_instructions_in_requests_and_after_resume() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter_map(|message| message["content"].as_str())
+                .map(|message| message_text(&message["content"]))
                 .any(|text| text.contains("updated project rules"))
         );
     }
@@ -189,7 +189,7 @@ async fn rewind_removes_the_selected_message_and_later_turns_from_the_record() {
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|message| message["content"].as_str())
+        .map(|message| message_text(&message["content"]))
         .collect();
     assert!(contents.iter().any(|text| text.contains("first question")));
     assert!(!contents.iter().any(|text| text.contains("second question")));

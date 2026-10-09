@@ -47,6 +47,7 @@ async fn oversized_image_is_omitted_without_discarding_other_results() {
     for auto_resize in [true, false] {
         let result = prepare(
             ToolOutput {
+                structured: None,
                 text: "useful text".into(),
                 images: vec![part(oversized_gif(), "image/gif"), good.clone()],
                 is_error: true,
@@ -118,6 +119,7 @@ async fn a_failed_image_does_not_discard_other_images_or_text() {
     let good = part(png(&image::DynamicImage::new_rgb8(4, 4)), "image/png");
     let result = prepare(
         ToolOutput {
+            structured: None,
             text: "useful text".into(),
             images: vec![json!({}), good.clone()],
             is_error: false,
@@ -136,6 +138,7 @@ async fn disabling_resize_keeps_original_encoding_and_preserves_errors() {
     let original = part(png(&image::DynamicImage::new_rgb8(80, 40)), "image/png");
     let result = prepare(
         ToolOutput {
+            structured: None,
             text: "already failed".into(),
             images: vec![original.clone()],
             is_error: true,
@@ -194,6 +197,7 @@ async fn cancelled_image_processing_preserves_text_and_original_error_state() {
     cancel.cancel();
     let result = prepare(
         ToolOutput {
+            structured: None,
             text: "operation completed".into(),
             images: vec![part(png(&image::DynamicImage::new_rgb8(4, 4)), "image/png")],
             is_error: false,

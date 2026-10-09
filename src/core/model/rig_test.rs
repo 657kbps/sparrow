@@ -1,0 +1,159 @@
+use super::*;
+use rig_core::{
+    completion::{CompletionResponse, FinishReason as RigFinish},
+    message::{AssistantContent, ToolFunction, ToolName},
+};
+
+fn response(arguments: &str, finish: RigFinish) -> CompletionResponse {
+    let call = rig_core::message::ToolCall::from_wire(
+        "call",
+        ToolFunction::parse(ToolName::new("write").unwrap(), arguments),
+    );
+    CompletionResponse::new(
+        vec![AssistantContent::ToolCall(call)],
+        Default::default(),
+        rig_core::message::Origin::new("openai-chat", "openai", "test"),
+        json!({}),
+    )
+    .with_finish_reason(finish)
+}
+#[test]
+fn truncation_never_executes_tools_even_with_valid_arguments() {
+    assert!(rig_backend::validate_response(&response("{}", RigFinish::Length)).is_err());
+}
+#[test]
+fn partial_arguments_never_execute() {
+    assert!(rig_backend::validate_response(&response("{\"path\":", RigFinish::ToolCalls)).is_err());
+}
+
+#[tokio::test]
+async fn encrypted_reasoning_survives_save_and_is_isolated_by_model_and_provider() {
+    use crate::core::{config, session::Store};
+    use std::sync::Arc;
+    let home = tempfile::tempdir().unwrap();
+    let (_, models) = config::load(home.path()).await.unwrap();
+    let mut selection = models
+        .select(
+            &config::Config::default(),
+            "openai-responses",
+            "gpt-5",
+            Some("minimal"),
+        )
+        .unwrap();
+    let mut provider = models.providers["openai-responses"].clone();
+    provider.api_key = Some("test-key".into());
+    let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let captured = requests.clone();
+    let app = axum::Router::new().route("/responses", axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+        let requests = captured.clone();
+        async move {
+            requests.lock().await.push(body);
+            let completed = json!({"type":"response.completed","response":{"id":"resp","status":"completed","output":[
+                {"id":"reason","type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}],"encrypted_content":"encrypted-private-state"},
+                {"id":"answer","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer","annotations":[]}]}
+            ],"usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25}}});
+            ([("content-type","text/event-stream")], format!("data: {completed}\n\n"))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut session = Session::new(home.path(), &selection, "instructions".into());
+    session.messages.push(Message::user("first".into()));
+    let output = Arc::new(Mutex::new(Message::assistant()));
+    let response = stream_response(
+        &reqwest::Client::new(),
+        &provider,
+        request(&session, &selection, &provider),
+        config::Config::default().agent.timeouts(),
+        &CancellationToken::new(),
+        |event| {
+            let output = output.clone();
+            async move { apply_event(&mut *output.lock().await, &event) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(response.choice.iter().any(|content| {
+        content
+            .native_item()
+            .is_some_and(|item| item["encrypted_content"] == "encrypted-private-state")
+    }));
+    let mut output = output.lock().await.clone();
+    output.finished_at = Some(now());
+    session.messages.push(output);
+    let store = Store::new(home.path(), home.path());
+    store.save(&session).await.unwrap();
+    let mut restored = store.load(Some(&session.id)).await.unwrap().unwrap();
+    restored.messages.push(Message::user("continue".into()));
+    for scope in ["same", "model", "provider"] {
+        if scope == "model" {
+            selection.model.id = "other-model".into();
+        }
+        if scope == "provider" {
+            selection.model.id = "gpt-5".into();
+            selection.provider = "other-provider".into();
+        }
+        stream_response(
+            &reqwest::Client::new(),
+            &provider,
+            request(&restored, &selection, &provider),
+            config::Config::default().agent.timeouts(),
+            &CancellationToken::new(),
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        let requests = requests.lock().await;
+        assert_eq!(
+            requests
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("encrypted-private-state"),
+            scope == "same"
+        );
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[test]
+fn structured_tool_content_is_not_flattened_into_plain_text() {
+    let output = Message {
+        role: "tool".into(),
+        text: "text result".into(),
+        structured: Some(json!({"answer":42})),
+        ..Message::default()
+    };
+    let projected = Input::from_message(&output);
+    assert!(
+        matches!(projected, Input::ToolResult { structured: Some(ref value), .. } if value["answer"] == 42)
+    );
+    assert!(
+        crate::core::compaction::serialize_conversation(std::slice::from_ref(&output))
+            .contains("42")
+    );
+    assert!(output.result_text().contains("42"));
+}
+
+#[test]
+fn rig_rejects_calls_outside_the_actual_advertised_directory() {
+    use rig_agent::run::{AgentRun, AgentRunStep, ModelTurn};
+    let mut run = AgentRun::new("use tools");
+    assert!(matches!(
+        run.next_step().unwrap(),
+        AgentRunStep::CallModel { .. }
+    ));
+    let response = response("{}", RigFinish::ToolCalls);
+    let empty = std::collections::BTreeSet::new();
+    run.model_response(ModelTurn::from_response_parts(
+        &response,
+        empty.clone(),
+        empty,
+    ))
+    .unwrap();
+    assert!(run.resolve_unhandled_invalid_tool_call().is_err());
+}

@@ -308,6 +308,7 @@ mod tests {
     #[tokio::test]
     async fn failed_encoding_is_omitted_without_changing_tool_error_state() {
         let output = ToolOutput {
+            structured: None,
             text: "read result".into(),
             is_error: false,
             images: vec![json!({})],

@@ -33,7 +33,7 @@ async fn mcp(
     Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
 }
 #[tokio::test]
-async fn discovered_grammar_tools_use_permissions_persist_and_fall_back_after_removal() {
+async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_removal() {
     for action in ["approve", "deny", "disable", "redefine"] {
         let home = tempfile::tempdir().unwrap();
         config::load(home.path()).await.unwrap();
@@ -45,7 +45,6 @@ async fn discovered_grammar_tools_use_permissions_persist_and_fall_back_after_re
         let mcp_definition = redefined.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let additional = action != "deny";
         let app = Router::new()
             .route("/mcp", post(move |request| mcp(request, mcp_calls.clone(), mcp_definition.clone())))
             .route("/responses", post(move |Json(body): Json<Value>| {
@@ -58,16 +57,15 @@ async fn discovered_grammar_tools_use_permissions_persist_and_fall_back_after_re
                     let output = match count {
                         0 => json!([{"type":"function_call","id":"fc_1","call_id":"load","name":"mcp","arguments":"{\"describe\":\"server:echo\"}"}]),
                         1 => {
-                            assert_eq!(body["tools"].as_array().unwrap().len(), 5);
-                            let kind = if additional { "additional_tools" } else { "tool_search_output" };
-                            let loaded = body["input"].as_array().unwrap().iter().find(|item| item["type"] == kind).unwrap();
-                            assert_eq!(loaded["tools"][0]["type"], "custom");
-                            let name = &loaded["tools"][0]["name"];
-                            json!([{"type":"custom_tool_call","id":"ctc_1","call_id":"echo","name":name,"input":"quote\" slash\\ newline\n中文"}])
+                            assert_eq!(body["tools"].as_array().unwrap().len(), 6);
+                            let loaded = body["tools"].as_array().unwrap().iter().find(|tool| tool["name"].as_str().is_some_and(|name| name.starts_with("mcp_server_echo_"))).unwrap();
+                            assert_eq!(loaded["type"], "function");
+                            let name = &loaded["name"];
+                            json!([{"type":"function_call","id":"fc_2","call_id":"echo","name":name,"arguments":json!({"text":"quote\" slash\\ newline\n中文"}).to_string()}])
                         }
                         2 => {
                             assert!(body["input"].as_array().unwrap().iter().any(|item| item["call_id"] == "echo" &&
-                                item["type"] == if action == "disable" { "function_call_output" } else { "custom_tool_call_output" }));
+                                item["type"] == "function_call_output"));
                             json!([{"type":"message","id":"msg_1","role":"assistant","phase":"final_answer",
                                 "content":[{"type":"output_text","text":"done","annotations":[]}]}])
                         }
@@ -90,12 +88,10 @@ async fn discovered_grammar_tools_use_permissions_persist_and_fall_back_after_re
         .unwrap();
         tokio::fs::write(home.path().join(".config/sparrow/models.json"), serde_json::to_vec(&json!({"providers":{"test":{
             "api":"openai-responses","baseUrl":base,"models":[{"id":"responses","name":"Responses","reasoning":false,
-                "contextWindow":100000,"maxTokens":4096,"compat":{"supportsOpenAIGrammarTools":true,
-                    "supportsAdditionalTools":additional,"supportsToolSearch":true,"supportsMidConvoSystemMessages":true}}]
+                "contextWindow":100000,"maxTokens":4096}]
         }}})).unwrap()).await.unwrap();
         tokio::fs::write(home.path().join(".config/sparrow/config.json"), serde_json::to_vec(&json!({
-            "defaultProvider":"test","defaultModel":"responses","permission":{"*":"allow","mcp":{"*":"allow","mcp_call":"ask"}},
-            "toolGrammars":{"server:echo":{"syntax":"regex","definition":"[\\s\\S]*","inputProperty":"text"}}
+            "defaultProvider":"test","defaultModel":"responses","permission":{"*":"allow","mcp":{"*":"allow","mcp_call":"ask"}}
         })).unwrap()).await.unwrap();
         let service = Service::new(home.path().into(), home.path().into()).unwrap();
         initialize(&service).await;
@@ -151,15 +147,7 @@ async fn discovered_grammar_tools_use_permissions_persist_and_fall_back_after_re
             if action == "disable" {
                 // A switch during a permission wait reaches the next tool-loop
                 // request, without changing the request already emitted.
-                let latest = captured[2]["input"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .rev()
-                    .find(|item| item["role"] == "developer" || item["role"] == "system")
-                    .unwrap()["content"]
-                    .as_str()
-                    .unwrap();
+                let latest = captured[2]["instructions"].as_str().unwrap();
                 assert!(latest.contains("You are a coding assistant"));
                 assert!(!latest.contains("Available MCP servers"));
                 assert!(!latest.contains("Echo server purpose"));
@@ -192,10 +180,12 @@ async fn discovered_grammar_tools_use_permissions_persist_and_fall_back_after_re
         assert!(echo.tool_name.starts_with("mcp_server_echo_"));
         assert!(saved.messages.iter().any(|message| {
             message.provider_state.as_ref().is_some_and(|output| {
-                output
-                    .items
-                    .iter()
-                    .any(|item| item["type"] == "custom_tool_call")
+                output.items.iter().any(|item| {
+                    serde_json::from_value::<rig_core::message::AssistantMessage>(item.clone())
+                        .is_ok_and(|turn| {
+                            turn.tool_calls().any(|call| call.id.to_string() == "echo")
+                        })
+                })
             })
         }));
         let change_count = saved.context_changes.len();
@@ -227,7 +217,7 @@ async fn discovered_grammar_tools_use_permissions_persist_and_fall_back_after_re
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|item| item["type"] == "custom_tool_call_output")
+                    .any(|item| item["type"] == "function_call_output")
             );
             tokio::fs::write(home.path().join(".config/sparrow/mcp.json"), b"{}")
                 .await
@@ -244,11 +234,7 @@ async fn discovered_grammar_tools_use_permissions_persist_and_fall_back_after_re
             let requests = requests.lock().await;
             let body = requests.last().unwrap();
             assert_eq!(body["tools"].as_array().unwrap().len(), 5);
-            assert!(body["input"].as_array().unwrap().iter().any(|item| {
-                item["content"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("new system instruction"))
-            }));
+            assert!(body.to_string().contains("new system instruction"));
             assert!(body["input"].as_array().unwrap().iter().any(|item| item["type"] == "function_call_output" && item["call_id"] == "echo"));
             assert!(
                 !body["input"]

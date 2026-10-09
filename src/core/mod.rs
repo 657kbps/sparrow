@@ -1,9 +1,12 @@
+pub(crate) mod auth;
 mod compaction;
 pub(crate) mod config;
 mod context;
 mod images;
 pub(crate) mod mcp;
 pub(crate) mod model;
+pub(crate) mod model_catalog;
+mod model_scope;
 pub(crate) mod permissions;
 mod process;
 pub(crate) mod prompts;

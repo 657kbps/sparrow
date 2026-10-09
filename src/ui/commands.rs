@@ -10,6 +10,11 @@ pub(crate) enum Command {
     },
     Compact,
     Reload,
+    Login {
+        id: uuid::Uuid,
+        method: crate::core::auth::LoginMethod,
+    },
+    CancelLogin(uuid::Uuid),
     Cancel,
     RespondPermission {
         id: String,
@@ -50,6 +55,7 @@ pub(crate) enum Action {
 }
 
 pub(crate) enum Update {
+    Login(uuid::Uuid, crate::core::auth::LoginEvent),
     State(AgentState),
     Applied(Action, AgentState),
     Sessions(Vec<SessionSummary>),

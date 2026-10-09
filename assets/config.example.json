@@ -3,6 +3,7 @@
   "defaultModel": "deepseek-flash",
   "defaultThinkingLevel": "off",
   "auxiliaryModel": null,
+  "enabledModels": [],
   "modelThinkingLevels": {
     "deepseek/deepseek-flash": "max",
     "openai-responses/gpt-5": "minimal",
@@ -15,7 +16,10 @@
   "images": {
     "autoResize": true
   },
-  "toolGrammars": {},
+  "modelCatalog": {
+    "enabled": true,
+    "baseUrl": "https://pi.dev"
+  },
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,

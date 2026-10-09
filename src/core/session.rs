@@ -41,6 +41,8 @@ pub struct Message {
     pub tool_name: String,
     pub is_error: bool,
     pub images: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured: Option<Value>,
     pub started_at: u64,
     pub finished_at: Option<u64>,
     pub reasoning_finished_at: Option<u64>,
@@ -53,6 +55,14 @@ pub struct Message {
     pub usage: Option<super::model::Usage>,
 }
 impl Message {
+    /// Human-readable tool output for UI/RPC and compression, not wire content.
+    pub fn result_text(&self) -> String {
+        match &self.structured {
+            Some(value) if self.text.is_empty() => value.to_string(),
+            Some(value) => format!("{}\n{}", self.text, value),
+            None => self.text.clone(),
+        }
+    }
     pub fn user(text: String) -> Self {
         Self {
             role: "user".into(),
@@ -123,6 +133,8 @@ pub struct Session {
     pub instructions: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_workspace: Option<super::context::Workspace>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initial_mcp_catalog: Vec<super::mcp::PromptServer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +169,7 @@ impl Session {
             title: None,
             instructions,
             initial_instructions: None,
+            initial_workspace: None,
             initial_mcp_catalog: vec![],
             initial_tools: None,
             context_changes: vec![],
@@ -166,11 +179,35 @@ impl Session {
             notices: vec![],
         }
     }
-    pub fn cwd_at(&self, index: usize) -> &str {
-        self.workspace_changes
+    fn workspace_at(&self, index: usize) -> Option<(usize, &super::context::Workspace)> {
+        self.context_changes
             .iter()
             .rev()
-            .find(|change| change.at <= index)
+            .find(|change| change.at <= index && change.workspace.is_some())
+            .and_then(|change| {
+                change
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| (change.at, workspace))
+            })
+            .or_else(|| {
+                self.initial_workspace
+                    .as_ref()
+                    .map(|workspace| (0, workspace))
+            })
+    }
+    pub fn cwd_at(&self, index: usize) -> &str {
+        let transition = self
+            .workspace_changes
+            .iter()
+            .rev()
+            .find(|change| change.at <= index);
+        if let Some((at, workspace)) = self.workspace_at(index)
+            && transition.is_none_or(|change| change.at <= at)
+        {
+            return &workspace.cwd;
+        }
+        transition
             .map(|change| change.to.as_str())
             .or_else(|| {
                 self.workspace_changes
@@ -179,14 +216,33 @@ impl Session {
             })
             .unwrap_or(&self.cwd)
     }
-    pub fn workspace_context(&self) -> String {
-        if self.workspace_changes.is_empty() {
-            return String::new();
+    pub fn git_branch_at(&self, index: usize) -> Option<&str> {
+        let transition = self
+            .workspace_changes
+            .iter()
+            .rev()
+            .find(|change| change.at <= index);
+        if let Some((at, workspace)) = self.workspace_at(index) {
+            return if transition.is_none_or(|change| change.at <= at) {
+                workspace.git_branch.as_deref()
+            } else {
+                None // Legacy directory transitions do not record their branch.
+            };
         }
-        let changes = self.workspace_changes.iter().map(|change| format!(
+        if self.workspace_changes.is_empty() {
+            self.git_branch.as_deref()
+        } else {
+            None // Do not project the current branch into unknown legacy history.
+        }
+    }
+    pub fn workspace_context_at(&self, index: usize) -> String {
+        let changes = self.workspace_changes.iter().filter(|change| change.at <= index).map(|change| format!(
             "Before message {}: working directory changed from {} to {}; baseline commit {}.",
             change.at, change.from, change.to, change.baseline
         )).collect::<Vec<_>>().join("\n");
+        if changes.is_empty() {
+            return String::new();
+        }
         format!(
             "Workspace history (original stored message indices are zero-based; retained transcript starts at message {} in {}):\n{changes}\nEarlier file contents, tool output, uncommitted changes and workspace state in summaries belong to their working directories at the time. Do not assume they describe the current workspace; inspect it again.",
             self.first_kept,
@@ -249,6 +305,27 @@ impl Session {
             .filter(|m| m.role == "assistant" && m.finished_at.is_some())
             .find_map(|m| m.tokens)
             .or_else(|| boundary.is_none().then_some(0))
+    }
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        // Like pi's footer, only show a rate once the session has seen cache
+        // activity. The rate itself belongs to the latest assistant request,
+        // not a session average; a new unmeasured stream hides the older rate.
+        if !self.messages.iter().any(|message| {
+            message.role == "assistant"
+                && message
+                    .usage
+                    .as_ref()
+                    .is_some_and(|usage| usage.cached_input_tokens.is_some_and(|tokens| tokens > 0))
+        }) {
+            return None;
+        }
+        self.messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")?
+            .usage
+            .as_ref()?
+            .cache_hit_rate()
     }
     pub fn items(&self) -> Vec<ConversationItem> {
         self.items_with_notices(&[])
@@ -332,7 +409,7 @@ impl Session {
                         );
                         tool.started_at = result.map(|m| m.started_at);
                         tool.finished_at = result.and_then(|m| m.finished_at);
-                        tool.output = result.map(|m| m.text.clone());
+                        tool.output = result.map(Message::result_text);
                         items.push(tool);
                     }
                 }
@@ -371,6 +448,10 @@ impl Session {
             });
         }
         self.workspace_changes.retain(|change| change.at <= cut);
+        if self.initial_workspace.is_some() {
+            // The actual workspace stays put even if its recorded transition was removed.
+            self.sync_workspace(self.cwd.clone(), self.git_branch.clone());
+        }
         if cut <= self.first_kept {
             // The summary would otherwise describe the rewound conversation.
             self.first_kept = 0;
@@ -530,6 +611,22 @@ impl Store {
         }
         Ok(())
     }
+    /// Version-bound diagnostic checkpoint, never loaded as long-lived history
+    /// or automatically replayed (an interrupted tool may already have effects).
+    pub async fn save_run(&self, id: &str, run: &rig_agent::run::AgentRun) -> Result<()> {
+        uuid::Uuid::parse_str(id).context("Invalid session ID")?;
+        let permit = self.write_permit().await?;
+        let directory = self.directory.join("runs");
+        tokio::fs::create_dir_all(&directory).await?;
+        atomic_json_guarded(
+            &directory.join(format!("{id}.json")),
+            json!({"formatVersion":1,"rigVersion":"0.44.0","sessionId":id,"run":run}),
+            None,
+            self.shutdown.as_ref(),
+            Some(permit),
+        )
+        .await
+    }
     // Order the read with saves too: an abandoned worker may still be committing
     // history. Updating a title must preserve it and not move the latest pointer.
     pub async fn set_title(&self, id: &str, title: String) -> Result<()> {
@@ -573,6 +670,7 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
         remove_if_present(&self.directory.join(format!("{id}.json"))).await?;
+        remove_if_present(&self.directory.join("runs").join(format!("{id}.json"))).await?;
         if latest.as_deref() == Some(id) {
             remove_if_present(&pointer).await?;
         }
@@ -847,12 +945,108 @@ pub fn repair_calls(session: &mut Session, interrupted_at: u64) {
 }
 fn read_snapshot(path: &Path) -> Result<Session> {
     let file = std::fs::File::open(path).context("Cannot read saved session")?;
-    serde_json::from_reader(std::io::BufReader::new(file)).context("Invalid session snapshot")
+    let session: Session = serde_json::from_reader(std::io::BufReader::new(file))
+        .context("Invalid session snapshot")?;
+    ensure!(
+        session
+            .messages
+            .iter()
+            .filter_map(|message| message.provider_state.as_ref())
+            .all(|state| state.format_version == 1),
+        "This session contains unsupported legacy provider state. Start a new session; the original history was not modified."
+    );
+    Ok(session)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::config;
+
+    #[tokio::test]
+    async fn cache_rate_uses_the_latest_assistant_usage_and_survives_persistence() {
+        use crate::core::model::Usage;
+        let home = tempfile::tempdir().unwrap();
+        let (config, models) = config::load(home.path()).await.unwrap();
+        let mut session = Session::new(
+            home.path(),
+            &models.default_selection(&config).unwrap(),
+            String::new(),
+        );
+        assert_eq!(session.cache_hit_rate(), None);
+        session.messages.push(Message::user("first".into()));
+        let mut reply = Message::assistant();
+        reply.usage = Some(Usage {
+            input_tokens: Some(1000),
+            cached_input_tokens: Some(0),
+            ..Usage::default()
+        });
+        session.messages.push(reply);
+        assert_eq!(
+            session.cache_hit_rate(),
+            None,
+            "pi hides the footer rate before cache activity"
+        );
+        session
+            .messages
+            .last_mut()
+            .unwrap()
+            .usage
+            .as_mut()
+            .unwrap()
+            .cached_input_tokens = Some(921);
+        assert!((session.cache_hit_rate().unwrap() - 92.1).abs() < 1e-8);
+        let restored: Session =
+            serde_json::from_value(serde_json::to_value(&session).unwrap()).unwrap();
+        assert_eq!(restored.cache_hit_rate(), session.cache_hit_rate());
+        session.messages.push(Message::user("next".into()));
+        session.messages.push(Message::assistant());
+        assert_eq!(
+            session.cache_hit_rate(),
+            None,
+            "do not reuse an older request's usage during a new stream"
+        );
+        session.messages.last_mut().unwrap().usage = Some(Usage {
+            input_tokens: Some(100),
+            cached_input_tokens: Some(0),
+            output_tokens: Some(900),
+            ..Usage::default()
+        });
+        assert_eq!(
+            session.cache_hit_rate(),
+            Some(0.0),
+            "not a session average, and output is not in the denominator"
+        );
+        session
+            .messages
+            .last_mut()
+            .unwrap()
+            .usage
+            .as_mut()
+            .unwrap()
+            .cached_input_tokens = None;
+        assert_eq!(
+            session.cache_hit_rate(),
+            Some(0.0),
+            "pi defaults a missing cache counter to zero when input is known"
+        );
+        session
+            .messages
+            .last_mut()
+            .unwrap()
+            .usage
+            .as_mut()
+            .unwrap()
+            .input_tokens = Some(0);
+        assert_eq!(session.cache_hit_rate(), None);
+        session.messages.last_mut().unwrap().usage = None;
+        assert_eq!(
+            session.cache_hit_rate(),
+            None,
+            "a missing usage block hides the rate, not zero or the previous result"
+        );
+        session.messages.clear();
+        assert_eq!(session.cache_hit_rate(), None);
+    }
 
     struct GatedJson<T> {
         started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>>,
@@ -1202,6 +1396,21 @@ mod tests {
         let mut first = Session::new(home.path(), &selection, String::new());
         first.messages.push(Message::user("first".into()));
         store.save(&first).await.unwrap();
+        store
+            .save_run(&first.id, &rig_agent::run::AgentRun::new("first"))
+            .await
+            .unwrap();
+        let checkpoint = store
+            .directory
+            .join("runs")
+            .join(format!("{}.json", first.id));
+        assert!(checkpoint.exists());
+        assert!(
+            store
+                .save_run("../unsafe", &rig_agent::run::AgentRun::new("bad"))
+                .await
+                .is_err()
+        );
         let mut second = Session::new(home.path(), &selection, String::new());
         second.messages.push(Message::user("second".into()));
         store.save(&second).await.unwrap();
@@ -1209,6 +1418,7 @@ mod tests {
 
         // The inactive snapshot goes away while the latest pointer stays.
         store.delete(&first.id).await.unwrap();
+        assert!(!checkpoint.exists());
         let listed = store.list().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, second.id);
@@ -1267,6 +1477,35 @@ mod tests {
         assert!(store.load(None).await.unwrap().is_none());
         store.delete(&session.id).await.unwrap();
     }
+    #[tokio::test]
+    async fn legacy_provider_state_is_rejected_without_rewriting_history() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, mut session) = store_fixture(home.path()).await;
+        let mut assistant = Message::assistant();
+        assistant.finished_at = Some(now());
+        assistant.provider_state = Some(crate::core::model::ProviderState {
+            format_version: 0,
+            protocol: "openai-responses".into(),
+            model: "old-model".into(),
+            source: "legacy".into(),
+            items: vec![json!({"type":"reasoning","encrypted_content":"old-private-state"})],
+        });
+        session.messages.push(assistant);
+        store.save(&session).await.unwrap();
+        let path = store.directory.join(format!("{}.json", session.id));
+        let before = tokio::fs::read(&path).await.unwrap();
+        assert!(
+            store
+                .load(Some(&session.id))
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("unsupported legacy provider state")
+        );
+        assert_eq!(tokio::fs::read(path).await.unwrap(), before);
+    }
+
     #[tokio::test]
     async fn round_trips_messages_summary_and_notices_without_a_version() {
         let home = tempfile::tempdir().unwrap();

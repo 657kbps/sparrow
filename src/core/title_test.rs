@@ -107,11 +107,15 @@ async fn model_mock(
             .unwrap();
     }
     let message = if mock.tool_first && count == 0 {
-        json!({"reasoning_content":"hidden main reasoning", "content":"intermediate planning text", "tool_calls":[{"id":"call-1","type":"function","function":{"name":"write","arguments":"{\"path\":\"created.txt\",\"content\":\"private tool output\"}"}}]})
+        json!({"reasoning_content":"hidden main reasoning", "content":"intermediate planning text", "tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"write","arguments":"{\"path\":\"created.txt\",\"content\":\"private tool output\"}"}}]})
     } else {
         json!({"content":"首轮最终回复", "reasoning_content":"hidden main reasoning"})
     };
-    HttpResponse::builder().header("content-type", "application/json").body(Body::from(json!({"choices":[{"message":message,"finish_reason":if mock.tool_first && count == 0 { "tool_calls" } else { "stop" }}],"usage":{"total_tokens":40}}).to_string())).unwrap()
+    let payload = json!({"choices":[{"delta":message,"finish_reason":if mock.tool_first && count == 0 { "tool_calls" } else { "stop" }}],"usage":{"total_tokens":40}});
+    HttpResponse::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(format!("data: {payload}\n\ndata: [DONE]\n\n")))
+        .unwrap()
 }
 struct Fixture {
     home: tempfile::TempDir,
@@ -330,14 +334,13 @@ async fn title_uses_only_the_first_user_message_with_a_separate_tool_free_model(
     assert_eq!(path, "/aux/v1/chat/completions");
     assert_eq!(auth, "Bearer aux-test-key");
     assert_eq!(body["reasoning_effort"], "none");
-    assert_eq!(body["max_completion_tokens"], 256);
+    assert_eq!(body["max_tokens"], 256);
     assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
     assert_eq!(body["messages"].as_array().unwrap().len(), 2);
     assert_eq!(titled_input(body), "请修复请求问题");
     assert!(
         body["messages"][0]["content"]
-            .as_str()
-            .unwrap()
+            .to_string()
             .contains("automated session title generator")
     );
     let wire = body.to_string();
@@ -463,7 +466,7 @@ async fn switching_sessions_does_not_cancel_old_titles_or_change_latest_pointer(
         .filter(|(_, _, body)| body["model"] == "title")
     {
         assert_eq!(body["reasoning_effort"], "medium");
-        assert_eq!(body["max_completion_tokens"], 1024);
+        assert_eq!(body["max_tokens"], 1024);
     }
     drop(requests);
     f.mock.permits.add_permits(1);

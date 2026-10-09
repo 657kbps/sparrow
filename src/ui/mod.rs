@@ -28,6 +28,7 @@ mod interaction_test;
 mod keyboard;
 #[cfg(test)]
 mod keyboard_test;
+mod login;
 mod logo;
 mod markdown;
 mod markdown_emphasis;

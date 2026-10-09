@@ -23,11 +23,30 @@ pub const OUTPUT_LIMIT: usize = 50 * 1024;
 const LINE_LIMIT: usize = 2000;
 #[derive(Default)]
 pub struct ToolOutput {
+    pub structured: Option<Value>,
     pub text: String,
     pub images: Vec<Value>,
     pub is_error: bool,
 }
 impl ToolOutput {
+    /// Keep small results typed, but never persist or replay an unbounded JSON
+    /// object. A fixed slice bounds serialization without allocating the whole
+    /// serialized oversized result. Images retain their separate size policy.
+    pub fn limit_structured(mut self) -> Self {
+        if let Some(value) = &self.structured {
+            let mut remaining = vec![0; OUTPUT_LIMIT.saturating_sub(self.text.len())];
+            if serde_json::to_writer(std::io::Cursor::new(remaining.as_mut_slice()), value).is_err()
+            {
+                self.structured = None;
+                self.text = truncate(format!(
+                    "[Structured output omitted: exceeds the 50 KiB tool output limit]\n{}",
+                    self.text
+                ));
+            }
+        }
+        self
+    }
+
     pub fn text(text: String) -> Self {
         Self {
             text,
@@ -82,7 +101,6 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
                 name: function["name"].as_str().unwrap().into(),
                 description: function["description"].as_str().unwrap().into(),
                 parameters: function["parameters"].clone(),
-                grammar: None,
                 target: super::registry::Target::Builtin,
             }
         })
@@ -206,6 +224,7 @@ async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> 
         use base64::Engine;
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         return Ok(ToolOutput {
+            structured: None,
             text: format!("Image: {}", path.display()),
             images: vec![
                 json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{data}",kind.mime_type())}}),
@@ -516,6 +535,7 @@ async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<
         text.push_str(&format!("\nCommand exited with {status}"));
     }
     Ok(ToolOutput {
+        structured: None,
         text,
         is_error: stopped.is_some() || !status.success(),
         images: vec![],

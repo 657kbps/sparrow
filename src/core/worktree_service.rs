@@ -14,9 +14,12 @@ impl Service {
                     worktree::origin_identity(&self.shared.home, cwd).await?;
             }
             worktree::available(cwd, session.worktree_identity.as_deref()).await?;
-            if session.worktree_identity.is_some() {
-                session.git_branch = Some(worktree::branch(cwd, &CancellationToken::new()).await?);
-            }
+            let branch = if session.worktree_identity.is_some() {
+                Some(worktree::branch(cwd, &CancellationToken::new()).await?)
+            } else {
+                session.git_branch.clone()
+            };
+            session.sync_workspace(session.cwd.clone(), branch);
             let loaded_instructions = instructions(&self.shared.home, cwd).await?;
             session.sync_instructions(loaded_instructions);
             Ok::<_, anyhow::Error>(())
@@ -226,9 +229,8 @@ impl Service {
                     // belong to the existing conversation, not preparation.
                     || matches!(notice.status.as_deref(), Some("compacting" | "compacted" | "compactionError" | "worked")))
             });
-            next.cwd = path.to_string_lossy().into_owned();
+            next.sync_workspace(path.to_string_lossy().into_owned(), Some(branch.clone()));
             next.worktree_identity = Some(identity);
-            next.git_branch = Some(branch.clone());
             next.sync_instructions(instructions);
             next.sync_mcp_catalog(manager.prompt_catalog());
             next.sync_tools(available_tools(&active.config, &manager)?);

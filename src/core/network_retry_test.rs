@@ -107,10 +107,9 @@ async fn stream_retries_show_progress_then_remove_notices_and_failed_fragments()
 }
 
 #[tokio::test]
-async fn the_third_retry_can_succeed_for_json_timeouts_and_unfinished_sse() {
+async fn the_third_retry_can_succeed_for_timeouts_and_unfinished_sse() {
     for mode in [
         "retry-third-success",
-        "json-retry-success",
         "retry-timeout-success",
         "retry-eof-success",
     ] {
@@ -146,6 +145,140 @@ async fn the_third_retry_can_succeed_for_json_timeouts_and_unfinished_sse() {
         service.close().await.unwrap();
         server.abort();
         let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn missing_terminal_events_retry_original_requests_for_every_protocol() {
+    use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
+    use std::sync::Arc;
+    for api in [
+        "openai-completions",
+        "openai-responses",
+        "openai-codex-responses",
+    ] {
+        for done_marker in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}{}",
+                listener.local_addr().unwrap(),
+                if api == "openai-codex-responses" {
+                    "/codex"
+                } else {
+                    ""
+                }
+            );
+            let requests = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+            let captured = requests.clone();
+            let path = match api {
+                "openai-completions" => "/chat/completions",
+                "openai-responses" => "/responses",
+                _ => "/codex/responses",
+            };
+            let app = Router::new().route(path, post(move |headers: HeaderMap, bytes: Bytes| {
+                let captured = captured.clone();
+                async move {
+                    assert!(headers.get("content-encoding").is_none());
+                    let bytes = bytes.to_vec();
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    let title = body.to_string().contains("automated session title generator");
+                    let first = if title { false } else {
+                        let mut requests = captured.lock().await;
+                        requests.push(body);
+                        requests.len() == 1
+                    };
+                    let text = if title { "A title" } else { "done" };
+                    let events = if api == "openai-completions" {
+                        if first {
+                            vec![json!({"choices":[{"delta":{"content":"discarded text","reasoning_content":"discarded reasoning",
+                                "tool_calls":[{"index":0,"id":"discarded_call","function":{"name":"write","arguments":"{\"path\":\"should-not-run.txt\",\"content\":\"bad\"}"}}]}}],
+                                "usage":{"prompt_tokens":100,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":80}}})]
+                        } else { vec![json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25,"prompt_tokens_details":{"cached_tokens":12}}})] }
+                    } else if first {
+                        vec![
+                            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"discarded_message","role":"assistant","content":[]}}),
+                            json!({"type":"response.output_text.delta","output_index":0,"delta":"discarded text"}),
+                            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_discarded","call_id":"discarded_call","name":"write","arguments":"{\"path\":\"should-not-run.txt\",\"content\":\"bad\"}"}}),
+                        ]
+                    } else {
+                        let terminal = json!({"type":"response.completed","response":{"id":"resp_success","status":"completed",
+                            "output":[{"type":"message","id":"msg_success","role":"assistant","status":"completed","content":[{"type":"output_text","text":text}]}],
+                            "usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25,"input_tokens_details":{"cached_tokens":12}}}});
+                        vec![terminal]
+                    };
+                    let mut stream = events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+                    if done_marker { stream.push_str("data: [DONE]\n\n"); }
+                    ([("content-type", "text/event-stream")], stream)
+                }
+            }));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let directory = home.path().join(".config/sparrow");
+            tokio::fs::create_dir_all(&directory).await.unwrap();
+            tokio::fs::write(directory.join("config.json"), serde_json::to_vec(&json!({
+                "defaultProvider":"test","defaultModel":"model","modelCatalog":{"enabled":false},"permission":{"*":"allow"}
+            })).unwrap()).await.unwrap();
+            tokio::fs::write(directory.join("models.json"), serde_json::to_vec(&json!({"providers":{"test":{
+                "api":api,"baseUrl":url,"models":[{"id":"model","name":"Mock","reasoning":false,"contextWindow":100000,"maxTokens":4096}]
+            }}})).unwrap()).await.unwrap();
+            if api == "openai-codex-responses" {
+                let file = directory.join("models.json");
+                let mut models: Value =
+                    serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                models["providers"]["test"]["apiKey"] = json!("test-explicit-access-token");
+                std::fs::write(file, serde_json::to_vec(&models).unwrap()).unwrap();
+            }
+            let service = Service::new(home.path().into(), home.path().into()).unwrap();
+            initialize(&service).await;
+            service
+                .call("agent.prompt", json!({"text":"hello"}))
+                .await
+                .unwrap();
+            wait_idle(&service).await;
+            let snapshot = state(&service).await;
+            assert!(
+                snapshot.error.is_none(),
+                "{api}, done={done_marker}: {:?}",
+                snapshot.error
+            );
+            assert!(retries(&snapshot).is_empty());
+            assert_eq!(
+                snapshot
+                    .items
+                    .iter()
+                    .filter(|item| item.kind == ItemKind::Assistant)
+                    .map(|item| item.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["done"]
+            );
+            assert!(!home.path().join("should-not-run.txt").exists());
+            let requests = requests.lock().await;
+            assert_eq!(requests.len(), 2, "{api}, done={done_marker}");
+            assert_eq!(
+                requests[0], requests[1],
+                "retry must not include failed output"
+            );
+            drop(requests);
+            let saved = super::super::session::Store::new(home.path(), home.path())
+                .load(None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.messages.len(), 2);
+            assert!(
+                !serde_json::to_string(&saved.messages)
+                    .unwrap()
+                    .contains("discarded")
+            );
+            assert_eq!(
+                saved.messages[1].usage.as_ref().unwrap().total_tokens,
+                Some(25)
+            );
+            service.close().await.unwrap();
+            server.abort();
+            let _ = server.await;
+        }
     }
 }
 
@@ -286,7 +419,7 @@ async fn connection_failures_get_exactly_three_retries() {
         error.contains("Model request failed after 3 automatic retries"),
         "{error}"
     );
-    assert!(error.contains("Connection refused"), "{error}");
+    assert!(error.contains("(http,"), "{error}");
     assert!(!error.contains("private-endpoint"), "{error}");
     assert_eq!(mock.count.load(Ordering::Relaxed), 0);
     service.close().await.unwrap();

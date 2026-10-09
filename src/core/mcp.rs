@@ -354,7 +354,6 @@ impl Manager {
                 tool.description.as_deref().unwrap_or_default()
             ),
             parameters,
-            grammar: None,
             target: Target::Mcp {
                 server: server.into(),
                 tool: tool.name.to_string(),
@@ -824,14 +823,13 @@ impl Manager {
                             _ => { text.push_str(&part.to_string()); }
                         }
                     }
-                    if let Some(content) = result.structured_content {
-                        text.push_str(&content.to_string());
-                    }
                     Ok(ToolOutput {
+                        structured: result.structured_content,
                         text: super::tools::truncate(text),
                         images,
                         is_error: result.is_error.unwrap_or(false),
-                    })
+                    }
+                    .limit_structured())
                 }
                 Err(_) => {
                     if let Some(mut client) = connection.take() {
@@ -927,6 +925,9 @@ fn replace_tools(entry: &Entry, tools: Vec<Tool>) {
     *cached = tools;
 }
 
+#[cfg(test)]
+#[path = "mcp_output_test.rs"]
+mod output_tests;
 #[cfg(test)]
 #[path = "mcp_prompt_test.rs"]
 mod prompt_tests;

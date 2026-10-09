@@ -72,6 +72,7 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
         [
             "/compact",
             "/help",
+            "/login",
             "/mcp",
             "/new",
             "/reload",
@@ -320,18 +321,18 @@ fn menu_has_no_hint_footer_and_selection_uses_light_gray_with_dark_text() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = app();
     app.editor.insert_str("/");
-    for selected in 0..8 {
+    for selected in 0..super::slash::COMMANDS.len() as u16 {
         let terminal = draw(&mut app);
         let text = screen(&terminal);
         assert!(!text.contains("Tab complete"));
         assert!(!text.contains("Enter run"));
         assert!(!text.contains("Esc close"));
         let menu = app.slash.area(ratatui::layout::Rect::new(0, 0, 80, 18));
-        assert_eq!(menu.height, 9); // A half-block edge and eight commands, no footer.
+        assert_eq!(menu.height, 1 + super::slash::COMMANDS.len() as u16); // A half-block edge and commands, no footer.
         assert_eq!(menu.bottom(), app.message_area.bottom());
         assert!(text.lines().nth(17).unwrap().contains("/worktree"));
         let buffer = terminal.backend().buffer();
-        for index in 0..8 {
+        for index in 0..super::slash::COMMANDS.len() as u16 {
             for x in 0..80 {
                 let cell = &buffer[(x, menu.y + 1 + index)];
                 if index == selected {

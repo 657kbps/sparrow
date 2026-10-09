@@ -1,7 +1,14 @@
-//! Instruction and tool changes are anchored between messages, not mixed into UI history.
+//! Instruction, workspace and tool changes are anchored between messages, not mixed into UI history.
 use super::{mcp::PromptServer, registry::Declaration, session::Session, tools};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workspace {
+    pub cwd: String,
+    pub git_branch: Option<String>,
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -11,6 +18,8 @@ pub struct Change {
     pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_catalog: Option<Vec<PromptServer>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<Workspace>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<Declaration>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -21,6 +30,41 @@ pub struct Change {
 mod tests;
 
 impl Session {
+    /// Record workspace metadata before changing the live fields. Historical prompts
+    /// must not inherit a later directory or branch, including after resume/rewind.
+    pub fn sync_workspace(&mut self, cwd: String, git_branch: Option<String>) {
+        let workspace = Workspace { cwd, git_branch };
+        if self.messages.is_empty() {
+            self.initial_workspace = Some(workspace.clone());
+            for change in &mut self.context_changes {
+                if change.at == 0 {
+                    change.workspace = None;
+                }
+            }
+        } else {
+            if self.initial_workspace.is_none() {
+                // Legacy sessions may have directory history but no branch history.
+                // Preserve known directories; never invent an earlier branch.
+                self.initial_workspace = Some(Workspace {
+                    cwd: self.cwd_at(0).into(),
+                    git_branch: self.git_branch_at(0).map(str::to_owned),
+                });
+            }
+            let at = self.messages.len();
+            if self.cwd_at(at) != workspace.cwd
+                || self.git_branch_at(at) != workspace.git_branch.as_deref()
+            {
+                self.context_changes.push(Change {
+                    at,
+                    workspace: Some(workspace.clone()),
+                    ..Change::default()
+                });
+            }
+        }
+        self.cwd = workspace.cwd;
+        self.git_branch = workspace.git_branch;
+    }
+
     pub fn instructions_at(&self, at: usize) -> &str {
         self.context_changes
             .iter()

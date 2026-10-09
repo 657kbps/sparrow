@@ -46,7 +46,10 @@ async fn steer_cancels_pending_model_and_sends_new_prompt_in_the_same_session() 
     let requests = mock.requests.lock().await;
     assert_eq!(requests.len(), 2);
     assert_eq!(
-        requests[1]["messages"].as_array().unwrap().last().unwrap()["content"],
+        message_text(&requests[1]["messages"].as_array().unwrap().last().unwrap()["content"])
+            .lines()
+            .last()
+            .unwrap(),
         "new task"
     );
     drop(requests);

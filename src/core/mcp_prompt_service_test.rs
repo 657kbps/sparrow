@@ -13,9 +13,7 @@ async fn write_mcp(home: &std::path::Path, servers: Value) {
 async fn assert_prompt(service: &Service, mock: &MockState, required: &[&str], absent: &[&str]) {
     prompt_and_wait(service, "use available tools").await;
     let requests = mock.requests.lock().await;
-    let text = requests.last().unwrap()["messages"][0]["content"]
-        .as_str()
-        .unwrap();
+    let text = message_text(&requests.last().unwrap()["messages"][0]["content"]);
     assert!(text.contains("You are a coding assistant"));
     for value in required {
         assert!(text.contains(value), "missing {value}: {text}");

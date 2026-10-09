@@ -243,6 +243,7 @@ impl App {
 
     pub(super) fn drain_queue(&mut self, commands: &mpsc::Sender<Command>) {
         if !self.busy()
+            && self.login.is_none()
             && !self.queue.paused
             && self.state.permission_request.is_none()
             && self

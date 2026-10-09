@@ -262,7 +262,7 @@ async fn successful_switch_preserves_dirty_original_and_uses_new_tools_and_histo
     let requests = mock.requests.lock().await;
     assert!(requests[0].get("tools").is_none());
     assert!(!requests[0].to_string().contains("baseline instructions"));
-    let system = requests[1]["messages"][0]["content"].as_str().unwrap();
+    let system = message_text(&requests[1]["messages"][0]["content"]);
     assert!(system.contains(&repo.to_string_lossy().to_string()));
     assert!(system.contains(&state.cwd));
     assert!(system.contains(&baseline));
@@ -1538,9 +1538,7 @@ async fn worktree_switch_refreshes_mcp_prompt_catalog_without_rewriting_history(
             .all(|server| server.status == crate::protocol::McpStatus::NotConnected)
     );
     let requests = mock.requests.lock().await;
-    let text = requests.last().unwrap()["messages"][0]["content"]
-        .as_str()
-        .unwrap();
+    let text = message_text(&requests.last().unwrap()["messages"][0]["content"]);
     assert!(text.contains("Worktree purpose"));
     assert!(text.contains("baseline instructions"));
     assert!(text.contains(&snapshot.cwd));

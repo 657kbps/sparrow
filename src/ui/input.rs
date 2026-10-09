@@ -258,8 +258,13 @@ fn context_label(app: &App) -> Line<'static> {
             )
         },
     );
+    let cache = state
+        .cache_hit_rate
+        .filter(|rate| sent && rate.is_finite() && (0.0..=100.0).contains(rate))
+        .map(|rate| format!(" · {rate:.1}%"))
+        .unwrap_or_default();
     Line::styled(
-        format!("{percentage}%/{}", token_count(state.context_window)),
+        format!("{percentage}%/{}{cache}", token_count(state.context_window)),
         Theme::style(Role::Context),
     )
 }

@@ -78,10 +78,7 @@ async fn reload_preserves_session_history_activity_and_updates_models_mcp_and_in
     prompt_and_wait(&service, "second message").await;
     let requests = mock.requests.lock().await;
     assert!(
-        requests[1]["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("new project instructions")
+        message_text(&requests[1]["messages"][0]["content"]).contains("new project instructions")
     );
     drop(requests);
     service.close().await.unwrap();
@@ -258,7 +255,7 @@ async fn invalid_reload_keeps_old_configuration_and_snapshot_untouched() {
             "config.json",
             json!({"auxiliaryModel":"invalid"}).to_string(),
         ),
-        ("models.json", json!({"providers":{}}).to_string()),
+        ("models.json", json!({"providers":[]}).to_string()),
         ("mcp.json", "{".to_string()),
         (
             "mcp.json",

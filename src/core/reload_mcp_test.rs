@@ -50,7 +50,7 @@ done
         .unwrap();
     assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
     let models = read(home.path(), "models.json").await;
-    write(home.path(), "models.json", &json!({"providers":{}})).await;
+    write(home.path(), "models.json", &json!({"providers":[]})).await;
     write(
         home.path(),
         "mcp.json",

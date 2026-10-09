@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn structured_output_limit_preserves_types_and_exact_byte_boundary() {
+    let value = json!({"answer":42,"text":"中文\nquote\""});
+    let bytes = value.to_string().len();
+    let output = ToolOutput {
+        text: "x".repeat(OUTPUT_LIMIT - bytes),
+        structured: Some(value.clone()),
+        ..Default::default()
+    }
+    .limit_structured();
+    assert_eq!(output.structured, Some(value.clone()));
+    assert_eq!(output.text.len() + bytes, OUTPUT_LIMIT);
+    let output = ToolOutput {
+        text: "x".repeat(OUTPUT_LIMIT - bytes + 1),
+        structured: Some(value),
+        ..Default::default()
+    }
+    .limit_structured();
+    assert!(output.structured.is_none());
+    assert!(output.text.starts_with("[Structured output omitted:"));
+    assert!(output.text.len() <= OUTPUT_LIMIT + "\n[Output truncated]".len());
+}
+
+#[test]
+fn oversized_structured_output_keeps_useful_text_images_and_error_status() {
+    let images = vec![json!({"image_url":{"url":"data:image/png;base64,test"}})];
+    let output = ToolOutput {
+        text: "useful text".into(),
+        structured: Some(json!({"large":"中文".repeat(OUTPUT_LIMIT)})),
+        images: images.clone(),
+        is_error: true,
+    }
+    .limit_structured();
+    assert!(output.structured.is_none());
+    assert!(output.text.contains("useful text"));
+    assert!(output.text.contains("50 KiB"));
+    assert!(output.is_error);
+    assert_eq!(output.images, images);
+    let bounded_text = output.text.clone();
+    assert_eq!(output.limit_structured().text, bounded_text);
+}
+
+#[test]
 fn tool_validation_rejects_invalid_arguments_before_execution() {
     for (name, args) in [
         ("read", json!({"path":"file","offset":0})),

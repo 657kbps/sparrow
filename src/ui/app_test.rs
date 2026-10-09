@@ -17,6 +17,7 @@ fn state() -> AgentState {
         thinking_level: "off".into(),
         context_window: 272_000,
         context_tokens: Some(0),
+        cache_hit_rate: None,
         error: None,
         permission_request: None,
         mcp_servers: vec![],

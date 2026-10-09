@@ -8,16 +8,17 @@ use std::{
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Config {
     pub default_provider: String,
     pub default_model: String,
     pub default_thinking_level: String,
     pub auxiliary_model: Option<String>,
     pub model_thinking_levels: BTreeMap<String, String>,
+    pub enabled_models: Vec<String>,
     pub agent: AgentConfig,
     pub images: ImagesConfig,
-    pub tool_grammars: BTreeMap<String, super::registry::Grammar>,
+    pub model_catalog: CatalogConfig,
     pub compaction: CompactionConfig,
     pub permission: Value,
     pub permission_timeout_ms: u64,
@@ -33,9 +34,10 @@ impl Default for Config {
                 "openai-responses/gpt-5".into(),
                 "minimal".into(),
             )]),
+            enabled_models: Vec::new(),
             agent: AgentConfig::default(),
             images: ImagesConfig::default(),
-            tool_grammars: BTreeMap::new(),
+            model_catalog: CatalogConfig::default(),
             compaction: CompactionConfig::default(),
             permission: json!({"*":"ask"}),
             permission_timeout_ms: 180_000,
@@ -50,6 +52,20 @@ pub struct ImagesConfig {
 impl Default for ImagesConfig {
     fn default() -> Self {
         Self { auto_resize: true }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct CatalogConfig {
+    pub enabled: bool,
+    pub base_url: String,
+}
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            base_url: super::model_catalog::BASE_URL.into(),
+        }
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -82,16 +98,6 @@ pub struct Timeouts {
     pub response: Duration,
     pub idle: Option<Duration>,
 }
-impl Timeouts {
-    /// A response deadline without a body idle timeout.
-    #[cfg(test)]
-    pub fn new(response: Duration) -> Self {
-        Self {
-            response,
-            idle: None,
-        }
-    }
-}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CompactionConfig {
@@ -105,59 +111,6 @@ impl Default for CompactionConfig {
             enabled: true,
             reserve_tokens: 16384,
             keep_recent_tokens: 20000,
-        }
-    }
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Compat {
-    pub supports_store: Option<bool>,
-    pub supports_developer_role: Option<bool>,
-    pub supports_reasoning_effort: Option<bool>,
-    pub supports_usage_in_streaming: Option<bool>,
-    pub requires_reasoning_content_on_assistant_messages: Option<bool>,
-    pub max_tokens_field: Option<String>,
-    pub thinking_format: Option<String>,
-    #[serde(rename = "supportsOpenAIGrammarTools")]
-    pub supports_open_ai_grammar_tools: Option<bool>,
-    pub supports_additional_tools: Option<bool>,
-    pub supports_tool_search: Option<bool>,
-    pub supports_mid_convo_system_messages: Option<bool>,
-}
-impl Compat {
-    pub fn merged(&self, model: &Self) -> Self {
-        Self {
-            supports_store: model.supports_store.or(self.supports_store),
-            supports_developer_role: model
-                .supports_developer_role
-                .or(self.supports_developer_role),
-            supports_reasoning_effort: model
-                .supports_reasoning_effort
-                .or(self.supports_reasoning_effort),
-            supports_usage_in_streaming: model
-                .supports_usage_in_streaming
-                .or(self.supports_usage_in_streaming),
-            requires_reasoning_content_on_assistant_messages: model
-                .requires_reasoning_content_on_assistant_messages
-                .or(self.requires_reasoning_content_on_assistant_messages),
-            max_tokens_field: model
-                .max_tokens_field
-                .clone()
-                .or_else(|| self.max_tokens_field.clone()),
-            thinking_format: model
-                .thinking_format
-                .clone()
-                .or_else(|| self.thinking_format.clone()),
-            supports_open_ai_grammar_tools: model
-                .supports_open_ai_grammar_tools
-                .or(self.supports_open_ai_grammar_tools),
-            supports_additional_tools: model
-                .supports_additional_tools
-                .or(self.supports_additional_tools),
-            supports_tool_search: model.supports_tool_search.or(self.supports_tool_search),
-            supports_mid_convo_system_messages: model
-                .supports_mid_convo_system_messages
-                .or(self.supports_mid_convo_system_messages),
         }
     }
 }
@@ -204,7 +157,7 @@ impl ImageResize {
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Model {
     pub id: String,
     pub name: String,
@@ -214,9 +167,7 @@ pub struct Model {
     #[serde(default = "text_input")]
     pub input: Vec<String>,
     #[serde(default)]
-    pub thinking_level_map: BTreeMap<String, String>,
-    #[serde(default)]
-    pub compat: Compat,
+    pub thinking_level_map: BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_limits: Option<InputLimits>,
 }
@@ -224,18 +175,30 @@ fn text_input() -> Vec<String> {
     vec!["text".into()]
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Provider {
+    /// Rig dialect, independent of this provider's user-visible catalog name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig_provider: Option<String>,
     pub api: String,
     pub base_url: String,
     pub api_key: Option<String>,
-    #[serde(default)]
-    pub compat: Compat,
+    /// Explicit Rig OAuth cache path; token authentication uses apiKey instead.
+    #[serde(
+        default,
+        rename = "oauthCachePath",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auth_path: Option<PathBuf>,
     pub models: Vec<Model>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Models {
     pub providers: BTreeMap<String, Provider>,
+    /// The original user document, never the composed catalog. Background updates
+    /// use this snapshot rather than implicitly applying edits before /reload.
+    #[serde(skip)]
+    pub overrides: Value,
 }
 #[derive(Clone, Debug)]
 pub struct Selection {
@@ -288,6 +251,9 @@ impl Models {
             thinking,
         })
     }
+    pub fn scoped_selections(&self, config: &Config) -> Result<Vec<Selection>> {
+        super::model_scope::resolve(self, config)
+    }
     pub fn auxiliary_selection(&self, config: &Config) -> Result<Option<Selection>> {
         let Some((provider, model, thinking)) = auxiliary_reference(config)? else {
             return Ok(None);
@@ -322,6 +288,17 @@ impl Models {
                 Some(&current.thinking),
             );
         }
+        let scoped = self.scoped_selections(config)?;
+        if !scoped.is_empty() {
+            return Ok(scoped
+                .iter()
+                .find(|selection| {
+                    selection.provider == config.default_provider
+                        && selection.model.id == config.default_model
+                })
+                .unwrap_or(&scoped[0])
+                .clone());
+        }
         if self
             .find(&config.default_provider, &config.default_model)
             .is_some()
@@ -337,14 +314,39 @@ impl Models {
                     .map(|model| (config.default_provider.as_str(), model))
             })
             .or_else(|| {
+                // An automatic provider must not steal the fallback from an
+                // explicitly configured provider (even an intentionally keyless one).
                 self.providers
                     .iter()
+                    .filter(|(name, _)| self.overrides["providers"].get(*name).is_some())
                     .find_map(|(name, p)| p.models.first().map(|m| (name.as_str(), m)))
+                    .or_else(|| {
+                        self.providers
+                            .iter()
+                            .filter(|(_, p)| super::auth::available(p))
+                            .find_map(|(name, p)| p.models.first().map(|m| (name.as_str(), m)))
+                    })
+                    .or_else(|| {
+                        self.providers
+                            .iter()
+                            .find_map(|(name, p)| p.models.first().map(|m| (name.as_str(), m)))
+                    })
             })
             .context("No available models")?;
         self.select(config, provider, &model.id, None)
     }
     pub fn default_selection(&self, config: &Config) -> Result<Selection> {
+        let scoped = self.scoped_selections(config)?;
+        if !scoped.is_empty() {
+            return Ok(scoped
+                .iter()
+                .find(|selection| {
+                    selection.provider == config.default_provider
+                        && selection.model.id == config.default_model
+                })
+                .unwrap_or(&scoped[0])
+                .clone());
+        }
         self.select(
             config,
             &config.default_provider,
@@ -354,17 +356,64 @@ impl Models {
     }
 }
 impl Model {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.id.is_empty()
+                && !self.name.is_empty()
+                && !self.id.chars().any(char::is_control)
+                && !self.name.chars().any(char::is_control),
+            "Invalid model ID/name"
+        );
+        ensure!(
+            self.max_tokens > 0 && self.max_tokens <= self.context_window,
+            "Invalid model token limits"
+        );
+        ensure!(
+            self.input.iter().any(|input| input == "text"),
+            "Model must accept text"
+        );
+        if let Some(resize) = self
+            .input_limits
+            .as_ref()
+            .and_then(|limits| limits.images.as_ref())
+            .and_then(|images| images.resize.as_ref())
+        {
+            resize.validate()?;
+        }
+        for effort in self.thinking_level_map.values().flatten() {
+            ensure!(
+                ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+                    .contains(&effort.as_str()),
+                "Invalid thinking mapping"
+            );
+        }
+        ensure!(
+            !self.levels().is_empty(),
+            "Model has no supported thinking levels"
+        );
+        Ok(())
+    }
     pub fn levels(&self) -> Vec<String> {
         if !self.thinking_level_map.is_empty() {
-            let levels: Vec<_> = self
+            let mut levels: Vec<_> = self
                 .thinking_level_map
                 .iter()
-                .filter(|(_, v)| self.reasoning || v.as_str() == "off")
+                .filter(|(_, v)| v.is_some() && (self.reasoning || v.as_deref() == Some("off")))
                 .map(|(k, _)| k.clone())
                 .collect();
-            if !levels.is_empty() {
-                return levels;
+            let standard = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+            if levels
+                .iter()
+                .all(|level| standard.contains(&level.as_str()))
+            {
+                levels.sort_by_key(|level| {
+                    standard
+                        .iter()
+                        .position(|candidate| candidate == level)
+                        .unwrap()
+                });
             }
+            return levels;
         }
         if self.reasoning {
             ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -378,8 +427,24 @@ impl Model {
     pub fn effort<'a>(&'a self, thinking: &'a str) -> &'a str {
         self.thinking_level_map
             .get(thinking)
-            .map(String::as_str)
+            .and_then(|effort| effort.as_deref())
             .unwrap_or(thinking)
+    }
+    pub fn reasoning_effort<'a>(&'a self, thinking: &'a str) -> Option<&'a str> {
+        if !self.reasoning
+            || self
+                .thinking_level_map
+                .get(thinking)
+                .is_some_and(Option::is_none)
+        {
+            None
+        } else {
+            Some(if thinking == "off" {
+                "off"
+            } else {
+                self.effort(thinking)
+            })
+        }
     }
 }
 fn auxiliary_reference(config: &Config) -> Result<Option<(&str, &str, &str)>> {
@@ -454,8 +519,9 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
     }
     let mut config: Config =
         document(&directory.join("config.json"), &Config::default(), !reload).await?;
-    let defaults: Models = serde_json::from_str(include_str!("../../assets/models.example.json"))?;
-    let models: Models = document(&directory.join("models.json"), &defaults, !reload).await?;
+    let defaults: Value = serde_json::from_str(include_str!("../../assets/models.example.json"))?;
+    let overrides: Value = document(&directory.join("models.json"), &defaults, !reload).await?;
+    let models = catalog_models(home, &config.model_catalog, &overrides).await?;
     ensure!(
         (1..=600_000).contains(&config.agent.request_timeout_ms),
         "Invalid requestTimeoutMs"
@@ -469,68 +535,6 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
         "Invalid permissionTimeoutMs"
     );
     crate::core::permissions::validate(&config.permission)?;
-    super::registry::configured(super::tools::definitions(), &config)?;
-    for provider in models.providers.values() {
-        ensure!(
-            super::model::supported_api(&provider.api),
-            "Unsupported provider API"
-        );
-        let url = reqwest::Url::parse(&provider.base_url).context("Invalid provider URL")?;
-        ensure!(
-            matches!(url.scheme(), "http" | "https"),
-            "Invalid provider URL scheme"
-        );
-
-        let mut ids = std::collections::HashSet::new();
-        for model in &provider.models {
-            ensure!(
-                !model.id.is_empty() && !model.name.is_empty() && ids.insert(&model.id),
-                "Invalid or duplicate model ID"
-            );
-            ensure!(
-                model.max_tokens > 0 && model.max_tokens <= model.context_window,
-                "Invalid model token limits"
-            );
-            ensure!(
-                model.input.iter().any(|v| v == "text"),
-                "Model must accept text"
-            );
-            if let Some(resize) = model
-                .input_limits
-                .as_ref()
-                .and_then(|limits| limits.images.as_ref())
-                .and_then(|images| images.resize.as_ref())
-            {
-                resize.validate()?;
-            }
-            let compat = provider.compat.merged(&model.compat);
-            ensure!(
-                compat.max_tokens_field.as_deref().is_none_or(|v| [
-                    "max_tokens",
-                    "max_completion_tokens"
-                ]
-                .contains(&v)),
-                "Invalid maxTokensField"
-            );
-            ensure!(
-                compat.thinking_format.as_deref().is_none_or(|v| [
-                    "openai",
-                    "deepseek",
-                    "qwen",
-                    "qwen-chat-template"
-                ]
-                .contains(&v)),
-                "Invalid thinkingFormat"
-            );
-            for effort in model.thinking_level_map.values() {
-                ensure!(
-                    ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-                        .contains(&effort.as_str()),
-                    "Invalid thinking mapping"
-                );
-            }
-        }
-    }
     // Resolve references consistently at startup and reload, without rewriting
     // files. Otherwise a successful reload could leave the next resume unusable.
     // Malformed documents, syntax and limits still fail rather than falling back.
@@ -553,6 +557,71 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
     }
     Ok((config, models))
 }
+pub(crate) async fn catalog_models(
+    home: &Path,
+    settings: &CatalogConfig,
+    overrides: &Value,
+) -> Result<Models> {
+    let mut models = super::model_catalog::compose(home, settings, overrides).await?;
+    for provider in models.providers.values_mut() {
+        if provider.api == "openai-codex-responses" && provider.auth_path.is_none() {
+            provider.auth_path = Some(super::auth::path(home));
+        }
+        ensure!(
+            provider.rig_provider.as_deref().is_none_or(|kind| [
+                "openai",
+                "deepseek",
+                "xiaomimimo",
+                "chatgpt"
+            ]
+            .contains(&kind)),
+            "Unsupported Rig provider"
+        );
+        ensure!(
+            provider.rig_provider.as_deref() != Some("chatgpt")
+                || provider.api == "openai-codex-responses",
+            "ChatGPT requires openai-codex-responses"
+        );
+        ensure!(
+            provider.api != "openai-codex-responses"
+                || provider
+                    .rig_provider
+                    .as_deref()
+                    .is_none_or(|kind| kind == "chatgpt"),
+            "Subscription API requires Rig ChatGPT"
+        );
+        ensure!(
+            !matches!(
+                provider.rig_provider.as_deref(),
+                Some("deepseek" | "xiaomimimo")
+            ) || provider.api == "openai-completions",
+            "Selected Rig provider requires openai-completions"
+        );
+        ensure!(
+            provider
+                .auth_path
+                .as_ref()
+                .is_none_or(|path| path.is_absolute()),
+            "oauthCachePath must be absolute"
+        );
+        ensure!(
+            super::model::supported_api(&provider.api),
+            "Unsupported provider API"
+        );
+        let url = reqwest::Url::parse(&provider.base_url).context("Invalid provider URL")?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https"),
+            "Invalid provider URL scheme"
+        );
+        let mut ids = std::collections::HashSet::new();
+        for model in &provider.models {
+            ensure!(ids.insert(&model.id), "Invalid or duplicate model ID");
+            model.validate()?;
+        }
+    }
+    Ok(models)
+}
+
 async fn document<T: serde::de::DeserializeOwned + Serialize>(
     path: &Path,
     default: &T,
@@ -596,6 +665,24 @@ async fn document<T: serde::de::DeserializeOwned + Serialize>(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn rejects_unsupported_or_conflicting_rig_dialects_without_rewriting() {
+        let home = tempfile::tempdir().unwrap();
+        load(home.path()).await.unwrap();
+        let file = home.path().join(".config/sparrow/models.json");
+        for (kind, api) in [
+            ("unknown", "openai-completions"),
+            ("chatgpt", "openai-completions"),
+            ("deepseek", "openai-responses"),
+            ("openai", "openai-codex-responses"),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({"providers":{"example":{"rigProvider":kind,"api":api,"baseUrl":"http://localhost/v1","models":[]}}})).unwrap();
+            tokio::fs::write(&file, &bytes).await.unwrap();
+            assert!(load(home.path()).await.is_err());
+            assert_eq!(tokio::fs::read(&file).await.unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
     async fn creates_templates_and_validates_selection() {
         let home = tempfile::tempdir().unwrap();
         let (config, models) = load(home.path()).await.unwrap();
@@ -605,7 +692,6 @@ mod tests {
         assert_eq!(config.agent.stream_idle_timeout_ms, 300_000);
         assert_eq!(config.auxiliary_model, None);
         assert!(config.images.auto_resize);
-        assert!(config.tool_grammars.is_empty());
         assert!(serde_json::to_value(&config).unwrap()["auxiliaryModel"].is_null());
         assert_eq!(
             serde_json::to_value(&config).unwrap()["permissionTimeoutMs"],
@@ -642,7 +728,7 @@ mod tests {
             let provider = &models.providers["openai-responses"];
             let model = &provider.models[0];
             assert_eq!(model.id, "gpt-5");
-            assert_eq!(model.levels(), ["high", "low", "medium", "minimal"]);
+            assert_eq!(model.levels(), ["minimal", "low", "medium", "high"]);
             for requested in [
                 None,
                 Some("off"),
@@ -662,11 +748,8 @@ mod tests {
                 let session =
                     super::super::session::Session::new(home.path(), &selection, String::new());
                 let request = super::super::model::request(&session, &selection, provider);
-                let body = super::super::model::protocol::prepare(provider, &request)
-                    .unwrap()
-                    .request
-                    .body;
-                assert_eq!(body["reasoning"]["effort"], effort);
+                let body = super::super::model::rig_request(&request, provider).unwrap();
+                assert!(body.options.reasoning.is_some());
             }
         }
     }
@@ -675,7 +758,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
-        let bytes = br#"{ "agent": {"requestTimeoutMs": 1000}, "permissionTimeoutMs": 75, "unused": "preserve me" }"#;
+        let bytes = br#"{ "agent": {"requestTimeoutMs": 1000}, "permissionTimeoutMs": 75 }"#;
         tokio::fs::write(&path, bytes).await.unwrap();
         let (config, _) = load(home.path()).await.unwrap();
         assert_eq!(config.agent.request_timeout_ms, 1000);
@@ -686,6 +769,7 @@ mod tests {
             "[]",
             "{",
             r#"{"agent":{"requestTimeoutMs":0}}"#,
+            r#"{"toolGrammars":{}}"#,
             r#"{"agent":{"streamIdleTimeoutMs":3600001}}"#,
             r#"{"permissionTimeoutMs":0}"#,
             r#"{"permissionTimeoutMs":-1}"#,
@@ -792,11 +876,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removed_and_unknown_provider_apis_fail_load_and_reload() {
+    async fn unknown_provider_apis_fail_load_and_reload() {
         let home = tempfile::tempdir().unwrap();
         let (_, models) = load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/models.json");
-        for api in ["openai-codex-responses", "unknown"] {
+        for api in ["unknown", "unsupported"] {
             let mut document = serde_json::to_value(&models).unwrap();
             document["providers"]["openai-responses"]["api"] = json!(api);
             tokio::fs::write(&path, serde_json::to_vec(&document).unwrap())
@@ -836,22 +920,9 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(resize.max_bytes, 4_718_592);
-        let inherited: Compat = serde_json::from_value(json!({
-            "supportsOpenAIGrammarTools":true,"supportsAdditionalTools":true,
-            "supportsToolSearch":true,"supportsMidConvoSystemMessages":true}))
-        .unwrap();
-        let overrides: Compat = serde_json::from_value(json!({
-            "supportsOpenAIGrammarTools":false,"supportsAdditionalTools":false}))
-        .unwrap();
-        let merged = inherited.merged(&overrides);
-        assert_eq!(merged.supports_open_ai_grammar_tools, Some(false));
-        assert_eq!(merged.supports_additional_tools, Some(false));
-        assert_eq!(merged.supports_tool_search, Some(true));
-        assert_eq!(merged.supports_mid_convo_system_messages, Some(true));
-        assert_eq!(
-            serde_json::to_value(&merged).unwrap()["supportsOpenAIGrammarTools"],
-            false
-        );
+        let mut legacy = serde_json::to_value(provider).unwrap();
+        legacy["compat"] = json!({"supportsFinishReason":false});
+        assert!(serde_json::from_value::<Provider>(legacy).is_err());
         let path = home.path().join(".config/sparrow/models.json");
         for invalid in [
             json!({"maxWidth":0}),
@@ -900,15 +971,12 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
-        let valid = json!({"images":{"autoResize":false},"toolGrammars":{
-            "read":{"syntax":"regex","definition":"[\\s\\S]+","inputProperty":"path"}
-        }});
+        let valid = json!({"images":{"autoResize":false}});
         tokio::fs::write(&path, serde_json::to_vec(&valid).unwrap())
             .await
             .unwrap();
         let (config, _) = reload(home.path()).await.unwrap();
         assert!(!config.images.auto_resize);
-        assert_eq!(config.tool_grammars["read"].input_property, "path");
         for invalid in [
             json!({"images":{"autoResize":1}}),
             json!({"toolGrammars":{"read":{"syntax":"unknown","definition":"rule","inputProperty":"path"}}}),

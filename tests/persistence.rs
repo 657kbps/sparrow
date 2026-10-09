@@ -96,15 +96,13 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
             async move {
                 if count.fetch_add(1, Ordering::SeqCst) > 0 {
                     // Keep the turn open: kill must bypass all normal finalization saves.
-                    return std::future::pending::<axum::Json<Value>>().await;
+                    return std::future::pending::<([(&str, &str); 1], String)>().await;
                 }
-                axum::Json(json!({
-                    "choices":[{"message":{"role":"assistant","content":"","tool_calls":[{
-                        "id":"effect-call","type":"function","function":{
-                            "name":"bash","arguments":"{\"command\":\"printf x >> effects.txt\"}"
-                        }
-                    }]},"finish_reason":"tool_calls"}]
-                }))
+                let call = json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,
+                    "id":"effect-call","type":"function","function":{"name":"bash","arguments":"{\"command\":\"printf x >> effects.txt\"}"}
+                }]}}]});
+                let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                ([("content-type", "text/event-stream")], format!("data: {call}\n\ndata: {finish}\n\ndata: [DONE]\n\n"))
             }
         }),
     );

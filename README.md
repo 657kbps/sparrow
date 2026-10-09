@@ -5,7 +5,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 ## Features
 
 - **Terminal-native TUI** — Full-featured terminal interface built on Ratatui + Crossterm with keyboard shortcuts, Markdown rendering, and syntax highlighting.
-- **Multi-model, multi-protocol** — Supports both OpenAI Chat Completions and OpenAI Responses protocols, connecting to DeepSeek, OpenAI, Xiaomi MiMo, and other providers.
+- **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and OpenAI Codex Responses, connecting to DeepSeek, OpenAI (including ChatGPT subscriptions), Xiaomi MiMo, and other providers.
 - **Built-in tools** — Five tools out of the box: `read`, `write`, `edit`, `bash`, and `mcp`. The model can read and write files, run shell commands, and interact with MCP servers directly.
 - **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), dynamically discovering and invoking third-party tools.
 - **Permission control** — Configurable permission system with allow / ask / deny policies for file access, command execution, and MCP calls, with glob pattern matching.
@@ -21,7 +21,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 
 ### Requirements
 
-- Rust ≥ 1.90 (2024 edition)
+- Rust ≥ 1.95 (2024 edition)
 - Linux / macOS terminal
 
 ### Build
@@ -46,6 +46,7 @@ Example:
 {
   "providers": {
     "deepseek": {
+      "rigProvider": "deepseek",
       "api": "openai-completions",
       "baseUrl": "http://localhost:33000/v1",
       "apiKey": "$SPARROW_API_KEY",
@@ -64,7 +65,146 @@ Example:
 }
 ```
 
-API keys can be written directly in the config or referenced from environment variables with the `$ENV_VAR` syntax.
+`rigProvider` chooses the Rig dialect (`openai`, `deepseek`, `xiaomimimo`, or
+`chatgpt`), independently of the catalog label. `api` selects the route. API keys
+can be written directly or referenced from environment variables with `$ENV_VAR`.
+
+### OpenAI Codex subscription login
+
+Run `/login` and confirm **ChatGPT subscription — Device code**. Rig 0.44.0
+owns device authorization, credential decoding and refresh. Browser/PKCE login
+is no longer supported. Esc cancels login independently of agent work.
+
+The default cache is `~/.config/sparrow/chatgpt-auth.json`. A provider can set an
+absolute `oauthCachePath` in `models.json`. Sparrow wraps Rig's cache writes in
+private staging files, atomic replacement and a cross-process `.lock` file.
+Unix caches must have mode 0600; symlink caches are rejected. Ordinary generation
+never starts interactive login, even if refresh fails.
+
+`openai-codex-responses` selects Rig's ChatGPT subscription provider at
+`https://chatgpt.com/backend-api/codex`. With no `apiKey`, it uses the OAuth cache.
+An explicitly configured `apiKey: "$CHATGPT_ACCESS_TOKEN"` instead supplies an
+access token (not an OpenAI API key) and is not refreshed by Sparrow. Public
+OpenAI API keys use `openai-completions` or `openai-responses` at
+`https://api.openai.com/v1`; the two credential types are not interchangeable.
+
+After login, Ctrl+P selects a bundled Codex model. Login does not synchronize
+the model catalog. Old `auth.json` is neither imported nor deleted: sign in again
+with Rig, leaving the original credential file intact.
+
+### Automatic Codex model catalog
+
+Sparrow loads a bundled Codex catalog immediately, overlays the last valid cache,
+and checks `https://pi.dev/api/models/providers/openai-codex` in the background.
+Checks run every four hours, use ETag revalidation, and have a four-second timeout.
+`/reload` also checks the catalog immediately. Invalid responses, unavailable networks,
+and corrupt caches fall back to local models; startup never waits for the network.
+The cache is stored at `~/.cache/sparrow/models/openai-codex.json`.
+
+Only public model metadata is downloaded. OAuth tokens, account IDs and API keys
+are never sent to the catalog. Remote entries cannot replace provider endpoints
+or credentials. Catalog presence is **not** a guarantee that your subscription
+has access to a model; Codex models become selectable only after local login.
+Models for explicitly keyless local/custom providers remain selectable without login.
+
+Existing `models.json` is never rewritten. Its provider settings and per-model
+fields take priority over bundled/cached data; Codex model entries merge by ID.
+For example, this overrides one model's token limit without maintaining the catalog:
+
+```json
+{
+  "providers": {
+    "openai-codex": {
+      "models": [{ "id": "gpt-5.5", "maxTokens": 32768 }]
+    }
+  }
+}
+```
+
+Other providers retain their existing configuration behavior. Background updates
+preserve the current conversation and selected model, and do not silently load
+configuration edits made before `/reload`. To disable online checks, add
+`"modelCatalog": { "enabled": false }` to `config.json`; bundled and cached models
+still work offline. `modelCatalog.baseUrl` defaults to `https://pi.dev` and can
+point at a trusted compatible catalog server.
+
+Provider encoding, streaming and provider-native reasoning replay now come from
+Rig Core 0.44.0. Sparrow uses HTTP/SSE only, JSON-schema function tools and complete
+request snapshots. The old Codex WebSocket, zstd, grammar-tool and incremental
+protocol implementations have been removed. See [Rig migration](docs/rig-migration.md)
+for the architecture, breaking changes and limitations.
+
+### Limit model cycling
+
+Set `enabledModels` in `~/.config/sparrow/config.json` to keep startup selection
+and Ctrl+P cycling focused. No model catalog needs to be edited:
+
+```json
+{
+  "enabledModels": [
+    "openai-codex/gpt-5.5",
+    "openai-codex/gpt-5.3-codex-spark:high"
+  ]
+}
+```
+
+Patterns follow pi's common model-scope rules: case-insensitive `provider/modelId`
+or bare model IDs, partial IDs/names (one preferred alias or latest dated model),
+and `*`, `?`, `[]` globs. `**` can span slashes in model IDs. A suffix such as
+`:high` sets the thinking level when that model is selected. Patterns retain
+configuration order, and the first match wins for duplicates. Use a glob such as
+`openai-codex/gpt-5.*` to select multiple matching models.
+
+An omitted/empty array means all available models. Like pi, unmatched patterns
+produce log warnings; if no pattern matches, cycling remains unrestricted.
+Invalid glob syntax rejects configuration loading/reloading. Cycling still checks
+provider credentials. New sessions keep the configured default if it is in scope,
+otherwise choose the first scoped model. Existing/resumed conversations retain
+their current model, even outside the scope; the next Ctrl+P enters the scope.
+Auxiliary models are unaffected. Apply manual edits with `/reload`.
+
+### Prompt cache hit rate
+
+After cache activity, the input status shows the latest assistant request's cache
+hit rate next to its context usage, for example `0.0%/272K · 92.1%`. This follows
+pi's footer calculation: cached input tokens divided by **all input tokens**, not
+output tokens or a session average. Sparrow's input total already includes cached
+tokens, so they are not added twice. Before the conversation starts, before cache
+activity, or while the latest request has no valid usage, the extra label is hidden.
+After earlier cache activity, both a measured miss and a missing cache counter
+with a known positive input total display `0.0%`, matching pi. A missing usage
+block, missing input count, or zero input total hides the rate; it never reuses an
+older request's rate. Resumed sessions restore the rate from saved usage.
+
+Rig content telemetry is disabled. Sparrow reports sanitized error classifications
+and HTTP status only, not provider error bodies or request contents. Usage is
+committed only after the response has completed successfully. Final text and
+reasoning replace provisional deltas, including provider restatements and reordered
+parts; auxiliary generation uses the same completed content.
+
+`agent.requestTimeoutMs` separately bounds credential resolution and waiting for
+model response headers. `agent.streamIdleTimeoutMs` measures raw response bytes,
+so SSE comments and lifecycle frames count as activity; `0` disables the body idle
+timeout without disabling cancellation.
+
+Small MCP structured results remain JSON. Text plus serialized JSON has a 50 KiB
+budget; oversized JSON is omitted with a visible notice while retaining useful
+text, images and the original error status.
+
+Current workspace instructions and tools replace the request header on each model
+call. Historical directories and context changes remain in session metadata;
+compaction or tool-catalog changes may reduce prefix-cache reuse.
+
+Interrupted streams retry the identical request up to three times with backoff,
+discarding provisional output. No tool runs until the response has ended normally,
+arguments are complete, Rig validates the advertised tool names, and Sparrow has
+saved all intentions. Truncation, filtering, unknown finish reasons, unknown tools
+and malformed arguments fail closed. There is no finish-reason opt-out.
+
+Legacy `compat` model/provider fields and `toolGrammars` settings are rejected;
+remove them explicitly when adopting the new configuration. Existing files are
+not automatically rewritten. Sessions with old provider replay state are rejected
+rather than silently losing encrypted reasoning.
 
 ### Usage
 
@@ -136,11 +276,12 @@ Type `/` in the input box to open the command menu:
 | Command      | Description                          |
 | ------------ | ------------------------------------ |
 | `/help`      | Show keyboard shortcut help          |
+| `/login`     | Sign in to an OpenAI Codex subscription |
 | `/rewind`    | Rewind the conversation to an earlier message |
 | `/compact`   | Compact the current conversation     |
 | `/new`       | Start a new session                  |
 | `/resume`    | Resume a previous session            |
-| `/reload`    | Reload configuration and prompts     |
+| `/reload`    | Reload configuration, prompts and model catalog |
 | `/mcp`       | Open the MCP servers panel           |
 | `/worktree`  | Run changes in an isolated worktree  |
 | `/custom`    | User-defined prompt template command |
@@ -204,8 +345,8 @@ src/
 ├── main.rs            # Entry point: Tokio runtime and startup
 ├── core/              # Core engine
 │   ├── config.rs      #   Configuration loading and model selection
-│   ├── model/         #   Model requests, protocol adapters, and streaming
-│   ├── service.rs     #   Agent loop: prompt → generation → tool calls
+│   ├── model/         #   Rig provider service and conversation/UI projections
+│   ├── service.rs     #   Application lifecycle; generation delegates to Rig AgentRun
 │   ├── session.rs     #   Session state and persistence
 │   ├── tools.rs       #   Built-in tool implementations (read/write/edit/bash/mcp)
 │   ├── mcp.rs         #   MCP server lifecycle management

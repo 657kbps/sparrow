@@ -295,6 +295,10 @@ fn estimate_message_tokens(message: &Message) -> u64 {
     let chars = match message.role.as_str() {
         "user" | "tool" => {
             message.text.chars().count() as u64
+                + message
+                    .structured
+                    .as_ref()
+                    .map_or(0, |value| value.to_string().chars().count() as u64)
                 + message.images.len() as u64 * ESTIMATED_IMAGE_CHARS
         }
         "assistant" => {
@@ -342,10 +346,10 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
                     parts.push(format!("[Assistant tool calls]: {calls}"));
                 }
             }
-            "tool" if !message.text.is_empty() => {
+            "tool" if !message.text.is_empty() || message.structured.is_some() => {
                 parts.push(format!(
                     "[Tool result]: {}",
-                    truncate_for_summary(&message.text, TOOL_RESULT_MAX_CHARS)
+                    truncate_for_summary(&message.result_text(), TOOL_RESULT_MAX_CHARS)
                 ));
             }
             _ => {}
