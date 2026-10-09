@@ -165,16 +165,26 @@ Auxiliary models are unaffected. Apply manual edits with `/reload`.
 
 ### Prompt cache hit rate
 
-After cache activity, the input status shows the latest assistant request's cache
-hit rate next to its context usage, for example `0.0%/272K · 92.1%`. This follows
-pi's footer calculation: cached input tokens divided by **all input tokens**, not
-output tokens or a session average. Sparrow's input total already includes cached
-tokens, so they are not added twice. Before the conversation starts, before cache
-activity, or while the latest request has no valid usage, the extra label is hidden.
-After earlier cache activity, both a measured miss and a missing cache counter
-with a known positive input total display `0.0%`, matching pi. A missing usage
-block, missing input count, or zero input total hides the rate; it never reuses an
-older request's rate. Resumed sessions restore the rate from saved usage.
+After cache activity, the input status shows the latest usable assistant request's
+cache hit rate next to its context usage, for example `0.0%/272K · 92.1%`. This
+follows pi's footer calculation: cached input tokens divided by **all input tokens**,
+not output tokens or a session average. Sparrow's input total already includes
+cached tokens, so they are not added twice. Before the conversation starts or
+before cache activity, the extra label is hidden. After cache activity, both a
+measured miss and a missing cache counter with a known positive input total display
+`0.0%`, matching pi. While a newer request has no usable usage (missing usage,
+missing input count, or zero input total), the last known rate stays visible; a
+newer valid measurement replaces it. Resumed sessions restore the rate from saved
+usage.
+
+For `openai-codex-responses`, Sparrow pins the outbound `session-id` and
+`x-client-request-id` headers to its session UUID, matching pi's Codex SSE requests
+and the body's `prompt_cache_key`. Rig's distinct `session_id` header is retained
+with that same stable value instead of its random per-request value. The key
+survives session resume; a new conversation gets a new key. Consistent identity
+headers do not guarantee a hit: cache availability and prefix eligibility still
+depend on the backend. A measured zero remains `0.0%`; it is never replaced by
+an earlier nonzero rate.
 
 Rig content telemetry is disabled. Sparrow reports sanitized error classifications
 and HTTP status only, not provider error bodies or request contents. Usage is
@@ -198,8 +208,11 @@ compaction or tool-catalog changes may reduce prefix-cache reuse.
 Interrupted streams retry the identical request up to three times with backoff,
 discarding provisional output. No tool runs until the response has ended normally,
 arguments are complete, Rig validates the advertised tool names, and Sparrow has
-saved all intentions. Truncation, filtering, unknown finish reasons, unknown tools
-and malformed arguments fail closed. There is no finish-reason opt-out.
+saved all intentions. Unknown or unadvertised tool names return tool error
+results with the exact allowed names, and generation continues without an
+invalid-tool retry limit. No tools from that turn execute; other calls receive
+not-executed results. Truncation, filtering, unknown finish reasons and
+malformed arguments fail closed. There is no finish-reason opt-out.
 
 Legacy `compat` model/provider fields and `toolGrammars` settings are rejected;
 remove them explicitly when adopting the new configuration. Existing files are
