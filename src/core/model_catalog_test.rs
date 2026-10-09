@@ -342,6 +342,35 @@ async fn user_overrides_are_additive_take_priority_and_remain_unchanged_on_disk(
     );
 }
 #[tokio::test]
+async fn user_thinking_level_map_replaces_the_catalog_map_instead_of_merging_into_it() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = CatalogConfig::default();
+    let user = json!({"providers":{"openai-codex":{"models":[
+        {"id":"gpt-5.5","thinkingLevelMap":{"xhigh":"xhigh"}}]}}});
+    let models = compose(home.path(), &settings, &user).await.unwrap();
+    let model = models.find(auth::PROVIDER, "gpt-5.5").unwrap();
+    // The bundled map maps "minimal" to "low"; it must not survive the override.
+    assert_eq!(model.levels(), ["xhigh"]);
+    assert_eq!(model.effort("minimal"), "minimal");
+    // Models without a user map keep the bundled one.
+    assert_eq!(
+        models
+            .find(auth::PROVIDER, "gpt-5.6-luna")
+            .unwrap()
+            .effort("minimal"),
+        "low"
+    );
+    // An explicitly empty map clears the bundled levels instead of keeping them.
+    let user = json!({"providers":{"openai-codex":{"models":[
+        {"id":"gpt-5.5","thinkingLevelMap":{}}]}}});
+    let models = compose(home.path(), &settings, &user).await.unwrap();
+    let model = models.find(auth::PROVIDER, "gpt-5.5").unwrap();
+    assert_eq!(
+        model.levels(),
+        ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+}
+#[tokio::test]
 async fn concurrent_forced_refreshes_share_one_request_and_can_be_cancelled_independently() {
     let home = Arc::new(tempfile::tempdir().unwrap());
     let seen = Arc::new(tokio::sync::Notify::new());

@@ -205,10 +205,16 @@ async fn persist(home: &Path, cached: &Cached) -> Result<()> {
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
+/// Deep-merges user fields into a catalog entry. `thinkingLevelMap` is the one
+/// exception: a user map describes a model's levels completely, so it replaces
+/// the catalog map instead of merging into it. Otherwise a partial map could
+/// never remove a level inherited from the built-in catalog.
 fn merge_object(base: &mut Value, overrides: &Value) {
     if let (Some(base), Some(overrides)) = (base.as_object_mut(), overrides.as_object()) {
         for (key, value) in overrides {
-            if let Some(previous) = base.get_mut(key) {
+            if key == "thinkingLevelMap" {
+                base.insert(key.clone(), value.clone());
+            } else if let Some(previous) = base.get_mut(key) {
                 merge_object(previous, value);
             } else {
                 base.insert(key.clone(), value.clone());
