@@ -100,6 +100,99 @@ async fn automatic_compaction_and_output_budget_use_measured_input_after_resume(
 }
 
 #[tokio::test]
+async fn thinking_only_reload_keeps_measured_input_and_skips_automatic_compaction() {
+    let (home, service, mock, server) = fixture("normal", json!({"*":"allow"})).await;
+    service.close().await.unwrap();
+    let (mut config, mut models) = config::load(home.path()).await.unwrap();
+    config.compaction.reserve_tokens = 16_384;
+    config.compaction.keep_recent_tokens = 20_000;
+    let model = &mut models.providers.get_mut("test").unwrap().models[0];
+    model.context_window = 384_000;
+    model.max_tokens = 100_000;
+    for (file, value) in [
+        ("config.json", serde_json::to_value(&config).unwrap()),
+        ("models.json", serde_json::to_value(&models).unwrap()),
+    ] {
+        tokio::fs::write(
+            home.path().join(".config/sparrow").join(file),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers["test"];
+    let mut saved = Session::new(home.path(), &selection, String::new());
+    saved.messages.push(Message::user("start".into()));
+    saved.messages.push(Message {
+        text: "ok".into(),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    saved.messages.push(Message::user("code".repeat(300_000)));
+    let mut usage = ContextEstimate::new(&saved, &selection, provider).measurement();
+    usage.prompt_tokens = 320_000;
+    saved.messages.push(Message {
+        text: "answer".into(),
+        tokens: Some(320_000),
+        context_usage: Some(usage),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    let store = Store::new(home.path(), home.path());
+    store.save(&saved).await.unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    service
+        .call("session.resume", json!({"id":saved.id}))
+        .await
+        .unwrap();
+    // A reload that re-levels thinking keeps the model and the projected input,
+    // so the provider-measured sample must stay authoritative. The byte heuristic
+    // would inflate this context past the threshold and compact it early.
+    let mut models_file: Value = serde_json::from_slice(
+        &tokio::fs::read(home.path().join(".config/sparrow/models.json"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    models_file["providers"]["test"]["models"][0]["thinkingLevelMap"] =
+        json!({"fast":"off","deep":"high"});
+    tokio::fs::write(
+        home.path().join(".config/sparrow/models.json"),
+        serde_json::to_vec(&models_file).unwrap(),
+    )
+    .await
+    .unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    assert_eq!(state(&service).await.thinking_level, "fast");
+    service
+        .call("agent.prompt", json!({"text":"continue"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert_eq!(
+        snapshot.error, None,
+        "the measured context has room; the turn must run"
+    );
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .all(|item| item.status.as_deref() != Some("compacted")),
+        "a thinking-only reload must never compact a measured context"
+    );
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0]["max_tokens"].as_u64().unwrap() > 30_000);
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn automatic_compaction_cuts_inside_a_long_tool_turn_instead_of_leaving_the_context_full() {
     let (home, service, _, server) = fixture("compaction", json!({"*":"allow"})).await;
     service.close().await.unwrap();

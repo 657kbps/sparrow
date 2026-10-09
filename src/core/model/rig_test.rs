@@ -157,3 +157,40 @@ fn rig_rejects_calls_outside_the_actual_advertised_directory() {
     .unwrap();
     assert!(run.resolve_unhandled_invalid_tool_call().is_err());
 }
+
+#[tokio::test]
+async fn thinking_level_changes_keep_the_measured_context_calibration() {
+    use crate::core::config;
+    let home = tempfile::tempdir().unwrap();
+    let (_, models) = config::load(home.path()).await.unwrap();
+    let config = config::Config::default();
+    let low = models
+        .select(&config, "openai-responses", "gpt-5", Some("minimal"))
+        .unwrap();
+    let high = models
+        .select(&config, "openai-responses", "gpt-5", Some("high"))
+        .unwrap();
+    let provider = &models.providers["openai-responses"];
+    let mut session = Session::new(home.path(), &low, String::new());
+    session.messages.push(Message::user("code".repeat(10_000)));
+    let mut usage = ContextEstimate::new(&session, &low, provider).measurement();
+    // A provider-measured sample at four input bytes per token, unlike the
+    // three-bytes-per-token fallback the estimate uses without calibration.
+    usage.prompt_tokens = usage.input_bytes / 4;
+    session.messages.push(Message {
+        text: "answer".into(),
+        context_usage: Some(usage),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    let measured = ContextEstimate::new(&session, &low, provider);
+    assert!(
+        measured.tokens() * 3 < measured.measurement().input_bytes,
+        "the measured rate applies, not the bytes/3 fallback"
+    );
+    assert_eq!(
+        ContextEstimate::new(&session, &high, provider).tokens(),
+        measured.tokens(),
+        "thinking is output-side; a thinking-only change keeps the measurement"
+    );
+}
