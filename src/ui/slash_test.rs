@@ -397,7 +397,7 @@ fn menu_floats_over_messages_without_changing_viewport_height_or_scroll_anchor()
     assert_eq!(app.scroll_from_bottom, 17);
     // The popup ends at the input panel and covers the working band below the
     // viewport on its own layer instead of stacking above it.
-    assert_eq!(menu.bottom(), viewport.bottom() + 2);
+    assert_eq!(menu.bottom(), viewport.bottom() + 3);
     for y in viewport.y..menu.y {
         for x in viewport.x..viewport.right() {
             assert_eq!(terminal.backend().buffer()[(x, y)], baseline[(x, y)]);
@@ -440,8 +440,8 @@ fn menu_overlays_the_working_band_on_a_layer_above_it() {
     let heading = app.queue.heading_area;
     // The popup is glued to the input panel and its rows cover the working band
     // (the sweep and the queue heading) instead of stacking above it.
-    assert_eq!(heading.y, app.message_area.bottom());
-    assert_eq!(menu.bottom(), app.message_area.bottom() + 2);
+    assert_eq!(heading.y, app.message_area.bottom() + 1);
+    assert_eq!(menu.bottom(), app.message_area.bottom() + 3);
     assert!(menu.contains((heading.x, heading.y).into()));
     assert!(!screen(&terminal).contains("message queued"));
     // Clicks on the covered band row belong to the popup layer, not the hidden heading.

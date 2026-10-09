@@ -88,16 +88,15 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             area.width,
             popup.area.y.saturating_sub(area.y),
         );
-        let band_height = u16::from(transcript.height > 1);
-        // The message blocks end with their own blank row, so the band follows the
-        // viewport directly and only reserves one blank row below it.
-        let gap_below = u16::from(transcript.height.saturating_sub(band_height) > 1);
-        transcript.height = transcript.height.saturating_sub(band_height + gap_below);
-        let band = Rect::new(
+        // Same band rules as the conversation view. A single row above the popup stays
+        // with the messages instead of becoming a lone band.
+        let band = StatusBand::reserve(transcript.height, transcript.height > 1, 0);
+        transcript.height = transcript.height.saturating_sub(band.reserved());
+        let band_area = Rect::new(
             area.x + area.width.min(super::HORIZONTAL_PADDING),
-            transcript.bottom(),
+            transcript.bottom() + band.gap_above,
             area.width.saturating_sub(super::HORIZONTAL_PADDING * 2),
-            band_height,
+            band.height,
         );
         app.message_area = transcript;
         app.cache.update_with_local_messages(
@@ -108,7 +107,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             &mut app.scroll_from_bottom,
         );
         app.cache.draw(frame, transcript, app.scroll_from_bottom);
-        draw_working_band(frame, app, band);
+        draw_working_band(frame, app, band_area);
         input.draw_directory(frame, app);
         let selectable = vec![transcript, popup.selectable(), input.directory];
         return (popup.draw(frame, app), selectable);
@@ -124,34 +123,22 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     let working = app.working_visible();
     let has_status = working || !app.queue.messages.is_empty();
     let available = layout.transcript.height;
-    // Message blocks end with their own blank row, so the band sits directly on
-    // the viewport and only reserves one blank row below it. Short terminals
-    // shrink the queue list first, then that gap, never the input panel.
-    let status_height = u16::from(has_status && available > 0);
-    let queue_height = app
-        .queue
-        .height()
-        .min(available.saturating_sub(status_height + 1));
-    let bottom_gap = if has_status {
-        u16::from(available.saturating_sub(status_height + queue_height) > 1)
-    } else {
-        0
-    };
-    layout.transcript.height = available.saturating_sub(status_height + queue_height + bottom_gap);
+    let band = StatusBand::reserve(available, has_status, app.queue.height());
+    layout.transcript.height = available.saturating_sub(band.reserved());
     let status_area = Rect::new(
         layout.transcript.x + layout.transcript.width.min(super::HORIZONTAL_PADDING),
-        layout.transcript.bottom(),
+        layout.transcript.bottom() + band.gap_above,
         layout
             .transcript
             .width
             .saturating_sub(super::HORIZONTAL_PADDING * 2),
-        status_height,
+        band.height,
     );
     let queue_area = Rect::new(
         layout.transcript.x,
-        status_area.bottom() + bottom_gap,
+        status_area.bottom() + band.gap_below,
         layout.transcript.width,
-        queue_height,
+        band.queue,
     );
     if !app.queue.expanded && app.queue.editing.is_none() {
         super::slash::sync(app);
@@ -197,6 +184,44 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             .min(selectable[0].height);
     }
     (cursor, selectable)
+}
+
+/// Rows the working band and the queue list take out of the transcript viewport.
+///
+/// Message blocks end with their own blank row, so the band also reserves a blank row
+/// of its own above it: the last message never touches the working line. Short
+/// terminals shrink the queue list first, then the row below the band, never the
+/// input panel.
+#[derive(Default)]
+struct StatusBand {
+    /// Blank row between the viewport and the band.
+    gap_above: u16,
+    /// The band row itself: the working line and the queue heading.
+    height: u16,
+    /// Blank row between the band and the queue list or the input panel.
+    gap_below: u16,
+    /// Rows handed to the expanded queue list, the first thing to shrink.
+    queue: u16,
+}
+
+impl StatusBand {
+    fn reserve(available: u16, visible: bool, queue: u16) -> Self {
+        let height = u16::from(visible && available > 0);
+        let gap_above = u16::from(visible && available > height);
+        let queue = queue.min(available.saturating_sub(height + gap_above + 1));
+        let gap_below =
+            u16::from(visible && available.saturating_sub(height + gap_above + queue) > 1);
+        Self {
+            gap_above,
+            height,
+            gap_below,
+            queue,
+        }
+    }
+
+    fn reserved(&self) -> u16 {
+        self.gap_above + self.height + self.gap_below + self.queue
+    }
 }
 
 fn draw_working_band(frame: &mut Frame, app: &mut App, area: Rect) {
