@@ -19,11 +19,75 @@ fn response(arguments: &str, finish: RigFinish) -> CompletionResponse {
 }
 #[test]
 fn truncation_never_executes_tools_even_with_valid_arguments() {
-    assert!(rig_backend::validate_response(&response("{}", RigFinish::Length)).is_err());
+    let error = rig_backend::validate_response(&response("{}", RigFinish::Length)).unwrap_err();
+    assert!(error.is::<OutputTokenLimit>());
+    assert!(!is_network_error(&error));
 }
 #[test]
 fn partial_arguments_never_execute() {
     assert!(rig_backend::validate_response(&response("{\"path\":", RigFinish::ToolCalls)).is_err());
+}
+
+#[tokio::test]
+async fn summaries_preserve_the_selected_thinking_level() {
+    use crate::core::config;
+    let home = tempfile::tempdir().unwrap();
+    let (config, models) = config::load(home.path()).await.unwrap();
+    let mut selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    selection.model.reasoning = true;
+    selection.model.thinking_level_map.clear();
+    for thinking in ["off", "low", "high", "max"] {
+        selection.thinking = thinking.into();
+        let request =
+            summarization_request(&selection, provider, "summarize", "transcript".into(), 8192);
+        assert_eq!(request.reasoning.as_deref(), Some(thinking));
+        assert_eq!(request.max_output_tokens, 8192);
+        assert!(request.tools.is_empty());
+        assert!(request.cache_key.is_none());
+        assert_eq!(selection.thinking, thinking);
+    }
+    selection.model.reasoning = false;
+    assert!(
+        summarization_request(&selection, provider, "summarize", "transcript".into(), 8192)
+            .reasoning
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn summary_output_ceiling_reserves_context_slack_and_respects_the_model_limit() {
+    use crate::core::config;
+    let home = tempfile::tempdir().unwrap();
+    let (config, models) = config::load(home.path()).await.unwrap();
+    let mut selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let session = Session::new(home.path(), &selection, String::new());
+    let estimate = ContextEstimate::new(&session, &selection, provider);
+    let request = summarization_request(
+        &selection,
+        provider,
+        "summarize",
+        "transcript".repeat(1000),
+        8192,
+    );
+    let bytes = json!({"inputs": request.inputs, "tools": request.current_tools()})
+        .to_string()
+        .len() as u64
+        + 256;
+    selection.model.max_tokens = 100_000;
+    selection.model.context_window = 12_000;
+    assert_eq!(
+        estimate.output_limit(&request, &selection),
+        12_000 - estimate.scale(bytes) - 4096
+    );
+    selection.model.context_window = 200_000;
+    assert_eq!(estimate.output_limit(&request, &selection), 100_000);
+    selection.model.context_window = 4096;
+    // Estimates may overstate usage: like pi, still allow a minimal request.
+    assert_eq!(estimate.output_limit(&request, &selection), 1);
+    selection.model.context_window = 0;
+    assert_eq!(estimate.output_limit(&request, &selection), 100_000);
 }
 
 #[tokio::test]

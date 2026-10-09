@@ -1,7 +1,7 @@
 use super::*;
 use crate::core::{
     config,
-    model::ContextEstimate,
+    model::{self, ContextEstimate},
     session::{Message, Session, Store, ToolCall, now},
 };
 
@@ -260,9 +260,18 @@ async fn automatic_compaction_cuts_inside_a_long_tool_turn_instead_of_leaving_th
 
 #[tokio::test]
 async fn split_turn_compaction_merges_prefix_summary_and_tracks_files() {
-    let (home, service, mock, server) = fixture("compaction", json!({"*":"allow"})).await;
+    let (home, service, mock, server) = fixture("summary-budget-limit", json!({"*":"allow"})).await;
     service.close().await.unwrap();
-    let (mut config, models) = config::load(home.path()).await.unwrap();
+    let (mut config, mut models) = config::load(home.path()).await.unwrap();
+    // Match the failing session's DeepSeek dialect and foreground Max effort.
+    models.providers.get_mut("test").unwrap().rig_provider = Some("deepseek".into());
+    tokio::fs::write(
+        home.path().join(".config/sparrow/models.json"),
+        serde_json::to_vec(&models).unwrap(),
+    )
+    .await
+    .unwrap();
+    config.default_thinking_level = "max".into();
     config.compaction.keep_recent_tokens = 1;
     tokio::fs::write(
         home.path().join(".config/sparrow/config.json"),
@@ -351,6 +360,7 @@ async fn split_turn_compaction_merges_prefix_summary_and_tracks_files() {
     let saved = store.load(Some(&id)).await.unwrap().unwrap();
     // The cut lands on the last assistant message and splits the second user span.
     assert_eq!(saved.first_kept, 8);
+    assert_eq!(saved.thinking_level, "max");
     assert!(saved.summary.contains("Turn Context (split turn)"));
     assert!(
         saved
@@ -365,21 +375,164 @@ async fn split_turn_compaction_merges_prefix_summary_and_tracks_files() {
             modified_files: vec!["a.txt".into(), "b.txt".into()],
         })
     );
+    assert!(!saved.summary.contains("incomplete checkpoint"));
     let requests = mock.requests.lock().await;
-    assert_eq!(requests.len(), 2);
-    assert!(requests[0].get("tools").is_none());
-    assert!(requests[1].get("tools").is_none());
+    assert_eq!(requests.len(), 6);
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r["max_tokens"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![819, 1638, 3276, 512, 1024, 2048]
+    );
+    // History and split-turn summaries both retry without changing Max thinking.
+    for request in requests.iter() {
+        assert!(request.get("tools").is_none());
+        assert_eq!(request["thinking"], json!({"type": "enabled"}));
+        assert_eq!(request["reasoning_effort"], "max");
+    }
     let history = requests[0]["messages"][1]["content"].as_str().unwrap();
     assert!(history.contains("[User]: inspect the project"));
     assert!(history.contains(r#"[Assistant tool calls]: read(path="a.txt")"#));
     assert!(history.contains("[Tool result]: alpha"));
     assert!(!history.contains("add a feature"));
-    let prefix = requests[1]["messages"][1]["content"].as_str().unwrap();
+    let prefix = requests[3]["messages"][1]["content"].as_str().unwrap();
     assert!(prefix.contains("# Instructions"));
     assert!(prefix.contains("[User]: add a feature"));
     assert!(prefix.contains("write("));
     assert!(prefix.contains(r#"path="b.txt""#));
     drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn summary_output_retries_stop_at_remaining_context_and_preserve_the_checkpoint() {
+    let (home, service, mock, server) = fixture("summary-length", json!({"*":"allow"})).await;
+    service.close().await.unwrap();
+    let (mut config, mut models) = config::load(home.path()).await.unwrap();
+    config.compaction.keep_recent_tokens = 1;
+    models.providers.get_mut("test").unwrap().models[0].context_window = 6000;
+    for (file, value) in [
+        ("config.json", serde_json::to_value(&config).unwrap()),
+        ("models.json", serde_json::to_value(&models).unwrap()),
+    ] {
+        tokio::fs::write(
+            home.path().join(".config/sparrow").join(file),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers["test"];
+    let mut saved = Session::new(home.path(), &selection, String::new());
+    saved.summary = "previous complete checkpoint".into();
+    saved.messages = vec![
+        Message::user("inspect the project".into()),
+        Message {
+            text: "done".into(),
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+    ];
+    let request = model::summarization_request(
+        &selection,
+        provider,
+        crate::core::compaction::SUMMARY_SYSTEM_PROMPT,
+        crate::core::compaction::turn_prefix_prompt(
+            &crate::core::compaction::serialize_conversation(&saved.messages[..1]),
+        ),
+        crate::core::compaction::turn_prefix_max_tokens(
+            config.compaction.reserve_tokens,
+            selection.model.max_tokens,
+        ),
+    );
+    let limit =
+        ContextEstimate::new(&saved, &selection, provider).output_limit(&request, &selection);
+    assert!(limit > 512 && limit < selection.model.max_tokens);
+    let store = Store::new(home.path(), home.path());
+    store.save(&saved).await.unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    service
+        .call("session.resume", json!({"id": saved.id}))
+        .await
+        .unwrap();
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    assert!(
+        state(&service)
+            .await
+            .error
+            .unwrap()
+            .contains("output token limit")
+    );
+    let after = store.load(Some(&saved.id)).await.unwrap().unwrap();
+    assert_eq!(after.first_kept, saved.first_kept);
+    assert_eq!(after.summary, saved.summary);
+    assert_eq!(
+        serde_json::to_value(&after.messages).unwrap(),
+        serde_json::to_value(&saved.messages).unwrap()
+    );
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests[0]["max_tokens"], 512);
+    assert_eq!(requests.last().unwrap()["max_tokens"], limit);
+    assert!(
+        requests
+            .windows(2)
+            .all(|pair| pair[1]["max_tokens"].as_u64().unwrap()
+                > pair[0]["max_tokens"].as_u64().unwrap())
+    );
+    assert!(requests.len() <= 4);
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cancelling_an_output_budget_retry_preserves_the_checkpoint() {
+    let (home, service, mock, server) = fixture("summary-budget-slow", json!({"*":"allow"})).await;
+    allow_short_compaction(&service, home.path()).await;
+    let (config, models) = config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let mut saved = Session::new(home.path(), &selection, String::new());
+    saved.summary = "previous complete checkpoint".into();
+    saved.messages = vec![
+        Message::user("inspect the project".into()),
+        Message {
+            text: "done".into(),
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+    ];
+    let store = Store::new(home.path(), home.path());
+    store.save(&saved).await.unwrap();
+    service
+        .call("session.resume", json!({"id": saved.id}))
+        .await
+        .unwrap();
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_requests(&mock, 3).await;
+    service.call("agent.cancel", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    assert!(
+        state(&service)
+            .await
+            .items
+            .iter()
+            .any(|item| item.text == "Context compaction cancelled")
+    );
+    let after = store.load(Some(&saved.id)).await.unwrap().unwrap();
+    assert_eq!(after.first_kept, saved.first_kept);
+    assert_eq!(after.summary, saved.summary);
+    assert_eq!(
+        serde_json::to_value(&after.messages).unwrap(),
+        serde_json::to_value(&saved.messages).unwrap()
+    );
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 3);
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;

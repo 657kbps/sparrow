@@ -234,6 +234,18 @@ pub(super) fn is_network_error(error: &anyhow::Error) -> bool {
     error.is::<rig_backend::NetworkFailure>()
 }
 
+#[derive(Debug)]
+pub(super) struct OutputTokenLimit;
+
+impl std::fmt::Display for OutputTokenLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "Model response reached the output token limit; tool calls were not executed",
+        )
+    }
+}
+impl std::error::Error for OutputTokenLimit {}
+
 pub fn apply_event(message: &mut Message, event: &StreamEvent) -> Result<()> {
     if (matches!(event, StreamEvent::Text(text) if !text.is_empty())
         || matches!(event, StreamEvent::ToolCall { .. } | StreamEvent::Finish(_)))
@@ -284,11 +296,56 @@ pub fn apply_event(message: &mut Message, event: &StreamEvent) -> Result<()> {
 pub async fn summarize(
     client: &reqwest::Client,
     provider: &Provider,
-    request: CompletionRequest,
+    mut request: CompletionRequest,
+    output_limit: u64,
     timeouts: Timeouts,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    complete_text(client, provider, request, timeouts, cancel, "Compaction").await
+    ensure!(
+        output_limit > 0,
+        "No output capacity for compaction summary"
+    );
+    request.max_output_tokens = request.max_output_tokens.max(1).min(output_limit);
+    loop {
+        let result = complete_text(
+            client,
+            provider,
+            request.clone(),
+            timeouts,
+            cancel,
+            "Compaction",
+        )
+        .await;
+        match result {
+            Err(error)
+                if error.is::<OutputTokenLimit>()
+                    && !cancel.is_cancelled()
+                    && request.max_output_tokens < output_limit =>
+            {
+                // Reasoning and text share the output budget. Retry from scratch
+                // with more room, never commit a truncated checkpoint or reduce
+                // the user's thinking level. Doubling bounds the number of calls.
+                let next = request
+                    .max_output_tokens
+                    .saturating_mul(2)
+                    .min(output_limit);
+                crate::logging::log(
+                    crate::logging::Level::Warn,
+                    "Compaction summary hit output limit; retrying with a larger budget",
+                    json!({"provider": request.provider_name, "model": request.model,
+                        "previousMaxTokens": request.max_output_tokens,
+                        "maxTokens": next, "outputLimit": output_limit}),
+                );
+                request.max_output_tokens = next;
+            }
+            Err(error) if error.is::<OutputTokenLimit>() => {
+                return Err(error.context(format!(
+                    "Compaction summary remained incomplete at its {output_limit}-token output ceiling"
+                )));
+            }
+            result => return result,
+        }
+    }
 }
 
 pub(super) async fn complete_text(
@@ -498,6 +555,31 @@ impl ContextEstimate {
     fn scale(&self, bytes: u64) -> u64 {
         ((bytes as u128 * self.rate.0 as u128).div_ceil(self.rate.1 as u128)).min(u64::MAX as u128)
             as u64
+    }
+    /// Bound an auxiliary request's output by both the model limit and the
+    /// estimated remaining context. Reuse the measured token/byte calibration,
+    /// but estimate its own inputs rather than the foreground conversation.
+    pub fn output_limit(&self, request: &CompletionRequest, selection: &Selection) -> u64 {
+        let bytes = json!({"inputs": request.inputs, "tools": request.current_tools()})
+            .to_string()
+            .len() as u64
+            + 256;
+        // Like pi's auxiliary-request clamp, leave slack for estimator error
+        // and provider framing instead of consuming the entire context window.
+        const CONTEXT_SAFETY_TOKENS: u64 = 4096;
+        let model_limit = selection.model.max_tokens;
+        if selection.model.context_window == 0 {
+            model_limit
+        } else {
+            model_limit.min(
+                selection
+                    .model
+                    .context_window
+                    .saturating_sub(self.scale(bytes))
+                    .saturating_sub(CONTEXT_SAFETY_TOKENS)
+                    .max(1),
+            )
+        }
     }
     pub fn tokens(&self) -> u64 {
         self.scale(self.measurement.input_bytes)

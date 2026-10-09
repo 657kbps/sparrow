@@ -17,10 +17,29 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use tokio_util::sync::CancellationToken;
 
+/// An auxiliary request and its model/context ceiling for output-budget retries.
+struct SummaryRequest {
+    request: model::CompletionRequest,
+    output_limit: u64,
+}
+
+impl SummaryRequest {
+    fn new(
+        request: model::CompletionRequest,
+        estimate: &model::ContextEstimate,
+        selection: &Selection,
+    ) -> Self {
+        Self {
+            output_limit: estimate.output_limit(&request, selection),
+            request,
+        }
+    }
+}
+
 /// One prepared compaction: the summary requests to run and what to persist.
 struct CompactionPlan {
-    history: Option<model::CompletionRequest>,
-    turn_prefix: Option<model::CompletionRequest>,
+    history: Option<SummaryRequest>,
+    turn_prefix: Option<SummaryRequest>,
     initial_history: String,
     first_kept: usize,
     files: compaction::FileOperations,
@@ -74,15 +93,19 @@ impl Service {
                 } else {
                     compaction::update_summary_prompt(&previous, &conversation)
                 };
-                model::summarization_request(
-                    selection,
-                    provider,
-                    compaction::SUMMARY_SYSTEM_PROMPT,
-                    prompt,
-                    compaction::summary_max_tokens(
-                        config.compaction.reserve_tokens,
-                        selection.model.max_tokens,
+                SummaryRequest::new(
+                    model::summarization_request(
+                        selection,
+                        provider,
+                        compaction::SUMMARY_SYSTEM_PROMPT,
+                        prompt,
+                        compaction::summary_max_tokens(
+                            config.compaction.reserve_tokens,
+                            selection.model.max_tokens,
+                        ),
                     ),
+                    &estimate,
+                    selection,
                 )
             });
             let initial_history = if previous.is_empty() {
@@ -91,15 +114,21 @@ impl Service {
                 previous
             };
             let turn_prefix = turn_prefix_messages.map(|messages| {
-                model::summarization_request(
-                    selection,
-                    provider,
-                    compaction::SUMMARY_SYSTEM_PROMPT,
-                    compaction::turn_prefix_prompt(&compaction::serialize_conversation(messages)),
-                    compaction::turn_prefix_max_tokens(
-                        config.compaction.reserve_tokens,
-                        selection.model.max_tokens,
+                SummaryRequest::new(
+                    model::summarization_request(
+                        selection,
+                        provider,
+                        compaction::SUMMARY_SYSTEM_PROMPT,
+                        compaction::turn_prefix_prompt(&compaction::serialize_conversation(
+                            messages,
+                        )),
+                        compaction::turn_prefix_max_tokens(
+                            config.compaction.reserve_tokens,
+                            selection.model.max_tokens,
+                        ),
                     ),
+                    &estimate,
+                    selection,
                 )
             });
             let mut files = compaction::FileOperations::from_details(
@@ -140,7 +169,8 @@ impl Service {
                         model::summarize(
                             &self.shared.client,
                             provider,
-                            request.clone(),
+                            request.request.clone(),
+                            request.output_limit,
                             timeouts,
                             cancel,
                         )
@@ -153,7 +183,8 @@ impl Service {
                         model::summarize(
                             &self.shared.client,
                             provider,
-                            request.clone(),
+                            request.request.clone(),
+                            request.output_limit,
                             timeouts,
                             cancel,
                         )

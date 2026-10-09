@@ -222,6 +222,7 @@ async fn mock(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let summary = body.get("tools").is_none();
+    let summary_output_limited = body["max_tokens"].as_u64().unwrap_or(0) < 2048;
     let mode = state.mode.strip_prefix("json-").unwrap_or(state.mode);
     // Long-loop tests only need the count; do not retain hundreds of full transcripts.
     if !matches!(state.mode, "many-tools" | "endless-tools") {
@@ -375,6 +376,7 @@ async fn mock(
     } else if state.mode == "slow"
         || (state.mode == "steer-slow-first" && count == 0)
         || (summary && state.mode == "slow-summary")
+        || (summary && state.mode == "summary-budget-slow" && !summary_output_limited)
         || (state.mode == "compaction-slow-next" && count >= 2 && !summary)
         || (matches!(mode, "tool-checkpoint" | "tool-error-checkpoint") && count >= 1)
     {
@@ -522,6 +524,12 @@ async fn mock(
     }
     if summary {
         match state.mode.strip_prefix("json-").unwrap_or(state.mode) {
+            // Reproduce a summary that needs more than the initial output budget.
+            "summary-budget-limit" | "summary-budget-slow" if summary_output_limited => {
+                data["choices"][0]["delta"] = json!({"reasoning_content":"still thinking",
+                    "content":"incomplete checkpoint"});
+                data["choices"][0]["finish_reason"] = json!("length");
+            }
             "summary-length" => data["choices"][0]["finish_reason"] = json!("length"),
             "summary-filtered" => data["choices"][0]["finish_reason"] = json!("content_filter"),
             "summary-tool" => {
@@ -1567,7 +1575,7 @@ async fn incomplete_summaries_preserve_previous_context_images_and_usage() {
         "summary-missing-finish",
         "json-summary-missing-finish",
     ] {
-        let (home, service, _, server) = fixture(mode, json!({"*":"allow"})).await;
+        let (home, service, mock, server) = fixture(mode, json!({"*":"allow"})).await;
         allow_short_compaction(&service, home.path()).await;
         let (config, models) = super::config::load(home.path()).await.unwrap();
         let selection = models.default_selection(&config).unwrap();
@@ -1602,6 +1610,21 @@ async fn incomplete_summaries_preserve_previous_context_images_and_usage() {
         server.abort();
         let _ = server.await;
         assert!(snapshot.error.is_some(), "{mode}");
+        let requests = mock.requests.lock().await;
+        if mode == "summary-length" {
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|r| r["max_tokens"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                vec![819, 1638, 3276, 4096],
+                "{mode}"
+            );
+        } else if !mode.ends_with("missing-finish") || mode.starts_with("json-") {
+            // Content filtering, tools and malformed JSON are not budget errors.
+            assert_eq!(requests.len(), 1, "{mode}");
+        }
+        drop(requests);
         // Exhausted retries add runtime notices after the compaction failure.
         assert!(
             snapshot

@@ -13,6 +13,12 @@
 //!   of the span is summarized separately and merged into the checkpoint.
 //! - Summaries use pi's structured format, merge the previous checkpoint through
 //!   its update prompt, and track read and modified files cumulatively.
+//!
+//! Like pi, the trigger reserves `reserve_tokens`, not the model's maximum
+//! output, and summary requests retain the selected thinking level. Sparrow
+//! additionally retries output-limited summaries with a growing budget, bounded
+//! by the model cap and estimated remaining context (see model::summarize).
+//! Truncated summaries are never committed.
 
 use super::session::{Message, Session, ToolCall};
 use serde::{Deserialize, Serialize};

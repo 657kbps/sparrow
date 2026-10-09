@@ -349,7 +349,7 @@ pub(super) fn validate_response(response: &CompletionResponse) -> Result<()> {
     match response.finish_reason() {
         Some(FinishReason::Stop | FinishReason::ToolCalls) => {}
         Some(FinishReason::Length) => {
-            bail!("Model response reached the output token limit; tool calls were not executed")
+            return Err(anyhow::Error::new(OutputTokenLimit));
         }
         Some(FinishReason::ContentFilter) => {
             bail!("Model response was blocked by content filtering; tool calls were not executed")
