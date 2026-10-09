@@ -81,8 +81,11 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
         .path()
         .join(".local/share/sparrow/sessions")
         .join(&hash[..24])
-        .join(format!("{session_id}.json"));
-    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        .join(format!("{session_id}.jsonl"));
+    let saved_text = std::fs::read_to_string(path).unwrap();
+    // The first line is the summary header; the snapshot follows it.
+    let snapshot = saved_text.split_once('\n').unwrap().1;
+    let saved: Value = serde_json::from_str(snapshot).unwrap();
     assert_eq!(saved["messages"].as_array().unwrap().len(), 3);
     assert_eq!(saved["messages"][0]["text"], "record an effect");
     assert_eq!(saved["messages"][1]["calls"][0]["id"], "effect-call");

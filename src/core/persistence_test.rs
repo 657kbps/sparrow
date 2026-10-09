@@ -12,12 +12,15 @@ fn snapshot_path(home: &Path, id: &str) -> PathBuf {
     let hash = format!("{:x}", Sha256::digest(cwd.to_string_lossy().as_bytes()));
     home.join(".local/share/sparrow/sessions")
         .join(&hash[..24])
-        .join(format!("{id}.json"))
+        .join(format!("{id}.jsonl"))
 }
 
 async fn snapshot(home: &Path, service: &Service) -> Session {
     let id = state(service).await.session_id;
-    serde_json::from_slice(&tokio::fs::read(snapshot_path(home, &id)).await.unwrap()).unwrap()
+    let bytes = tokio::fs::read(snapshot_path(home, &id)).await.unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    // The first line is the summary header; the snapshot follows it.
+    serde_json::from_str(text.split_once('\n').unwrap().1).unwrap()
 }
 
 async fn wait_request(mock: &MockState, count: usize) {

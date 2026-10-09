@@ -1140,7 +1140,7 @@ async fn final_save_failure_keeps_old_directory_and_retained_worktree() {
         .path()
         .join(".local/share/sparrow/sessions")
         .join(&hash[..24])
-        .join(format!("{id}.json"));
+        .join(format!("{id}.jsonl"));
     std::fs::rename(&snapshot, snapshot.with_extension("backup")).unwrap();
     std::fs::create_dir(&snapshot).unwrap();
     std::fs::write(&release, "release").unwrap();
@@ -1230,10 +1230,18 @@ async fn legacy_sessions_keep_ownership_activity_and_history_after_sharing() {
         .path()
         .join(".local/share/sparrow/sessions")
         .join(&hash[..24])
-        .join(format!("{}.json", old.id));
+        .join(format!("{}.jsonl", old.id));
+    // A session saved before ownership tracking carries no owner in either line.
+    let header = json!({
+        "formatVersion":1,
+        "id":old.id.clone(),
+        "cwd":old.cwd.clone(),
+        "title":old.title(),
+        "updatedAt":timestamp
+    });
     let mut legacy = serde_json::to_value(&old).unwrap();
     legacy.as_object_mut().unwrap().remove("owner");
-    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    std::fs::write(&path, format!("{header}\n{legacy}\n")).unwrap();
     let restored = Store::new(home.path(), &repo)
         .load(Some(&old.id))
         .await
@@ -1242,8 +1250,10 @@ async fn legacy_sessions_keep_ownership_activity_and_history_after_sharing() {
     assert_eq!(restored.owner, repo.to_string_lossy());
     assert_eq!(restored.items(), old.items());
     assert_eq!(restored.last_activity_at(), timestamp);
+    let written = std::fs::read_to_string(&path).unwrap();
+    let snapshot = written.split_once('\n').unwrap().1;
     assert_eq!(
-        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        serde_json::from_str::<Value>(snapshot.trim_end()).unwrap(),
         legacy
     );
     service.call("session.new", json!({})).await.unwrap();

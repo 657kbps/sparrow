@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    io::{BufRead, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -504,6 +505,59 @@ pub fn tool_command(name: &str, args: &Value) -> String {
 }
 type WritePermit = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
+/// Saved sessions are JSON-lines files: a summary header on the first line and
+/// the whole session snapshot on the second. Listing reads only the headers, so
+/// it never parses conversation history. Files in retired formats carry a
+/// different extension and are left untouched and ignored.
+const SESSION_FORMAT_VERSION: u32 = 1;
+const SESSION_EXTENSION: &str = "jsonl";
+const SESSION_FILE_SUFFIX: &str = ".jsonl";
+
+/// Listing metadata for one snapshot: the resolved title and last activity, plus
+/// the identity needed to route the session to its store. The snapshot line
+/// stays the source of truth for `Session`, whose `title` is only set when a
+/// title was explicitly assigned.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionHeader {
+    format_version: u32,
+    id: String,
+    cwd: String,
+    #[serde(default)]
+    owner: String,
+    title: String,
+    updated_at: u64,
+}
+impl SessionHeader {
+    /// Derived from the same snapshot written behind it, so a header can never
+    /// disagree with the record it summarizes.
+    fn of(session: &Session) -> Self {
+        Self {
+            format_version: SESSION_FORMAT_VERSION,
+            id: session.id.clone(),
+            cwd: session.cwd.clone(),
+            owner: session.owner.clone(),
+            title: session.title(),
+            updated_at: session.last_activity_at(),
+        }
+    }
+    fn summary(&self) -> SessionSummary {
+        SessionSummary {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            updated_at: self.updated_at as f64,
+        }
+    }
+    /// Sessions saved before ownership tracking belong to the directory they live in.
+    fn owner_or_cwd(&self) -> &str {
+        if self.owner.is_empty() {
+            &self.cwd
+        } else {
+            &self.owner
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
@@ -603,8 +657,11 @@ impl Store {
             )
             .await?;
         }
-        atomic_json_guarded(
-            &self.directory.join(format!("{}.json", session.id)),
+        atomic_session_guarded(
+            &self
+                .directory
+                .join(format!("{}.{SESSION_EXTENSION}", session.id)),
+            SessionHeader::of(session),
             session.clone(),
             cancel,
             self.shutdown.as_ref(),
@@ -655,8 +712,9 @@ impl Store {
             return Ok(());
         }
         session.title = Some(title);
-        atomic_json_guarded(
-            &self.directory.join(format!("{id}.json")),
+        atomic_session_guarded(
+            &self.directory.join(format!("{id}.{SESSION_EXTENSION}")),
+            SessionHeader::of(&session),
             session,
             None,
             self.shutdown.as_ref(),
@@ -682,7 +740,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        remove_if_present(&self.directory.join(format!("{id}.json"))).await?;
+        remove_if_present(&self.directory.join(format!("{id}.{SESSION_EXTENSION}"))).await?;
         remove_if_present(&self.directory.join("runs").join(format!("{id}.json"))).await?;
         if latest.as_deref() == Some(id) {
             remove_if_present(&pointer).await?;
@@ -691,6 +749,7 @@ impl Store {
         Ok(())
     }
     pub async fn load(&self, id: Option<&str>) -> Result<Option<Session>> {
+        let explicit = id.is_some();
         let id = match id {
             Some(id) => id.to_owned(),
             None => match tokio::fs::read(self.directory.join("latest.json")).await {
@@ -701,7 +760,13 @@ impl Store {
                 Err(e) => return Err(e.into()),
             },
         };
-        let mut session = self.read(&id).await?;
+        let mut session = match self.read(&id).await {
+            Ok(session) => session,
+            // The latest pointer can outlive its snapshot: a removed session, or
+            // one stored in a retired format. There is simply nothing to resume.
+            Err(error) if !explicit && is_missing_file(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         // A restore is not new conversation activity. Repaired records retain the
         // last persisted timestamp instead of moving the session to the current date.
         let interrupted_at = session.last_activity_at();
@@ -747,7 +812,7 @@ impl Store {
     }
     async fn read(&self, id: &str) -> Result<Session> {
         uuid::Uuid::parse_str(id).context("Invalid session ID")?;
-        let path = self.directory.join(format!("{id}.json"));
+        let path = self.directory.join(format!("{id}.{SESSION_EXTENSION}"));
         // Keep one typed snapshot resident, without a full-file buffer or Value tree.
         let mut session = tokio::task::spawn_blocking(move || read_snapshot(&path))
             .await
@@ -833,41 +898,29 @@ impl Store {
             if !entry.file_type().await?.is_dir() {
                 continue;
             }
-            let mut files = tokio::fs::read_dir(entry.path()).await?;
-            let mut found = None;
-            while let Some(file) = files.next_entry().await? {
-                if file.path().extension().is_none_or(|ext| ext != "json") {
-                    continue;
-                }
-                let path = file.path();
-                let Ok(Ok(session)) =
-                    tokio::task::spawn_blocking(move || read_snapshot(&path)).await
-                else {
-                    continue;
-                };
-                let owner = if session.owner.is_empty() {
-                    session.cwd
-                } else {
-                    session.owner
-                };
-                let store = Self::new(home, Path::new(&owner));
-                if store.directory == entry.path() {
-                    found = Some(store);
-                    break;
-                }
-            }
-            let Some(store) = found else {
+            let directory = entry.path();
+            let scan = {
+                let directory = directory.clone();
+                tokio::task::spawn_blocking(move || scan_headers(&directory))
+            };
+            let headers = scan.await.context("Session reader failed")??;
+            // A store owns the directory whose name hashes from its working directory.
+            let Some(owner) = headers
+                .iter()
+                .map(SessionHeader::owner_or_cwd)
+                .find(|owner| Self::new(home, Path::new(owner)).directory == directory)
+            else {
                 continue;
             };
-            for summary in store.list().await? {
-                if let Ok(session) = store.read(&summary.id).await {
-                    let owner = if session.owner.is_empty() {
-                        session.cwd.clone()
-                    } else {
-                        session.owner
-                    };
-                    catalog.push((summary, PathBuf::from(session.cwd), PathBuf::from(owner)));
+            for header in &headers {
+                if header.owner_or_cwd() != owner {
+                    continue;
                 }
+                catalog.push((
+                    header.summary(),
+                    PathBuf::from(&header.cwd),
+                    PathBuf::from(owner),
+                ));
             }
         }
         catalog.sort_by(|a, b| {
@@ -878,30 +931,15 @@ impl Store {
         Ok(catalog)
     }
     pub async fn list(&self) -> Result<Vec<SessionSummary>> {
-        let mut entries = match tokio::fs::read_dir(&self.directory).await {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(e.into()),
-        };
-        let mut summaries = vec![];
-        while let Some(entry) = entries.next_entry().await? {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(id) = name
-                .strip_suffix(".json")
-                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-            else {
-                continue;
-            };
-            // Only one snapshot is resident at a time; no transcript cache for the catalog.
-            if let Ok(session) = self.read(id).await {
-                let updated_at = session.last_activity_at() as f64;
-                summaries.push(SessionSummary {
-                    id: id.into(),
-                    title: session.title(),
-                    updated_at,
-                });
-            }
-        }
+        let directory = self.directory.clone();
+        let headers = tokio::task::spawn_blocking(move || scan_headers(&directory))
+            .await
+            .context("Session reader failed")??;
+        let mut summaries = headers
+            .into_iter()
+            .filter(|header| header.owner.is_empty() || header.owner == self.cwd)
+            .map(|header| header.summary())
+            .collect::<Vec<_>>();
         summaries.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at).then(a.id.cmp(&b.id)));
         Ok(summaries)
     }
@@ -927,6 +965,41 @@ async fn atomic_json_guarded<T: Serialize + Send + 'static>(
     shutdown: Option<&CancellationToken>,
     permit: Option<WritePermit>,
 ) -> Result<()> {
+    atomic_write_guarded(path, cancel, shutdown, permit, move |writer| {
+        serde_json::to_writer(writer, &value)?;
+        Ok(())
+    })
+    .await
+}
+/// One JSON value per line: the summary header, then the session snapshot.
+/// The header stays small and independent so listing never decodes history.
+async fn atomic_session_guarded<T: Serialize + Send + 'static>(
+    path: &Path,
+    header: SessionHeader,
+    snapshot: T,
+    cancel: Option<&CancellationToken>,
+    shutdown: Option<&CancellationToken>,
+    permit: Option<WritePermit>,
+) -> Result<()> {
+    atomic_write_guarded(path, cancel, shutdown, permit, move |writer| {
+        serde_json::to_writer(&mut *writer, &header)?;
+        writer.write_all(b"\n")?;
+        serde_json::to_writer(&mut *writer, &snapshot)?;
+        writer.write_all(b"\n")?;
+        Ok(())
+    })
+    .await
+}
+async fn atomic_write_guarded<F>(
+    path: &Path,
+    cancel: Option<&CancellationToken>,
+    shutdown: Option<&CancellationToken>,
+    permit: Option<WritePermit>,
+    write: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
+{
     ensure!(
         shutdown.is_none_or(|token| !token.is_cancelled()),
         "Session writer stopped for exit"
@@ -938,9 +1011,8 @@ async fn atomic_json_guarded<T: Serialize + Send + 'static>(
         let _permit = permit;
         let mut file = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
         {
-            use std::io::Write;
             let mut writer = std::io::BufWriter::new(&mut file);
-            serde_json::to_writer(&mut writer, &value)?;
+            write(&mut writer)?;
             writer.flush()?;
         }
         file.as_file().sync_all()?;
@@ -1015,8 +1087,14 @@ pub fn repair_calls(session: &mut Session, interrupted_at: u64) {
 }
 fn read_snapshot(path: &Path) -> Result<Session> {
     let file = std::fs::File::open(path).context("Cannot read saved session")?;
-    let session: Session = serde_json::from_reader(std::io::BufReader::new(file))
-        .context("Invalid session snapshot")?;
+    let mut reader = std::io::BufReader::new(file);
+    let header = read_header_line(&mut reader)?;
+    ensure!(
+        header.format_version == SESSION_FORMAT_VERSION,
+        "Unsupported session format version"
+    );
+    let session: Session = serde_json::from_reader(reader).context("Invalid session snapshot")?;
+    ensure!(session.id == header.id, "Invalid session identity");
     ensure!(
         session
             .messages
@@ -1026,6 +1104,58 @@ fn read_snapshot(path: &Path) -> Result<Session> {
         "This session contains unsupported legacy provider state. Start a new session; the original history was not modified."
     );
     Ok(session)
+}
+/// Read only the summary line, never the snapshot behind it.
+fn read_header(path: &Path) -> Result<SessionHeader> {
+    let file = std::fs::File::open(path).context("Cannot read saved session")?;
+    let mut reader = std::io::BufReader::new(file);
+    read_header_line(&mut reader)
+}
+fn read_header_line(reader: &mut impl BufRead) -> Result<SessionHeader> {
+    let mut line = Vec::new();
+    let read = reader
+        .read_until(b'\n', &mut line)
+        .context("Cannot read saved session")?;
+    ensure!(read > 0, "Empty session file");
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    serde_json::from_slice(&line).context("Invalid session header")
+}
+/// Summary lines of every current-format snapshot in one store directory.
+/// Malformed files are skipped: one broken session must not break the list.
+fn scan_headers(directory: &Path) -> Result<Vec<SessionHeader>> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error.into()),
+    };
+    let mut headers = vec![];
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(id) = name
+            .strip_suffix(SESSION_FILE_SUFFIX)
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        else {
+            continue;
+        };
+        let Ok(header) = read_header(&entry.path()) else {
+            continue;
+        };
+        if header.id == id && header.format_version == SESSION_FORMAT_VERSION {
+            headers.push(header);
+        }
+    }
+    Ok(headers)
+}
+fn is_missing_file(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -1175,6 +1305,37 @@ mod tests {
         release
     }
 
+    async fn abandon_session_write(
+        store: &Store,
+        session: &Session,
+    ) -> std::sync::mpsc::Sender<()> {
+        let path = store.directory.join(format!("{}.jsonl", session.id));
+        let (started, receiver) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let snapshot = GatedJson {
+            started: std::sync::Mutex::new(Some(started)),
+            release: std::sync::Mutex::new(wait),
+            value: session.clone(),
+        };
+        let permit = store.write_permit().await.unwrap();
+        let mut writer = Box::pin(atomic_session_guarded(
+            &path,
+            SessionHeader::of(session),
+            snapshot,
+            None,
+            store.shutdown.as_ref(),
+            Some(permit),
+        ));
+        assert!(futures_util::poll!(&mut writer).is_pending());
+        receiver.await.unwrap();
+        drop(writer);
+        assert!(
+            store.writer_order.try_lock().is_err(),
+            "Worker lost its write permit"
+        );
+        release
+    }
+
     async fn store_fixture(home: &Path) -> (Store, Session) {
         let (config, models) = config::load(home).await.unwrap();
         let mut session = Session::new(
@@ -1196,19 +1357,18 @@ mod tests {
             older
                 .messages
                 .push(Message::user("older checkpoint".into()));
-            let path = if pointer {
-                store.directory.join("latest.json")
-            } else {
-                store.directory.join(format!("{}.json", older.id))
-            };
-            let value = if pointer {
-                json!(older.id)
-            } else {
-                json!(&older)
-            };
             // Simulate a disconnected request while its writer is serializing.
             // No exit token is cancelled: the worker must finish in write order.
-            let release = abandon_store_write(&store, &path, value).await;
+            let release = if pointer {
+                abandon_store_write(
+                    &store,
+                    &store.directory.join("latest.json"),
+                    json!(older.id.clone()),
+                )
+                .await
+            } else {
+                abandon_session_write(&store, &older).await
+            };
             let mut newer = older.clone();
             if pointer {
                 newer.id = uuid::Uuid::new_v4().to_string();
@@ -1243,8 +1403,7 @@ mod tests {
         older
             .messages
             .push(Message::user("committed before title".into()));
-        let path = store.directory.join(format!("{}.json", older.id));
-        let release = abandon_store_write(&store, &path, older.clone()).await;
+        let release = abandon_session_write(&store, &older).await;
         let next_store = store.clone();
         let mut title = Box::pin(next_store.set_title(&older.id, "new title".into()));
         assert!(futures_util::poll!(&mut title).is_pending());
@@ -1270,8 +1429,8 @@ mod tests {
         older
             .messages
             .push(Message::user("abandoned checkpoint".into()));
-        let path = store.directory.join(format!("{}.json", older.id));
-        let release = abandon_store_write(&store, &path, older.clone()).await;
+        let path = store.directory.join(format!("{}.jsonl", older.id));
+        let release = abandon_session_write(&store, &older).await;
         let next_store = store.clone();
         let mut next = Box::pin(next_store.save(&older));
         assert!(futures_util::poll!(&mut next).is_pending());
@@ -1450,13 +1609,76 @@ mod tests {
         tokio::fs::write(
             store
                 .directory
-                .join(format!("{}.json", uuid::Uuid::new_v4())),
+                .join(format!("{}.jsonl", uuid::Uuid::new_v4())),
             b"bad",
         )
         .await
         .unwrap();
         assert_eq!(store.list().await.unwrap().len(), 1);
         assert!(store.load(Some("../etc")).await.is_err());
+    }
+    #[tokio::test]
+    async fn listing_reads_only_the_summary_line() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, mut session) = store_fixture(home.path()).await;
+        session.messages.push(Message::user("second".into()));
+        session.title = Some("summarized".into());
+        store.save(&session).await.unwrap();
+        // Damage the history line: listing must not depend on it at all.
+        let path = store.directory.join(format!("{}.jsonl", session.id));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (header, _) = text.split_once('\n').unwrap();
+        std::fs::write(&path, format!("{header}\n{{ truncated")).unwrap();
+        let listed = store.list().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "summarized");
+        assert_eq!(listed[0].updated_at, session.last_activity_at() as f64);
+        assert!(store.load(Some(&session.id)).await.is_err());
+    }
+    #[tokio::test]
+    async fn a_pointer_without_its_snapshot_has_nothing_to_resume() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, session) = store_fixture(home.path()).await;
+        // A session stored in a retired format leaves its latest pointer behind.
+        tokio::fs::remove_file(store.directory.join(format!("{}.jsonl", session.id)))
+            .await
+            .unwrap();
+        assert!(store.load(None).await.unwrap().is_none());
+        assert!(store.load(Some(&session.id)).await.is_err());
+    }
+    #[tokio::test]
+    async fn catalog_summarizes_every_store_from_its_headers() {
+        let home = tempfile::tempdir().unwrap();
+        let (config, models) = config::load(home.path()).await.unwrap();
+        let selection = models.default_selection(&config).unwrap();
+        let first = home.path().join("first");
+        let second = home.path().join("second");
+        let mut ids = vec![];
+        for (index, directory) in [&first, &second].into_iter().enumerate() {
+            std::fs::create_dir_all(directory).unwrap();
+            let mut session = Session::new(home.path(), &selection, String::new());
+            session.cwd = directory.to_string_lossy().into_owned();
+            session.owner = session.cwd.clone();
+            session
+                .messages
+                .push(Message::user(format!("task {index}")));
+            Store::new(home.path(), directory)
+                .save(&session)
+                .await
+                .unwrap();
+            ids.push(session.id);
+        }
+        let catalog = Store::catalog(home.path()).await.unwrap();
+        assert_eq!(catalog.len(), 2);
+        for (index, directory) in [&first, &second].into_iter().enumerate() {
+            let (summary, cwd, owner) = catalog
+                .iter()
+                .find(|(summary, _, _)| summary.id == ids[index])
+                .unwrap();
+            assert_eq!(summary.title, format!("task {index}"));
+            assert_eq!(cwd, directory);
+            assert_eq!(owner, directory);
+        }
     }
     #[tokio::test]
     async fn delete_removes_the_snapshot_and_the_matching_latest_pointer() {
@@ -1513,7 +1735,7 @@ mod tests {
     async fn delete_preserves_the_snapshot_when_the_latest_pointer_cannot_be_read() {
         let home = tempfile::tempdir().unwrap();
         let (store, session) = store_fixture(home.path()).await;
-        let snapshot = store.directory.join(format!("{}.json", session.id));
+        let snapshot = store.directory.join(format!("{}.jsonl", session.id));
         let before = tokio::fs::read(&snapshot).await.unwrap();
         let pointer = store.directory.join("latest.json");
         let pointer_bytes = tokio::fs::read(&pointer).await.unwrap();
@@ -1563,7 +1785,7 @@ mod tests {
         });
         session.messages.push(assistant);
         store.save(&session).await.unwrap();
-        let path = store.directory.join(format!("{}.json", session.id));
+        let path = store.directory.join(format!("{}.jsonl", session.id));
         let before = tokio::fs::read(&path).await.unwrap();
         assert!(
             store
@@ -1578,7 +1800,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn round_trips_messages_summary_and_notices_without_a_version() {
+    async fn round_trips_messages_summary_and_notices_with_a_summary_header() {
         let home = tempfile::tempdir().unwrap();
         let (config, models) = config::load(home.path()).await.unwrap();
         let store = Store::new(home.path(), home.path());
@@ -1601,9 +1823,15 @@ mod tests {
         notice.status = Some("compacted".into());
         session.notices.push((2, notice));
         store.save(&session).await.unwrap();
-        let path = store.directory.join(format!("{}.json", session.id));
+        let path = store.directory.join(format!("{}.jsonl", session.id));
         let before = std::fs::read(&path).unwrap();
-        let value: Value = serde_json::from_slice(&before).unwrap();
+        let text = std::str::from_utf8(&before).unwrap();
+        let (header, snapshot) = text.split_once('\n').unwrap();
+        let header: Value = serde_json::from_str(header).unwrap();
+        assert_eq!(header["formatVersion"], 1);
+        assert_eq!(header["title"], "hello");
+        assert_eq!(header["updatedAt"], session.last_activity_at());
+        let value: Value = serde_json::from_str(snapshot).unwrap();
         assert!(value.get("version").is_none());
         let restored = store.load(None).await.unwrap().unwrap();
         assert_eq!(restored.summary, "summary");
@@ -1675,13 +1903,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_obsolete_message_layout_without_rewriting_it() {
+    async fn rejects_snapshots_in_retired_formats_without_rewriting_them() {
         let home = tempfile::tempdir().unwrap();
         let store = Store::new(home.path(), home.path());
         std::fs::create_dir_all(&store.directory).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         let document = json!({"id":id,"cwd":home.path().to_string_lossy(),"provider":"test","model":"model","thinkingLevel":"off","messages":[{"role":"user","content":"hello","timestamp":1}]});
         let bytes = serde_json::to_vec(&document).unwrap();
+        // The old single-JSON file is neither listed nor loaded, but it stays put.
         let path = store.directory.join(format!("{id}.json"));
         std::fs::write(&path, &bytes).unwrap();
         assert!(store.load(Some(&id)).await.is_err());
@@ -1733,7 +1962,7 @@ mod tests {
         newer.notices.push((2, notice));
         store.save(&newer).await.unwrap();
         store.save(&older).await.unwrap();
-        let path = store.directory.join(format!("{}.json", older.id));
+        let path = store.directory.join(format!("{}.jsonl", older.id));
         std::fs::File::options()
             .write(true)
             .open(&path)
@@ -1791,7 +2020,7 @@ mod tests {
         notice.started_at = Some(1200);
         session.notices.push((2, notice));
         store.save(&session).await.unwrap();
-        let path = store.directory.join(format!("{}.json", session.id));
+        let path = store.directory.join(format!("{}.jsonl", session.id));
         let original = std::fs::read(&path).unwrap();
         for _ in 0..2 {
             assert_eq!(store.list().await.unwrap()[0].updated_at, 1200.0);
