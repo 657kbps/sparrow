@@ -190,7 +190,7 @@ async fn service_cycles_only_scoped_models_in_order_and_reload_keeps_live_select
     service.close().await.unwrap();
 }
 #[tokio::test]
-async fn service_exposes_latest_cache_rate_and_restores_it_from_session_snapshots() {
+async fn service_exposes_the_last_usable_cache_rate_and_restores_it_from_session_snapshots() {
     use crate::core::Service;
     use axum::{Router, routing::post};
     use std::sync::{
@@ -246,7 +246,7 @@ async fn service_exposes_latest_cache_rate_and_restores_it_from_session_snapshot
     let service = Service::new(home.path().into(), home.path().into()).unwrap();
     service.call("agent.initialize", json!({})).await.unwrap();
     assert_eq!(service.state().await.unwrap().cache_hit_rate, None);
-    for expected in [Some(92.1), Some(0.0), None, Some(0.0)] {
+    for expected in [Some(92.1), Some(0.0), Some(0.0), Some(0.0)] {
         service
             .call("agent.prompt", json!({"text":"hello"}))
             .await

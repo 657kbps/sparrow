@@ -18,7 +18,7 @@ pub struct AgentState {
     pub thinking_level: String,
     pub context_window: u64,
     pub context_tokens: Option<u64>,
-    /// Latest assistant request's cached input / total input, as a percentage.
+    /// Latest usable assistant request's cached input / total input, as a percentage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_hit_rate: Option<f64>,
     pub error: Option<String>,

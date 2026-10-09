@@ -308,8 +308,9 @@ impl Session {
     }
     pub fn cache_hit_rate(&self) -> Option<f64> {
         // Like pi's footer, only show a rate once the session has seen cache
-        // activity. The rate itself belongs to the latest assistant request,
-        // not a session average; a new unmeasured stream hides the older rate.
+        // activity. The rate belongs to the latest assistant request with
+        // usable usage data, not a session average. Keep the last known rate
+        // visible while a newer request has not reported usable usage yet.
         if !self.messages.iter().any(|message| {
             message.role == "assistant"
                 && message
@@ -322,10 +323,13 @@ impl Session {
         self.messages
             .iter()
             .rev()
-            .find(|message| message.role == "assistant")?
-            .usage
-            .as_ref()?
-            .cache_hit_rate()
+            .filter(|message| message.role == "assistant")
+            .find_map(|message| {
+                message
+                    .usage
+                    .as_ref()
+                    .and_then(super::model::Usage::cache_hit_rate)
+            })
     }
     pub fn items(&self) -> Vec<ConversationItem> {
         self.items_with_notices(&[])
@@ -963,7 +967,7 @@ mod tests {
     use crate::core::config;
 
     #[tokio::test]
-    async fn cache_rate_uses_the_latest_assistant_usage_and_survives_persistence() {
+    async fn cache_rate_keeps_the_latest_usable_assistant_usage_and_survives_persistence() {
         use crate::core::model::Usage;
         let home = tempfile::tempdir().unwrap();
         let (config, models) = config::load(home.path()).await.unwrap();
@@ -1000,10 +1004,9 @@ mod tests {
         assert_eq!(restored.cache_hit_rate(), session.cache_hit_rate());
         session.messages.push(Message::user("next".into()));
         session.messages.push(Message::assistant());
-        assert_eq!(
-            session.cache_hit_rate(),
-            None,
-            "do not reuse an older request's usage during a new stream"
+        assert!(
+            (session.cache_hit_rate().unwrap() - 92.1).abs() < 1e-8,
+            "keep the last known rate while a new request has not reported usage"
         );
         session.messages.last_mut().unwrap().usage = Some(Usage {
             input_tokens: Some(100),
@@ -1037,12 +1040,14 @@ mod tests {
             .as_mut()
             .unwrap()
             .input_tokens = Some(0);
-        assert_eq!(session.cache_hit_rate(), None);
+        assert!(
+            (session.cache_hit_rate().unwrap() - 92.1).abs() < 1e-8,
+            "zero input is not usable, so keep the last known rate"
+        );
         session.messages.last_mut().unwrap().usage = None;
-        assert_eq!(
-            session.cache_hit_rate(),
-            None,
-            "a missing usage block hides the rate, not zero or the previous result"
+        assert!(
+            (session.cache_hit_rate().unwrap() - 92.1).abs() < 1e-8,
+            "a missing usage block keeps the last known rate visible"
         );
         session.messages.clear();
         assert_eq!(session.cache_hit_rate(), None);
