@@ -1,0 +1,233 @@
+//! Translate domain events into ACP updates without exposing ACP to the engine.
+use crate::core::{Event, session::Message};
+use agent_client_protocol::schema::v1::{self as acp, ContentBlock, ContentChunk, SessionUpdate};
+use std::collections::HashMap;
+
+#[derive(Default)]
+struct Content {
+    attempt: String,
+    version: u64,
+    text: String,
+    reasoning: String,
+}
+#[derive(Default)]
+pub(super) struct Updates {
+    content: HashMap<usize, Content>,
+    calls: HashMap<String, String>,
+    tools: HashMap<String, (acp::ToolCallStatus, String)>,
+}
+
+fn chunk(id: String, text: String) -> ContentChunk {
+    ContentChunk::new(ContentBlock::Text(acp::TextContent::new(text)))
+        .message_id(acp::MessageId::new(id))
+}
+fn kind(name: &str) -> acp::ToolKind {
+    match name {
+        "read" => acp::ToolKind::Read,
+        "write" | "edit" => acp::ToolKind::Edit,
+        "bash" => acp::ToolKind::Execute,
+        _ => acp::ToolKind::Other,
+    }
+}
+impl Updates {
+    pub fn seed(history: &[Message]) -> Self {
+        let mut updates = Self::default();
+        for (index, message) in history.iter().enumerate() {
+            updates.message(index, message);
+        }
+        updates
+    }
+    pub fn call_id(&self, raw: &str) -> String {
+        self.calls
+            .get(raw)
+            .cloned()
+            .unwrap_or_else(|| raw.to_owned())
+    }
+    pub fn event(&mut self, event: &Event) -> Vec<SessionUpdate> {
+        match event {
+            Event::Content {
+                index,
+                attempt,
+                text,
+                reasoning,
+                replace,
+            } => {
+                let current = self.content.entry(*index).or_default();
+                if current.attempt != *attempt || *replace {
+                    *current = Content {
+                        attempt: attempt.clone(),
+                        version: if current.attempt == *attempt {
+                            current.version + 1
+                        } else {
+                            0
+                        },
+                        ..Content::default()
+                    };
+                }
+                let id = format!("message-{}-{}", current.attempt, current.version);
+                let mut updates = vec![];
+                if !reasoning.is_empty() {
+                    updates.push(SessionUpdate::AgentThoughtChunk(chunk(
+                        format!("{id}-thought"),
+                        reasoning.clone(),
+                    )));
+                    current.reasoning.push_str(reasoning);
+                }
+                if !text.is_empty() {
+                    updates.push(SessionUpdate::AgentMessageChunk(chunk(id, text.clone())));
+                    current.text.push_str(text);
+                }
+                updates
+            }
+            Event::Message { index, message } => self.message(*index, message),
+            _ => vec![],
+        }
+    }
+    fn content(
+        &mut self,
+        index: usize,
+        attempt: &str,
+        text: &str,
+        reasoning: &str,
+        user: bool,
+    ) -> Vec<SessionUpdate> {
+        let current = self.content.entry(index).or_default();
+        // Failed/replaced model attempts are separate messages. ACP v1 chunks
+        // append and cannot retract already displayed output.
+        if current.attempt != attempt
+            || !text.starts_with(&current.text)
+            || !reasoning.starts_with(&current.reasoning)
+        {
+            *current = Content {
+                attempt: attempt.to_owned(),
+                version: if current.attempt == attempt {
+                    current.version + 1
+                } else {
+                    0
+                },
+                ..Content::default()
+            };
+        }
+        let mut updates = vec![];
+        let id = format!("message-{}-{}", current.attempt, current.version);
+        if reasoning.len() > current.reasoning.len() {
+            updates.push(SessionUpdate::AgentThoughtChunk(chunk(
+                format!("{id}-thought"),
+                reasoning[current.reasoning.len()..].into(),
+            )));
+        }
+        if text.len() > current.text.len() {
+            let content = chunk(id, text[current.text.len()..].into());
+            updates.push(if user {
+                SessionUpdate::UserMessageChunk(content)
+            } else {
+                SessionUpdate::AgentMessageChunk(content)
+            });
+        }
+        current.text = text.into();
+        current.reasoning = reasoning.into();
+        updates
+    }
+    pub fn message(&mut self, index: usize, message: &Message) -> Vec<SessionUpdate> {
+        let mut updates = vec![];
+        let identity = if message.id.is_empty() {
+            format!("legacy-{index}")
+        } else {
+            message.id.clone()
+        };
+        if matches!(message.role.as_str(), "user" | "assistant") {
+            updates.extend(self.content(
+                index,
+                &identity,
+                message.display_text.as_deref().unwrap_or(&message.text),
+                &message.reasoning,
+                message.role == "user",
+            ));
+        }
+        // Tool inputs are published only after Rig validates the completed model response.
+        if message.role == "assistant" && message.finished_at.is_some() {
+            for call in &message.calls {
+                let id = format!("tool-{identity}-{}", call.id);
+                self.calls.insert(call.id.clone(), id.clone());
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.tools.entry(id.clone())
+                {
+                    let input = serde_json::from_str(&call.arguments)
+                        .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()));
+                    updates.push(SessionUpdate::ToolCall(
+                        acp::ToolCall::new(acp::ToolCallId::new(id.as_str()), &call.name)
+                            .name(call.name.clone())
+                            .kind(kind(&call.name))
+                            .raw_input(input),
+                    ));
+                    entry.insert((acp::ToolCallStatus::Pending, String::new()));
+                }
+            }
+        }
+        if message.role == "tool" {
+            let id = self.call_id(&message.tool_call_id);
+            let status = if message.finished_at.is_none() {
+                acp::ToolCallStatus::InProgress
+            } else if message.is_error {
+                acp::ToolCallStatus::Failed
+            } else {
+                acp::ToolCallStatus::Completed
+            };
+            let text = message.result_text();
+            if self.tools.get(&id) != Some(&(status, text.clone())) {
+                let fields = acp::ToolCallUpdateFields::new()
+                    .status(status)
+                    .content(vec![acp::ToolCallContent::Content(acp::Content::new(
+                        ContentBlock::Text(acp::TextContent::new(&text)),
+                    ))])
+                    .raw_output(serde_json::Value::String(text.clone()));
+                updates.push(SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                    acp::ToolCallId::new(id.as_str()),
+                    fields,
+                )));
+                self.tools.insert(id, (status, text));
+            }
+        }
+        updates
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn streams_only_suffixes_and_separates_retries() {
+        let mut updates = Updates::default();
+        let content = |attempt: &str, text: &str| Event::Content {
+            index: 1,
+            attempt: attempt.into(),
+            text: text.into(),
+            reasoning: String::new(),
+            replace: false,
+        };
+        assert_eq!(updates.event(&content("first", "hello")).len(), 1);
+        assert!(updates.event(&content("first", "")).is_empty());
+        let suffix = serde_json::to_value(updates.event(&content("first", " world"))).unwrap();
+        assert_eq!(suffix[0]["content"]["text"], " world");
+        let retry = serde_json::to_value(updates.event(&content("second", "hello"))).unwrap();
+        assert_eq!(retry[0]["content"]["text"], "hello");
+        assert_ne!(suffix[0]["messageId"], retry[0]["messageId"]);
+    }
+    #[test]
+    fn tool_ids_remain_unique_when_models_reuse_ids() {
+        let mut updates = Updates::default();
+        let mut message = Message::assistant();
+        message.finished_at = Some(1);
+        message.calls.push(crate::core::session::ToolCall {
+            id: "call".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        });
+        let first = serde_json::to_value(updates.message(0, &message)).unwrap();
+        let mut next = message.clone();
+        next.id = uuid::Uuid::new_v4().to_string();
+        let second = serde_json::to_value(updates.message(0, &next)).unwrap();
+        assert_ne!(first[0]["toolCallId"], second[0]["toolCallId"]);
+        assert!(updates.message(0, &next).is_empty());
+    }
+}

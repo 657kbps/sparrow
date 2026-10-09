@@ -162,6 +162,18 @@ impl Service {
                         break;
                     };
                     let (index, (call, outcome)) = pending.remove(position).unwrap();
+                    // Never acquire the coordinator lock inside concurrently polled
+                    // futures: a queued mutex waiter there can block result commits.
+                    if matches!(outcome, PreparedToolCall::Ready(_))
+                        && self.shared.events.receiver_count() > 0
+                    {
+                        let data = self.shared.data.lock().await;
+                        let active = data.as_ref().context("Agent unavailable")?;
+                        self.emit_message(
+                            first_message + index,
+                            &active.session.messages[first_message + index],
+                        );
+                    }
                     running.push(async move {
                         let output = match outcome {
                             PreparedToolCall::Ready(prepared) => {
@@ -505,6 +517,7 @@ impl Service {
             .save(&active.session)
             .await
             .context("Cannot save tool result")?;
+        self.emit_message(message_index, &active.session.messages[message_index]);
         self.changed();
         log(
             Level::Info,

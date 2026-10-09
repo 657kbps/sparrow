@@ -1,7 +1,7 @@
+mod acp;
 mod core;
 mod logging;
 mod protocol;
-mod rpc;
 mod runtime;
 mod ui;
 

@@ -34,19 +34,19 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-struct Definition {
-    command: Option<String>,
+pub(crate) struct Definition {
+    pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    args: Vec<String>,
-    env: BTreeMap<String, String>,
-    inherit_env: bool,
-    cwd: Option<String>,
-    url: Option<String>,
+    pub description: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub inherit_env: bool,
+    pub cwd: Option<String>,
+    pub url: Option<String>,
     #[serde(rename = "type")]
-    transport: Option<String>,
-    headers: BTreeMap<String, String>,
-    disabled: bool,
+    pub transport: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub disabled: bool,
 }
 impl Default for Definition {
     fn default() -> Self {
@@ -202,12 +202,23 @@ pub fn changed(changes: &watch::Sender<u64>) {
     changes.send_modify(|revision| *revision += 1);
 }
 impl Manager {
+    #[cfg(test)]
     pub async fn load(home: &Path, cwd: &Path, changes: watch::Sender<u64>) -> Result<Arc<Self>> {
-        let config: Config = match tokio::fs::read(home.join(".config/sparrow/mcp.json")).await {
+        Self::load_with_servers(home, cwd, changes, &BTreeMap::new()).await
+    }
+    pub async fn load_with_servers(
+        home: &Path,
+        cwd: &Path,
+        changes: watch::Sender<u64>,
+        servers: &BTreeMap<String, Definition>,
+    ) -> Result<Arc<Self>> {
+        let mut config: Config = match tokio::fs::read(home.join(".config/sparrow/mcp.json")).await
+        {
             Ok(bytes) => serde_json::from_slice(&bytes).context("Invalid MCP configuration")?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
             Err(e) => return Err(e.into()),
         };
+        config.mcp_servers.extend(servers.clone());
         ensure!(
             (1..=600000).contains(&config.settings.timeout_ms),
             "Invalid MCP timeout"

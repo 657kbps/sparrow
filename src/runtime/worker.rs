@@ -1,80 +1,69 @@
-use super::dispatch;
-use crate::core::{Response, Service};
+use crate::core::{Operation, Response, Service};
 use crate::{
     logging::{Level, log},
     protocol::AgentState,
     ui::{Action, Command, Update},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::mpsc;
 
 struct Request {
-    method: &'static str,
-    params: Value,
+    operation: Operation,
     action: Option<Action>,
 }
 
 impl Request {
     fn from_command(command: Option<Command>) -> Self {
-        let (method, params, action) = match command {
-            Some(Command::Prompt(text)) => {
-                ("agent.prompt", json!({"text": text}), Some(Action::Prompt))
-            }
-            Some(Command::Steer(text)) => {
-                ("agent.steer", json!({"text": text}), Some(Action::Prompt))
-            }
+        let (operation, action) = match command {
+            Some(Command::Prompt(text)) => (Operation::Prompt(text), Some(Action::Prompt)),
+            Some(Command::Steer(text)) => (Operation::Steer(text), Some(Action::Prompt)),
             Some(Command::QueuedPrompt { text, steer }) => (
-                if steer { "agent.steer" } else { "agent.prompt" },
-                json!({"text": text}),
+                if steer {
+                    Operation::Steer(text)
+                } else {
+                    Operation::Prompt(text)
+                },
                 Some(Action::QueuedPrompt),
             ),
-            Some(Command::Compact) => ("agent.compact", json!({}), Some(Action::Compact)),
-            Some(Command::Reload) => ("agent.reload", json!({}), Some(Action::Reload)),
-            Some(Command::Cancel) => ("agent.cancel", json!({}), Some(Action::Selection)),
+            Some(Command::Compact) => (Operation::Compact, Some(Action::Compact)),
+            Some(Command::Reload) => (Operation::Reload, Some(Action::Reload)),
+            Some(Command::Cancel) => (Operation::Cancel, Some(Action::Selection)),
             Some(Command::RespondPermission {
                 id,
                 decision,
                 reason,
-            }) => {
-                let mut params = json!({"id": id, "decision": decision});
-                if let Some(reason) = reason {
-                    params["reason"] = json!(reason);
-                }
-                ("permission.respond", params, Some(Action::Permission))
-            }
+            }) => (
+                Operation::RespondPermission {
+                    id,
+                    decision,
+                    reason,
+                },
+                Some(Action::Permission),
+            ),
             Some(Command::SetMcpEnabled { server, enabled }) => (
-                "mcp.setEnabled",
-                json!({"server": server, "enabled": enabled}),
+                Operation::SetMcpEnabled { server, enabled },
                 Some(Action::Mcp),
             ),
             Some(Command::DiscoverMcp(server)) => {
-                ("mcp.discover", json!({"server": server}), Some(Action::Mcp))
+                (Operation::DiscoverMcp(server), Some(Action::Mcp))
             }
-            Some(Command::NewSession) => ("session.new", json!({}), Some(Action::Session)),
+            Some(Command::NewSession) => (Operation::NewSession, Some(Action::Session)),
             Some(Command::ResumeSession(id)) => {
-                ("session.resume", json!({"id": id}), Some(Action::Session))
+                (Operation::ResumeSession(id), Some(Action::Session))
             }
             Some(Command::DeleteSession(id)) => {
-                ("session.delete", json!({"id": id}), Some(Action::Catalog))
+                (Operation::DeleteSession(id), Some(Action::Catalog))
             }
-            Some(Command::Rewind { index }) => (
-                "agent.rewind",
-                json!({"index": index}),
-                Some(Action::Rewind),
-            ),
-            Some(Command::CycleModel) => ("model.cycle", json!({}), Some(Action::Selection)),
-            Some(Command::CycleThinking) => ("thinking.cycle", json!({}), Some(Action::Selection)),
-            Some(Command::ListSessions) => ("session.list", json!({}), Some(Action::Catalog)),
+            Some(Command::Rewind { index }) => (Operation::Rewind { index }, Some(Action::Rewind)),
+            Some(Command::CycleModel) => (Operation::CycleModel, Some(Action::Selection)),
+            Some(Command::CycleThinking) => (Operation::CycleThinking, Some(Action::Selection)),
+            Some(Command::ListSessions) => (Operation::ListSessions, Some(Action::Catalog)),
             Some(Command::Exit | Command::Login { .. } | Command::CancelLogin(_)) => {
                 unreachable!("local commands are handled by the worker loop")
             }
-            None => ("agent.state", json!({}), None),
+            None => (Operation::State, None),
         };
-        Self {
-            method,
-            params,
-            action,
-        }
+        Self { operation, action }
     }
 }
 
@@ -99,7 +88,8 @@ impl PollState {
     }
 
     async fn request(&mut self, service: &Service, request: Request) -> Option<Update> {
-        match dispatch(service, request.method, Some(request.params)).await {
+        let operation = format!("{:?}", std::mem::discriminant(&request.operation));
+        match service.execute(request.operation).await {
             Ok(response) => {
                 let update = match response {
                     Response::Sessions(sessions) => Some(Update::Sessions(sessions)),
@@ -108,7 +98,11 @@ impl PollState {
                 self.error = None;
                 update
             }
-            Err(error) => self.failure(request.method, request.action, error.to_string()),
+            Err(error) => self.failure(
+                &operation,
+                request.action,
+                crate::logging::redact(&error.to_string()),
+            ),
         }
     }
 
@@ -213,19 +207,14 @@ mod tests {
     #[test]
     fn steer_and_queued_prompts_use_distinct_acknowledgements() {
         let request = Request::from_command(Some(Command::Steer("now".into())));
-        assert_eq!(request.method, "agent.steer");
-        assert_eq!(request.params, json!({"text": "now"}));
+        assert!(matches!(request.operation, Operation::Steer(ref text) if text == "now"));
         assert_eq!(request.action, Some(Action::Prompt));
         for steer in [false, true] {
             let request = Request::from_command(Some(Command::QueuedPrompt {
                 text: "next".into(),
                 steer,
             }));
-            assert_eq!(
-                request.method,
-                if steer { "agent.steer" } else { "agent.prompt" }
-            );
-            assert_eq!(request.params, json!({"text": "next"}));
+            assert_eq!(matches!(request.operation, Operation::Steer(_)), steer);
             assert_eq!(request.action, Some(Action::QueuedPrompt));
         }
     }
@@ -233,16 +222,14 @@ mod tests {
     #[test]
     fn deleting_a_session_targets_the_delete_method_and_refreshes_the_catalog() {
         let request = Request::from_command(Some(Command::DeleteSession("target".into())));
-        assert_eq!(request.method, "session.delete");
-        assert_eq!(request.params, json!({"id": "target"}));
+        assert!(matches!(request.operation, Operation::DeleteSession(ref id) if id == "target"));
         assert_eq!(request.action, Some(Action::Catalog));
     }
 
     #[test]
     fn reload_uses_a_distinct_method_and_acknowledgement() {
         let request = Request::from_command(Some(Command::Reload));
-        assert_eq!(request.method, "agent.reload");
-        assert_eq!(request.params, json!({}));
+        assert!(matches!(request.operation, Operation::Reload));
         assert_eq!(request.action, Some(Action::Reload));
         assert!(matches!(
             PollState::default().state_update(state("one", 1), request.action),
@@ -253,8 +240,7 @@ mod tests {
     #[test]
     fn manual_compaction_uses_its_own_method_and_acknowledgement() {
         let request = Request::from_command(Some(Command::Compact));
-        assert_eq!(request.method, "agent.compact");
-        assert_eq!(request.params, json!({}));
+        assert!(matches!(request.operation, Operation::Compact));
         assert_eq!(request.action, Some(Action::Compact));
         assert!(matches!(
             PollState::default().state_update(state("one", 1), request.action),
@@ -267,12 +253,14 @@ mod tests {
             server: "local".into(),
             enabled: false,
         }));
-        assert_eq!(request.method, "mcp.setEnabled");
-        assert_eq!(request.params, json!({"server": "local", "enabled": false}));
+        assert!(
+            matches!(request.operation, Operation::SetMcpEnabled { ref server, enabled: false } if server == "local")
+        );
         assert_eq!(request.action, Some(Action::Mcp));
         let request = Request::from_command(Some(Command::DiscoverMcp("local".into())));
-        assert_eq!(request.method, "mcp.discover");
-        assert_eq!(request.params, json!({"server": "local"}));
+        assert!(
+            matches!(request.operation, Operation::DiscoverMcp(ref server) if server == "local")
+        );
         assert_eq!(request.action, Some(Action::Mcp));
         assert!(matches!(
             PollState::default().state_update(state("one", 1), request.action),
@@ -288,20 +276,22 @@ mod tests {
             decision: PermissionDecision::AllowSession,
             reason: None,
         }));
-        assert_eq!(request.method, "permission.respond");
-        assert_eq!(
-            request.params,
-            json!({"id": "request", "decision": "allow_session"})
-        );
+        assert!(matches!(
+            request.operation,
+            Operation::RespondPermission {
+                decision: PermissionDecision::AllowSession,
+                reason: None,
+                ..
+            }
+        ));
         assert_eq!(request.action, Some(Action::Permission));
         let request = Request::from_command(Some(Command::RespondPermission {
             id: "request".into(),
             decision: PermissionDecision::Deny,
             reason: Some("Use cargo".into()),
         }));
-        assert_eq!(
-            request.params,
-            json!({"id": "request", "decision": "deny", "reason": "Use cargo"})
+        assert!(
+            matches!(request.operation, Operation::RespondPermission { decision: PermissionDecision::Deny, reason: Some(ref reason), .. } if reason == "Use cargo")
         );
     }
 
@@ -339,13 +329,10 @@ mod tests {
     async fn stops_when_ui_disconnects_without_exit_command() {
         let home = tempfile::tempdir().unwrap();
         let service = Service::new(home.path().to_path_buf(), home.path().to_path_buf()).unwrap();
-        dispatch(
-            &service,
-            "agent.initialize",
-            Some(json!({"protocolVersion":5})),
-        )
-        .await
-        .unwrap();
+        service
+            .execute(Operation::Initialize { resume: false })
+            .await
+            .unwrap();
         let (_commands, command_rx) = mpsc::channel(8);
         let (updates, update_rx) = mpsc::channel(1);
         drop(update_rx);

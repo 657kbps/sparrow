@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
+agent-client-protocol = "3.2"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 dirs = "6.0"
@@ -42,8 +43,7 @@ regex = { version = "1.12", default-features = false, features = ["std", "unicod
 syntect = { version = "5.3.0", default-features = false, features = ["default-onig"] }
 two-face = "0.5.2"
 sha2 = "0.10"
-axum = "0.8"
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["rt", "compat"] }
 tree-sitter = "0.27"
 tree-sitter-bash = "0.25"
 tempfile = "3"
@@ -53,6 +53,7 @@ rig-agent = { version = "=0.44.0", default-features = false }
 rig-reqwest = { version = "=0.44.0", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
+axum = "0.8"
 rig-http = { version = "=0.44.0", features = ["test-utils"] }
 
 [profile.release]

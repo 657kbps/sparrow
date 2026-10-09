@@ -1,4 +1,4 @@
-//! RPC/UI command boundary and foreground job/session lifecycle.
+//! Transport-independent command boundary and foreground job/session lifecycle.
 //! Domain modules share the session lock so durable checkpoints, replacements,
 //! permission replies and background title commits retain their ordering.
 #[path = "catalog_service.rs"]
@@ -8,12 +8,14 @@ mod generation;
 #[path = "model_retry.rs"]
 mod model_retry;
 mod permissions;
+mod settings;
 mod title_manager;
 mod tool_coordinator;
 #[path = "worktree_service.rs"]
 mod worktree_service;
 
 use self::{permissions::PermissionState, title_manager::TitleManager};
+use super::{Event, Operation};
 use super::{
     config::{self, Config, Models, Selection},
     mcp::{self, Manager},
@@ -29,7 +31,9 @@ use crate::{
     protocol::{AgentState, ItemKind, PromptCommand},
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -38,7 +42,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 enum Job {
@@ -68,9 +72,12 @@ struct Active {
 struct Shared {
     home: PathBuf,
     cwd: PathBuf,
+    client_servers: std::collections::BTreeMap<String, mcp::Definition>,
+    events: broadcast::Sender<Event>,
     data: Mutex<Option<Active>>,
     operations: Arc<Mutex<()>>,
     changes: watch::Sender<u64>,
+    settings_changes: watch::Sender<u64>,
     catalog_changes: watch::Sender<u64>,
     closing: AtomicBool,
     exit: CancellationToken,
@@ -109,9 +116,12 @@ impl Service {
             shared: Arc::new(Shared {
                 home,
                 cwd,
+                client_servers: Default::default(),
+                events: broadcast::channel(1024).0,
                 data: Mutex::new(None),
                 operations: Arc::new(Mutex::new(())),
                 changes,
+                settings_changes: watch::channel(0).0,
                 catalog_changes: watch::channel(0).0,
                 closing: AtomicBool::new(false),
                 exit: CancellationToken::new(),
@@ -128,6 +138,51 @@ impl Service {
                     .build()?,
             }),
         })
+    }
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+    pub(crate) fn with_mcp(
+        home: PathBuf,
+        cwd: PathBuf,
+        servers: std::collections::BTreeMap<String, mcp::Definition>,
+    ) -> Result<Self> {
+        let mut service = Self::new(home, cwd)?;
+        Arc::get_mut(&mut service.shared)
+            .expect("new service is unique")
+            .client_servers = servers;
+        Ok(service)
+    }
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
+        self.shared.events.subscribe()
+    }
+    fn emit(&self, event: Event) {
+        let _ = self.shared.events.send(event);
+    }
+    fn emit_message(&self, index: usize, message: &Message) {
+        if self.shared.events.receiver_count() > 0 {
+            self.emit(Event::Message {
+                index,
+                message: Box::new(message.clone()),
+            });
+        }
+    }
+    pub async fn checkpoint(&self) -> Result<()> {
+        let data = self.shared.data.lock().await;
+        let active = data.as_ref().context("Initialize the agent first")?;
+        active.store.save_created(&active.session).await
+    }
+    pub async fn cancel_prompt(&self) -> Result<()> {
+        self.cancel().await
+    }
+    pub async fn history(&self) -> Result<Vec<Message>> {
+        let data = self.shared.data.lock().await;
+        Ok(data
+            .as_ref()
+            .context("Initialize the agent first")?
+            .session
+            .messages
+            .clone())
     }
     pub(crate) fn auth_home(&self) -> &Path {
         &self.shared.home
@@ -182,24 +237,25 @@ impl Service {
                 .collect(),
         })
     }
-    // The same command boundary is used by in-process TUI and authenticated RPC.
-    pub async fn call(&self, method: &str, params: Value) -> Result<Response> {
+    // The same typed boundary is used by the in-process TUI and ACP adapter.
+    pub async fn execute(&self, operation: Operation) -> Result<Response> {
+        operation.validate()?;
         self.shared
             .processes
             .clone()
-            .scope(self.call_inner(method, params))
+            .scope(self.execute_inner(operation))
             .await
     }
 
-    async fn call_inner(&self, method: &str, params: Value) -> Result<Response> {
+    async fn execute_inner(&self, operation: Operation) -> Result<Response> {
         ensure!(
             !self.shared.closing.load(Ordering::Relaxed),
             "Core is shutting down"
         );
-        if method == "agent.state" {
+        if matches!(operation, Operation::State) {
             return Ok(Response::State(Box::new(self.state().await?)));
         }
-        if method == "session.list" {
+        if matches!(operation, Operation::ListSessions) {
             let store = self
                 .shared
                 .data
@@ -211,54 +267,55 @@ impl Service {
                 .clone();
             return Ok(Response::Sessions(store.list().await?));
         }
-        if method == "agent.reload" {
-            let operation = self
+        if matches!(
+            operation,
+            Operation::Reload | Operation::SetModel(_) | Operation::SetThinking(_)
+        ) {
+            let guard = self
                 .shared
                 .operations
                 .clone()
                 .try_lock_owned()
                 .context("Wait for the active operation to finish")?;
             let service = self.clone();
-            // The commit owns the operation lock even if an RPC client disconnects.
-            // Shutdown waits for it; dropping the caller cannot leave MCP half replaced.
+            // The commit owns the operation lock even if an external client disconnects.
+            // Shutdown waits for it; dropping the caller cannot interrupt a
+            // durable selection commit or leave MCP half replaced.
             return tokio::spawn(self.shared.processes.clone().scope(async move {
-                let _operation = operation;
-                service.reload().await?;
+                let _operation = guard;
+                match operation {
+                    Operation::Reload => service.reload().await?,
+                    Operation::SetModel(id) => service.set_model(&id).await?,
+                    Operation::SetThinking(level) => service.set_thinking(&level).await?,
+                    _ => unreachable!(),
+                }
                 Ok(Response::State(Box::new(service.state().await?)))
             }))
             .await
-            .context("Configuration reload task failed")?;
+            .context("Configuration operation task failed")?;
         }
         let _operation = self
             .shared
             .operations
             .try_lock()
             .context("Wait for the active operation to finish")?;
-        match method {
-            "agent.initialize" => {
-                self.initialize(params["resume"].as_bool().unwrap_or(false))
-                    .await?
-            }
-            "agent.prompt" | "agent.steer" => {
-                let text = params["text"].as_str().context("Missing prompt text")?;
-                ensure!(!text.trim().is_empty(), "Prompt text is empty");
-                if method == "agent.steer" {
+        let steering = matches!(operation, Operation::Steer(_));
+        match operation {
+            Operation::Initialize { resume } => self.initialize(resume).await?,
+            Operation::Prompt(text) | Operation::Steer(text) => {
+                if steering {
                     // Hold the operation lock across cancellation and restart. The old
                     // job repairs interrupted tool calls and saves before the new turn.
                     self.cancel().await?;
                 }
-                self.start_job(Job::Prompt(text.into())).await?
+                self.start_job(Job::Prompt(text)).await?
             }
-            "agent.compact" => self.start_job(Job::Compact).await?,
-            "agent.cancel" => self.cancel().await?,
-            "agent.rewind" => {
-                let index = params["index"].as_u64().context("Missing rewind index")? as usize;
-                self.rewind(index).await?
-            }
-            "session.new" => self.replace(None).await?,
-            "session.delete" => {
-                let id = params["id"].as_str().context("Missing session ID")?;
-                self.delete_session(id).await?;
+            Operation::Compact => self.start_job(Job::Compact).await?,
+            Operation::Cancel => self.cancel().await?,
+            Operation::Rewind { index } => self.rewind(index).await?,
+            Operation::NewSession => self.replace(None).await?,
+            Operation::DeleteSession(id) => {
+                self.delete_session(&id).await?;
                 let store = self
                     .shared
                     .data
@@ -270,14 +327,15 @@ impl Service {
                     .clone();
                 return Ok(Response::Sessions(store.list().await?));
             }
-            "session.resume" => {
-                self.replace(Some(params["id"].as_str().context("Missing session ID")?))
-                    .await?
-            }
-            "model.cycle" => self.cycle_model().await?,
-            "thinking.cycle" => self.cycle_thinking().await?,
-            "permission.respond" => self.respond(&params).await?,
-            "mcp.setEnabled" => {
+            Operation::ResumeSession(id) => self.replace(Some(&id)).await?,
+            Operation::CycleModel => self.cycle_model().await?,
+            Operation::CycleThinking => self.cycle_thinking().await?,
+            Operation::RespondPermission {
+                id,
+                decision,
+                reason,
+            } => self.respond(&id, decision, reason).await?,
+            Operation::SetMcpEnabled { server, enabled } => {
                 let data = self.shared.data.lock().await;
                 let active = data.as_ref().context("Initialize the agent first")?;
                 ensure!(
@@ -288,17 +346,9 @@ impl Service {
                     active.directory_error.is_none(),
                     "Working directory is unavailable"
                 );
-                active
-                    .mcp
-                    .set_enabled(
-                        params["server"].as_str().context("Missing MCP server")?,
-                        params["enabled"]
-                            .as_bool()
-                            .context("Missing enabled flag")?,
-                    )
-                    .await?;
+                active.mcp.set_enabled(&server, enabled).await?;
             }
-            "mcp.discover" => {
+            Operation::DiscoverMcp(server) => {
                 let data = self.shared.data.lock().await;
                 let active = data.as_ref().context("Initialize the agent first")?;
                 ensure!(
@@ -309,11 +359,13 @@ impl Service {
                     active.directory_error.is_none(),
                     "Working directory is unavailable"
                 );
-                active
-                    .mcp
-                    .discover(params["server"].as_str().context("Missing MCP server")?)?;
+                active.mcp.discover(&server)?;
             }
-            _ => bail!("Unknown method"),
+            Operation::State
+            | Operation::ListSessions
+            | Operation::Reload
+            | Operation::SetModel(_)
+            | Operation::SetThinking(_) => unreachable!(),
         }
         Ok(Response::State(Box::new(self.state().await?)))
     }
@@ -468,6 +520,10 @@ impl Service {
             // The title only needs the first user message, so it starts with the turn.
             self.schedule_title(active).await;
         }
+        if !manual_compaction && worktree_input.is_none() {
+            let index = active.session.messages.len() - 1;
+            self.emit_message(index, &active.session.messages[index]);
+        }
         active.busy = true;
         active.error = None;
         active.cancel = CancellationToken::new();
@@ -557,6 +613,10 @@ impl Service {
                     active.error = Some(format!("Cannot save session: {error}"));
                 }
                 active.busy = false;
+                for (index, message) in active.session.messages.iter().enumerate() {
+                    service.emit_message(index, message);
+                }
+                service.emit(Event::Finished { cancelled: cancel.is_cancelled(), error: active.error.clone() });
             }
             service.changed();
             log(
@@ -710,7 +770,7 @@ impl Service {
         if id.is_some() {
             self.schedule_title(active).await;
         }
-        self.changed();
+        self.settings_changed();
         Ok(())
     }
     // Deleting the active session also replaces it with a fresh one. replace()
@@ -776,7 +836,13 @@ impl Service {
         worktree::available(&cwd, None).await?;
         let instructions = instructions(&self.shared.home, &cwd).await?;
         let prompts = prompts::load(&self.shared.home, &cwd).await?;
-        let manager = Manager::load(&self.shared.home, &cwd, self.shared.changes.clone()).await?;
+        let manager = Manager::load_with_servers(
+            &self.shared.home,
+            &cwd,
+            self.shared.changes.clone(),
+            &self.shared.client_servers,
+        )
+        .await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
         ensure!(
@@ -828,7 +894,7 @@ impl Service {
         active.permissions.rules.clear();
         // A newly enabled auxiliary model can title a session whose first user message is already saved.
         self.schedule_title(active).await;
-        self.changed();
+        self.settings_changed();
         log(
             Level::Info,
             "Configuration reloaded",
@@ -846,33 +912,7 @@ impl Service {
             active.session.worktree_attempt.is_none(),
             "Wait for worktree creation to finish"
         );
-        let models = &active.models;
-        let config = &active.config;
-        let scoped = models.scoped_selections(config)?;
-        let candidates = if scoped.is_empty() {
-            models
-                .providers
-                .iter()
-                .flat_map(|(provider, value)| {
-                    value
-                        .models
-                        .iter()
-                        .map(move |model| models.select(config, provider, &model.id, None))
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            scoped
-        };
-        let available: std::collections::BTreeSet<_> = models
-            .providers
-            .iter()
-            .filter(|(_, provider)| super::auth::available(provider))
-            .map(|(name, _)| name.as_str())
-            .collect();
-        let choices: Vec<_> = candidates
-            .into_iter()
-            .filter(|selection| available.contains(selection.provider.as_str()))
-            .collect();
+        let choices = settings::model_choices(active)?;
         ensure!(
             !choices.is_empty(),
             "No authenticated models; run /login or configure provider credentials"
@@ -886,7 +926,7 @@ impl Service {
             .map(|index| (index + 1) % choices.len())
             .unwrap_or(0);
         active.selection = choices[index].clone();
-        self.changed();
+        self.settings_changed();
         Ok(())
     }
     async fn cycle_thinking(&self) -> Result<()> {
@@ -902,7 +942,7 @@ impl Service {
             .position(|v| *v == active.selection.thinking)
             .unwrap_or(0);
         active.selection.thinking = levels[(index + 1) % levels.len()].clone();
-        self.changed();
+        self.settings_changed();
         Ok(())
     }
     // UI exit abandons unsaved state. Signal without async locks: a request may
@@ -995,8 +1035,37 @@ async fn instructions(home: &Path, cwd: &Path) -> Result<String> {
 #[cfg(test)]
 mod worker_tests {
     use super::*;
-    use crate::{rpc::run_worker, ui::Command};
+    use crate::{runtime::run_worker, ui::Command};
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn protocol_events_preserve_order_and_report_lag_explicitly() {
+        let home = tempfile::tempdir().unwrap();
+        let service = Service::new(home.path().into(), home.path().into()).unwrap();
+        let mut events = service.subscribe_events();
+        for index in 0..2 {
+            service.emit(Event::Finished {
+                cancelled: false,
+                error: Some(index.to_string()),
+            });
+            service.changed();
+        }
+        for index in 0..2 {
+            assert!(
+                matches!(events.recv().await.unwrap(), Event::Finished { error: Some(error), .. } if error == index.to_string())
+            );
+        }
+        for _ in 0..1025 {
+            service.emit(Event::Finished {
+                cancelled: false,
+                error: None,
+            });
+        }
+        assert!(matches!(
+            events.recv().await,
+            Err(broadcast::error::RecvError::Lagged(1))
+        ));
+    }
 
     #[tokio::test]
     async fn ui_exit_keeps_the_last_checkpoint_without_saving_unsaved_changes() {

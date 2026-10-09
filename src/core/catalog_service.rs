@@ -5,7 +5,7 @@ impl Service {
     pub(crate) fn authentication_changed(&self) {
         // Login availability changes immediately; model metadata has an
         // independent lifecycle and is never refreshed as a login side effect.
-        self.changed();
+        self.settings_changed();
     }
     pub(super) fn log_catalog_failure(&self, error: &anyhow::Error) {
         log(
@@ -104,7 +104,7 @@ impl Service {
         active.models = models;
         active.selection = selection;
         active.session.select(&active.selection);
-        self.changed();
+        self.settings_changed();
         log(
             Level::Info,
             "Model catalog updated",

@@ -739,7 +739,7 @@ async fn title_completion_refreshes_the_tui_catalog_without_another_list_command
     let f = Fixture::new(Some("aux/title"), false, 0).await;
     let (commands, rx) = tokio::sync::mpsc::channel(8);
     let (updates, mut events) = tokio::sync::mpsc::channel(16);
-    let worker = tokio::spawn(crate::rpc::run_worker(f.service.clone(), rx, updates));
+    let worker = tokio::spawn(crate::runtime::run_worker(f.service.clone(), rx, updates));
     commands.send(Command::ListSessions).await.unwrap();
     assert!(
         matches!(events.recv().await.unwrap(), Update::Sessions(entries) if entries.is_empty())

@@ -149,8 +149,23 @@ async fn startup_is_nonblocking_login_enables_codex_and_catalog_never_changes_cu
     assert_eq!(before.model_name, "Local model");
     service.call("model.cycle", json!({})).await.unwrap();
     assert_eq!(service.state().await.unwrap().model_name, "Local model");
+    let mut settings = service.subscribe_settings();
     mock.release.notify_one();
     wait_model(&service, "remote").await;
+    assert!(
+        settings.has_changed().unwrap(),
+        "idle catalog updates notify selector subscribers"
+    );
+    settings.borrow_and_update();
+    assert!(
+        service
+            .settings()
+            .await
+            .unwrap()
+            .models
+            .iter()
+            .all(|model| model.provider != auth::PROVIDER)
+    );
     let after = service.state().await.unwrap();
     assert_eq!(after.model_name, before.model_name);
     assert_eq!(after.session_id, before.session_id);
@@ -158,6 +173,19 @@ async fn startup_is_nonblocking_login_enables_codex_and_catalog_never_changes_cu
     assert_eq!(tokio::fs::read(&user_path).await.unwrap(), user_bytes);
     login(home.path()).await;
     service.authentication_changed();
+    assert!(
+        settings.has_changed().unwrap(),
+        "login changes model availability without a prompt"
+    );
+    assert!(
+        service
+            .settings()
+            .await
+            .unwrap()
+            .models
+            .iter()
+            .any(|model| model.id == "openai-codex/remote")
+    );
     service.call("model.cycle", json!({})).await.unwrap();
     assert_eq!(
         service

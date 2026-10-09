@@ -1,86 +1,14 @@
 //! An abrupt executable exit must not lose a completed tool or replay its effects.
 use serde_json::{Value, json};
+mod common;
+use common::Core;
 use std::{
-    io::{BufRead, BufReader},
-    path::Path,
-    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
-
-struct Core {
-    child: Child,
-    ready: Value,
-}
-
-impl Core {
-    fn start(home: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sparrow"))
-            .arg("--rpc")
-            .env("HOME", home)
-            .env("SPARROW_LOG_DIR", home.join("logs"))
-            .env("SPARROW_MANAGED", "1")
-            .env_remove("SPARROW_RPC_TOKEN")
-            .current_dir(home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        Self {
-            child,
-            ready: serde_json::from_str(&line).unwrap(),
-        }
-    }
-
-    async fn call(&self, method: &str, params: Value) -> Value {
-        let response: Value = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap()
-            .post(format!("http://127.0.0.1:{}/rpc", self.ready["port"]))
-            .bearer_auth(self.ready["token"].as_str().unwrap())
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(response.get("error").is_none(), "{response}");
-        response["result"].clone()
-    }
-
-    async fn stop(&mut self) {
-        self.child.stdin.take();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if let Some(status) = self.child.try_wait().unwrap() {
-                    assert!(status.success());
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-}
-
-impl Drop for Core {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 #[tokio::test]
 async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
@@ -125,12 +53,13 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
             "models":[{"id":"test","name":"test","reasoning":false,"contextWindow":100000,"maxTokens":10000}]}}
     })).unwrap()).unwrap();
 
-    let mut core = Core::start(home.path());
-    core.call("agent.initialize", json!({"protocolVersion":5}))
-        .await;
-    let prompted = core
-        .call("agent.prompt", json!({"text":"record an effect"}))
-        .await;
+    let mut core = Core::start(home.path()).await;
+    let session_id = core.new_session(home.path()).await;
+    core.request(
+        "session/prompt",
+        json!({"sessionId":session_id,"prompt":[{"type":"text","text":"record an effect"}]}),
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(3), async {
         while requests.load(Ordering::SeqCst) < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -142,8 +71,8 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
         std::fs::read_to_string(home.path().join("effects.txt")).unwrap(),
         "x"
     );
-    core.child.kill().unwrap();
-    assert!(!core.child.wait().unwrap().success());
+    core.child.kill().await.unwrap();
+    assert!(!core.child.wait().await.unwrap().success());
 
     use sha2::{Digest, Sha256};
     let cwd = std::fs::canonicalize(home.path()).unwrap();
@@ -152,7 +81,7 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
         .path()
         .join(".local/share/sparrow/sessions")
         .join(&hash[..24])
-        .join(format!("{}.json", prompted["sessionId"].as_str().unwrap()));
+        .join(format!("{session_id}.json"));
     let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(saved["messages"].as_array().unwrap().len(), 3);
     assert_eq!(saved["messages"][0]["text"], "record an effect");
@@ -161,14 +90,17 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
     assert!(saved["messages"][2]["finished_at"].is_number());
     assert_eq!(saved["messages"][2]["is_error"], false);
 
-    let mut resumed = Core::start(home.path());
-    let restored = resumed
+    let mut resumed = Core::start(home.path()).await;
+    resumed
         .call(
-            "agent.initialize",
-            json!({"protocolVersion":5,"resume":true}),
+            "session/load",
+            json!({"sessionId":session_id,"cwd":home.path(),"mcpServers":[]}),
         )
         .await;
-    assert_eq!(restored["sessionId"], prompted["sessionId"]);
+    let restored = resumed
+        .extension(&session_id, json!({"type":"state"}))
+        .await;
+    assert_eq!(restored["sessionId"], session_id);
     assert_eq!(restored["busy"], false);
     assert!(
         restored["items"]

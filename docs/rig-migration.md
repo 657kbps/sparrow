@@ -1,12 +1,14 @@
 # Rig 迁移说明
 
+后续外部协议迁移见 [ACP v1 接入](acp.md)。下文涉及的旧 RPC 已由 ACP 适配层替代，Rig 的模型与执行职责保持不变。
+
 ## 架构与职责
 
 依赖固定为 Rig Core、Agent、HTTP/Reqwest 0.44.0，最低 Rust 版本为 1.95。
 模型 HTTP 客户端使用现有 reqwest 0.13 的连接池和 Rustls。MCP 仍使用 rmcp。
 
 ```text
-TUI / RPC → Service → Rig AgentRun
+TUI / ACP 适配层 → Service → Rig AgentRun
                  ├─ CallModel → 统一模型服务 → Rig Provider
                  ├─ CallTools → Sparrow 工具协调器 → 权限 / 文件 / 命令 / MCP
                  └─ Done → 保存会话及运行检查点

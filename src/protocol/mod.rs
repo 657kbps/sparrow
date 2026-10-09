@@ -1,6 +1,6 @@
+//! Sparrow's internal UI/state model, not an external wire protocol.
+//! ACP types and serialization stay in the `acp` adapter.
 use serde::{Deserialize, Serialize};
-
-pub(crate) const PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]

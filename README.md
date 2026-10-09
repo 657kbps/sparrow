@@ -15,7 +15,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 - **Image support** — Paste and send images in conversations with automatic format detection and resizing per model limits.
 - **Custom prompts** — Drop Markdown files into `~/.config/sparrow/prompts/` or `.sparrow/prompts/` to register them as slash commands.
 - **Worktree isolation** — The `/worktree` command runs changes in an isolated Git worktree.
-- **JSON-RPC service** — Start in headless mode with `--rpc` and integrate with external programs over HTTP JSON-RPC.
+- **ACP v1 integration** — Start in headless mode with `--acp` and connect editors or external clients over standard input/output, with standard model/thinking selectors and live configuration updates.
 
 ## Quick Start
 
@@ -228,9 +228,11 @@ sparrow
 # Resume the previous session
 sparrow --resume
 
-# Start in JSON-RPC service mode
-sparrow --rpc --port 8080
+# Serve Agent Client Protocol v1 over stdin/stdout
+sparrow --acp
 ```
+
+ACP clients initialize the connection, create or load a session, and send `session/prompt` requests. Sparrow streams `session/update` notifications and asks clients for tool permissions. Multiple sessions are independent; each session accepts one active turn. The old HTTP `/rpc` endpoint, `--rpc`, and `--port` have been removed. See [ACP integration](docs/acp.md) for capabilities, authentication, extensions, and migration details.
 
 ### Exiting the terminal UI
 
@@ -368,7 +370,7 @@ src/
 │   ├── registry.rs    #   Tool declaration registry
 │   ├── context.rs     #   Context change tracking
 │   └── worktree.rs    #   Git worktree isolation
-├── protocol/          # Shared data types between core, UI, and RPC
+├── protocol/          # Internal state types shared by core and UI (not ACP wire types)
 ├── ui/                # Terminal UI (Ratatui + Crossterm)
 │   ├── app.rs         #   Application state and event loop
 │   ├── keyboard.rs    #   Keyboard event handling
@@ -376,7 +378,7 @@ src/
 │   ├── markdown.rs    #   Markdown rendering
 │   ├── slash.rs       #   Slash command menu
 │   └── ...
-├── rpc/               # Optional HTTP JSON-RPC service (Axum)
+├── acp/               # ACP v1 stdio adapter (official Rust SDK)
 ├── runtime/           # CLI argument parsing and run-mode dispatch
 ├── logging/           # Structured logging with sensitive-data redaction
 assets/                # Embedded config templates

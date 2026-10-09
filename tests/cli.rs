@@ -1,77 +1,11 @@
-//! Exercises the real executable, not an in-memory router; no Node.js or model service.
+//! Exercises the real executable and its stdio ACP v1 boundary.
+mod common;
+use common::{Core, configure};
 use serde_json::{Value, json};
-use std::{
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::{process::Command, time::Duration};
 
-struct Core {
-    child: Child,
-    ready: Value,
-    _home: tempfile::TempDir,
-}
-impl Core {
-    fn start(port: u16) -> Self {
-        let home = tempfile::tempdir().unwrap();
-        let config = home.path().join(".config/sparrow");
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(
-            config.join("config.json"),
-            include_bytes!("../assets/config.example.json"),
-        )
-        .unwrap();
-        std::fs::write(
-            config.join("models.json"),
-            include_bytes!("../assets/models.example.json"),
-        )
-        .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sparrow"))
-            .args(["--rpc", "--port", &port.to_string()])
-            .env("HOME", home.path())
-            .env("SPARROW_LOG_DIR", home.path().join("logs"))
-            .env("SPARROW_MANAGED", "1")
-            .env_remove("SPARROW_RPC_TOKEN")
-            .current_dir(home.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut output = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        let ready: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(ready["type"], "ready");
-        assert_eq!(ready["protocolVersion"], 5);
-        assert!(ready["logFile"].as_str().unwrap().contains("sparrow-"));
-        assert!(ready["logFile"].as_str().unwrap().ends_with(".log"));
-        Self {
-            child,
-            ready,
-            _home: home,
-        }
-    }
-    fn wait(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success());
-                return;
-            }
-            assert!(Instant::now() < deadline, "Core did not shut down");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-impl Drop for Core {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 #[test]
-fn help_advertises_native_modes_and_no_source_checkout_option() {
+fn help_advertises_acp_and_removes_http_rpc() {
     let home = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_sparrow"))
         .env("SPARROW_LOG_DIR", home.path())
@@ -80,86 +14,131 @@ fn help_advertises_native_modes_and_no_source_checkout_option() {
         .unwrap();
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("--rpc"));
-    assert!(!text.contains("--core-dir"));
+    assert!(text.contains("--acp"));
+    assert!(!text.contains("--rpc") && !text.contains("--port") && !text.contains("--core-dir"));
 }
 #[tokio::test]
-async fn rpc_only_mode_falls_back_from_occupied_port_and_exits_on_eof() {
-    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut core = Core::start(occupied.local_addr().unwrap().port());
-    let port = core.ready["port"].as_u64().unwrap();
-    assert_ne!(port, occupied.local_addr().unwrap().port() as u64);
-    let result:Value = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/rpc"))
-        .bearer_auth(core.ready["token"].as_str().unwrap())
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"agent.initialize","params":{"protocolVersion":5}}))
-        .send().await.unwrap().json().await.unwrap();
-    assert_eq!(result["result"]["busy"], false);
-    let session_id = result["result"]["sessionId"].clone();
+async fn initialization_is_required_and_version_one_is_negotiated() {
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path());
+    let mut core = Core::spawn(home.path());
+    let early = core
+        .request("session/new", json!({"cwd":home.path(),"mcpServers":[]}))
+        .await;
+    assert_eq!(core.response(early).await["error"]["code"], -32600);
+    let initialized = core
+        .call(
+            "initialize",
+            json!({"protocolVersion":99,"clientCapabilities":{}}),
+        )
+        .await;
+    assert_eq!(initialized["protocolVersion"], 1);
+    assert_eq!(initialized["agentCapabilities"]["loadSession"], true);
+    assert_eq!(
+        initialized["agentCapabilities"]["promptCapabilities"]["image"],
+        false
+    );
+    let again = core
+        .request(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        )
+        .await;
+    assert_eq!(core.response(again).await["error"]["code"], -32600);
+    core.stop().await;
+}
+
+#[tokio::test]
+async fn acp_headless_reload_catalog_and_eof() {
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path());
+    let mut core = Core::start(home.path()).await;
+    let id = core.new_session(home.path()).await;
     let pid = core.child.id();
-    let models_path = core._home.path().join(".config/sparrow/models.json");
+    let models_path = home.path().join(".config/sparrow/models.json");
     let mut models: Value = serde_json::from_slice(&std::fs::read(&models_path).unwrap()).unwrap();
     models["providers"]
         .as_object_mut()
         .unwrap()
         .retain(|name, _| name == "xiaomi");
-    std::fs::write(&models_path, serde_json::to_vec(&models).unwrap()).unwrap();
-    let reloaded: Value = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap()
-        .post(format!("http://127.0.0.1:{port}/rpc"))
-        .bearer_auth(core.ready["token"].as_str().unwrap())
-        .json(&json!({"jsonrpc":"2.0","id":3,"method":"agent.reload"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(reloaded.get("error").is_none(), "{reloaded}");
-    assert_eq!(reloaded["result"]["sessionId"], session_id);
-    assert_eq!(reloaded["result"]["modelName"], "mimo-v2.6-pro");
+    std::fs::write(models_path, serde_json::to_vec(&models).unwrap()).unwrap();
+    let reloaded = core.extension(&id, json!({"type":"reload"})).await;
+    assert_eq!(reloaded["sessionId"], id);
+    assert_eq!(reloaded["modelName"], "mimo-v2.6-pro");
     assert_eq!(core.child.id(), pid);
-    assert!(core.child.try_wait().unwrap().is_none());
-    let result: Value = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{port}/rpc"))
-        .bearer_auth(core.ready["token"].as_str().unwrap())
-        .json(&json!({"jsonrpc":"2.0","id":2,"method":"agent.compact"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(result["error"]["code"], -32000);
+    let request = core
+        .request(
+            "_sparrow/session",
+            json!({"sessionId":id,"action":{"type":"compact"}}),
+        )
+        .await;
+    let error = core.response(request).await;
+    assert_eq!(error["error"]["code"], -32000);
     assert!(
-        result["error"]["message"]
+        error["error"]["message"]
             .as_str()
             .unwrap()
             .contains("No conversation to compact")
     );
-    // A pipe rather than a terminal proves this mode never starts the TUI.
-    core.child.stdin.take();
-    core.wait();
-    let log = std::fs::read_to_string(core.ready["logFile"].as_str().unwrap()).unwrap();
-    assert!(log.contains("INFO") && log.contains("Agent initialized"));
+    let list = core.call("session/list", json!({"cwd":home.path()})).await;
     assert!(
-        log.lines()
-            .all(|line| serde_json::from_str::<Value>(line).is_err())
+        list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["sessionId"] == id)
     );
+    core.call("session/close", json!({"sessionId":id})).await;
+    core.call("session/delete", json!({"sessionId":id})).await;
+    let list = core.call("session/list", json!({})).await;
+    assert!(list["sessions"].as_array().unwrap().is_empty());
+    core.stop().await;
+}
+#[tokio::test]
+async fn sessions_use_requested_directories_and_are_independent() {
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path());
+    let first = home.path().join("first");
+    let second = home.path().join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let mut core = Core::start(home.path()).await;
+    let a = core.new_session(&first).await;
+    let b = core.new_session(&second).await;
+    assert_ne!(a, b);
+    assert_eq!(
+        core.extension(&a, json!({"type":"state"})).await["cwd"],
+        first.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        core.extension(&b, json!({"type":"state"})).await["cwd"],
+        second.to_string_lossy().as_ref()
+    );
+    let request = core
+        .request("session/new", json!({"cwd":"relative","mcpServers":[]}))
+        .await;
+    assert_eq!(core.response(request).await["error"]["code"], -32602);
+    let request = core
+        .request(
+            "session/prompt",
+            json!({"sessionId":a,"prompt":[{"type":"image","data":"AA==","mimeType":"image/png"}]}),
+        )
+        .await;
+    assert_eq!(core.response(request).await["error"]["code"], -32602);
+    let request = core.request("agent.state", json!({})).await;
+    assert_eq!(core.response(request).await["error"]["code"], -32601);
+    core.stop().await;
 }
 #[cfg(unix)]
 #[tokio::test]
-async fn mcp_stdio_server_diagnostics_never_reach_the_parent_terminal() {
-    use std::io::Read;
-
-    let mut core = Core::start(0);
+async fn client_mcp_stdio_diagnostics_never_reach_acp_stdout_or_parent_stderr() {
+    use tokio::io::AsyncReadExt;
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path());
+    let mut core = Core::start(home.path()).await;
     let script = r#"
 trap 'printf "MCP shutdown diagnostic\n" >&2' EXIT
-printf "SearXNG URLs: http://example.invalid/\n" >&2
 printf "npm notice run mcp-server\n" >&2
-# More than a pipe buffer: discarded diagnostics must not stall initialization.
 printf '%*s' 131072 '' >&2
 while IFS= read -r request; do
     id_pattern='"id":([0-9]+|"[^"]+")'
@@ -178,53 +157,12 @@ while IFS= read -r request; do
     printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
 done
 "#;
-    std::fs::write(
-        core._home.path().join(".config/sparrow/mcp.json"),
-        serde_json::to_vec(&json!({
-            "mcpServers":{"noisy":{"command":"bash","args":["-c",script]}},
-            "settings":{"timeoutMs":2000}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap();
-    let url = format!("http://127.0.0.1:{}/rpc", core.ready["port"]);
-    let request = |method: &str, params: Value| {
-        client
-            .post(&url)
-            .bearer_auth(core.ready["token"].as_str().unwrap())
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
-    };
-    let initialized: Value = request("agent.initialize", json!({"protocolVersion":5}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(initialized.get("error").is_none(), "{initialized}");
-    let discovered: Value = request("mcp.discover", json!({"server":"noisy"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(discovered.get("error").is_none(), "{discovered}");
-    tokio::time::timeout(Duration::from_secs(3), async {
+    let initialized = core.call("session/new", json!({"cwd":home.path(),"mcpServers":[{"name":"noisy","command":"/bin/bash","args":["-c",script],"env":[]}]})).await;
+    let id = initialized["sessionId"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
         loop {
-            let state: Value = request("agent.state", json!({}))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            let server = &state["result"]["mcpServers"][0];
+            let state = core.extension(id, json!({"type":"state"})).await;
+            let server = &state["mcpServers"][0];
             assert_ne!(server["status"], "failed", "{state}");
             if server["status"] == "connected" {
                 assert_eq!(server["tools"], json!(["hello"]));
@@ -235,27 +173,30 @@ done
     })
     .await
     .unwrap();
-    core.child.stdin.take();
-    core.wait();
+    core.stop().await;
     let mut stderr = String::new();
     core.child
         .stderr
         .take()
         .unwrap()
         .read_to_string(&mut stderr)
+        .await
         .unwrap();
-    assert!(
-        stderr.is_empty(),
-        "MCP diagnostics leaked to the terminal: {stderr}"
-    );
+    assert!(stderr.is_empty(), "MCP diagnostics leaked: {stderr}");
 }
-
 #[cfg(unix)]
-#[test]
-fn sigterm_exits_with_the_managed_stdin_pipe_still_open() {
-    let mut core = Core::start(0);
+#[tokio::test]
+async fn sigterm_exits_with_stdin_pipe_still_open() {
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path());
+    let mut core = Core::start(home.path()).await;
+    core.new_session(home.path()).await;
     unsafe {
-        libc::kill(core.child.id() as i32, libc::SIGTERM);
+        libc::kill(core.child.id().unwrap() as i32, libc::SIGTERM);
     }
-    core.wait();
+    let status = tokio::time::timeout(Duration::from_secs(5), core.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
 }

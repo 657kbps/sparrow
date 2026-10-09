@@ -32,6 +32,9 @@ pub struct ContextUsage {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Message {
+    /// Stable timeline identity. Older snapshots use adapter-generated legacy IDs.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub role: String,
     pub text: String,
     pub display_text: Option<String>,
@@ -55,7 +58,7 @@ pub struct Message {
     pub usage: Option<super::model::Usage>,
 }
 impl Message {
-    /// Human-readable tool output for UI/RPC and compression, not wire content.
+    /// Human-readable tool output for UI, protocol adapters and compression.
     pub fn result_text(&self) -> String {
         match &self.structured {
             Some(value) if self.text.is_empty() => value.to_string(),
@@ -65,6 +68,7 @@ impl Message {
     }
     pub fn user(text: String) -> Self {
         Self {
+            id: uuid::Uuid::new_v4().to_string(),
             role: "user".into(),
             text,
             started_at: now(),
@@ -73,6 +77,7 @@ impl Message {
     }
     pub fn assistant() -> Self {
         Self {
+            id: uuid::Uuid::new_v4().to_string(),
             role: "assistant".into(),
             started_at: now(),
             ..Self::default()
@@ -546,6 +551,10 @@ impl Store {
     ) -> Result<()> {
         self.save_inner(session, Some(cancel), false).await
     }
+    /// Explicitly created external sessions must be loadable before the first prompt.
+    pub async fn save_created(&self, session: &Session) -> Result<()> {
+        self.save_inner(session, None, true).await
+    }
     /// A rewind persists its truncated record even when it emptied the
     /// conversation: the saved snapshot must not outlive the rolled-back history.
     pub async fn save_rewound(&self, session: &Session) -> Result<()> {
@@ -810,6 +819,63 @@ impl Store {
             "Invalid message role"
         );
         Ok(session)
+    }
+    /// Read catalog metadata across project stores without restoring or running a session.
+    pub async fn catalog(home: &Path) -> Result<Vec<(SessionSummary, PathBuf, PathBuf)>> {
+        let root = home.join(".local/share/sparrow/sessions");
+        let mut directories = match tokio::fs::read_dir(root).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(error) => return Err(error.into()),
+        };
+        let mut catalog = vec![];
+        while let Some(entry) = directories.next_entry().await? {
+            if !entry.file_type().await?.is_dir() {
+                continue;
+            }
+            let mut files = tokio::fs::read_dir(entry.path()).await?;
+            let mut found = None;
+            while let Some(file) = files.next_entry().await? {
+                if file.path().extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                let path = file.path();
+                let Ok(Ok(session)) =
+                    tokio::task::spawn_blocking(move || read_snapshot(&path)).await
+                else {
+                    continue;
+                };
+                let owner = if session.owner.is_empty() {
+                    session.cwd
+                } else {
+                    session.owner
+                };
+                let store = Self::new(home, Path::new(&owner));
+                if store.directory == entry.path() {
+                    found = Some(store);
+                    break;
+                }
+            }
+            let Some(store) = found else {
+                continue;
+            };
+            for summary in store.list().await? {
+                if let Ok(session) = store.read(&summary.id).await {
+                    let owner = if session.owner.is_empty() {
+                        session.cwd.clone()
+                    } else {
+                        session.owner
+                    };
+                    catalog.push((summary, PathBuf::from(session.cwd), PathBuf::from(owner)));
+                }
+            }
+        }
+        catalog.sort_by(|a, b| {
+            b.0.updated_at
+                .total_cmp(&a.0.updated_at)
+                .then(a.0.id.cmp(&b.0.id))
+        });
+        Ok(catalog)
     }
     pub async fn list(&self) -> Result<Vec<SessionSummary>> {
         let mut entries = match tokio::fs::read_dir(&self.directory).await {

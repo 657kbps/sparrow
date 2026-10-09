@@ -122,7 +122,14 @@ impl Service {
                         .retry_model(at, cancel, || {
                             let body = body.clone();
                             let provider = &provider;
+                            let attempt = uuid::Uuid::new_v4().to_string();
                             async move {
+                                {
+                                    let mut data = self.shared.data.lock().await;
+                                    data.as_mut().context("Agent unavailable")?.session.messages
+                                        [at]
+                                        .id = attempt.clone();
+                                }
                                 let mut last_update = Instant::now();
                                 model::stream_response(
                                     &self.shared.client,
@@ -132,6 +139,7 @@ impl Service {
                                     cancel,
                                     |event| {
                                         let service = self.clone();
+                                        let attempt = attempt.clone();
                                         let refresh =
                                             last_update.elapsed() >= Duration::from_millis(33);
                                         if refresh {
@@ -142,10 +150,35 @@ impl Service {
                                             let active =
                                                 data.as_mut().context("Agent unavailable")?;
                                             active.retry_notices.retain(|(index, _)| *index != at);
-                                            model::apply_event(
-                                                &mut active.session.messages[at],
-                                                &event,
-                                            )?;
+                                            let message = &mut active.session.messages[at];
+                                            let old_text = message.text.len();
+                                            let old_reasoning = message.reasoning.len();
+                                            let replace = match &event {
+                                                model::StreamEvent::Content { text, reasoning } => {
+                                                    !text.starts_with(&message.text)
+                                                        || !reasoning
+                                                            .starts_with(&message.reasoning)
+                                                }
+                                                _ => false,
+                                            };
+                                            model::apply_event(message, &event)?;
+                                            if service.shared.events.receiver_count() > 0
+                                                && (replace
+                                                    || message.text.len() != old_text
+                                                    || message.reasoning.len() != old_reasoning)
+                                            {
+                                                service.emit(crate::core::Event::Content {
+                                                    index: at,
+                                                    attempt,
+                                                    replace,
+                                                    text: message.text
+                                                        [if replace { 0 } else { old_text }..]
+                                                        .to_owned(),
+                                                    reasoning: message.reasoning
+                                                        [if replace { 0 } else { old_reasoning }..]
+                                                        .to_owned(),
+                                                });
+                                            }
                                             if refresh {
                                                 service.changed();
                                             }
@@ -184,6 +217,7 @@ impl Service {
                         .await
                         .context("Cannot save model response before executing tools")?;
                     active.store.save_run(&active.session.id, &run).await?;
+                    self.emit_message(at, &active.session.messages[at]);
                     self.changed();
                 }
                 AgentRunStep::CallTools { calls } => {
@@ -214,6 +248,11 @@ impl Service {
                         let active = data.as_mut().context("Agent unavailable")?;
                         active.session.messages.extend(feedback);
                         active.store.save(&active.session).await?;
+                        for (index, message) in
+                            active.session.messages.iter().enumerate().skip(first)
+                        {
+                            self.emit_message(index, message);
+                        }
                         self.changed();
                     } else {
                         let intentions = calls

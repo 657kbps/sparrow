@@ -10,7 +10,7 @@ use crate::{
         session::ToolCall,
     },
     logging::{Level, log},
-    protocol::{PermissionRequest, PermissionScope},
+    protocol::{PermissionDecision, PermissionRequest, PermissionScope},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ pub(super) struct PermissionState {
 }
 
 struct PermissionReply {
-    decision: String,
+    decision: PermissionDecision,
     reason: Option<String>,
 }
 
@@ -102,6 +102,10 @@ impl Service {
                 rule,
                 reply: send,
             });
+            self.emit(crate::core::Event::Permission {
+                call_id: call.id.clone(),
+                request: active.permissions.pending.as_ref().unwrap().request.clone(),
+            });
             self.changed();
             active.config.permission_timeout_ms
         };
@@ -124,7 +128,7 @@ impl Service {
                 receive.await.context("Permission confirmation interrupted")?
             },
         };
-        if response.decision == "deny" {
+        if response.decision == PermissionDecision::Deny {
             bail!(
                 "Permission denied by user{}",
                 response
@@ -136,7 +140,12 @@ impl Service {
         Ok(())
     }
 
-    pub(super) async fn respond(&self, params: &Value) -> Result<()> {
+    pub(super) async fn respond(
+        &self,
+        id: &str,
+        decision: PermissionDecision,
+        reason: Option<String>,
+    ) -> Result<()> {
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
         ensure!(
@@ -144,21 +153,20 @@ impl Service {
                 .permissions
                 .pending
                 .as_ref()
-                .is_some_and(|p| p.request.id == params["id"].as_str().unwrap_or("")),
+                .is_some_and(|p| p.request.id == id),
             "Permission request is no longer active"
         );
-        let decision = params["decision"].as_str().context("Missing decision")?;
         let pending = active.permissions.pending.take().unwrap();
         pending
             .reply
             .send(PermissionReply {
-                decision: decision.into(),
-                reason: params["reason"].as_str().map(|r| r.trim().to_owned()),
+                decision,
+                reason: reason.map(|r| r.trim().to_owned()),
             })
             .map_err(|_| anyhow::anyhow!("Permission request is no longer active"))?;
         // Commit the session rule under the same lock as the reply, before any
         // later authorization can publish another request for this rule.
-        if decision == "allow_session" {
+        if decision == PermissionDecision::AllowSession {
             active.permissions.rules.push(pending.rule);
         }
         self.changed();

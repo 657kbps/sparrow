@@ -1336,7 +1336,8 @@ async fn manual_compaction_ignores_automatic_settings_and_preserves_saved_histor
             .all(|i| i.kind != crate::protocol::ItemKind::Notice
                 || i.status.as_deref() == Some("worked"))
     );
-    crate::rpc::dispatch(&service, "agent.compact", None)
+    service
+        .execute(crate::core::Operation::Compact)
         .await
         .unwrap();
     wait_idle(&service).await;
