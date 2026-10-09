@@ -427,3 +427,118 @@ async fn authentication_timeout_and_cancellation_leave_locked_cache_unchanged() 
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
+
+/// Codex identity headers must match the body's `prompt_cache_key`, including
+/// pi's `session-id` and `x-client-request-id` as well as Rig's `session_id`.
+#[tokio::test]
+async fn chatgpt_requests_pin_one_prompt_cache_scope_per_conversation() {
+    let home = tempfile::tempdir().unwrap();
+    config::load(home.path()).await.unwrap();
+    cache(&auth::path(home.path()), "account-a");
+    let requests = Arc::new(Mutex::new(Vec::<(HeaderMap, Value)>::new()));
+    let captured = requests.clone();
+    let app = Router::new().route(
+        "/codex/responses",
+        post(
+            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().await.push((headers, body));
+                    let event = completed(vec![answer("answer", "done")]);
+                    ([("content-type", "text/event-stream")], sse(&[event]))
+                }
+            },
+        ),
+    );
+    let fixture = fixture(home.path(), app, true).await;
+    assert_eq!(fixture.provider.api, "openai-codex-responses");
+    let store = Store::new(home.path(), home.path());
+    let mut session = Session::new(home.path(), &fixture.selection, "instructions".into());
+    let first_id = session.id.clone();
+    let mut expected_ids = Vec::new();
+    for text in ["first", "second", "resumed", "new conversation"] {
+        if text == "resumed" {
+            session = store.load(Some(&first_id)).await.unwrap().unwrap();
+            assert_eq!(session.id, first_id);
+        } else if text == "new conversation" {
+            session = Session::new(home.path(), &fixture.selection, "instructions".into());
+            assert_ne!(session.id, first_id);
+        }
+        expected_ids.push(session.id.clone());
+        let mut provider = fixture.provider.clone();
+        if text == "new conversation" {
+            // An explicitly supplied access token must pin the same header too.
+            provider.api_key = Some("explicit-access-token".into());
+        }
+        session.messages.push(Message::user(text.into()));
+        let output = Arc::new(Mutex::new(Message::assistant()));
+        stream_response(
+            &reqwest::Client::new(),
+            &provider,
+            request(&session, &fixture.selection, &provider),
+            timeouts(2000, Some(2000)),
+            &CancellationToken::new(),
+            |event| {
+                let output = output.clone();
+                async move { apply_event(&mut *output.lock().await, &event) }
+            },
+        )
+        .await
+        .unwrap();
+        let mut output = output.lock().await.clone();
+        output.finished_at = Some(now());
+        session.messages.push(output);
+        store.save(&session).await.unwrap();
+    }
+    let requests = requests.lock().await;
+    assert_eq!(requests.len(), 4);
+    for ((headers, body), expected_id) in requests.iter().zip(&expected_ids) {
+        for name in ["session_id", "session-id", "x-client-request-id"] {
+            assert_eq!(headers[name], expected_id.as_str());
+        }
+        assert_eq!(body["prompt_cache_key"], json!(expected_id));
+    }
+}
+
+/// Pinning a conversation's scope must not add a header to dialects that send
+/// none of their own.
+#[tokio::test]
+async fn responses_requests_besides_chatgpt_carry_no_session_header() {
+    let home = tempfile::tempdir().unwrap();
+    let headers = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+    let captured = headers.clone();
+    let app = Router::new().route(
+        "/responses",
+        post(move |headers: HeaderMap| {
+            let captured = captured.clone();
+            async move {
+                captured.lock().await.push(headers);
+                let event = completed(vec![answer("answer", "done")]);
+                ([("content-type", "text/event-stream")], sse(&[event]))
+            }
+        }),
+    );
+    let fixture = fixture(home.path(), app, false).await;
+    assert_eq!(fixture.provider.api, "openai-responses");
+    let mut session = Session::new(home.path(), &fixture.selection, "instructions".into());
+    session.messages.push(Message::user("hello".into()));
+    let output = Arc::new(Mutex::new(Message::assistant()));
+    stream_response(
+        &reqwest::Client::new(),
+        &fixture.provider,
+        request(&session, &fixture.selection, &fixture.provider),
+        timeouts(2000, Some(2000)),
+        &CancellationToken::new(),
+        |event| {
+            let output = output.clone();
+            async move { apply_event(&mut *output.lock().await, &event) }
+        },
+    )
+    .await
+    .unwrap();
+    let headers = headers.lock().await;
+    assert_eq!(headers.len(), 1);
+    for name in ["session_id", "session-id", "x-client-request-id"] {
+        assert!(!headers[0].contains_key(name));
+    }
+}

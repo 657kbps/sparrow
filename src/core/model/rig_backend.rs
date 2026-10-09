@@ -189,6 +189,7 @@ async fn client(
     client: &reqwest::Client,
     provider: &Provider,
     name: &str,
+    cache_scope: Option<&str>,
     timeouts: Timeouts,
 ) -> Result<(OpenAI, String)> {
     let mut identity = super::super::config::credential(provider.api_key.as_deref())?;
@@ -232,10 +233,14 @@ async fn client(
     // The cache/environment may change while this request is running. Replay
     // and persisted state must use the identity of the actual resolved credential.
     let request_source = fingerprint(provider, name, identity.as_deref());
-    Ok((
-        config.connect(super::rig_http::TimedClient::new(client.clone(), timeouts)),
-        request_source,
-    ))
+    // Only Codex uses the session header as the conversation's cache scope.
+    let session = if provider.api == "openai-codex-responses" {
+        cache_scope
+    } else {
+        None
+    };
+    let timed = super::rig_http::TimedClient::new(client.clone(), timeouts).with_session(session);
+    Ok((config.connect(timed), request_source))
 }
 
 pub(super) async fn run<F, Fut>(
@@ -255,7 +260,13 @@ where
         _ = cancel.cancelled() => bail!("Generation cancelled"),
         result = tokio::time::timeout(
             timeouts.response,
-            client(client_http, provider, &request.provider_name, timeouts),
+            client(
+                client_http,
+                provider,
+                &request.provider_name,
+                request.cache_key.as_deref(),
+                timeouts,
+            ),
         ) => result.context("Authentication timed out")??,
     };
     let body = project_with_source(&request, provider, &request_source)?;

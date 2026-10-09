@@ -4,8 +4,8 @@ use super::Timeouts;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use rig_core::http_client::{
-    BoxedStream, Error, HttpClientExt, LazyBody, MultipartForm, Request, Response, Result,
-    StreamingResponse,
+    BoxedStream, Error, HeaderValue, HttpClientExt, LazyBody, MultipartForm, Request, Response,
+    Result, StreamingResponse,
 };
 use std::{future::Future, time::Duration};
 
@@ -23,12 +23,36 @@ impl std::error::Error for DeadlineExceeded {}
 pub(super) struct TimedClient {
     inner: rig_reqwest::ReqwestClient,
     timeouts: Timeouts,
+    session: Option<HeaderValue>,
 }
 impl TimedClient {
     pub(super) fn new(client: reqwest::Client, timeouts: Timeouts) -> Self {
         Self {
             inner: client.into(),
             timeouts,
+            session: None,
+        }
+    }
+
+    /// Pin Codex conversation identity to the body's prompt-cache key. Match
+    /// pi's stable `session-id` and `x-client-request-id` headers, while retaining
+    /// Rig's `session_id` spelling with the same value. The backend may use more
+    /// than the body key for cache routing. Only Codex clients enable this;
+    /// requests without Rig's session header are left alone.
+    pub(super) fn with_session(mut self, session: Option<&str>) -> Self {
+        self.session = session.and_then(|session| HeaderValue::from_str(session).ok());
+        self
+    }
+}
+
+/// Replace Rig's rotating identity and add pi's stable Codex headers. HTTP
+/// header names `session_id` and `session-id` are distinct, not aliases.
+fn pin_session<T>(request: &mut Request<T>, session: Option<&HeaderValue>) {
+    if let Some(session) = session
+        && request.headers().contains_key("session_id")
+    {
+        for name in ["session_id", "session-id", "x-client-request-id"] {
+            request.headers_mut().insert(name, session.clone());
         }
     }
 }
@@ -70,29 +94,32 @@ async fn unary<U: Send + 'static>(
 impl HttpClientExt for TimedClient {
     fn send<T, U>(
         &self,
-        request: Request<T>,
+        mut request: Request<T>,
     ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + Send + 'static
     where
         T: Into<Bytes> + Send,
         U: From<Bytes> + Send + 'static,
     {
+        pin_session(&mut request, self.session.as_ref());
         unary(self.inner.send(request), self.timeouts)
     }
 
     fn send_multipart<U>(
         &self,
-        request: Request<MultipartForm>,
+        mut request: Request<MultipartForm>,
     ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + Send + 'static
     where
         U: From<Bytes> + Send + 'static,
     {
+        pin_session(&mut request, self.session.as_ref());
         unary(self.inner.send_multipart(request), self.timeouts)
     }
 
-    async fn send_streaming<T>(&self, request: Request<T>) -> Result<StreamingResponse>
+    async fn send_streaming<T>(&self, mut request: Request<T>) -> Result<StreamingResponse>
     where
         T: Into<Bytes> + Send,
     {
+        pin_session(&mut request, self.session.as_ref());
         let response = with_deadline(
             Some(self.timeouts.response),
             self.inner.send_streaming(request),
@@ -123,3 +150,7 @@ impl HttpClientExt for TimedClient {
         }))
     }
 }
+
+#[cfg(test)]
+#[path = "rig_http_test.rs"]
+mod tests;
