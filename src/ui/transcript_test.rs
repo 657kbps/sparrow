@@ -461,3 +461,146 @@ fn a_single_logical_line_can_scroll_past_u16_max_visual_rows() {
         .unwrap();
     assert!(screen(&terminal).contains("TAIL"));
 }
+
+#[test]
+fn hidden_band_rows_stay_blank_below_the_conversation_instead_of_sliding_it() {
+    let mut app = app();
+    app.state.busy = true;
+    app.state.items = vec![item(
+        "assistant",
+        &(0..400)
+            .map(|i| format!("line-{i:03} "))
+            .collect::<String>(),
+    )];
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| {
+            render::render_frame(frame, &mut app);
+        })
+        .unwrap();
+    let running = screen(&terminal);
+    let band = running
+        .lines()
+        .position(|line| line.contains("..."))
+        .unwrap();
+    // The turn ends with nothing new to show: the rows the band hands back stay blank
+    // below the conversation instead of sliding the messages the user is reading down.
+    let mut idle = app.state.clone();
+    idle.busy = false;
+    app.update(Update::State(idle));
+    terminal
+        .draw(|frame| {
+            render::render_frame(frame, &mut app);
+        })
+        .unwrap();
+    let finished = screen(&terminal);
+    assert_eq!(
+        finished.lines().take(band).collect::<Vec<_>>(),
+        running.lines().take(band).collect::<Vec<_>>()
+    );
+    assert!(finished.lines().nth(band).unwrap().trim().is_empty());
+    assert!(finished.lines().nth(band + 1).unwrap().trim().is_empty());
+}
+
+#[test]
+fn new_rows_spend_the_reserved_band_rows_before_the_conversation_moves() {
+    let area = Rect::new(0, 0, 80, 10);
+    let state = AgentState {
+        items: vec![item(
+            "assistant",
+            &(0..200)
+                .map(|i| format!("line-{i:03} "))
+                .collect::<String>(),
+        )],
+        ..app().state
+    };
+    let run = |band_rows: u16| {
+        let mut cache = TranscriptCache::default();
+        let mut scroll = 0;
+        // First frame with the band visible, then the band gives its rows back.
+        cache.update_with_local_messages(
+            &state,
+            &[],
+            None,
+            Rect::new(0, 0, 80, 8),
+            band_rows,
+            &mut scroll,
+        );
+        cache.update_with_local_messages(&state, &[], None, area, band_rows, &mut scroll);
+        let before = cache.start(scroll, 10);
+        let mut grown = state.clone();
+        grown.items[0].text.push_str(&"more ".repeat(40));
+        cache.invalidate();
+        cache.update_with_local_messages(&grown, &[], None, area, band_rows, &mut scroll);
+        (before, cache.start(scroll, 10))
+    };
+    let (pinned, after_pinned) = run(0);
+    let (rested, after_rested) = run(2);
+    // New content fills the rows the band left before the conversation scrolls on; from
+    // there the tail follows as it always did.
+    assert_eq!(rested, pinned + 2);
+    assert!(after_rested > rested);
+    assert_eq!(after_rested, after_pinned);
+}
+
+#[test]
+fn viewport_shrink_bounds_slack_and_preserves_scroll_and_expansion_anchors() {
+    let state = AgentState {
+        items: vec![item("notice", &format!("{}TAIL", "line\n".repeat(98)))],
+        ..app().state
+    };
+    let area = Rect::new(0, 0, 80, 10);
+    let small = Rect::new(0, 0, 80, 1);
+    for (mut scroll, anchor) in [(3, false), (0, true)] {
+        let mut cache = TranscriptCache::default();
+        let mut initial_scroll = 0;
+        cache.update_with_local_messages(
+            &state,
+            &[],
+            None,
+            Rect::new(0, 0, 80, 8),
+            2,
+            &mut initial_scroll,
+        );
+        cache.update_with_local_messages(&state, &[], None, area, 2, &mut initial_scroll);
+        assert_eq!(cache.slack, 2);
+        let before = cache.start(scroll, 10);
+        cache.anchor = anchor;
+
+        cache.update_with_local_messages(&state, &[], None, small, 2, &mut scroll);
+        assert_eq!(cache.slack, 0);
+        assert_eq!(cache.start(scroll, 1), before);
+
+        // One row above the bottom should show the tail, not stale blank band rows.
+        scroll = 1;
+        let mut terminal = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        for _ in 0..2 {
+            cache.update_with_local_messages(&state, &[], None, small, 2, &mut scroll);
+            terminal
+                .draw(|frame| cache.draw(frame, small, scroll))
+                .unwrap();
+            assert!(screen(&terminal).contains("TAIL"));
+        }
+    }
+}
+
+#[test]
+fn smaller_band_budget_bounds_slack_without_moving_scrolled_content() {
+    let state = AgentState {
+        items: vec![item("notice", &"line\n".repeat(100))],
+        ..app().state
+    };
+    let mut cache = TranscriptCache::default();
+    let mut scroll = 0;
+    let area = Rect::new(0, 0, 80, 10);
+    cache.update_with_local_messages(&state, &[], None, Rect::new(0, 0, 80, 8), 2, &mut scroll);
+    cache.update_with_local_messages(&state, &[], None, area, 2, &mut scroll);
+    assert_eq!(cache.slack, 2);
+    scroll = 3;
+    let before = cache.start(scroll, 10);
+
+    cache.update_with_local_messages(&state, &[], None, area, 0, &mut scroll);
+    assert_eq!(cache.slack, 0);
+    assert_eq!(scroll, 1);
+    assert_eq!(cache.start(scroll, 10), before);
+}

@@ -321,34 +321,6 @@ fn queue_list_replaces_history_navigation_and_can_steer_during_permission_waits(
 }
 
 #[test]
-fn working_line_keeps_a_reserved_blank_row_below_the_message_list() {
-    let mut app = app();
-    app.state.busy = true;
-    app.state.items = vec![
-        serde_json::from_value(serde_json::json!({
-            "kind": "assistant",
-            // Taller than the viewport, so the transcript is anchored to its bottom.
-            "text": format!("{}end-marker", "word ".repeat(400))
-        }))
-        .unwrap(),
-    ];
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    terminal
-        .draw(|frame| render::render(frame, &mut app))
-        .unwrap();
-    let buffer = terminal.backend().buffer();
-    let working = (0..buffer.area.height)
-        .find(|&y| row(buffer, y).contains("..."))
-        .unwrap();
-    // One blank row reserved above the working line, then the blank row the message
-    // block already ends with, then the last wrapped row of the message.
-    assert_eq!(working, app.message_area.bottom() + 1);
-    assert_blank(buffer, working - 1);
-    assert_blank(buffer, working - 2);
-    assert!(row(buffer, working - 3).contains("end-marker"));
-}
-
-#[test]
 fn working_and_collapsed_queue_share_a_band_with_blank_rows_and_click_to_open() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = app();
@@ -371,16 +343,15 @@ fn working_and_collapsed_queue_share_a_band_with_blank_rows_and_click_to_open() 
         .unwrap();
     let band = app.queue.heading_area;
     let buffer = terminal.backend().buffer();
-    // The band reserves its own blank row above the message block's trailing blank
-    // row, so the last message never touches the working line.
-    assert_eq!(band.y, app.message_area.bottom() + 1);
+    // The band follows the viewport directly: the only blank row above it is the
+    // one the last message block already ends with, not an extra reserved row.
+    assert_eq!(band.y, app.message_area.bottom());
     assert_eq!(band.right(), 78);
     assert_blank(buffer, band.y - 1);
-    assert_blank(buffer, band.y - 2);
     assert_blank(buffer, band.y + 1);
-    // Taller than the viewport, so the last wrapped row sits three rows above the
-    // band: two blank rows, then the band itself.
-    assert!(row(buffer, band.y - 3).contains("end-marker"));
+    // Taller than the viewport, so the last wrapped row sits two rows above the
+    // band: one blank row from the message block, then the band itself.
+    assert!(row(buffer, band.y - 2).contains("end-marker"));
     assert!(row(buffer, band.y).ends_with("[+] 6 messages queued  "));
     assert!(row(buffer, band.y).contains("..."));
     assert_eq!(buffer[(band.x, band.y)].fg, Color::Cyan);

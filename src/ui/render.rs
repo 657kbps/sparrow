@@ -91,10 +91,11 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         // Same band rules as the conversation view. A single row above the popup stays
         // with the messages instead of becoming a lone band.
         let band = StatusBand::reserve(transcript.height, transcript.height > 1, 0);
+        let resting = StatusBand::resting_rows(transcript.height);
         transcript.height = transcript.height.saturating_sub(band.reserved());
         let band_area = Rect::new(
             area.x + area.width.min(super::HORIZONTAL_PADDING),
-            transcript.bottom() + band.gap_above,
+            transcript.bottom(),
             area.width.saturating_sub(super::HORIZONTAL_PADDING * 2),
             band.height,
         );
@@ -104,6 +105,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             &app.diagnostics,
             app.help.as_ref(),
             transcript,
+            resting,
             &mut app.scroll_from_bottom,
         );
         app.cache.draw(frame, transcript, app.scroll_from_bottom);
@@ -124,10 +126,11 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     let has_status = working || !app.queue.messages.is_empty();
     let available = layout.transcript.height;
     let band = StatusBand::reserve(available, has_status, app.queue.height());
+    let resting = StatusBand::resting_rows(available);
     layout.transcript.height = available.saturating_sub(band.reserved());
     let status_area = Rect::new(
         layout.transcript.x + layout.transcript.width.min(super::HORIZONTAL_PADDING),
-        layout.transcript.bottom() + band.gap_above,
+        layout.transcript.bottom(),
         layout
             .transcript
             .width
@@ -162,6 +165,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         &app.diagnostics,
         app.help.as_ref(),
         layout.transcript,
+        resting,
         &mut app.scroll_from_bottom,
     );
     app.cache
@@ -188,14 +192,11 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
 
 /// Rows the working band and the queue list take out of the transcript viewport.
 ///
-/// Message blocks end with their own blank row, so the band also reserves a blank row
-/// of its own above it: the last message never touches the working line. Short
-/// terminals shrink the queue list first, then the row below the band, never the
-/// input panel.
+/// Message blocks end with their own blank row, so the band sits directly on the
+/// viewport and only reserves one blank row below it. Short terminals shrink the queue
+/// list first, then that row, never the input panel.
 #[derive(Default)]
 struct StatusBand {
-    /// Blank row between the viewport and the band.
-    gap_above: u16,
     /// The band row itself: the working line and the queue heading.
     height: u16,
     /// Blank row between the band and the queue list or the input panel.
@@ -207,12 +208,9 @@ struct StatusBand {
 impl StatusBand {
     fn reserve(available: u16, visible: bool, queue: u16) -> Self {
         let height = u16::from(visible && available > 0);
-        let gap_above = u16::from(visible && available > height);
-        let queue = queue.min(available.saturating_sub(height + gap_above + 1));
-        let gap_below =
-            u16::from(visible && available.saturating_sub(height + gap_above + queue) > 1);
+        let queue = queue.min(available.saturating_sub(height + 1));
+        let gap_below = u16::from(visible && available.saturating_sub(height + queue) > 1);
         Self {
-            gap_above,
             height,
             gap_below,
             queue,
@@ -220,7 +218,14 @@ impl StatusBand {
     }
 
     fn reserved(&self) -> u16 {
-        self.gap_above + self.height + self.gap_below + self.queue
+        self.height + self.gap_below + self.queue
+    }
+
+    /// Rows the band occupies while it is visible. The conversation may keep the same
+    /// number blank below itself once the band goes away, so the messages it shares the
+    /// viewport with do not slide down.
+    fn resting_rows(available: u16) -> u16 {
+        Self::reserve(available, true, 0).reserved()
     }
 }
 
