@@ -138,6 +138,18 @@ async fn responses_tool_loop_resizes_new_images_and_never_executes_incomplete_ca
                 .unwrap();
             assert!(!tool.is_error);
             assert_eq!(tool.images.len(), 1);
+            let output = requests[1]["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "function_call_output")
+                .unwrap();
+            assert_eq!(output["output"][0]["text"], tool.text);
+            assert_eq!(output["output"][1]["type"], "input_image");
+            assert_eq!(
+                output["output"][1]["image_url"], tool.images[0]["image_url"]["url"],
+                "the Read result sent to the model must carry the image payload"
+            );
             let data = tool.images[0]["image_url"]["url"]
                 .as_str()
                 .unwrap()

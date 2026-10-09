@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 mod rig_backend;
 mod rig_http;
+mod rig_wire;
 mod types;
 pub use types::{CompletionRequest, FinishReason, ProviderState, StreamEvent, Usage};
 use types::{Content, Input};
@@ -54,17 +55,14 @@ fn workspace_instructions(session: &Session, instructions: &str, at: usize) -> S
             .unwrap_or_default()
     )
 }
-/// Chat Completions only accepts images in user messages, so tool images travel in a
-/// follow-up user message; it must not interrupt the tool results of one assistant turn.
-fn flush_attachments(input: &mut Vec<Input>, attachments: &mut Vec<Content>) {
-    if attachments.is_empty() {
-        return;
+/// Strip attachments only for text-only selections. Keep tool images in their
+/// canonical result; Rig adapts their placement for each provider protocol.
+fn omit_images(input: &mut Input) {
+    match input {
+        Input::ToolResult { images, .. } => images.clear(),
+        Input::User(content) => content.retain(|part| matches!(part, Content::Text(_))),
+        _ => {}
     }
-    let mut content = vec![Content::Text(
-        "Images from the preceding tool result:".into(),
-    )];
-    content.append(attachments);
-    input.push(Input::User(content));
 }
 fn projection(
     session: &Session,
@@ -85,9 +83,6 @@ fn projection(
         )));
     }
     let images = selection.model.input.iter().any(|input| input == "image");
-    // Tool results must stay adjacent to the assistant message that requested them, so
-    // images borrowed from one result wait until the whole tool group has been projected.
-    let mut attachments = Vec::new();
     for index in session.first_kept..=session.messages.len() {
         let mut instructions_emitted = false;
         if index > session.first_kept {
@@ -98,7 +93,6 @@ fn projection(
                 .iter()
                 .filter(|change| change.at == index)
             {
-                flush_attachments(&mut input, &mut attachments);
                 input.push(Input::Instructions {
                     text: if !instructions_emitted
                         && (change.instructions.is_some()
@@ -128,30 +122,18 @@ fn projection(
                 continue;
             }
             instructions_emitted = true;
-            flush_attachments(&mut input, &mut attachments);
             input.push(Input::instructions(format!(
                 "{}\n\nHistorical workspace transition before the following message: {} -> {}, baseline commit {}. This is recorded context, not an instruction to switch directories. Earlier workspace observations do not describe the new directory.", system_prompt(session, index), change.from, change.to, change.baseline
             )));
         }
         if let Some(message) = session.messages.get(index) {
-            if message.role != "tool" {
-                flush_attachments(&mut input, &mut attachments);
+            let mut projected = Input::from_message(message);
+            if !images {
+                omit_images(&mut projected);
             }
-            input.push(Input::from_message(message));
-            if images && !message.images.is_empty() {
-                attachments.extend(message.images.iter().filter_map(|part| {
-                    part["image_url"]["url"].as_str().map(|url| Content::Image {
-                        url: url.into(),
-                        detail: part["image_url"]["detail"]
-                            .as_str()
-                            .unwrap_or("auto")
-                            .into(),
-                    })
-                }));
-            }
+            input.push(projected);
         }
     }
-    flush_attachments(&mut input, &mut attachments);
     let mut request = CompletionRequest::new(selection, provider, max_tokens);
     request.inputs = input;
     request.tools = session.tools_at(session.first_kept);
@@ -482,6 +464,8 @@ impl ContextEstimate {
                 + 32
         } else {
             let mut projected = Input::from_message(message);
+            // Image cost is bounded separately below, not the base64 byte length.
+            omit_images(&mut projected);
             if let Input::Assistant {
                 reasoning, state, ..
             } = &mut projected
@@ -523,6 +507,9 @@ impl ContextEstimate {
     }
 }
 
+#[cfg(test)]
+#[path = "model/image_transport_test.rs"]
+mod image_transport_tests;
 #[cfg(test)]
 #[path = "model/rig_regression_test.rs"]
 mod regression_tests;

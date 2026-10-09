@@ -9,10 +9,7 @@ use rig_core::{
         AssistantContent, AssistantMessage, Message as RigMessage, ToolFunction, ToolName,
         UserContent,
     },
-    providers::{
-        chatgpt,
-        openai::{OpenAI, OpenAIConfig},
-    },
+    providers::{chatgpt, openai::OpenAIConfig},
     streaming::{Item, StreamEvent as RigEvent},
 };
 use std::collections::HashMap;
@@ -42,6 +39,15 @@ fn fingerprint(provider: &Provider, name: &str, identity: Option<&str>) -> Strin
     )
 }
 
+fn image_part(image: &types::Image) -> rig_core::message::Image {
+    rig_core::message::Image {
+        data: rig_core::message::DocumentSourceKind::Url(image.url.clone()),
+        media_type: None,
+        detail: serde_json::from_value(json!(image.detail)).ok(),
+        native: None,
+    }
+}
+
 pub(super) fn project(request: &CompletionRequest, provider: &Provider) -> Result<RigRequest> {
     project_with_source(request, provider, &source(provider, &request.provider_name))
 }
@@ -69,14 +75,7 @@ fn project_with_source(
                     .iter()
                     .map(|content| match content {
                         Content::Text(text) => UserContent::text(text),
-                        Content::Image { url, .. } => {
-                            UserContent::Image(rig_core::message::Image {
-                                data: rig_core::message::DocumentSourceKind::Url(url.clone()),
-                                media_type: None,
-                                detail: None,
-                                native: None,
-                            })
-                        }
+                        Content::Image(image) => UserContent::Image(image_part(image)),
                     })
                     .collect();
                 messages.push(RigMessage::User { content });
@@ -130,6 +129,7 @@ fn project_with_source(
                 id,
                 text,
                 structured,
+                images,
                 is_error,
             } => {
                 let name = names
@@ -143,6 +143,11 @@ fn project_with_source(
                         value: value.clone(),
                     });
                 }
+                content.extend(
+                    images.iter().map(|image| {
+                        rig_core::message::ToolResultContent::Image(image_part(image))
+                    }),
+                );
                 let result = rig_core::message::ToolResult {
                     call: rig_core::message::CallId::from_wire(id),
                     name: ToolName::new(name)?,
@@ -189,9 +194,7 @@ async fn client(
     client: &reqwest::Client,
     provider: &Provider,
     name: &str,
-    cache_scope: Option<&str>,
-    timeouts: Timeouts,
-) -> Result<(OpenAI, String)> {
+) -> Result<(OpenAIConfig, String)> {
     let mut identity = super::super::config::credential(provider.api_key.as_deref())?;
     let key = identity.clone().unwrap_or_default();
     let dialect = provider.rig_provider.as_deref().unwrap_or(match name {
@@ -233,14 +236,7 @@ async fn client(
     // The cache/environment may change while this request is running. Replay
     // and persisted state must use the identity of the actual resolved credential.
     let request_source = fingerprint(provider, name, identity.as_deref());
-    // Only Codex uses the session header as the conversation's cache scope.
-    let session = if provider.api == "openai-codex-responses" {
-        cache_scope
-    } else {
-        None
-    };
-    let timed = super::rig_http::TimedClient::new(client.clone(), timeouts).with_session(session);
-    Ok((config.connect(timed), request_source))
+    Ok((config, request_source))
 }
 
 pub(super) async fn run<F, Fut>(
@@ -255,7 +251,7 @@ where
     F: FnMut(StreamEvent) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let (client, request_source) = tokio::select! {
+    let (config, request_source) = tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("Generation cancelled"),
         result = tokio::time::timeout(
@@ -264,13 +260,23 @@ where
                 client_http,
                 provider,
                 &request.provider_name,
-                request.cache_key.as_deref(),
-                timeouts,
             ),
         ) => result.context("Authentication timed out")??,
     };
     let body = project_with_source(&request, provider, &request_source)?;
-    let model = client.completion(&request.model);
+    // Only Codex uses the session header as the conversation's cache scope.
+    let session = if provider.api == "openai-codex-responses" {
+        request.cache_key.as_deref()
+    } else {
+        None
+    };
+    let timed =
+        super::rig_http::TimedClient::new(client_http.clone(), timeouts).with_session(session);
+    let wire = super::rig_wire::ConfiguredWire::new(
+        rig_core::providers::openai::wire::OpenAiWire::new(config, &request.model),
+        request.supports_images,
+    );
+    let model = rig_core::driver::Model::new(wire, timed);
     // Rig owns framing; TimedClient bounds headers and raw bytes, not the
     // decoded content events (which may omit lifecycle frames and keepalives).
     let mut stream = model.stream(body).map_err(safe_error)?;

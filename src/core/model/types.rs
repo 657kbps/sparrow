@@ -18,9 +18,25 @@ pub struct ProviderState {
     pub items: Vec<Value>,
 }
 #[derive(Clone, Debug, Serialize)]
+pub struct Image {
+    pub url: String,
+    pub detail: String,
+}
+impl Image {
+    fn from_part(part: &Value) -> Option<Self> {
+        Some(Self {
+            url: part["image_url"]["url"].as_str()?.into(),
+            detail: part["image_url"]["detail"]
+                .as_str()
+                .unwrap_or("auto")
+                .into(),
+        })
+    }
+}
+#[derive(Clone, Debug, Serialize)]
 pub enum Content {
     Text(String),
-    Image { url: String, detail: String },
+    Image(Image),
 }
 #[derive(Clone, Debug, Serialize)]
 pub enum Input {
@@ -40,6 +56,7 @@ pub enum Input {
         id: String,
         text: String,
         structured: Option<Value>,
+        images: Vec<Image>,
         is_error: bool,
     },
 }
@@ -50,6 +67,8 @@ pub struct CompletionRequest {
     pub inputs: Vec<Input>,
     pub tools: Vec<Declaration>,
     pub max_output_tokens: u64,
+    /// Resolved Sparrow catalog/config capability, not Rig's model-name guess.
+    pub supports_images: bool,
     pub reasoning: Option<String>,
     pub cache_key: Option<String>,
 }
@@ -126,9 +145,20 @@ impl Input {
                 id: message.tool_call_id.clone(),
                 text: message.text.clone(),
                 structured: message.structured.clone(),
+                images: message.images.iter().filter_map(Image::from_part).collect(),
                 is_error: message.is_error,
             },
-            _ => Self::user(message.text.clone()),
+            _ => Self::User(
+                std::iter::once(Content::Text(message.text.clone()))
+                    .chain(
+                        message
+                            .images
+                            .iter()
+                            .filter_map(Image::from_part)
+                            .map(Content::Image),
+                    )
+                    .collect(),
+            ),
         }
     }
 }
@@ -140,6 +170,7 @@ impl CompletionRequest {
             inputs: Vec::new(),
             tools: Vec::new(),
             max_output_tokens,
+            supports_images: selection.model.input.iter().any(|input| input == "image"),
             reasoning: selection
                 .model
                 .reasoning_effort(&selection.thinking)
