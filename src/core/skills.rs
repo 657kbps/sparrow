@@ -26,6 +26,13 @@ use std::{
 /// Prefix of the explicit activation command, as in pi's `/skill:name`.
 pub const COMMAND: &str = "/skill:";
 
+/// The user-level skill root beside the configuration. The permission system
+/// pre-allows reading it (see `core::permissions`), so the spelling lives here
+/// only once.
+pub fn user_root(home: &Path) -> PathBuf {
+    home.join(".config/sparrow/skills")
+}
+
 /// File declaring a directory as one skill.
 pub const SKILL_FILE: &str = "SKILL.md";
 
@@ -187,7 +194,7 @@ pub async fn load(home: &Path, cwd: &Path) -> Discovery {
     let mut discovery = Discovery::default();
     let mut budget = MAX_DIRECTORIES;
     let mut locations = vec![
-        (home.join(".config/sparrow/skills"), RootMarkdown::Discover),
+        (user_root(home), RootMarkdown::Discover),
         (home.join(".agents/skills"), RootMarkdown::Ignore),
         (cwd.join(".sparrow/skills"), RootMarkdown::Discover),
     ];

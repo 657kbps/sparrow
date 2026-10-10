@@ -393,6 +393,8 @@ The `permission` field in `config.json` controls tool-call permissions with fine
 
 Three policies: `allow` (auto-approve), `ask` (prompt for confirmation), `deny` (silently reject).
 
+Reading `~/.config/sparrow/skills/` is allowed by default: it is Sparrow's own instruction root, so it never crosses the `external_directory` boundary and never prompts. Symbolic links only inherit this allowance when their resolved target remains inside that root. A rule naming the directory explicitly can still restrict it, and writes there follow the normal rules.
+
 The rule engine and the shell-command analysis pipeline follow [pi-permission-system](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-permission-system):
 the last matching rule decides, the most restrictive rule wins across surfaces (`deny` > `ask` > `allow`), every command in a shell chain is evaluated on its own, and anything the analyzer cannot prove — an unparseable command, or an indirection wrapper such as `sudo` or `bash -c` — fails closed to `ask` rather than running ungated.
 

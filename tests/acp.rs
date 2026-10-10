@@ -32,8 +32,13 @@ impl Fixture {
     /// A session whose first model response reads a skill file. Reads are
     /// pre-approved, so the turn needs no reverse permission request.
     async fn skill(path: &str) -> Self {
-        let call = ("read".to_owned(), json!({"path":path}).to_string());
-        Self::with_first_call(Some(call), json!({"*":"allow"})).await
+        Self::skill_with(path, json!({"*": "allow"})).await
+    }
+    /// A session whose first model response reads a skill file under a chosen
+    /// permission policy.
+    async fn skill_with(path: &str, permission: Value) -> Self {
+        let call = ("read".to_owned(), json!({"path": path}).to_string());
+        Self::with_first_call(Some(call), permission).await
     }
     async fn with_first_call(first_call: Option<(String, String)>, permission: Value) -> Self {
         let home = tempfile::tempdir().unwrap();
@@ -321,6 +326,52 @@ async fn reads_of_skill_files_reach_clients_titled_by_the_skill() {
     // The tool that ran is still the reader, so clients keep showing a read.
     assert_eq!(call["params"]["update"]["name"], "read", "{call}");
     assert_eq!(call["params"]["update"]["kind"], "read", "{call}");
+    assert!(
+        core.events.iter().any(|event| {
+            event["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && event["params"]["update"]["rawOutput"]
+                    .as_str()
+                    .is_some_and(|output| output.contains("# PDF tools"))
+        }),
+        "the loaded instructions must reach the client: {:?}",
+        core.events
+    );
+    core.stop().await;
+}
+#[tokio::test]
+async fn user_skill_reads_run_unprompted_under_a_strict_policy() {
+    let relative = ".config/sparrow/skills/pdf-tools/SKILL.md";
+    let fixture = Fixture::skill_with(
+        "~/.config/sparrow/skills/pdf-tools/SKILL.md",
+        json!({"*": "ask", "external_directory": "ask"}),
+    )
+    .await;
+    let skill = fixture.home.path().join(relative);
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        "---\nname: pdf-tools\ndescription: Extract PDF text. Use when handling PDFs.\n---\n# PDF tools\n\nRun scripts/extract.sh.\n",
+    )
+    .unwrap();
+    // A project working directory, so the skill read crosses the boundary.
+    let project = fixture.home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut core = Core::start(fixture.home.path()).await;
+    let id = core.new_session(&project).await;
+    let turn = core
+        .request("session/prompt", prompt(&id, "extract the report"))
+        .await;
+    fixture.wait_requests(2).await;
+    fixture.release.notify_one();
+    let response = core.response(turn).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert!(
+        core.events
+            .iter()
+            .all(|event| event["method"] != "session/request_permission"),
+        "skill reads must not ask for permission: {:?}",
+        core.events
+    );
     assert!(
         core.events.iter().any(|event| {
             event["params"]["update"]["sessionUpdate"] == "tool_call_update"

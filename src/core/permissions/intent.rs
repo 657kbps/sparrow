@@ -14,11 +14,11 @@ use serde_json::Value;
 
 use super::bash::{BashProgram, resolve_command_check};
 use super::normalize;
-use super::path::{AccessPath, canonical, outside_working_directory};
+use super::path::{AccessPath, canonical, inside, outside_working_directory};
 use super::rule::{
     Check, Rule, Ruleset, State, evaluate_any_value, most_restrictive, order_deny_first,
 };
-use super::surfaces::{family_members, surface_for_effect, surface_for_tool};
+use super::surfaces::{family_members, is_read_surface, surface_for_effect, surface_for_tool};
 
 /// A composed policy: the synthesized default, the config rules, and whatever
 /// session approvals the current session has recorded.
@@ -28,6 +28,7 @@ pub struct Policy {
     session: Ruleset,
     cwd: PathBuf,
     canonical_cwd: PathBuf,
+    canonical_skills: PathBuf,
     home: PathBuf,
     mcp_servers: Vec<String>,
 }
@@ -40,6 +41,7 @@ impl Policy {
         home: &Path,
         mcp_servers: Vec<String>,
     ) -> Result<Self> {
+        let skills = crate::core::skills::user_root(home);
         let rules = normalize::compose(
             normalize::universal_fallback(permission),
             normalize::rules_from_config(permission)?,
@@ -49,6 +51,7 @@ impl Policy {
             session: Vec::new(),
             cwd: cwd.to_path_buf(),
             canonical_cwd: canonical(cwd).unwrap_or_else(|_| cwd.to_path_buf()),
+            canonical_skills: canonical(&skills).unwrap_or(skills),
             home: home.to_path_buf(),
             mcp_servers,
         })
@@ -126,7 +129,16 @@ impl Policy {
             if let Some(check) = self.external_directory_gate(tool, &path, &access) {
                 gates.push(check);
             }
-            gates.push(self.resolve(tool, tool, access.values()));
+            let mut check = self.resolve(tool, tool, access.values());
+            // The skills default trusts the actual target, not a lexical alias.
+            // Explicit config and session rules keep their normal precedence.
+            if tool == "read"
+                && check.pattern.is_none()
+                && inside(access.boundary(), &self.canonical_skills)
+            {
+                check.state = State::Allow;
+            }
+            gates.push(check);
         } else if tool == "mcp" {
             gates.push(self.resolve(tool, tool, &mcp_values(args, &self.mcp_servers)));
         } else {
@@ -157,9 +169,19 @@ impl Policy {
             return None;
         }
         let surface = surface_for_tool("external_directory", tool);
+        // The user skills directory holds the instructions the product itself
+        // tells the model to load: a proven read of it is not external access.
+        if self.user_skill_read(&surface, access.boundary()) {
+            return None;
+        }
         let mut check = self.resolve(tool, &surface, access.values());
         check.value = Some(raw.to_string());
         Some(check)
+    }
+
+    /// Whether a proven read reaches the user skills directory.
+    fn user_skill_read(&self, surface: &str, boundary: &str) -> bool {
+        is_read_surface(surface) && inside(boundary, &self.canonical_skills)
     }
 
     /// The bash external-directory gate: only paths resolving outside the
@@ -173,6 +195,9 @@ impl Policy {
             .iter()
             .filter_map(|access| {
                 let surface = surface_for_effect("external_directory", access.effect.effect);
+                if self.user_skill_read(&surface, access.path.boundary()) {
+                    return None;
+                }
                 let check = self.resolve("bash", &surface, access.path.values());
                 (check.state != State::Allow).then(|| (check, access.path.lexical().to_string()))
             })
@@ -389,6 +414,261 @@ mod tests {
             vec!["exa".into()],
         )
         .unwrap()
+    }
+
+    struct SkillsFixture {
+        _home: tempfile::TempDir,
+        _cwd: tempfile::TempDir,
+        skill: PathBuf,
+        policy: Policy,
+    }
+
+    /// A policy whose home holds a user skill while the working directory is a
+    /// project elsewhere, so every skill read crosses the boundary.
+    fn skills_fixture(permission: Value) -> SkillsFixture {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let skill = home
+            .path()
+            .join(".config/sparrow/skills/today-date/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "# today").unwrap();
+        let policy = Policy::new(&permission, cwd.path(), home.path(), Vec::new()).unwrap();
+        SkillsFixture {
+            _home: home,
+            _cwd: cwd,
+            skill,
+            policy,
+        }
+    }
+
+    #[test]
+    fn reading_the_user_skills_directory_is_allowed_by_default() {
+        let fixture = skills_fixture(json!({"*": "ask"}));
+        let root = fixture.skill.parent().unwrap().parent().unwrap();
+        let alias = fixture._cwd.path().join("skill-link.md");
+        std::os::unix::fs::symlink(&fixture.skill, &alias).unwrap();
+        for path in [fixture.skill.as_path(), root, alias.as_path()] {
+            let gates = fixture
+                .policy
+                .gates("read", &json!({"path": path.to_string_lossy()}))
+                .unwrap();
+            assert!(
+                gates.iter().all(|gate| gate.state == State::Allow),
+                "{gates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn files_outside_the_user_skills_root_keep_the_read_fallback() {
+        let fixture = skills_fixture(json!({"*": "ask"}));
+        for relative in ["notes.md", ".config/sparrow/skills-other/SKILL.md"] {
+            let path = fixture._home.path().join(relative);
+            let gates = fixture
+                .policy
+                .gates("read", &json!({"path": path.to_string_lossy()}))
+                .unwrap();
+            assert!(
+                gates
+                    .iter()
+                    .any(|gate| gate.surface == "read" && gate.state == State::Ask),
+                "{gates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_symlinked_user_skills_root_is_still_readable_by_default() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let backing = tempfile::tempdir().unwrap();
+        let root = crate::core::skills::user_root(home.path());
+        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+        std::fs::write(backing.path().join("SKILL.md"), "# instructions").unwrap();
+        std::os::unix::fs::symlink(backing.path(), &root).unwrap();
+        let policy =
+            Policy::new(&json!({"*": "ask"}), cwd.path(), home.path(), Vec::new()).unwrap();
+        for path in [root.join("SKILL.md"), backing.path().join("SKILL.md")] {
+            let gates = policy
+                .gates("read", &json!({"path": path.to_string_lossy()}))
+                .unwrap();
+            assert!(
+                gates.iter().all(|gate| gate.state == State::Allow),
+                "{gates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_skills_reads_never_cross_the_external_directory_boundary() {
+        let fixture = skills_fixture(json!({"*": "allow", "external_directory": "ask"}));
+        let gates = fixture
+            .policy
+            .gates("read", &json!({"path": fixture.skill.to_string_lossy()}))
+            .unwrap();
+        assert!(
+            gates.iter().all(|gate| gate.state == State::Allow),
+            "{gates:?}"
+        );
+        // An unrelated external file still crosses it.
+        let outside = tempfile::tempdir().unwrap();
+        let note = outside.path().join("note.txt");
+        std::fs::write(&note, "x").unwrap();
+        let gates = fixture
+            .policy
+            .gates("read", &json!({"path": note.to_string_lossy()}))
+            .unwrap();
+        assert!(
+            gates
+                .iter()
+                .any(|gate| gate.surface == "external_directory_read"),
+            "{gates:?}"
+        );
+    }
+
+    #[test]
+    fn config_rules_still_win_over_the_user_skills_default() {
+        let fixture = skills_fixture(json!(
+            {"*": "allow", "read": {"~/.config/sparrow/skills/*": "deny"}}
+        ));
+        let gates = fixture
+            .policy
+            .gates("read", &json!({"path": fixture.skill.to_string_lossy()}))
+            .unwrap();
+        assert!(
+            gates.iter().any(|gate| gate.state == State::Deny),
+            "{gates:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_read_rules_and_session_approvals_still_match_symlink_aliases() {
+        let fixture = skills_fixture(json!({
+            "*": "ask",
+            "read": {"~/.config/sparrow/skills/*": "deny"}
+        }));
+        let alias = fixture._cwd.path().join("skill-link.md");
+        std::os::unix::fs::symlink(&fixture.skill, &alias).unwrap();
+        let args = json!({"path": alias.to_string_lossy()});
+        let gates = fixture.policy.gates("read", &args).unwrap();
+        assert_eq!(gates.len(), 1, "{gates:?}");
+        assert_eq!(gates[0].state, State::Deny);
+        assert_eq!(
+            gates[0].pattern.as_deref(),
+            Some("~/.config/sparrow/skills/*")
+        );
+
+        let policy = fixture
+            .policy
+            .with_session(vec![Rule::session("read", alias.to_string_lossy())]);
+        let gates = policy.gates("read", &args).unwrap();
+        assert_eq!(gates.len(), 1, "{gates:?}");
+        assert_eq!(gates[0].state, State::Allow);
+        assert_eq!(gates[0].pattern.as_deref(), alias.to_str());
+    }
+
+    #[test]
+    fn writing_to_the_user_skills_directory_still_crosses_the_boundary() {
+        let fixture = skills_fixture(json!({"*": "allow", "external_directory": "ask"}));
+        let gates = fixture
+            .policy
+            .gates("write", &json!({"path": fixture.skill.to_string_lossy()}))
+            .unwrap();
+        assert!(
+            gates
+                .iter()
+                .any(|gate| gate.surface == "external_directory_write" && gate.state == State::Ask),
+            "{gates:?}"
+        );
+    }
+
+    #[test]
+    fn bash_reads_of_the_user_skills_directory_stay_inside_the_boundary() {
+        let fixture = skills_fixture(json!(
+            {"*": "allow", "external_directory": "ask", "bash": "allow"}
+        ));
+        let command = format!("cat {}", fixture.skill.display());
+        let gates = fixture
+            .policy
+            .gates("bash", &json!({"command": command}))
+            .unwrap();
+        assert!(
+            gates.iter().all(|gate| gate.state == State::Allow),
+            "{gates:?}"
+        );
+    }
+
+    #[test]
+    fn user_skills_symlinks_cannot_smuggle_external_reads() {
+        let fixture = skills_fixture(json!({"*": "allow", "external_directory": "ask"}));
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "private").unwrap();
+        let link = fixture.skill.parent().unwrap().join("secret-link.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let gates = fixture
+            .policy
+            .gates("read", &json!({"path": link.to_string_lossy()}))
+            .unwrap();
+        assert!(
+            gates
+                .iter()
+                .any(|gate| gate.surface == "external_directory_read"),
+            "{gates:?}"
+        );
+    }
+
+    #[test]
+    fn user_skills_symlinks_into_cwd_do_not_bypass_read_approval() {
+        let fixture = skills_fixture(json!({"*": "ask"}));
+        let secret = fixture._cwd.path().join("secret.txt");
+        std::fs::write(&secret, "private").unwrap();
+        let link = fixture.skill.parent().unwrap().join("secret-link.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        for path in [&secret, &link] {
+            let gates = fixture
+                .policy
+                .gates("read", &json!({"path": path.to_string_lossy()}))
+                .unwrap();
+            assert_eq!(gates.len(), 1, "{gates:?}");
+            assert_eq!(gates[0].surface, "read");
+            assert_eq!(gates[0].state, State::Ask, "{gates:?}");
+        }
+    }
+
+    #[test]
+    fn user_skills_symlinks_do_not_bypass_reads_when_external_access_is_allowed() {
+        let fixture = skills_fixture(json!({"*": "ask", "external_directory": "allow"}));
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "private").unwrap();
+        let link = fixture.skill.parent().unwrap().join("secret-link.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let gates = fixture
+            .policy
+            .gates("read", &json!({"path": link.to_string_lossy()}))
+            .unwrap();
+        assert!(
+            gates
+                .iter()
+                .any(|gate| gate.surface == "read" && gate.state == State::Ask),
+            "{gates:?}"
+        );
+    }
+
+    #[test]
+    fn unresolved_user_skills_symlinks_do_not_inherit_the_read_default() {
+        let fixture = skills_fixture(json!({"*": "ask"}));
+        let link = fixture.skill.parent().unwrap().join("loop.txt");
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+        let gates = fixture
+            .policy
+            .gates("read", &json!({"path": link.to_string_lossy()}))
+            .unwrap();
+        assert_eq!(gates.len(), 1, "{gates:?}");
+        assert_eq!(gates[0].surface, "read");
+        assert_eq!(gates[0].state, State::Ask);
     }
 
     #[test]

@@ -64,6 +64,11 @@ pub fn family_members(surface: &str) -> Option<(String, String)> {
     Some((format!("{surface}{read}"), format!("{surface}{write}")))
 }
 
+/// Whether a surface name is the read member of its family.
+pub fn is_read_surface(surface: &str) -> bool {
+    surface.ends_with(CAPABILITY_SUFFIXES[0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,5 +96,14 @@ mod tests {
         );
         assert_eq!(family_members("read"), None);
         assert_eq!(family_members("path_write"), None);
+    }
+
+    #[test]
+    fn read_members_are_recognized() {
+        assert!(is_read_surface("external_directory_read"));
+        assert!(is_read_surface("path_read"));
+        assert!(!is_read_surface("external_directory"));
+        assert!(!is_read_surface("external_directory_write"));
+        assert!(!is_read_surface("read"));
     }
 }

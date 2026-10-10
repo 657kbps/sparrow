@@ -202,23 +202,32 @@ fn cwd_relative(absolute: &str, cwd: &Path) -> Option<String> {
     }
 }
 
-/// Whether an already-canonical path reaches outside the canonical working
-/// directory. Safe OS devices are never external.
-pub fn outside_working_directory(canonical_path: &str, canonical_cwd: &Path) -> bool {
+/// Whether an already-canonical path is `directory` or nested under it,
+/// compared on whole segments so `/home/user/skills-other` is not inside
+/// `/home/user/skills`.
+pub fn inside(canonical_path: &str, directory: &Path) -> bool {
     if canonical_path.is_empty() {
         return false;
     }
-    if is_safe_system_path(canonical_path) {
+    let directory = directory.to_string_lossy();
+    if canonical_path == directory {
+        return true;
+    }
+    let prefix = if directory.ends_with('/') {
+        directory.into_owned()
+    } else {
+        format!("{directory}/")
+    };
+    canonical_path.starts_with(&prefix)
+}
+
+/// Whether an already-canonical path reaches outside the canonical working
+/// directory. Safe OS devices are never external.
+pub fn outside_working_directory(canonical_path: &str, canonical_cwd: &Path) -> bool {
+    if canonical_path.is_empty() || is_safe_system_path(canonical_path) {
         return false;
     }
-    let cwd = canonical_cwd.to_string_lossy();
-    // Containment is `path == cwd` or `path` nested under `cwd`, compared on
-    // whole segments so `/home/user/project-other` is not inside `/home/user/project`.
-    let inside = canonical_path == cwd
-        || canonical_path
-            .strip_prefix(cwd.as_ref())
-            .is_some_and(|rest| rest.starts_with('/'));
-    !inside
+    !inside(canonical_path, canonical_cwd)
 }
 
 #[cfg(test)]
@@ -260,6 +269,16 @@ mod tests {
         assert!(!outside_working_directory("/home/test/project/src", &cwd));
         assert!(outside_working_directory("/home/test/project-other", &cwd));
         assert!(!outside_working_directory("/dev/null", &cwd));
+    }
+
+    #[test]
+    fn inside_compares_whole_segments_and_holds_the_root() {
+        let skills = Path::new("/home/test/skills");
+        assert!(inside("/home/test/skills", skills));
+        assert!(inside("/home/test/skills/a/SKILL.md", skills));
+        assert!(!inside("/home/test/skills-other/a", skills));
+        assert!(!inside("", skills));
+        assert!(inside("/etc/passwd", Path::new("/")));
     }
 
     #[test]
