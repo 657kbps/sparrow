@@ -341,6 +341,8 @@ fn tool_borders_use_half_lines_only_on_the_padding_rows_never_on_results() {
         ("one\ntwo\nthree", 3),
         ("\n\nFMT_OK\n\n", 1),
         ("\none\ntwo\nthree\n\n\n", 3),
+        ("", 1),
+        ("\n\n\n", 1),
     ] {
         let mut app = app();
         app.state.items = vec![
@@ -384,6 +386,12 @@ fn tool_borders_use_half_lines_only_on_the_padding_rows_never_on_results() {
         let text = screen(&terminal);
         assert_eq!(text.matches('╷').count(), 1, "{output}");
         assert_eq!(text.matches('╵').count(), 1, "{output}");
+        if output.trim().is_empty() {
+            assert!(
+                text.lines().nth(2).unwrap().starts_with("  │  (no output)"),
+                "{text}"
+            );
+        }
     }
 }
 

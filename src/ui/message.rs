@@ -227,6 +227,13 @@ mod tests {
             ),
             Some("one\ntwo".into())
         );
+        assert_eq!(
+            source_of(
+                json!({"kind":"toolCall","toolName":"bash","text":"","status":"success",
+                "output":"\n\n"})
+            ),
+            Some("(no output)".into())
+        );
         // A worktree error draws its output, so that is what it copies back, not its title.
         assert_eq!(
             source_of(

@@ -127,7 +127,7 @@ pub(super) fn ellipsize(line: Line<'static>, width: u16) -> Line<'static> {
 }
 
 pub fn output(item: &ConversationItem) -> String {
-    trim_blank_edges(&markdown::sanitize(item.output.as_deref().unwrap_or_else(
+    let trimmed = trim_blank_edges(&markdown::sanitize(item.output.as_deref().unwrap_or_else(
         || {
             if item.kind == ItemKind::ToolResult || item.tool_name.is_none() {
                 &item.text
@@ -135,7 +135,12 @@ pub fn output(item: &ConversationItem) -> String {
                 ""
             }
         },
-    )))
+    )));
+    if trimmed.is_empty() {
+        "(no output)".into()
+    } else {
+        trimmed
+    }
 }
 
 /// The border already keeps a padding row above and below the body, so blank edge lines in
@@ -422,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn output_drops_blank_edge_lines_but_keeps_interior_ones() {
+    fn output_drops_blank_edge_lines_keeps_interior_ones_and_marks_empty_output() {
         for (text, expected) in [
             ("\n\nFMT_OK", "FMT_OK"),
             ("FMT_OK\n", "FMT_OK"),
@@ -431,13 +436,17 @@ mod tests {
             ("  \t\nFMT_OK\n \t ", "FMT_OK"),
             ("\n\nfirst\n\nsecond\n\n", "first\n\nsecond"),
             ("only\n\nlines", "only\n\nlines"),
-            ("\n\n\n", ""),
-            ("", ""),
+            ("\n\n\n", "(no output)"),
+            ("  \t \n ", "(no output)"),
+            ("", "(no output)"),
         ] {
             let mut item = item("success");
             item.output = Some(text.into());
             assert_eq!(output(&item), expected, "{text:?}");
         }
+        let mut missing = item("success");
+        missing.output = None;
+        assert_eq!(output(&missing), "(no output)");
         // The fallback text of an orphan result is trimmed the same way.
         let orphan: ConversationItem =
             serde_json::from_value(json!({"kind":"toolResult", "text":"\nTAIL\n"})).unwrap();
