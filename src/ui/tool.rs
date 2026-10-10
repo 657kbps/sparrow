@@ -81,7 +81,7 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
         Span::styled(prefix, Theme::tool_name()),
         Span::styled(name, Theme::tool_name()),
     ];
-    let detail = skill.unwrap_or(command);
+    let detail = skill.map(|skill| format!("[{skill}]")).unwrap_or(command);
     if !detail.is_empty() {
         spans.push(Span::styled(format!(" {detail}"), Theme::tool_command()));
     }
@@ -284,17 +284,17 @@ mod tests {
         item.tool_name = Some("read".into());
         item.command = Some("/home/u/.agents/skills/pdf-tools/SKILL.md".into());
         let title = heading(&item, false, 80, 100);
-        assert_eq!(title.to_string(), "^ SKILL pdf-tools");
+        assert_eq!(title.to_string(), "^ SKILL [pdf-tools]");
         assert_eq!(title.spans[1].style, Theme::tool_name());
         assert_eq!(title.spans[2].style, Theme::tool_command());
         assert_eq!(
             heading(&item, true, 80, 100).to_string(),
-            "- SKILL pdf-tools"
+            "- SKILL [pdf-tools]"
         );
         item.status = Some("pending".into());
         assert_eq!(
             heading(&item, false, 80, 100).to_string(),
-            "~ SKILL pdf-tools"
+            "~ SKILL [pdf-tools]"
         );
 
         // An ordinary read keeps its marker and shows the file it read.
