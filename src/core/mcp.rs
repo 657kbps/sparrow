@@ -84,6 +84,107 @@ struct Config {
     mcp_servers: BTreeMap<String, Definition>,
     settings: Settings,
 }
+/// The project file `.sparrow/mcp.json` patches the global configuration:
+/// every field present in a patch replaces the global value, absent fields
+/// inherit it, and an explicit `null` clears a nullable field.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct Patch {
+    mcp_servers: BTreeMap<String, DefinitionPatch>,
+    settings: SettingsPatch,
+}
+impl Patch {
+    fn apply(self, config: &mut Config) {
+        if let Some(timeout_ms) = self.settings.timeout_ms {
+            config.settings.timeout_ms = timeout_ms;
+        }
+        if let Some(idle_timeout_ms) = self.settings.idle_timeout_ms {
+            config.settings.idle_timeout_ms = idle_timeout_ms;
+        }
+        for (name, definition) in self.mcp_servers {
+            let base = config.mcp_servers.remove(&name).unwrap_or_default();
+            config.mcp_servers.insert(name, definition.apply(base));
+        }
+    }
+}
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct SettingsPatch {
+    timeout_ms: Option<u64>,
+    idle_timeout_ms: Option<u64>,
+}
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct DefinitionPatch {
+    // Nullable fields use a nested Option so an explicit `null` clears the
+    // inherited value instead of being indistinguishable from an absent field.
+    #[serde(deserialize_with = "double_option")]
+    command: Option<Option<String>>,
+    #[serde(deserialize_with = "double_option")]
+    description: Option<Option<String>>,
+    args: Option<Vec<String>>,
+    env: Option<BTreeMap<String, String>>,
+    inherit_env: Option<bool>,
+    #[serde(deserialize_with = "double_option")]
+    cwd: Option<Option<String>>,
+    #[serde(deserialize_with = "double_option")]
+    url: Option<Option<String>>,
+    #[serde(rename = "type", deserialize_with = "double_option")]
+    transport: Option<Option<String>>,
+    headers: Option<BTreeMap<String, String>>,
+    disabled: Option<bool>,
+}
+impl DefinitionPatch {
+    fn apply(self, mut definition: Definition) -> Definition {
+        if let Some(command) = self.command {
+            definition.command = command;
+        }
+        if let Some(description) = self.description {
+            definition.description = description;
+        }
+        if let Some(args) = self.args {
+            definition.args = args;
+        }
+        if let Some(env) = self.env {
+            definition.env = env;
+        }
+        if let Some(inherit_env) = self.inherit_env {
+            definition.inherit_env = inherit_env;
+        }
+        if let Some(cwd) = self.cwd {
+            definition.cwd = cwd;
+        }
+        if let Some(url) = self.url {
+            definition.url = url;
+        }
+        if let Some(transport) = self.transport {
+            definition.transport = transport;
+        }
+        if let Some(headers) = self.headers {
+            definition.headers = headers;
+        }
+        if let Some(disabled) = self.disabled {
+            definition.disabled = disabled;
+        }
+        definition
+    }
+}
+fn double_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+async fn read_config<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
+            format!("Invalid MCP configuration: {}", path.display())
+        })?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
@@ -212,12 +313,12 @@ impl Manager {
         changes: watch::Sender<u64>,
         servers: &BTreeMap<String, Definition>,
     ) -> Result<Arc<Self>> {
-        let mut config: Config = match tokio::fs::read(home.join(".config/sparrow/mcp.json")).await
-        {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("Invalid MCP configuration")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-            Err(e) => return Err(e.into()),
-        };
+        let mut config: Config = read_config(&home.join(".config/sparrow/mcp.json"))
+            .await?
+            .unwrap_or_default();
+        if let Some(patch) = read_config::<Patch>(&cwd.join(".sparrow/mcp.json")).await? {
+            patch.apply(&mut config);
+        }
         config.mcp_servers.extend(servers.clone());
         ensure!(
             (1..=600000).contains(&config.settings.timeout_ms),
@@ -1188,5 +1289,132 @@ done
         assert!(manager.discover("local").is_err());
         assert!(manager.set_enabled("missing", true).await.is_err());
         manager.close().await;
+    }
+    async fn write_json(path: &Path, value: &Value) {
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(path, serde_json::to_vec(value).unwrap())
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn project_configuration_merges_fields_over_global() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        write_json(
+            &home.path().join(".config/sparrow/mcp.json"),
+            &json!({"mcpServers":{"local":{"command":"global","args":["a"],"env":{"A":"1"},"description":"global","disabled":true}},"settings":{"timeoutMs":5000}}),
+        )
+        .await;
+        write_json(
+            &project.path().join(".sparrow/mcp.json"),
+            &json!({"mcpServers":{"local":{"args":["b"],"disabled":false},"fresh":{"command":"project-only"}},"settings":{"idleTimeoutMs":1234}}),
+        )
+        .await;
+        let manager = Manager::load(home.path(), project.path(), watch::channel(0).0)
+            .await
+            .unwrap();
+        let local = &manager.entries["local"].definition;
+        assert_eq!(local.command.as_deref(), Some("global"));
+        assert_eq!(local.args, ["b"]);
+        assert_eq!(
+            local.env,
+            BTreeMap::from([("A".to_string(), "1".to_string())])
+        );
+        assert_eq!(local.description.as_deref(), Some("global"));
+        assert!(!local.disabled);
+        assert!(manager.entries["local"].enabled.load(Ordering::Relaxed));
+        assert_eq!(
+            manager.entries["local"].snapshot.lock().unwrap().status,
+            McpStatus::NotConnected
+        );
+        // A project-only server starts from the definition defaults.
+        let fresh = &manager.entries["fresh"].definition;
+        assert_eq!(fresh.command.as_deref(), Some("project-only"));
+        assert!(fresh.inherit_env && !fresh.disabled);
+        // Settings merge per field: the project overrides idle only.
+        assert_eq!(manager.timeout, Duration::from_millis(5000));
+        assert_eq!(manager.idle, Duration::from_millis(1234));
+        manager.close().await;
+    }
+    #[tokio::test]
+    async fn project_configuration_clears_nullable_fields_with_null() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        write_json(
+            &home.path().join(".config/sparrow/mcp.json"),
+            &json!({"mcpServers":{"switchable":{"command":"cmd","description":"d","cwd":"sub","type":"stdio"}}}),
+        )
+        .await;
+        write_json(
+            &project.path().join(".sparrow/mcp.json"),
+            &json!({"mcpServers":{"switchable":{"command":null,"url":"http://127.0.0.1:1/mcp","type":"http","description":null}}}),
+        )
+        .await;
+        let manager = Manager::load(home.path(), project.path(), watch::channel(0).0)
+            .await
+            .unwrap();
+        let definition = &manager.entries["switchable"].definition;
+        assert_eq!(definition.command, None);
+        assert_eq!(definition.description, None);
+        assert_eq!(definition.url.as_deref(), Some("http://127.0.0.1:1/mcp"));
+        assert_eq!(definition.transport.as_deref(), Some("http"));
+        // Absent fields still inherit the global values.
+        assert_eq!(definition.cwd.as_deref(), Some("sub"));
+        manager.close().await;
+    }
+    #[tokio::test]
+    async fn client_servers_replace_project_definitions_wholesale() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        write_json(
+            &project.path().join(".sparrow/mcp.json"),
+            &json!({"mcpServers":{"local":{"command":"project","args":["p"],"disabled":true}}}),
+        )
+        .await;
+        let manager = Manager::load_with_servers(
+            home.path(),
+            project.path(),
+            watch::channel(0).0,
+            &BTreeMap::from([(
+                "local".to_string(),
+                Definition {
+                    command: Some("client".into()),
+                    ..Default::default()
+                },
+            )]),
+        )
+        .await
+        .unwrap();
+        let definition = &manager.entries["local"].definition;
+        assert_eq!(definition.command.as_deref(), Some("client"));
+        assert!(definition.args.is_empty());
+        assert!(!definition.disabled);
+        manager.close().await;
+    }
+    #[tokio::test]
+    async fn invalid_project_configurations_fail_to_load() {
+        for (patch, expected) in [
+            (
+                json!({"mcpServers":{"local":{"command":"c","url":"http://127.0.0.1:1/mcp"}}}),
+                "exactly one command or URL",
+            ),
+            (
+                json!({"mcpServers":{"local":{"unknown":true}}}),
+                "unknown field",
+            ),
+            (json!({"settings":{"timeoutMs":0}}), "Invalid MCP timeout"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let project = tempfile::tempdir().unwrap();
+            write_json(&project.path().join(".sparrow/mcp.json"), &patch).await;
+            let error = Manager::load(home.path(), project.path(), watch::channel(0).0)
+                .await
+                .err()
+                .expect("project configuration must be rejected");
+            let message = format!("{error:#}");
+            assert!(message.contains(expected), "{message}");
+        }
     }
 }

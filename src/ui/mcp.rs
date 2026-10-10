@@ -335,7 +335,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     if servers.is_empty() {
         lines.push(Line::styled("  No MCP servers configured", Theme::muted()));
         lines.push(Line::styled(
-            "  Configure ~/.config/sparrow/mcp.json",
+            "  Configure ~/.config/sparrow/mcp.json or .sparrow/mcp.json",
             Theme::muted(),
         ));
     }

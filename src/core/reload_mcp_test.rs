@@ -82,3 +82,38 @@ done
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn reload_applies_project_mcp_overrides() {
+    use crate::protocol::McpStatus;
+    let (home, service, _, server) = fixture("plain", json!({"*":"allow"})).await;
+    write(
+        home.path(),
+        "mcp.json",
+        &json!({"mcpServers":{"local":{"command":"definitely-missing","disabled":true}}}),
+    )
+    .await;
+    reload(&service).await;
+    assert_eq!(
+        state(&service).await.mcp_servers[0].status,
+        McpStatus::Disabled
+    );
+    // The project re-enables the globally disabled server.
+    tokio::fs::create_dir_all(home.path().join(".sparrow"))
+        .await
+        .unwrap();
+    tokio::fs::write(
+        home.path().join(".sparrow/mcp.json"),
+        serde_json::to_vec(&json!({"mcpServers":{"local":{"disabled":false}}})).unwrap(),
+    )
+    .await
+    .unwrap();
+    reload(&service).await;
+    let snapshot = state(&service).await;
+    assert_eq!(snapshot.mcp_servers[0].name, "local");
+    assert!(snapshot.mcp_servers[0].enabled);
+    assert_eq!(snapshot.mcp_servers[0].status, McpStatus::NotConnected);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}

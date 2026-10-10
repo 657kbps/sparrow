@@ -49,7 +49,7 @@ sparrow --acp
 
 当前仅支持文本 ContentBlock。图片、音频、嵌入资源、额外工作目录、会话模式等能力不宣告支持。不使用客户端的文件系统或终端委托能力，工具仍由 Sparrow 本地执行。API Key 继续使用现有配置文件；`authenticate` 不用于修改 API Key。
 
-MCP 支持客户端提供的 stdio 和 Streamable HTTP 连接，不支持旧 SSE。stdio 可执行文件路径必须为绝对路径。客户端配置仅作用于该会话，不写入全局 `mcp.json`，并在重新加载配置或切换 worktree 后保留。客户端配置覆盖同名全局服务器。人类可读的服务器名称如果不能直接用作 Sparrow 的工具别名，会转换为稳定的 `acp_<hash>` 内部名称，原名保留在描述中。
+MCP 支持客户端提供的 stdio 和 Streamable HTTP 连接，不支持旧 SSE。stdio 可执行文件路径必须为绝对路径。客户端配置仅作用于该会话，不写入 `mcp.json`，并在重新加载配置或切换 worktree 后保留。客户端配置覆盖同名全局与项目服务器。人类可读的服务器名称如果不能直接用作 Sparrow 的工具别名，会转换为稳定的 `acp_<hash>` 内部名称，原名保留在描述中。
 
 在同一连接中再次加载活动会话时，工作目录和 MCP 配置必须匹配；需要更换配置时，先 `session/close`，再加载。恢复已创建的 worktree 会话应传入其当前工作目录，而不是最初的项目目录。
 
