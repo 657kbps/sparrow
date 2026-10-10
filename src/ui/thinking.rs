@@ -1,3 +1,4 @@
+use super::{markdown, tool};
 use crate::protocol::ConversationItem;
 
 // One border column followed by two blank columns before the body.
@@ -40,6 +41,10 @@ pub fn heading(item: &ConversationItem, expanded: bool, now: u64) -> String {
         };
         format!("{} Thought{}", if expanded { "-" } else { "+" }, timed)
     }
+}
+
+pub fn body(item: &ConversationItem) -> String {
+    tool::trim_blank_edges(&markdown::sanitize(&item.text))
 }
 
 #[cfg(test)]
@@ -135,6 +140,28 @@ mod tests {
             (9759999, "2h42m"),
         ] {
             assert_eq!(duration(time), text);
+        }
+    }
+
+    #[test]
+    fn body_drops_blank_edge_lines_and_trailing_line_whitespace_while_keeping_interior_lines() {
+        for (text, expected) in [
+            ("\n\nTHOUGHT", "THOUGHT"),
+            ("THOUGHT\n", "THOUGHT"),
+            ("THOUGHT\n\n\n", "THOUGHT"),
+            ("\nTHOUGHT\n", "THOUGHT"),
+            ("  \t\nTHOUGHT\n \t ", "THOUGHT"),
+            ("THOUGHT   \t\n\n", "THOUGHT"),
+            ("  indented\nline  \n", "  indented\nline"),
+            ("\n\nfirst\n  \nsecond\n\n", "first\n\nsecond"),
+            ("only\n\nlines", "only\n\nlines"),
+            ("\n\n\n", ""),
+            ("  \t \n ", ""),
+            ("", ""),
+        ] {
+            let mut item = running();
+            item.text = text.into();
+            assert_eq!(body(&item), expected, "{text:?}");
         }
     }
 }

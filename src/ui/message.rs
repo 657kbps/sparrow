@@ -154,6 +154,7 @@ fn block_source(item: &ConversationItem) -> Option<Arc<str>> {
         ItemKind::Notice if item.status.as_deref() == Some("worktreeError") => {
             markdown::sanitize(item.output.as_deref().unwrap_or(""))
         }
+        ItemKind::Thinking => thinking::body(item),
         ItemKind::ToolCall | ItemKind::ToolResult => tool::output(item),
         _ => markdown::sanitize(&item.text),
     };
@@ -187,7 +188,7 @@ fn message_content(
         ItemKind::Notice if help::is_help(item) => help::content(width),
         ItemKind::User | ItemKind::Notice => Text::from(markdown::sanitize(&item.text)),
         ItemKind::Assistant => return markdown::render_joined(&item.text, width),
-        ItemKind::Thinking if expanded => Text::from(markdown::sanitize(&item.text)),
+        ItemKind::Thinking if expanded => Text::from(thinking::body(item)),
         ItemKind::Thinking => Text::default(),
         ItemKind::ToolCall | ItemKind::ToolResult => Text::from(tool::output(item)),
     };
@@ -217,7 +218,7 @@ mod tests {
             Some("a question".into())
         );
         assert_eq!(
-            source_of(json!({"kind":"thinking","text":"thoughts"})),
+            source_of(json!({"kind":"thinking","text":"\n\nthoughts\n\n"})),
             Some("thoughts".into())
         );
         assert_eq!(

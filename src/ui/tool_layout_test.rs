@@ -336,11 +336,13 @@ fn colored_tool_output_renders_as_plain_text_without_escape_residue() {
 
 #[test]
 fn tool_borders_use_half_lines_only_on_the_padding_rows_never_on_results() {
+    let full_line_with_spaces = format!("{}   ", "X".repeat(73));
     for (output, body_rows) in [
         ("FMT_OK", 1u16),
         ("one\ntwo\nthree", 3),
         ("\n\nFMT_OK\n\n", 1),
         ("\none\ntwo\nthree\n\n\n", 3),
+        (full_line_with_spaces.as_str(), 1),
         ("", 1),
         ("\n\n\n", 1),
     ] {

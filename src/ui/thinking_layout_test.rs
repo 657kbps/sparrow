@@ -180,3 +180,63 @@ fn expanded_thinking_keeps_markdown_syntax_literal_while_model_replies_render_ma
             .contains(Modifier::BOLD)
     );
 }
+
+#[test]
+fn expanded_thinking_trims_blank_edge_lines_and_trailing_spaces() {
+    let full_line_with_spaces = format!("{}   ", "X".repeat(73));
+    for (thought, body_rows) in [
+        ("THOUGHT", 1u16),
+        ("one\ntwo\nthree", 3),
+        ("\n\nTHOUGHT\n\n", 1),
+        ("  \t\nTHOUGHT\n \t ", 1),
+        ("\none\ntwo\nthree\n\n\n", 3),
+        ("\n\nfirst\n\nsecond\n\n", 3),
+        (full_line_with_spaces.as_str(), 1),
+    ] {
+        let mut app = app();
+        app.state.items =
+            vec![serde_json::from_value(json!({"kind":"thinking", "text":thought})).unwrap()];
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        expand(&mut app);
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(2, 1)].symbol(), "╷");
+        assert!(
+            !terminal.backend().buffer()[(5, 2)]
+                .symbol()
+                .trim()
+                .is_empty()
+        );
+        for row in 2..2 + body_rows {
+            assert_eq!(
+                terminal.backend().buffer()[(2, row)].symbol(),
+                "│",
+                "{thought:?}"
+            );
+        }
+        assert!(
+            !terminal.backend().buffer()[(5, 1 + body_rows)]
+                .symbol()
+                .trim()
+                .is_empty(),
+            "{thought:?}"
+        );
+        assert_eq!(
+            terminal.backend().buffer()[(2, 2 + body_rows)].symbol(),
+            "╵"
+        );
+        assert!(
+            terminal.backend().buffer()[(2, 3 + body_rows)]
+                .symbol()
+                .trim()
+                .is_empty()
+        );
+        let text = screen(&terminal);
+        assert_eq!(text.matches('╷').count(), 1, "{thought:?}");
+        assert_eq!(text.matches('╵').count(), 1, "{thought:?}");
+    }
+}

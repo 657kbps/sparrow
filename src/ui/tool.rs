@@ -145,7 +145,7 @@ pub fn output(item: &ConversationItem) -> String {
 
 /// The border already keeps a padding row above and below the body, so blank edge lines in
 /// the output would only double that space. Interior blank lines stay untouched.
-fn trim_blank_edges(text: &str) -> String {
+pub(super) fn trim_blank_edges(text: &str) -> String {
     let lines = text.lines().collect::<Vec<_>>();
     let (Some(first), Some(last)) = (
         lines.iter().position(|line| !line.trim().is_empty()),
@@ -153,7 +153,11 @@ fn trim_blank_edges(text: &str) -> String {
     ) else {
         return String::new();
     };
-    lines[first..=last].join("\n")
+    lines[first..=last]
+        .iter()
+        .map(|line| line.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -434,6 +438,8 @@ mod tests {
             ("FMT_OK\n\n\n", "FMT_OK"),
             ("\nFMT_OK\n", "FMT_OK"),
             ("  \t\nFMT_OK\n \t ", "FMT_OK"),
+            ("FMT_OK   \t\n\n", "FMT_OK"),
+            ("  indented\nline  \n", "  indented\nline"),
             ("\n\nfirst\n\nsecond\n\n", "first\n\nsecond"),
             ("only\n\nlines", "only\n\nlines"),
             ("\n\n\n", "(no output)"),
