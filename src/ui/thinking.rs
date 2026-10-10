@@ -30,7 +30,7 @@ pub fn heading(item: &ConversationItem, expanded: bool, now: u64) -> String {
         let timed = elapsed
             .map(|elapsed| format!(" · {}", duration(elapsed)))
             .unwrap_or_default();
-        format!("{} Thinking{}", spinner(elapsed.unwrap_or(now)), timed)
+        format!("~ Thinking{timed}")
     } else {
         let timed = match (item.started_at, item.finished_at) {
             (Some(start), Some(finished)) => {
@@ -55,17 +55,9 @@ mod tests {
 
     #[test]
     fn spinner_uses_all_ten_frames_every_eighty_milliseconds() {
-        let item = running();
         for index in 0..20 {
             let elapsed = index * 80;
-            assert_eq!(
-                heading(&item, false, 100 + elapsed),
-                format!(
-                    "{} Thinking · {}",
-                    FRAMES[index as usize % 10],
-                    duration(elapsed)
-                )
-            );
+            assert_eq!(spinner(elapsed), FRAMES[index as usize % 10]);
         }
     }
 
@@ -83,7 +75,7 @@ mod tests {
         ] {
             assert_eq!(
                 heading(&item, false, 100 + elapsed),
-                format!("{} Thinking · {timer}", spinner(elapsed))
+                format!("~ Thinking · {timer}")
             );
         }
     }
@@ -103,10 +95,7 @@ mod tests {
         // before the thinking clock existed, cannot say when thinking ran.
         let mut live = running();
         live.started_at = None;
-        assert_eq!(
-            heading(&live, false, 3_000),
-            format!("{} Thinking", spinner(3_000))
-        );
+        assert_eq!(heading(&live, false, 3_000), "~ Thinking");
         let mut done = live.clone();
         done.status = Some("success".into());
         done.finished_at = Some(2_100);

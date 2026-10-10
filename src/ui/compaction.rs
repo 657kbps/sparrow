@@ -20,15 +20,13 @@ pub fn is_compaction(item: &ConversationItem) -> bool {
 }
 
 pub fn spinner(elapsed: u64) -> &'static str {
-    const FRAMES: [&str; 8] = ["⢹", "⢺", "⢼", "⣸", "⣇", "⡧", "⡗", "⡏"];
-    FRAMES[(elapsed / 80 % FRAMES.len() as u64) as usize]
+    thinking::spinner(elapsed)
 }
 
 pub fn heading(item: &ConversationItem, width: u16, now: u64) -> Line<'static> {
     let symbol = match item.status.as_deref() {
-        Some("compacting") => spinner(now.saturating_sub(item.started_at.unwrap_or(now))),
-        Some("creatingWorktree") => {
-            thinking::spinner(now.saturating_sub(item.started_at.unwrap_or(now)))
+        Some("compacting" | "creatingWorktree") => {
+            spinner(now.saturating_sub(item.started_at.unwrap_or(now)))
         }
         Some("compacted" | "worktreeCreated") => "⌘",
         _ => "!",
@@ -160,7 +158,9 @@ mod tests {
     #[test]
     fn running_spinner_ticks_and_finished_divider_stays_still() {
         let running = item("compacting", "Compacting context");
-        for (index, frame) in ["⢹", "⢺", "⢼", "⣸", "⣇", "⡧", "⡗", "⡏"].iter().enumerate()
+        for (index, frame) in ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+            .iter()
+            .enumerate()
         {
             assert!(
                 heading(&running, 80, 100 + index as u64 * 80)

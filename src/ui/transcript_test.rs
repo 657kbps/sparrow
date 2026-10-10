@@ -100,10 +100,10 @@ fn running_thinking_recomputes_its_inline_timer_on_every_tick() {
     cache.update_at(&state, area, &mut scroll, 1_100);
     assert_eq!(cache.active, [0]);
     let first = cache.blocks[0].heading.clone().unwrap().to_string();
-    assert_eq!(first, "⠹ Thinking · 1.0s");
+    assert_eq!(first, "~ Thinking · 1.0s");
     cache.update_at(&state, area, &mut scroll, 2_100);
     let second = cache.blocks[0].heading.clone().unwrap().to_string();
-    assert_eq!(second, "⠴ Thinking · 2.0s");
+    assert_eq!(second, "~ Thinking · 2.0s");
 }
 
 #[test]

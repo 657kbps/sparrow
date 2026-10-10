@@ -319,9 +319,9 @@ fn thinking_lifecycle_and_tool_titles_follow_the_confirmed_design() {
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     let running = screen(&terminal);
-    // The live timer follows the label on the same line, spinner included.
+    // The live timer follows the label on the same line, with the running marker.
     let heading = running.lines().next().unwrap().trim_end();
-    assert!(heading.contains(" Thinking · "));
+    assert!(heading.starts_with("  ~ Thinking · "));
     assert!(heading.ends_with('s'));
     assert!(!running.contains("+ Thought") && !running.contains("- Thought"));
     app.state.items[0].status = Some("success".into());

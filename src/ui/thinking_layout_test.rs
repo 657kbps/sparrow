@@ -34,8 +34,8 @@ fn running_thinking_shows_the_live_timer_inline_with_the_thinking_label() {
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     let buffer = terminal.backend().buffer();
-    // Two blank columns, the spinner, then the label and timer on the same line.
-    assert_ne!(buffer[(2, 0)].symbol(), " ");
+    // Two blank columns, the running marker, then the label and timer on the same line.
+    assert_eq!(buffer[(2, 0)].symbol(), "~");
     assert_eq!(buffer[(3, 0)].symbol(), " ");
     for (index, character) in "Thinking · ".chars().enumerate() {
         assert_eq!(
