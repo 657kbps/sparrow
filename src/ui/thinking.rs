@@ -23,16 +23,22 @@ pub fn spinner(elapsed: u64) -> &'static str {
 }
 
 pub fn heading(item: &ConversationItem, expanded: bool, now: u64) -> String {
-    let start = item.started_at.unwrap_or(now);
     if item.status.as_deref() == Some("running") {
-        let elapsed = now.saturating_sub(start);
-        format!("{} Thinking · {}", spinner(elapsed), duration(elapsed))
+        // A round without a recorded thinking clock (thinking that only
+        // returned in the final fold) has no truthful duration to show.
+        let elapsed = item.started_at.map(|start| now.saturating_sub(start));
+        let timed = elapsed
+            .map(|elapsed| format!(" · {}", duration(elapsed)))
+            .unwrap_or_default();
+        format!("{} Thinking{}", spinner(elapsed.unwrap_or(now)), timed)
     } else {
-        format!(
-            "{} Thought · {}",
-            if expanded { "-" } else { "+" },
-            duration(item.finished_at.unwrap_or(start).saturating_sub(start))
-        )
+        let timed = match (item.started_at, item.finished_at) {
+            (Some(start), Some(finished)) => {
+                format!(" · {}", duration(finished.saturating_sub(start)))
+            }
+            _ => String::new(),
+        };
+        format!("{} Thought{}", if expanded { "-" } else { "+" }, timed)
     }
 }
 
@@ -89,6 +95,27 @@ mod tests {
         item.finished_at = Some(2_100);
         assert_eq!(heading(&item, false, 3_000), "+ Thought · 2.0s");
         assert_eq!(heading(&item, true, 3_000), "- Thought · 2.0s");
+    }
+
+    #[test]
+    fn thinking_without_a_recorded_clock_shows_no_duration() {
+        // Thinking that only returned in the final fold, or rounds recorded
+        // before the thinking clock existed, cannot say when thinking ran.
+        let mut live = running();
+        live.started_at = None;
+        assert_eq!(
+            heading(&live, false, 3_000),
+            format!("{} Thinking", spinner(3_000))
+        );
+        let mut done = live.clone();
+        done.status = Some("success".into());
+        done.finished_at = Some(2_100);
+        assert_eq!(heading(&done, false, 3_000), "+ Thought");
+        assert_eq!(heading(&done, true, 3_000), "- Thought");
+        // A start without a finish is equally untimeable.
+        let mut unmeasured = running();
+        unmeasured.status = Some("success".into());
+        assert_eq!(heading(&unmeasured, false, 3_000), "+ Thought");
     }
 
     #[test]

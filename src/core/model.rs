@@ -247,6 +247,15 @@ impl std::fmt::Display for OutputTokenLimit {
 impl std::error::Error for OutputTokenLimit {}
 
 pub fn apply_event(message: &mut Message, event: &StreamEvent) -> Result<()> {
+    // The thinking clock starts when streamed thinking returns, never at
+    // request dispatch: waiting on the model is not thinking. Thinking that
+    // only appears in the final fold never stamps a clock; such rounds show
+    // no duration instead of a wrong one.
+    if message.reasoning_started_at.is_none()
+        && matches!(event, StreamEvent::Reasoning(text) if !text.is_empty())
+    {
+        message.reasoning_started_at = Some(now());
+    }
     if (matches!(event, StreamEvent::Text(text) if !text.is_empty())
         || matches!(event, StreamEvent::ToolCall { .. } | StreamEvent::Finish(_)))
         && !message.reasoning.is_empty()

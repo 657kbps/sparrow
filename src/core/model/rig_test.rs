@@ -258,3 +258,49 @@ async fn thinking_level_changes_keep_the_measured_context_calibration() {
         "thinking is output-side; a thinking-only change keeps the measurement"
     );
 }
+
+#[test]
+fn the_thinking_clock_starts_when_thinking_content_returns() {
+    let mut message = Message::assistant();
+    assert_eq!(message.reasoning_started_at, None);
+    apply_event(&mut message, &StreamEvent::Reasoning(String::new())).unwrap();
+    assert_eq!(
+        message.reasoning_started_at, None,
+        "an empty chunk is not thinking yet"
+    );
+    apply_event(&mut message, &StreamEvent::Reasoning("hmm".into())).unwrap();
+    let started = message
+        .reasoning_started_at
+        .expect("the first thinking chunk starts the clock");
+    assert!(started >= message.started_at);
+    apply_event(&mut message, &StreamEvent::Reasoning(" more".into())).unwrap();
+    assert_eq!(
+        message.reasoning_started_at,
+        Some(started),
+        "later chunks never restart the clock"
+    );
+    apply_event(&mut message, &StreamEvent::Text("answer".into())).unwrap();
+    assert!(
+        message.reasoning_finished_at.unwrap() >= started,
+        "thinking ends when the reply starts"
+    );
+}
+
+#[test]
+fn fold_only_thinking_records_no_thinking_clock() {
+    let mut message = Message::assistant();
+    apply_event(&mut message, &StreamEvent::Reasoning(String::new())).unwrap();
+    apply_event(
+        &mut message,
+        &StreamEvent::Content {
+            text: "answer".into(),
+            reasoning: "thought".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(message.reasoning, "thought");
+    assert_eq!(
+        message.reasoning_started_at, None,
+        "thinking that only returns in the final fold cannot be timed, so it records no clock"
+    );
+}

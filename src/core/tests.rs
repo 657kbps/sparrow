@@ -684,6 +684,46 @@ async fn streamed_tool_loop_usage_and_saved_recovery() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn streamed_thinking_records_when_thinking_returned() {
+    let (home, service, _, server) = fixture("tool", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"create file"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    let store = super::session::Store::new(home.path(), home.path());
+    let saved = store
+        .load(Some(&snapshot.session_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let thought = saved
+        .messages
+        .iter()
+        .find(|message| !message.reasoning.is_empty())
+        .unwrap();
+    let started = thought
+        .reasoning_started_at
+        .expect("streamed thinking records when it returned");
+    assert!(started >= thought.started_at);
+    assert!(thought.reasoning_finished_at.unwrap() >= started);
+    let thinking = snapshot
+        .items
+        .iter()
+        .find(|item| item.kind == crate::protocol::ItemKind::Thinking)
+        .unwrap();
+    assert_eq!(
+        thinking.started_at,
+        Some(started),
+        "the thinking timer runs from the first thinking content, not the request"
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
 #[tokio::test]
 async fn permissions_wait_deny_and_cancel() {
     let (home, service, _, server) = fixture("tool", json!({"*":"ask"})).await;

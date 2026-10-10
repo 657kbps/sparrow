@@ -574,7 +574,7 @@ fn thinking_click_toggles_full_content_and_survives_streaming_but_resets_for_new
             .lines()
             .next()
             .unwrap()
-            .contains("+ Thought · 0.1s")
+            .contains("+ Thought")
     );
     assert!(!screen(&terminal).contains("PRIVATE_THOUGHT"));
     app.handle(click(0), &tx);
@@ -913,7 +913,7 @@ fn markdown_updates_in_place_while_thinking_stays_collapsed() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("+ Thought · 0.1s"));
+    assert!(screen(&terminal).contains("+ Thought"));
     assert!(!screen(&terminal).contains("Thought content"));
     assert!(screen(&terminal).contains("let value = 1;"));
     app.state.items[1].text.push_str("\n```\n\n**Done**");

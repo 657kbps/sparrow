@@ -227,13 +227,13 @@ fn expanded_thinking_body_collapses_even_when_the_header_is_scrolled_out() {
         .unwrap();
     // The header keeps its row while the body unfolds below it.
     assert!(screen(&terminal).contains("Thought content"));
-    assert!(screen(&terminal).contains("- Thought ·"));
+    assert!(screen(&terminal).contains("- Thought"));
     app.scroll_from_bottom = 0;
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     assert!(screen(&terminal).contains("Thought content"));
-    assert!(!screen(&terminal).contains("Thought ·"));
+    assert!(!screen(&terminal).contains("- Thought"));
     app.handle(
         mouse(MouseEventKind::Down(MouseButton::Left), 3, 1),
         &commands,
@@ -245,7 +245,7 @@ fn expanded_thinking_body_collapses_even_when_the_header_is_scrolled_out() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("+ Thought ·"));
+    assert!(screen(&terminal).contains("+ Thought"));
     assert!(!screen(&terminal).contains("Thought content"));
     assert_eq!(app.state.items[0].text.lines().count(), 100);
     assert!(app.clipboard.is_none());
@@ -284,7 +284,7 @@ fn selecting_expanded_thinking_text_does_not_collapse_it() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("- Thought ·"));
+    assert!(screen(&terminal).contains("- Thought"));
     assert!(screen(&terminal).contains("│  Selectable thought"));
     app.handle(
         mouse(MouseEventKind::Down(MouseButton::Left), 5, 2),
@@ -305,7 +305,7 @@ fn selecting_expanded_thinking_text_does_not_collapse_it() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("- Thought ·"));
+    assert!(screen(&terminal).contains("- Thought"));
     assert!(app.clipboard.is_none());
 }
 #[test]

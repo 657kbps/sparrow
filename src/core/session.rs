@@ -49,6 +49,7 @@ pub struct Message {
     pub structured: Option<Value>,
     pub started_at: u64,
     pub finished_at: Option<u64>,
+    pub reasoning_started_at: Option<u64>,
     pub reasoning_finished_at: Option<u64>,
     pub tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -368,7 +369,10 @@ impl Session {
                 "assistant" => {
                     if !message.reasoning.is_empty() {
                         let mut thinking = item(ItemKind::Thinking, message.reasoning.clone());
-                        thinking.started_at = Some(message.started_at);
+                        // The duration covers thinking only, timed from when its
+                        // content returned. Rounds without a recorded thinking
+                        // clock show no duration instead of a wrong one.
+                        thinking.started_at = message.reasoning_started_at;
                         thinking.finished_at =
                             message.reasoning_finished_at.or(message.finished_at);
                         thinking.status = Some(
@@ -1840,6 +1844,62 @@ mod tests {
         assert_eq!(restored.tokens(), None);
         assert_eq!(restored.items(), session.items());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn thinking_items_time_thinking_from_the_first_returned_content() {
+        let home = tempfile::tempdir().unwrap();
+        let (config, models) = config::load(home.path()).await.unwrap();
+        let mut session = Session::new(
+            home.path(),
+            &models.default_selection(&config).unwrap(),
+            String::new(),
+        );
+        session.messages.push(Message {
+            role: "assistant".into(),
+            text: "answer".into(),
+            reasoning: "hmm".into(),
+            started_at: 200,
+            reasoning_started_at: Some(300),
+            reasoning_finished_at: Some(500),
+            finished_at: Some(600),
+            ..Message::default()
+        });
+        let thinking = session
+            .items()
+            .into_iter()
+            .find(|item| item.kind == ItemKind::Thinking)
+            .unwrap();
+        assert_eq!(
+            thinking.started_at,
+            Some(300),
+            "the timer starts when thinking returned, not at request dispatch"
+        );
+        assert_eq!(thinking.finished_at, Some(500));
+        assert_eq!(thinking.status.as_deref(), Some("success"));
+        // Rounds without a recorded thinking clock (fold-only thinking, or
+        // recorded before the clock existed) show no duration at all.
+        session.messages[0].reasoning_started_at = None;
+        session.messages[0].reasoning_finished_at = None;
+        let thinking = session
+            .items()
+            .into_iter()
+            .find(|item| item.kind == ItemKind::Thinking)
+            .unwrap();
+        assert_eq!(thinking.started_at, None);
+        assert_eq!(thinking.finished_at, Some(600));
+        // A thinking round still running shows its live clock from the same start.
+        session.messages[0].reasoning_started_at = Some(300);
+        session.messages[0].reasoning_finished_at = None;
+        session.messages[0].finished_at = None;
+        let thinking = session
+            .items()
+            .into_iter()
+            .find(|item| item.kind == ItemKind::Thinking)
+            .unwrap();
+        assert_eq!(thinking.started_at, Some(300));
+        assert_eq!(thinking.finished_at, None);
+        assert_eq!(thinking.status.as_deref(), Some("running"));
     }
     #[tokio::test]
     async fn context_usage_ignores_retained_pre_compaction_replies_until_successful_new_usage() {
