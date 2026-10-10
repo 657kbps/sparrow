@@ -357,6 +357,93 @@ async fn successful_switch_refreshes_project_prompts_and_preserves_user_prompts(
 }
 
 #[tokio::test]
+async fn successful_switch_refreshes_project_skills_and_preserves_user_skills() {
+    let (home, repo, service, _, server) = repo_fixture("worktree").await;
+    let project_skills = repo.join(".sparrow/skills");
+    let user_skills = home.path().join(".config/sparrow/skills");
+    std::fs::create_dir_all(project_skills.join("review")).unwrap();
+    std::fs::create_dir_all(user_skills.join("global")).unwrap();
+    std::fs::write(
+        project_skills.join("review/SKILL.md"),
+        "---\nname: review\ndescription: Baseline review.\n---\nBaseline review body.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        user_skills.join("global/SKILL.md"),
+        "---\nname: global\ndescription: User skill.\n---\nUser body.\n",
+    )
+    .unwrap();
+    git(&repo, &["add", ".sparrow/skills"]);
+    git(&repo, &["commit", "-m", "add review skill"]);
+    std::fs::create_dir_all(project_skills.join("local")).unwrap();
+    std::fs::write(
+        project_skills.join("local/SKILL.md"),
+        "---\nname: local\ndescription: Original directory only.\n---\nOriginal body.\n",
+    )
+    .unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    let before = state(&service).await;
+    assert!(
+        before
+            .skills
+            .iter()
+            .any(|skill| skill.name == "/skill:local"),
+        "{:?}",
+        before.skills
+    );
+
+    prompt(&service, "/worktree refresh skills").await;
+    let switched = state(&service).await;
+    assert_eq!(switched.error, None);
+    assert_ne!(switched.cwd, repo.to_string_lossy());
+    assert!(
+        !switched
+            .skills
+            .iter()
+            .any(|skill| skill.name == "/skill:local"),
+        "{:?}",
+        switched.skills
+    );
+    assert!(
+        switched
+            .skills
+            .iter()
+            .any(|skill| skill.name == "/skill:review"),
+        "{:?}",
+        switched.skills
+    );
+    assert!(
+        switched
+            .skills
+            .iter()
+            .any(|skill| skill.name == "/skill:global"),
+        "{:?}",
+        switched.skills
+    );
+
+    // The explicit command follows the switch into the worktree directory.
+    prompt(&service, "/skill:review").await;
+    let snapshot = saved(home.path(), &repo).await;
+    let text = snapshot
+        .messages
+        .iter()
+        .rfind(|message| message.role == "user")
+        .unwrap()
+        .text
+        .clone();
+    assert!(
+        text.contains(&format!(
+            "Skill directory: {}/.sparrow/skills/review",
+            switched.cwd
+        )),
+        "{text}"
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn failed_switch_keeps_the_original_prompt_catalog() {
     let (home, repo, service, _, server) = repo_fixture("worktree-invalid").await;
     let project_prompts = repo.join(".sparrow/prompts");

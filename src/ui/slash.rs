@@ -128,6 +128,7 @@ pub(super) struct Menu {
     rows: usize,
     dismissed: bool,
     prompts: Vec<PromptCommand>,
+    skills: Vec<PromptCommand>,
     marquee: Option<Marquee>,
 }
 
@@ -139,9 +140,15 @@ struct Marquee {
 }
 
 impl Menu {
-    pub fn sync(&mut self, editor: &ratatui_textarea::TextArea<'_>, prompts: &[PromptCommand]) {
-        if self.prompts != prompts {
+    pub fn sync(
+        &mut self,
+        editor: &ratatui_textarea::TextArea<'_>,
+        prompts: &[PromptCommand],
+        skills: &[PromptCommand],
+    ) {
+        if self.prompts != prompts || self.skills != skills {
             self.prompts = prompts.to_vec();
+            self.skills = skills.to_vec();
             self.marquee = None;
             self.selected = 0;
             self.scroll = 0;
@@ -190,6 +197,12 @@ impl Menu {
                 name: prompt.name.clone(),
                 description: prompt.description.clone(),
                 hint: prompt.argument_hint.clone(),
+                shortcut: None,
+            }))
+            .chain(self.skills.iter().map(|skill| Entry {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                hint: skill.argument_hint.clone(),
                 shortcut: None,
             }))
             .collect();
@@ -413,7 +426,8 @@ fn pad_name(name: &str, column: usize) -> String {
 }
 
 pub(super) fn sync(app: &mut App) {
-    app.slash.sync(&app.editor, &app.state.prompts);
+    app.slash
+        .sync(&app.editor, &app.state.prompts, &app.state.skills);
 }
 
 pub(super) fn visible(app: &App) -> bool {

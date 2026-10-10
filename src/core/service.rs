@@ -24,6 +24,7 @@ use super::{
     prompts::{self, PromptTemplate},
     registry,
     session::{Message, Session, Store, item, now, repair_calls},
+    skills::{self, Discovery},
     tools, worktree,
 };
 use crate::{
@@ -54,6 +55,7 @@ struct Active {
     config: Config,
     models: Models,
     prompts: Vec<PromptTemplate>,
+    skills: Discovery,
     selection: Selection,
     session: Session,
     store: Store,
@@ -235,6 +237,16 @@ impl Service {
                     argument_hint: template.argument_hint.clone(),
                 })
                 .collect(),
+            skills: active
+                .skills
+                .entries
+                .iter()
+                .map(|skill| PromptCommand {
+                    name: format!("{}{}", skills::COMMAND, skill.name),
+                    description: skill.description.clone(),
+                    argument_hint: None,
+                })
+                .collect(),
         })
     }
     // The same typed boundary is used by the in-process TUI and ACP adapter.
@@ -387,7 +399,7 @@ impl Service {
         session.owner = owner.to_string_lossy().into_owned();
         selection = restored_selection(&config, &models, &session)?;
         session.select(&selection);
-        let (mcp, directory_error) = self.prepare_environment(&mut session).await?;
+        let (mcp, directory_error, skills) = self.prepare_environment(&mut session).await?;
         mcp.restore_declarations(&session.current_tools())?;
         session.sync_tools(available_tools(&config, &mcp)?);
         if resume {
@@ -399,6 +411,7 @@ impl Service {
             config,
             models,
             prompts,
+            skills,
             selection,
             session,
             store,
@@ -480,13 +493,15 @@ impl Service {
                         ..Default::default()
                     });
                 } else {
-                    // Prompt templates expand before their text enters the agent.
-                    let expanded = prompts::expand(&active.prompts, &text);
+                    // Skills load their instructions and prompt templates expand
+                    // before their text enters the agent. A skill nobody
+                    // installed still reaches the model, told that it is missing.
+                    let expanded = match active.skills.expand(&text) {
+                        Some(body) => Some(body),
+                        None => prompts::expand(&active.prompts, &text),
+                    };
                     let body = expanded.as_deref().unwrap_or(&text);
-                    ensure!(
-                        !body.trim().is_empty(),
-                        "Prompt template expands to empty text"
-                    );
+                    ensure!(!body.trim().is_empty(), "Prompt expands to empty text");
                     let mut message = Message::user(body.to_owned());
                     if expanded.is_some() {
                         message.display_text = Some(text);
@@ -750,7 +765,7 @@ impl Service {
             active.selection.clone()
         };
         next.select(&selection);
-        let (manager, directory_error) = self.prepare_environment(&mut next).await?;
+        let (manager, directory_error, skills) = self.prepare_environment(&mut next).await?;
         let prompts = prompts::load(&self.shared.home, Path::new(&next.cwd)).await?;
         manager.restore_declarations(&next.current_tools())?;
         next.sync_tools(available_tools(&active.config, &manager)?);
@@ -762,6 +777,7 @@ impl Service {
         active.session = next;
         active.retry_notices.clear();
         active.prompts = prompts;
+        active.skills = skills;
         active.selection = selection;
         active.permissions.rules.clear();
         active.error = None;
@@ -834,7 +850,9 @@ impl Service {
                 .clone(),
         );
         worktree::available(&cwd, None).await?;
-        let instructions = instructions(&self.shared.home, &cwd).await?;
+        let skills = skills::load(&self.shared.home, &cwd).await;
+        log_skill_warnings(&skills);
+        let instructions = instructions(&self.shared.home, &cwd, &skills).await?;
         let prompts = prompts::load(&self.shared.home, &cwd).await?;
         let manager = Manager::load_with_servers(
             &self.shared.home,
@@ -889,6 +907,7 @@ impl Service {
         active.config = config;
         active.models = models;
         active.prompts = prompts;
+        active.skills = skills;
         active.selection = selection;
         active.mcp = manager;
         active.permissions.rules.clear();
@@ -1003,15 +1022,17 @@ fn restored_selection(config: &Config, models: &Models, session: &Session) -> Re
 }
 // Mirrors the directory checks of prepare_environment: a new session may only
 // inherit the current directory when its preparation would not report a
-// directory error.
+// directory error. The skill catalog cannot make a read fail, so the probe
+// stays on the instruction files and leaves skill discovery to the caller.
 async fn usable_directory(home: &Path, cwd: &Path) -> bool {
     let Ok(identity) = worktree::origin_identity(home, cwd).await else {
         return false;
     };
     worktree::available(cwd, identity.as_deref()).await.is_ok()
-        && instructions(home, cwd).await.is_ok()
+        && instruction_sections(home, cwd).await.is_ok()
 }
-async fn instructions(home: &Path, cwd: &Path) -> Result<String> {
+/// The `AGENTS.md` sections of the instruction block.
+async fn instruction_sections(home: &Path, cwd: &Path) -> Result<Vec<String>> {
     let mut sections = vec![];
     for file in [
         home.join(".config/sparrow/AGENTS.md"),
@@ -1029,7 +1050,27 @@ async fn instructions(home: &Path, cwd: &Path) -> Result<String> {
             }
         }
     }
+    Ok(sections)
+}
+/// Instructions for one working directory. The catalog comes from the discovery
+/// that also produced the `/skill:` commands, so the prompt and the commands
+/// can never advertise different skills.
+async fn instructions(home: &Path, cwd: &Path, skills: &Discovery) -> Result<String> {
+    let mut sections = instruction_sections(home, cwd).await?;
+    // Skills ride along with the instructions so every historical prompt
+    // projection carries the catalog that was live at its boundary.
+    let catalog = skills.catalog();
+    if !catalog.is_empty() {
+        sections.push(catalog);
+    }
     Ok(sections.join("\n\n"))
+}
+
+/// Discovery problems never block loading, but the user should see them.
+fn log_skill_warnings(discovery: &Discovery) {
+    for warning in &discovery.warnings {
+        log(Level::Warn, "Skill discovery", json!({"warning": warning}));
+    }
 }
 
 #[cfg(test)]

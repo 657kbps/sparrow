@@ -171,7 +171,7 @@ pub(super) fn parse(text: &str) -> PromptTemplate {
 }
 
 /// Frontmatter is the leading `---` fence; an unterminated fence stays in the body.
-fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
+pub(super) fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     let Some(after) = text.strip_prefix("---\n") else {
         return (None, text);
     };
@@ -186,7 +186,7 @@ fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
 }
 
 /// Removes one pair of matching quotes around a frontmatter value.
-fn unquote(value: &str) -> &str {
+pub(super) fn unquote(value: &str) -> &str {
     for quote in ['"', '\''] {
         if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
             return &value[1..value.len() - 1];

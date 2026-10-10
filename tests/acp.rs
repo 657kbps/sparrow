@@ -18,7 +18,24 @@ struct Fixture {
     server: tokio::task::JoinHandle<()>,
 }
 impl Fixture {
+    /// A session whose first model response calls `bash`, which asks for
+    /// permission before it runs.
     async fn new(tools: bool) -> Self {
+        let call = tools.then(|| {
+            (
+                "bash".to_owned(),
+                json!({"command":"printf x >> effects.txt"}).to_string(),
+            )
+        });
+        Self::with_first_call(call, json!({"*":"ask"})).await
+    }
+    /// A session whose first model response reads a skill file. Reads are
+    /// pre-approved, so the turn needs no reverse permission request.
+    async fn skill(path: &str) -> Self {
+        let call = ("read".to_owned(), json!({"path":path}).to_string());
+        Self::with_first_call(Some(call), json!({"*":"allow"})).await
+    }
+    async fn with_first_call(first_call: Option<(String, String)>, permission: Value) -> Self {
         let home = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -29,11 +46,14 @@ impl Fixture {
         let app = axum::Router::new().route("/chat/completions", axum::routing::post(move || {
             let requests = requests.clone();
             let gate = gate.clone();
+            let first_call = first_call.clone();
             async move {
                 let at = requests.fetch_add(1, Ordering::SeqCst);
-                if tools && at == 0 {
+                if let Some((name, arguments)) = &first_call
+                    && at == 0
+                {
                     let content = json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"Before tool."}}]});
-                    let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"effect","type":"function","function":{"name":"bash","arguments":"{\"command\":\"printf x >> effects.txt\"}"}}]}}]});
+                    let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"effect","type":"function","function":{"name":name,"arguments":arguments}}]}}]});
                     let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
                     return ([("content-type", "text/event-stream")], format!("data: {content}\n\ndata: {call}\n\ndata: {finish}\n\ndata: [DONE]\n\n"));
                 }
@@ -49,7 +69,7 @@ impl Fixture {
         });
         let config = home.path().join(".config/sparrow");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("config.json"), serde_json::to_vec(&json!({"defaultProvider":"test","defaultModel":"test","permission":{"*":"ask"},"compaction":{"enabled":false},"modelCatalog":{"enabled":false}})).unwrap()).unwrap();
+        std::fs::write(config.join("config.json"), serde_json::to_vec(&json!({"defaultProvider":"test","defaultModel":"test","permission":permission,"compaction":{"enabled":false},"modelCatalog":{"enabled":false}})).unwrap()).unwrap();
         std::fs::write(config.join("models.json"), serde_json::to_vec(&json!({"providers":{"test":{"api":"openai-completions","baseUrl":format!("http://{address}"),"models":[{"id":"test","name":"test","reasoning":false,"contextWindow":100000,"maxTokens":10000}]}}})).unwrap()).unwrap();
         Self {
             home,
@@ -268,6 +288,50 @@ async fn prompt_waits_for_completion_and_replays_tools_without_reexecution() {
         Some("user_message_chunk" | "agent_message_chunk" | "tool_call")
     )));
     loaded.stop().await;
+}
+#[tokio::test]
+async fn reads_of_skill_files_reach_clients_titled_by_the_skill() {
+    let relative = ".config/sparrow/skills/pdf-tools/SKILL.md";
+    let fixture = Fixture::skill(relative).await;
+    let skill = fixture.home.path().join(relative);
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        "---\nname: pdf-tools\ndescription: Extract PDF text. Use when handling PDFs.\n---\n# PDF tools\n\nRun scripts/extract.sh.\n",
+    )
+    .unwrap();
+    let mut core = Core::start(fixture.home.path()).await;
+    let id = core.new_session(fixture.home.path()).await;
+    let turn = core
+        .request("session/prompt", prompt(&id, "extract the report"))
+        .await;
+    fixture.wait_requests(2).await;
+    fixture.release.notify_one();
+    let response = core.response(turn).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let call = core
+        .events
+        .iter()
+        .find(|event| event["params"]["update"]["sessionUpdate"] == "tool_call")
+        .expect("the skill read must reach the client");
+    assert_eq!(
+        call["params"]["update"]["title"], "SKILL pdf-tools",
+        "{call}"
+    );
+    // The tool that ran is still the reader, so clients keep showing a read.
+    assert_eq!(call["params"]["update"]["name"], "read", "{call}");
+    assert_eq!(call["params"]["update"]["kind"], "read", "{call}");
+    assert!(
+        core.events.iter().any(|event| {
+            event["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && event["params"]["update"]["rawOutput"]
+                    .as_str()
+                    .is_some_and(|output| output.contains("# PDF tools"))
+        }),
+        "the loaded instructions must reach the client: {:?}",
+        core.events
+    );
+    core.stop().await;
 }
 #[tokio::test]
 async fn cancellation_during_permission_returns_cancelled_and_never_executes_tool() {

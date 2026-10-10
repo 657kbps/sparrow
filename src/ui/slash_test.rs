@@ -945,6 +945,29 @@ fn prompt_templates_join_the_menu_and_complete_like_builtins() {
 }
 
 #[test]
+fn skill_commands_join_the_menu_and_complete_like_builtins() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.skills = vec![PromptCommand {
+        name: "/skill:pdf-tools".into(),
+        description: "Extract PDF text".into(),
+        argument_hint: None,
+    }];
+    press(&mut app, &tx, KeyCode::Char('/'));
+    let text = screen(&draw(&mut app));
+    assert!(text.contains("/skill:pdf-tools"));
+    assert!(text.contains("Extract PDF text"));
+    for key in "skill:pdf".chars() {
+        press(&mut app, &tx, KeyCode::Char(key));
+    }
+    press(&mut app, &tx, KeyCode::Tab);
+    assert_eq!(app.editor.lines(), &["/skill:pdf-tools"]);
+    assert!(rx.try_recv().is_err());
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(text) if text == "/skill:pdf-tools"));
+}
+
+#[test]
 fn prompt_templates_cannot_shadow_builtin_commands() {
     let builtins: HashSet<&str> = super::slash::COMMANDS
         .iter()

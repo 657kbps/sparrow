@@ -14,6 +14,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 - **Thinking levels** — Per-model reasoning depth configuration (off / minimal / low / medium / high / max), switchable at runtime.
 - **Image support** — Paste and send images in conversations with automatic format detection and resizing per model limits.
 - **Custom prompts** — Drop Markdown files into `~/.config/sparrow/prompts/` or `.sparrow/prompts/` to register them as slash commands.
+- **Skills** — Install [Agent Skills](https://agentskills.io/specification) (a directory with `SKILL.md`) in `~/.config/sparrow/skills/`, `~/.agents/skills/`, `.sparrow/skills/`, or `.agents/skills/`. Only names and descriptions reach the system prompt; the model loads full instructions on demand, or you force one with `/skill:name`.
 - **Worktree isolation** — The `/worktree` command runs changes in an isolated Git worktree.
 - **ACP v1 integration** — Start in headless mode with `--acp` and connect editors or external clients over standard input/output, with standard model/thinking selectors and live configuration updates.
 
@@ -303,6 +304,45 @@ Type `/` in the input box to open the command menu:
 | `/mcp`       | Open the MCP servers panel           |
 | `/worktree`  | Run changes in an isolated worktree  |
 | `/custom`    | User-defined prompt template command |
+| `/skill:name` | Load a skill's instructions, with arguments appended as a request |
+
+## Skills
+
+A skill is a directory containing `SKILL.md` with frontmatter and instructions,
+plus optional bundled scripts, references and assets:
+
+```
+pdf-tools/
+├── SKILL.md
+└── scripts/
+    └── extract.sh
+```
+
+```markdown
+---
+name: pdf-tools
+description: Extract text and tables from PDF files. Use when reading or inspecting PDFs.
+---
+
+# PDF tools
+
+Read `scripts/extract.sh` relative to this skill directory.
+```
+
+Sparrow scans `~/.config/sparrow/skills/` and `~/.agents/skills/`, plus
+`.sparrow/skills/` in the working directory and `.agents/skills/` there and in
+its ancestors up to the git root. Directories holding `SKILL.md` are discovered
+recursively. Like pi-agent, most frontmatter violations only produce warnings;
+skills without a description are skipped and name collisions keep the first
+skill found.
+
+Each skill's name, description and `SKILL.md` location are advertised in the
+system prompt. The model reads the file when a task matches its description, so
+full instructions stay out of context until needed. `/skill:name` loads a skill
+explicitly, appending trailing arguments as a user request. Set
+`disable-model-invocation: true` to keep a skill out of the system prompt while
+leaving its command available. `/reload` picks up skill changes during a
+session.
 
 ## MCP Servers
 
@@ -370,6 +410,7 @@ src/
 │   ├── mcp.rs         #   MCP server lifecycle management
 │   ├── permissions/   #   Permission rule engine
 │   ├── prompts.rs     #   Custom prompt template loading
+│   ├── skills.rs      #   Agent Skills discovery and progressive disclosure
 │   ├── registry.rs    #   Tool declaration registry
 │   ├── context.rs     #   Context change tracking
 │   └── worktree.rs    #   Git worktree isolation

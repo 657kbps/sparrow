@@ -17,6 +17,7 @@ pub(crate) mod registry;
 mod service;
 pub(crate) mod session;
 mod settings;
+pub(crate) mod skills;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

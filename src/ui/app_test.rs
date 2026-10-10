@@ -22,6 +22,7 @@ fn state() -> AgentState {
         permission_request: None,
         mcp_servers: vec![],
         prompts: vec![],
+        skills: vec![],
     }
 }
 #[test]

@@ -38,6 +38,8 @@ mod reload_test;
 mod responses_test;
 #[path = "rewind_test.rs"]
 mod rewind_test;
+#[path = "skills_service_test.rs"]
+mod skills_service_test;
 #[path = "steer_test.rs"]
 mod steer_test;
 #[path = "tool_batch_test.rs"]

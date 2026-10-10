@@ -1,5 +1,5 @@
 //! Translate domain events into ACP updates without exposing ACP to the engine.
-use crate::core::{Event, session::Message};
+use crate::core::{Event, session::Message, skills::loaded_skill};
 use agent_client_protocol::schema::v1::{self as acp, ContentBlock, ContentChunk, SessionUpdate};
 use std::collections::HashMap;
 
@@ -28,6 +28,17 @@ fn kind(name: &str) -> acp::ToolKind {
         "bash" => acp::ToolKind::Execute,
         _ => acp::ToolKind::Other,
     }
+}
+/// A read that loads a skill's instructions is titled by the skill, matching the
+/// transcript's heading. The tool name and kind keep describing the reader, so
+/// clients still show a read.
+fn title(name: &str, input: &serde_json::Value) -> String {
+    if name == "read"
+        && let Some(skill) = input["path"].as_str().and_then(loaded_skill)
+    {
+        return format!("SKILL {skill}");
+    }
+    name.to_owned()
 }
 impl Updates {
     pub fn seed(history: &[Message]) -> Self {
@@ -155,10 +166,13 @@ impl Updates {
                     let input = serde_json::from_str(&call.arguments)
                         .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()));
                     updates.push(SessionUpdate::ToolCall(
-                        acp::ToolCall::new(acp::ToolCallId::new(id.as_str()), &call.name)
-                            .name(call.name.clone())
-                            .kind(kind(&call.name))
-                            .raw_input(input),
+                        acp::ToolCall::new(
+                            acp::ToolCallId::new(id.as_str()),
+                            title(&call.name, &input),
+                        )
+                        .name(call.name.clone())
+                        .kind(kind(&call.name))
+                        .raw_input(input),
                     ));
                     entry.insert((acp::ToolCallStatus::Pending, String::new()));
                 }
@@ -229,5 +243,50 @@ mod tests {
         let second = serde_json::to_value(updates.message(0, &next)).unwrap();
         assert_ne!(first[0]["toolCallId"], second[0]["toolCallId"]);
         assert!(updates.message(0, &next).is_empty());
+    }
+    #[test]
+    fn reads_of_skill_files_are_titled_by_the_skill() {
+        let mut updates = Updates::default();
+        let mut message = Message::assistant();
+        message.finished_at = Some(1);
+        for (id, name, arguments) in [
+            (
+                "skill",
+                "read",
+                r#"{"path":".sparrow/skills/pdf-tools/SKILL.md"}"#,
+            ),
+            (
+                "file",
+                "read",
+                r#"{"path":".sparrow/skills/pdf-tools/references/formats.md"}"#,
+            ),
+            (
+                "shell",
+                "bash",
+                r#"{"command":"cat .sparrow/skills/pdf-tools/SKILL.md"}"#,
+            ),
+        ] {
+            message.calls.push(crate::core::session::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: arguments.into(),
+            });
+        }
+        let updates = serde_json::to_value(updates.message(0, &message)).unwrap();
+        let call = |id: &str| {
+            updates
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|update| update["toolCallId"].as_str().unwrap().ends_with(id))
+                .unwrap()
+        };
+        let skill = call("skill");
+        assert_eq!(skill["title"], "SKILL pdf-tools");
+        // The reader is still the tool that ran, so clients keep the read kind.
+        assert_eq!(skill["name"], "read");
+        assert_eq!(skill["kind"], "read");
+        assert_eq!(call("file")["title"], "read");
+        assert_eq!(call("shell")["title"], "bash");
     }
 }

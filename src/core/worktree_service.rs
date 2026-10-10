@@ -2,12 +2,17 @@ use super::*;
 use crate::core::session::WorkspaceChange;
 
 impl Service {
+    /// Prepares the session for its working directory. The returned skills are
+    /// the discovery the refreshed instructions advertise, so callers install
+    /// the same catalog the prompt describes.
     pub(super) async fn prepare_environment(
         &self,
         session: &mut Session,
-    ) -> Result<(Arc<Manager>, Option<String>)> {
+    ) -> Result<(Arc<Manager>, Option<String>, Discovery)> {
         let directory = PathBuf::from(&session.cwd);
         let cwd = directory.as_path();
+        let skills = skills::load(&self.shared.home, cwd).await;
+        log_skill_warnings(&skills);
         let preparation = async {
             if session.worktree_identity.is_none() {
                 session.worktree_identity =
@@ -20,7 +25,7 @@ impl Service {
                 session.git_branch.clone()
             };
             session.sync_workspace(session.cwd.clone(), branch);
-            let loaded_instructions = instructions(&self.shared.home, cwd).await?;
+            let loaded_instructions = instructions(&self.shared.home, cwd, &skills).await?;
             session.sync_instructions(loaded_instructions);
             Ok::<_, anyhow::Error>(())
         }
@@ -46,7 +51,7 @@ impl Service {
         )
         .await?;
         session.sync_mcp_catalog(manager.prompt_catalog());
-        Ok((manager, error))
+        Ok((manager, error, skills))
     }
 
     pub(super) fn fail_worktree(&self, active: &mut Active, result: &Result<()>, cancelled: bool) {
@@ -211,7 +216,9 @@ impl Service {
             .await
             .context("Cannot save worktree origin")?;
         ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
-        let instructions = instructions(&self.shared.home, &path).await?;
+        let skills = skills::load(&self.shared.home, &path).await;
+        log_skill_warnings(&skills);
+        let instructions = instructions(&self.shared.home, &path, &skills).await?;
         let prompts = prompts::load(&self.shared.home, &path).await?;
         ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
         let manager = Manager::load_with_servers(
@@ -269,6 +276,7 @@ impl Service {
             let index = active.session.messages.len() - 1;
             self.emit_message(index, &active.session.messages[index]);
             active.prompts = prompts;
+            active.skills = skills;
             active.permissions.rules.clear();
             active.directory_error = None;
             active.error = None;

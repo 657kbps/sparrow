@@ -266,6 +266,7 @@ impl Server {
         let commands = state
             .prompts
             .into_iter()
+            .chain(state.skills)
             .map(|p| {
                 AvailableCommand::new(p.name.trim_start_matches('/'), p.description).input(
                     p.argument_hint.map(|hint| {

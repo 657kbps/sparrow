@@ -1,4 +1,5 @@
 use super::{markdown, theme::Theme, thinking};
+use crate::core::skills::loaded_skill;
 use crate::protocol::{ConversationItem, ItemKind};
 use ratatui::{
     style::Style,
@@ -40,8 +41,21 @@ pub fn finished(item: &ConversationItem) -> bool {
 
 pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -> Line<'static> {
     let tool_name = markdown::sanitize(item.tool_name.as_deref().unwrap_or("Tool"));
+    let command = markdown::sanitize(item.command.as_deref().unwrap_or(""))
+        .replace('\n', " ")
+        .trim()
+        .to_owned();
+    // A read that loads a skill's instructions is titled by the skill, so it
+    // stands out from a file the task itself asked for.
+    let skill = if tool_name.eq_ignore_ascii_case("read") {
+        loaded_skill(&command).map(str::to_owned)
+    } else {
+        None
+    };
     let mut chars = tool_name.chars();
-    let name = if tool_name.eq_ignore_ascii_case("mcp") {
+    let name = if skill.is_some() {
+        "SKILL".into()
+    } else if tool_name.eq_ignore_ascii_case("mcp") {
         "MCP".into()
     } else {
         chars.next().map_or_else(
@@ -49,15 +63,13 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
             |first| first.to_uppercase().chain(chars).collect::<String>(),
         )
     };
-    let command = markdown::sanitize(item.command.as_deref().unwrap_or(""))
-        .replace('\n', " ")
-        .trim()
-        .to_owned();
     let prefix = if finished(item) {
         format!(
             "{} ",
             if expanded {
                 "-"
+            } else if skill.is_some() {
+                SKILL_MARKER
             } else {
                 collapsed_marker(&tool_name)
             }
@@ -69,11 +81,15 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
         Span::styled(prefix, Theme::tool_name()),
         Span::styled(name, Theme::tool_name()),
     ];
-    if !command.is_empty() {
-        spans.push(Span::styled(format!(" {command}"), Theme::tool_command()));
+    let detail = skill.unwrap_or(command);
+    if !detail.is_empty() {
+        spans.push(Span::styled(format!(" {detail}"), Theme::tool_command()));
     }
     ellipsize(Line::from(spans), width)
 }
+
+/// Marker of a collapsed read that loaded a skill's instructions.
+const SKILL_MARKER: &str = "^";
 
 fn collapsed_marker(name: &str) -> &'static str {
     match name.to_ascii_lowercase().as_str() {
@@ -260,6 +276,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn skill_reads_are_titled_by_the_skill_they_load() {
+        let mut item = item("success");
+        item.tool_name = Some("read".into());
+        item.command = Some("/home/u/.agents/skills/pdf-tools/SKILL.md".into());
+        let title = heading(&item, false, 80, 100);
+        assert_eq!(title.to_string(), "^ SKILL pdf-tools");
+        assert_eq!(title.spans[1].style, Theme::tool_name());
+        assert_eq!(title.spans[2].style, Theme::tool_command());
+        assert_eq!(
+            heading(&item, true, 80, 100).to_string(),
+            "- SKILL pdf-tools"
+        );
+        item.status = Some("pending".into());
+        assert_eq!(
+            heading(&item, false, 80, 100).to_string(),
+            "~ SKILL pdf-tools"
+        );
+
+        // An ordinary read keeps its marker and shows the file it read.
+        item.status = Some("success".into());
+        item.command = Some(".sparrow/skills/pdf-tools/references/formats.md".into());
+        assert_eq!(
+            heading(&item, false, 80, 100).to_string(),
+            "% Read .sparrow/skills/pdf-tools/references/formats.md"
+        );
+        // Only the read tool loads skill instructions.
+        item.tool_name = Some("bash".into());
+        item.command = Some(".sparrow/skills/pdf-tools/SKILL.md".into());
+        assert_eq!(
+            heading(&item, false, 80, 100).to_string(),
+            "$ Bash .sparrow/skills/pdf-tools/SKILL.md"
+        );
     }
 
     #[test]

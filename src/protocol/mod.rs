@@ -28,9 +28,12 @@ pub struct AgentState {
     pub mcp_servers: Vec<McpServerState>,
     #[serde(default)]
     pub prompts: Vec<PromptCommand>,
+    /// Skills exposed as `/skill:<name>` commands in the candidate menu.
+    #[serde(default)]
+    pub skills: Vec<PromptCommand>,
 }
 
-/// A prompt template exposed as a slash command in the candidate menu.
+/// A prompt template or skill exposed as a slash command in the candidate menu.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptCommand {
