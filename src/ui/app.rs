@@ -477,7 +477,8 @@ impl App {
             self.editor = editor();
             self.insert_paste(input);
         }
-        self.working.observe(&self.state, &state);
+        self.working
+            .observe(&self.state, &state, super::display::now_ms());
         self.state = state;
         self.cache.invalidate();
         if let Some(error) = new_error {
@@ -606,7 +607,8 @@ impl App {
         self.state.busy || self.pending_prompt || self.working.is_aborted()
     }
 
-    /// Restart the animation with a new verb at the start of a submitted turn.
+    /// Restart the animations and the switching window with a new verb at the
+    /// start of a submitted turn.
     pub(super) fn begin_working(&mut self) {
         self.esc.disarm_abort();
         self.working.begin(super::display::now_ms());
@@ -621,11 +623,13 @@ impl App {
         }
     }
 
-    /// Driven by the terminal redraw tick: settles deferred Esc aborts.
+    /// Driven by the terminal redraw tick: settles deferred Esc aborts, and
+    /// keeps a working status from outliving its maximum display time.
     pub(super) fn tick(&mut self, now: std::time::Instant, commands: &mpsc::Sender<Command>) {
         if self.esc.tick(now) {
             self.fire_abort(commands);
         }
+        self.working.tick(super::display::now_ms(), self.state.busy);
     }
 
     fn fire_abort(&mut self, commands: &mpsc::Sender<Command>) {

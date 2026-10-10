@@ -86,7 +86,9 @@ struct Entry {
 }
 
 pub(super) struct Menu {
-    /// Newest first: the usual rewind target is the latest message.
+    /// Transcript order: oldest first, newest last, so the list reads the way
+    /// the conversation is written. The selection starts on the newest message,
+    /// the usual rewind target, which sits on the bottom row.
     entries: Vec<Entry>,
     selected: usize,
     /// First visible entry; paging moves the viewport as well as the selection.
@@ -98,24 +100,22 @@ pub(super) struct Menu {
 impl Menu {
     fn new(items: &[crate::protocol::ConversationItem]) -> Option<Self> {
         use crate::protocol::ItemKind;
-        let mut entries = Vec::new();
-        for text in items
+        let entries: Vec<Entry> = items
             .iter()
             .filter(|item| item.kind == ItemKind::User)
-            .map(|item| &item.text)
-        {
-            entries.push(Entry {
-                index: entries.len(),
+            .enumerate()
+            .map(|(index, item)| Entry {
+                index,
                 preview: super::markdown::sanitize(
-                    &text.split_whitespace().collect::<Vec<_>>().join(" "),
+                    &item.text.split_whitespace().collect::<Vec<_>>().join(" "),
                 ),
-                text: text.clone(),
-            });
-        }
-        entries.reverse();
-        (!entries.is_empty()).then_some(Self {
+                text: item.text.clone(),
+            })
+            .collect();
+        let count = entries.len();
+        (count > 0).then(|| Self {
             entries,
-            selected: 0,
+            selected: count - 1,
             scroll: 0,
             rows: 0,
         })

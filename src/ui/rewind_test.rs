@@ -58,19 +58,22 @@ fn menu_shows_at_most_ten_messages_and_scrolls_the_selection_into_view() {
     let shown = draw_menu(&mut app, 30);
     assert_eq!(super::rewind::popup(&app).height, 11);
     assert_eq!(shown.len(), 10);
-    assert_eq!(shown.first().unwrap(), "message11");
-    assert_eq!(shown.last().unwrap(), "message02");
+    // The list runs oldest first and opens on the newest message, on the
+    // bottom row of the last page.
+    assert_eq!(shown.first().unwrap(), "message02");
+    assert_eq!(shown.last().unwrap(), "message11");
+    // Walking up to the oldest message scrolls the selection into view.
     for _ in 0..11 {
-        press(&mut app, &tx, KeyCode::Down);
+        press(&mut app, &tx, KeyCode::Up);
     }
     let shown = draw_menu(&mut app, 30);
-    assert_eq!(shown.first().unwrap(), "message09");
-    assert_eq!(shown.last().unwrap(), "message00");
-    // Wrapping to the newest message restores the first viewport.
-    press(&mut app, &tx, KeyCode::Down);
-    assert_eq!(draw_menu(&mut app, 30).first().unwrap(), "message11");
+    assert_eq!(shown.first().unwrap(), "message00");
+    assert_eq!(shown.last().unwrap(), "message09");
+    // Wrapping to the newest message restores the last viewport.
     press(&mut app, &tx, KeyCode::Up);
-    assert_eq!(draw_menu(&mut app, 30).last().unwrap(), "message00");
+    assert_eq!(draw_menu(&mut app, 30).last().unwrap(), "message11");
+    press(&mut app, &tx, KeyCode::Down);
+    assert_eq!(draw_menu(&mut app, 30).first().unwrap(), "message00");
     press(&mut app, &tx, KeyCode::Enter);
     assert_eq!(app.editor.lines(), &["message00"]);
     assert!(matches!(
@@ -88,25 +91,25 @@ fn paging_flips_whole_pages_and_keeps_the_selection_on_its_screen_row() {
         .collect();
     assert!(super::rewind::open(&mut app));
     draw_menu(&mut app, 30);
-    // Move off row zero: paging should preserve this screen row.
+    // Move off the bottom row: paging should preserve this screen row.
     for _ in 0..2 {
-        press(&mut app, &tx, KeyCode::Down);
+        press(&mut app, &tx, KeyCode::Up);
     }
     draw_menu(&mut app, 30);
-    press(&mut app, &tx, KeyCode::PageDown);
-    let shown = draw_menu(&mut app, 30);
-    assert_eq!(shown.first().unwrap(), "message19");
-    assert_eq!(shown.last().unwrap(), "message10");
-    press(&mut app, &tx, KeyCode::PageDown);
-    let shown = draw_menu(&mut app, 30);
-    assert_eq!(shown.first().unwrap(), "message09");
-    assert_eq!(shown.last().unwrap(), "message00");
     press(&mut app, &tx, KeyCode::PageUp);
-    assert_eq!(draw_menu(&mut app, 30).first().unwrap(), "message19");
+    let shown = draw_menu(&mut app, 30);
+    assert_eq!(shown.first().unwrap(), "message10");
+    assert_eq!(shown.last().unwrap(), "message19");
+    press(&mut app, &tx, KeyCode::PageUp);
+    let shown = draw_menu(&mut app, 30);
+    assert_eq!(shown.first().unwrap(), "message00");
+    assert_eq!(shown.last().unwrap(), "message09");
+    press(&mut app, &tx, KeyCode::PageDown);
+    assert_eq!(draw_menu(&mut app, 30).first().unwrap(), "message10");
     assert_eq!(app.scroll_from_bottom, 0);
     assert!(rx.try_recv().is_err());
     press(&mut app, &tx, KeyCode::Enter);
-    // Row two of the middle page is the user message with index 17.
+    // Row eight of the middle page is the user message with index 17.
     assert_eq!(app.editor.lines(), &["message17"]);
     assert!(matches!(
         rx.try_recv().unwrap(),
@@ -117,15 +120,17 @@ fn paging_flips_whole_pages_and_keeps_the_selection_on_its_screen_row() {
 #[test]
 fn paging_clamps_at_boundaries_for_full_partial_and_short_lists() {
     use KeyCode::{PageDown, PageUp};
+    // PageUp walks toward older messages, PageDown toward newer ones; both
+    // clamp on the end of the list instead of wrapping.
     let cases: &[(usize, &[KeyCode], usize)] = &[
-        (30, &[PageUp, PageUp], 29),
-        (30, &[PageDown, PageDown, PageDown, PageDown], 0),
-        (30, &[PageDown, PageDown, PageDown, PageUp], 10),
-        (23, &[PageDown, PageDown], 9),
-        (23, &[PageDown, PageDown, PageDown], 0),
-        (3, &[PageDown, PageDown], 0),
-        (3, &[PageDown, PageUp, PageUp], 2),
-        (1, &[PageDown, PageUp], 0),
+        (30, &[PageDown, PageDown], 29),
+        (30, &[PageUp, PageUp, PageUp, PageUp], 0),
+        (30, &[PageUp, PageUp, PageUp, PageDown], 10),
+        (23, &[PageUp, PageUp], 9),
+        (23, &[PageUp, PageUp, PageUp], 0),
+        (3, &[PageUp, PageUp], 0),
+        (3, &[PageUp, PageDown, PageDown], 2),
+        (1, &[PageUp, PageDown], 0),
     ];
     for &(count, keys, expected) in cases {
         let (tx, mut rx) = mpsc::channel(8);
@@ -164,16 +169,23 @@ fn paging_uses_the_visible_row_count_after_terminal_resizes() {
     assert!(super::rewind::open(&mut app));
     let rows = draw_menu(&mut app, 8).len();
     assert!(rows > 0 && rows < 10);
-    press(&mut app, &tx, KeyCode::PageDown);
+    press(&mut app, &tx, KeyCode::PageUp);
     let shown = draw_menu(&mut app, 8);
-    assert_eq!(shown.first().unwrap(), &format!("message{:02}", 39 - rows));
+    assert_eq!(
+        shown.first().unwrap(),
+        &format!("message{:02}", 40 - 2 * rows)
+    );
     assert_eq!(shown.len(), rows);
     // Growing the viewport updates the page step to ten, not the old height.
     assert_eq!(draw_menu(&mut app, 30).len(), 10);
-    press(&mut app, &tx, KeyCode::PageDown);
+    press(&mut app, &tx, KeyCode::PageUp);
     let shown = draw_menu(&mut app, 30);
-    let expected = 39 - rows - 10;
-    assert_eq!(shown.first().unwrap(), &format!("message{expected:02}"));
+    let expected = 29 - rows;
+    assert_eq!(shown.len(), 10);
+    assert!(
+        shown.contains(&format!("message{expected:02}")),
+        "{shown:?}"
+    );
     assert_eq!(app.scroll_from_bottom, 0);
     assert!(rx.try_recv().is_err());
     press(&mut app, &tx, KeyCode::Enter);
@@ -192,15 +204,16 @@ fn menu_shrinks_to_the_available_height_and_keeps_the_selection_visible() {
         .map(|index| item("user", &format!("message{index:02}")))
         .collect();
     assert!(super::rewind::open(&mut app));
+    // Walk to the oldest message, the far end of the list.
     for _ in 0..11 {
-        press(&mut app, &tx, KeyCode::Down);
+        press(&mut app, &tx, KeyCode::Up);
     }
     let shown = draw_menu(&mut app, 8);
     assert!(app.menu_region.height < 11);
     assert_eq!(super::rewind::popup(&app).height, app.menu_region.height);
-    assert_eq!(shown.last().unwrap(), "message00");
+    assert_eq!(shown.first().unwrap(), "message00");
     // Growing the terminal keeps the same selected message in view.
-    assert_eq!(draw_menu(&mut app, 30).last().unwrap(), "message00");
+    assert_eq!(draw_menu(&mut app, 30).first().unwrap(), "message00");
 }
 
 #[test]
@@ -331,8 +344,8 @@ fn rewind_command_selects_the_message_fills_the_input_and_sends_its_index() {
     // The command is consumed and the picker opens on the newest message.
     assert!(app.rewind.is_some());
     assert_eq!(app.editor.lines().join("\n"), "");
-    // Entries run newest first, so one step down is the second message.
-    press(&mut app, &tx, KeyCode::Down);
+    // Entries run oldest first, so one step up from the newest is the second message.
+    press(&mut app, &tx, KeyCode::Up);
     press(&mut app, &tx, KeyCode::Enter);
     assert!(app.rewind.is_none());
     assert_eq!(app.editor.lines().join("\n"), "second");

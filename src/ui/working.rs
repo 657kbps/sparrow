@@ -4,6 +4,12 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
 const FRAME_MS: u64 = 100;
+/// The shortest time a working status stays on screen before a message may
+/// switch it; anything faster would read as flicker.
+const MIN_SHOW_MS: u64 = 2_000;
+/// The longest: a status that outlives it takes a new verb on the redraw tick,
+/// so a single long message keeps the row moving as well.
+const MAX_SHOW_MS: u64 = 30_000;
 
 const VERBS: &[&str] = &[
     "Accomplishing",
@@ -196,24 +202,39 @@ const VERBS: &[&str] = &[
 
 pub(super) struct Working {
     verb: usize,
+    /// When the current turn's animations started; the spinner and the sweep
+    /// replay from their first frame.
     started_at: u64,
+    /// When the current verb went on screen, or when the user's message last
+    /// restarted its window: both switching rules measure from here.
+    verb_since: u64,
     aborted: bool,
 }
 
 impl Default for Working {
     fn default() -> Self {
+        let now = display::now_ms();
         Self {
             verb: rand::random_range(0..VERBS.len()),
-            started_at: display::now_ms(),
+            started_at: now,
+            verb_since: now,
             aborted: false,
         }
     }
 }
 
 impl Working {
+    /// Start a turn, or the session the band is attached to. The animations
+    /// replay from their first frame, and the message that starts the turn
+    /// restarts the switching window: the status changes right away unless the
+    /// current one has not been shown for its minimum yet.
     pub(super) fn begin(&mut self, now: u64) {
         self.started_at = now;
         self.aborted = false;
+        self.switch(now);
+        // The window restarts here even when the verb stays, so the next switch
+        // is measured from the message that just started the turn.
+        self.verb_since = now;
     }
 
     pub(super) fn abort(&mut self) {
@@ -224,7 +245,30 @@ impl Working {
         self.aborted
     }
 
-    pub(super) fn observe(&mut self, previous: &AgentState, next: &AgentState) {
+    /// Take the next verb, keeping the current one until it has been on screen
+    /// for at least [`MIN_SHOW_MS`].
+    fn switch(&mut self, now: u64) {
+        if now.saturating_sub(self.verb_since) < MIN_SHOW_MS {
+            return;
+        }
+        self.verb = (self.verb + rand::random_range(1..VERBS.len())) % VERBS.len();
+        self.verb_since = now;
+    }
+
+    /// Driven by the redraw tick: a status that outlives [`MAX_SHOW_MS`] takes a
+    /// new verb even when no message arrives.
+    pub(super) fn tick(&mut self, now: u64, running: bool) {
+        if running && now.saturating_sub(self.verb_since) >= MAX_SHOW_MS {
+            self.switch(now);
+        }
+    }
+
+    pub(super) fn observe(&mut self, previous: &AgentState, next: &AgentState, now: u64) {
+        if !previous.busy && next.busy {
+            // Every turn restarts both animations from the spinner's first frame.
+            self.begin(now);
+            return;
+        }
         // Change once per message, not on every streamed token or tool output update.
         let new_message = next.items.iter().enumerate().any(|(index, item)| {
             matches!(
@@ -234,12 +278,8 @@ impl Working {
                 old.kind != item.kind || (old.text.is_empty() && !item.text.is_empty())
             })
         });
-        if (!previous.busy && next.busy) || new_message {
-            self.verb = (self.verb + rand::random_range(1..VERBS.len())) % VERBS.len();
-        }
-        if !previous.busy && next.busy {
-            // Every turn restarts both animations from the spinner's first frame.
-            self.begin(display::now_ms());
+        if new_message {
+            self.switch(now);
         }
     }
 
@@ -349,8 +389,10 @@ mod tests {
     }
 
     #[test]
-    fn changes_verbs_only_on_new_messages() {
+    fn new_messages_take_a_new_verb_only_after_the_minimum_display_time() {
         let mut working = Working::default();
+        working.begin(10_000);
+        let verb = working.verb;
         let mut state = app().state;
         state.busy = true;
         let mut next = state.clone();
@@ -360,14 +402,77 @@ mod tests {
             }))
             .unwrap(),
         );
-        let before = working.verb;
-        working.observe(&state, &next);
-        assert_ne!(working.verb, before);
-        let before = working.verb;
+        // A message inside the minimum leaves the current verb on screen.
+        working.observe(&state, &next, 11_000);
+        assert_eq!(working.verb, verb);
+        // Streamed tokens never switch it, even once the minimum has passed.
         state = next.clone();
         next.items[0].text.push_str(" more tokens");
-        working.observe(&state, &next);
-        assert_eq!(working.verb, before);
+        working.observe(&state, &next, 12_000);
+        assert_eq!(working.verb, verb);
         assert!(working.label(0).ends_with("..."));
+        // The next message of the turn does.
+        state = next.clone();
+        next.items.push(
+            serde_json::from_value(serde_json::json!({
+                "kind": "toolCall", "text": "ls"
+            }))
+            .unwrap(),
+        );
+        working.observe(&state, &next, 12_001);
+        assert_ne!(working.verb, verb);
+    }
+
+    #[test]
+    fn a_status_that_outlives_its_maximum_takes_a_new_verb_on_the_tick() {
+        let mut working = Working::default();
+        working.begin(10_000);
+        let verb = working.verb;
+        working.tick(10_000 + MAX_SHOW_MS - 1, true);
+        assert_eq!(working.verb, verb);
+        working.tick(10_000 + MAX_SHOW_MS, true);
+        assert_ne!(working.verb, verb);
+        // The rotation itself opens a fresh window.
+        let verb = working.verb;
+        working.tick(10_000 + 2 * MAX_SHOW_MS - 1, true);
+        assert_eq!(working.verb, verb);
+        // A row that is not running keeps its verb however long it is hidden.
+        working.tick(10_000 + 3 * MAX_SHOW_MS, false);
+        assert_eq!(working.verb, verb);
+    }
+
+    #[test]
+    fn a_turn_start_switches_a_stale_verb_and_restarts_the_window() {
+        let mut working = Working::default();
+        working.begin(10_000);
+        let stale = working.verb;
+        // A user message long after the last switch takes a new verb.
+        working.begin(10_000 + MAX_SHOW_MS);
+        let verb = working.verb;
+        assert_ne!(verb, stale);
+        // The acknowledgement of that turn arrives right after it and must not
+        // switch a second time.
+        let mut idle = app().state;
+        idle.busy = false;
+        let mut running = idle.clone();
+        running.busy = true;
+        working.observe(&idle, &running, 10_000 + MAX_SHOW_MS + 50);
+        assert_eq!(working.verb, verb);
+        // The row replays the spinner from the frame the acknowledgement set.
+        assert!(working.label(10_000 + MAX_SHOW_MS + 50).starts_with("· "));
+        // A message inside the minimum of the message that started the turn
+        // leaves the verb alone...
+        let mut next = running.clone();
+        next.items.push(
+            serde_json::from_value(serde_json::json!({
+                "kind": "assistant", "text": "reply"
+            }))
+            .unwrap(),
+        );
+        working.observe(&running, &next, 10_000 + MAX_SHOW_MS + 1_000);
+        assert_eq!(working.verb, verb);
+        // ...and the next message after the window switches it.
+        working.observe(&running, &next, 10_000 + MAX_SHOW_MS + 2_100);
+        assert_ne!(working.verb, verb);
     }
 }

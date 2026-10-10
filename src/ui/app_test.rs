@@ -318,6 +318,21 @@ fn settle(app: &mut App, tx: &mpsc::Sender<Command>) {
 }
 
 #[test]
+fn the_redraw_tick_rotates_a_working_status_that_outlived_its_maximum() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    // Idle, the hidden status keeps its verb however stale its window is.
+    app.working.begin(1_000);
+    let label = app.working.label(0);
+    app.tick(std::time::Instant::now(), &tx);
+    assert_eq!(app.working.label(0), label);
+    // A running turn that outlives the maximum takes a new verb on the tick.
+    app.state.busy = true;
+    app.tick(std::time::Instant::now(), &tx);
+    assert_ne!(app.working.label(0), label);
+}
+
+#[test]
 fn submits_once_preserves_failed_drafts_and_clears_acknowledged_input() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = App::new(state());
