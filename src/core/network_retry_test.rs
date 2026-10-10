@@ -216,9 +216,15 @@ async fn missing_terminal_events_retry_original_requests_for_every_protocol() {
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let directory = home.path().join(".config/sparrow");
             tokio::fs::create_dir_all(&directory).await.unwrap();
-            tokio::fs::write(directory.join("config.json"), serde_json::to_vec(&json!({
-                "defaultProvider":"test","defaultModel":"model","modelCatalog":{"enabled":false},"permission":{"*":"allow"}
-            })).unwrap()).await.unwrap();
+            tokio::fs::write(
+                directory.join("config.json"),
+                serde_json::to_vec(&json!({
+                    "defaultProvider":"test","defaultModel":"model","permission":{"*":"allow"}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
             tokio::fs::write(directory.join("models.json"), serde_json::to_vec(&json!({"providers":{"test":{
                 "api":api,"baseUrl":url,"models":[{"id":"model","name":"Mock","reasoning":false,"contextWindow":100000,"maxTokens":4096}]
             }}})).unwrap()).await.unwrap();

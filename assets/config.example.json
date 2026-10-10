@@ -5,9 +5,7 @@
   "auxiliaryModel": null,
   "enabledModels": [],
   "modelThinkingLevels": {
-    "deepseek/deepseek-flash": "max",
-    "openai-responses/gpt-5": "minimal",
-    "xiaomi/mimo-v2.6-pro": "high"
+    "deepseek/deepseek-flash": "max"
   },
   "agent": {
     "requestTimeoutMs": 120000,
@@ -15,10 +13,6 @@
   },
   "images": {
     "autoResize": true
-  },
-  "modelCatalog": {
-    "enabled": true,
-    "baseUrl": "https://pi.dev"
   },
   "compaction": {
     "enabled": true,

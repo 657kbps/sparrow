@@ -18,7 +18,6 @@ pub struct Config {
     pub enabled_models: Vec<String>,
     pub agent: AgentConfig,
     pub images: ImagesConfig,
-    pub model_catalog: CatalogConfig,
     pub compaction: CompactionConfig,
     pub permission: Value,
     pub permission_timeout_ms: u64,
@@ -30,14 +29,10 @@ impl Default for Config {
             default_model: "deepseek-flash".into(),
             default_thinking_level: "off".into(),
             auxiliary_model: None,
-            model_thinking_levels: BTreeMap::from([(
-                "openai-responses/gpt-5".into(),
-                "minimal".into(),
-            )]),
+            model_thinking_levels: BTreeMap::new(),
             enabled_models: Vec::new(),
             agent: AgentConfig::default(),
             images: ImagesConfig::default(),
-            model_catalog: CatalogConfig::default(),
             compaction: CompactionConfig::default(),
             permission: json!({"*":"ask"}),
             permission_timeout_ms: 180_000,
@@ -52,20 +47,6 @@ pub struct ImagesConfig {
 impl Default for ImagesConfig {
     fn default() -> Self {
         Self { auto_resize: true }
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-pub struct CatalogConfig {
-    pub enabled: bool,
-    pub base_url: String,
-}
-impl Default for CatalogConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            base_url: super::model_catalog::BASE_URL.into(),
-        }
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -195,8 +176,7 @@ pub struct Provider {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Models {
     pub providers: BTreeMap<String, Provider>,
-    /// The original user document, never the composed catalog. Background updates
-    /// use this snapshot rather than implicitly applying edits before /reload.
+    /// The original user document, never the composed catalog.
     #[serde(skip)]
     pub overrides: Value,
 }
@@ -521,7 +501,7 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
         document(&directory.join("config.json"), &Config::default(), !reload).await?;
     let defaults: Value = serde_json::from_str(include_str!("../../assets/models.example.json"))?;
     let overrides: Value = document(&directory.join("models.json"), &defaults, !reload).await?;
-    let models = catalog_models(home, &config.model_catalog, &overrides).await?;
+    let models = catalog_models(home, &overrides)?;
     ensure!(
         (1..=600_000).contains(&config.agent.request_timeout_ms),
         "Invalid requestTimeoutMs"
@@ -557,12 +537,8 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
     }
     Ok((config, models))
 }
-pub(crate) async fn catalog_models(
-    home: &Path,
-    settings: &CatalogConfig,
-    overrides: &Value,
-) -> Result<Models> {
-    let mut models = super::model_catalog::compose(home, settings, overrides).await?;
+pub(crate) fn catalog_models(home: &Path, overrides: &Value) -> Result<Models> {
+    let mut models = super::model_catalog::compose(overrides)?;
     for provider in models.providers.values_mut() {
         if provider.api == "openai-codex-responses" && provider.auth_path.is_none() {
             provider.auth_path = Some(super::auth::path(home));
@@ -664,6 +640,44 @@ async fn document<T: serde::de::DeserializeOwned + Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn responses_models() -> Value {
+        json!({
+            "providers": {
+                "openai-responses": {
+                    "rigProvider": "openai",
+                    "api": "openai-responses",
+                    "baseUrl": "https://api.openai.com/v1",
+                    "apiKey": "$OPENAI_API_KEY",
+                    "models": [{
+                        "id": "gpt-5",
+                        "name": "GPT-5",
+                        "reasoning": true,
+                        "thinkingLevelMap": {
+                            "minimal": "minimal",
+                            "low": "low",
+                            "medium": "medium",
+                            "high": "high"
+                        },
+                        "input": ["text", "image"],
+                        "contextWindow": 400000,
+                        "maxTokens": 128000,
+                        "inputLimits": {
+                            "images": {
+                                "resize": {
+                                    "maxWidth": 2000,
+                                    "maxHeight": 2000,
+                                    "maxBytes": 4718592,
+                                    "jpegQuality": 80
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        })
+    }
+
     #[tokio::test]
     async fn rejects_unsupported_or_conflicting_rig_dialects_without_rewriting() {
         let home = tempfile::tempdir().unwrap();
@@ -686,6 +700,18 @@ mod tests {
     async fn creates_templates_and_validates_selection() {
         let home = tempfile::tempdir().unwrap();
         let (config, models) = load(home.path()).await.unwrap();
+        assert_eq!(
+            models
+                .providers
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["deepseek", "openai-codex"]
+        );
+        assert_eq!(
+            models.providers["deepseek"].base_url,
+            "https://api.deepseek.com"
+        );
         assert_eq!(models.default_selection(&config).unwrap().thinking, "off");
         assert_eq!(config.permission_timeout_ms, 180_000);
         assert_eq!(config.agent.request_timeout_ms, 120_000);
@@ -721,6 +747,13 @@ mod tests {
     #[tokio::test]
     async fn gpt5_template_selects_and_encodes_only_supported_reasoning_efforts() {
         let home = tempfile::tempdir().unwrap();
+        load(home.path()).await.unwrap();
+        tokio::fs::write(
+            home.path().join(".config/sparrow/models.json"),
+            serde_json::to_vec(&responses_models()).unwrap(),
+        )
+        .await
+        .unwrap();
         for (config, models) in [
             load(home.path()).await.unwrap(),
             reload(home.path()).await.unwrap(),
@@ -770,6 +803,7 @@ mod tests {
             "{",
             r#"{"agent":{"requestTimeoutMs":0}}"#,
             r#"{"toolGrammars":{}}"#,
+            r#"{"modelCatalog":{"enabled":false}}"#,
             r#"{"agent":{"streamIdleTimeoutMs":3600001}}"#,
             r#"{"permissionTimeoutMs":0}"#,
             r#"{"permissionTimeoutMs":-1}"#,
@@ -878,10 +912,10 @@ mod tests {
     #[tokio::test]
     async fn unknown_provider_apis_fail_load_and_reload() {
         let home = tempfile::tempdir().unwrap();
-        let (_, models) = load(home.path()).await.unwrap();
+        load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/models.json");
         for api in ["unknown", "unsupported"] {
-            let mut document = serde_json::to_value(&models).unwrap();
+            let mut document = responses_models();
             document["providers"]["openai-responses"]["api"] = json!(api);
             tokio::fs::write(&path, serde_json::to_vec(&document).unwrap())
                 .await
@@ -905,6 +939,11 @@ mod tests {
     #[tokio::test]
     async fn responses_configuration_merges_capabilities_and_validates_image_limits() {
         let home = tempfile::tempdir().unwrap();
+        load(home.path()).await.unwrap();
+        let path = home.path().join(".config/sparrow/models.json");
+        tokio::fs::write(&path, serde_json::to_vec(&responses_models()).unwrap())
+            .await
+            .unwrap();
         let (_, models) = load(home.path()).await.unwrap();
         let provider = &models.providers["openai-responses"];
         assert_eq!(provider.api, "openai-responses");
@@ -923,7 +962,6 @@ mod tests {
         let mut legacy = serde_json::to_value(provider).unwrap();
         legacy["compat"] = json!({"supportsFinishReason":false});
         assert!(serde_json::from_value::<Provider>(legacy).is_err());
-        let path = home.path().join(".config/sparrow/models.json");
         for invalid in [
             json!({"maxWidth":0}),
             json!({"maxHeight":0}),
@@ -935,7 +973,7 @@ mod tests {
             json!({"jpegQuality":"80"}),
             json!({"unknown":1}),
         ] {
-            let mut document = serde_json::to_value(&models).unwrap();
+            let mut document = responses_models();
             document["providers"]["openai-responses"]["models"][0]["inputLimits"]["images"]["resize"] =
                 invalid;
             tokio::fs::write(&path, serde_json::to_vec(&document).unwrap())
@@ -944,7 +982,7 @@ mod tests {
             assert!(load(home.path()).await.is_err());
             assert!(reload(home.path()).await.is_err());
         }
-        let mut document = serde_json::to_value(&models).unwrap();
+        let mut document = responses_models();
         document["providers"]["openai-responses"]["models"][0]["inputLimits"]["images"]["resize"] =
             json!({"maxWidth":1000});
         tokio::fs::write(&path, serde_json::to_vec(&document).unwrap())

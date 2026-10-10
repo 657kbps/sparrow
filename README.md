@@ -49,7 +49,7 @@ Example:
     "deepseek": {
       "rigProvider": "deepseek",
       "api": "openai-completions",
-      "baseUrl": "http://localhost:33000/v1",
+      "baseUrl": "https://api.deepseek.com",
       "apiKey": "$SPARROW_API_KEY",
       "models": [
         {
@@ -93,23 +93,15 @@ After login, Ctrl+P selects a bundled Codex model. Login does not synchronize
 the model catalog. Old `auth.json` is neither imported nor deleted: sign in again
 with Rig, leaving the original credential file intact.
 
-### Automatic Codex model catalog
+### Built-in Codex model catalog
 
-Sparrow loads a bundled Codex catalog immediately, overlays the last valid cache,
-and checks `https://pi.dev/api/models/providers/openai-codex` in the background.
-Checks run every four hours, use ETag revalidation, and have a four-second timeout.
-`/reload` also checks the catalog immediately. Invalid responses, unavailable networks,
-and corrupt caches fall back to local models; startup never waits for the network.
-The cache is stored at `~/.cache/sparrow/models/openai-codex.json`.
-
-Only public model metadata is downloaded. OAuth tokens, account IDs and API keys
-are never sent to the catalog. Remote entries cannot replace provider endpoints
-or credentials. Catalog presence is **not** a guarantee that your subscription
+Sparrow loads a bundled Codex catalog at startup and overlays any user overrides
+from `models.json`. Catalog presence is **not** a guarantee that your subscription
 has access to a model; Codex models become selectable only after local login.
 Models for explicitly keyless local/custom providers remain selectable without login.
 
 Existing `models.json` is never rewritten. Its provider settings and per-model
-fields take priority over bundled/cached data; Codex model entries merge by ID.
+fields take priority over bundled data; Codex model entries merge by ID.
 For example, this overrides one model's token limit without maintaining the catalog:
 
 ```json
@@ -122,12 +114,7 @@ For example, this overrides one model's token limit without maintaining the cata
 }
 ```
 
-Other providers retain their existing configuration behavior. Background updates
-preserve the current conversation and selected model, and do not silently load
-configuration edits made before `/reload`. To disable online checks, add
-`"modelCatalog": { "enabled": false }` to `config.json`; bundled and cached models
-still work offline. `modelCatalog.baseUrl` defaults to `https://pi.dev` and can
-point at a trusted compatible catalog server.
+Other providers retain their existing configuration behavior.
 
 Provider encoding, streaming and provider-native reasoning replay now come from
 Rig Core 0.44.0. Sparrow uses HTTP/SSE only, JSON-schema function tools and complete

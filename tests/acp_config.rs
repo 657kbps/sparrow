@@ -15,7 +15,7 @@ fn configure(home: &Path, base: &str) -> Value {
         directory.join("config.json"),
         serde_json::to_vec(&json!({
             "defaultProvider":"a","defaultModel":"plain","enabledModels":["a/*","b/**","locked/*"],
-            "modelCatalog":{"enabled":false},"compaction":{"enabled":false}
+            "compaction":{"enabled":false}
         }))
         .unwrap(),
     )
@@ -81,8 +81,7 @@ async fn custom_thinking_labels_follow_the_selected_model_in_responses_and_updat
         directory.join("config.json"),
         serde_json::to_vec(&json!({
             "defaultProvider":"xiaomi","defaultModel":"mimo-v2.6-pro",
-            "enabledModels":["xiaomi/*","cpa/*","deepseek/*"],
-            "modelCatalog":{"enabled":false}
+            "enabledModels":["xiaomi/*","cpa/*","deepseek/*"]
         }))
         .unwrap(),
     )
@@ -364,81 +363,6 @@ async fn changing_configuration_during_a_turn_only_affects_the_next_turn() {
         core.response(second).await["result"]["stopReason"],
         "end_turn"
     );
-    core.stop().await;
-    server.abort();
-}
-
-#[tokio::test]
-async fn idle_catalog_refresh_sends_config_option_update_without_another_request() {
-    let home = tempfile::tempdir().unwrap();
-    configure(home.path(), "http://127.0.0.1:1");
-    let directory = home.path().join(".config/sparrow");
-    std::fs::write(
-        directory.join("chatgpt-auth.json"),
-        serde_json::to_vec(&json!({
-            "access_token":"acp-catalog-test-token","refresh_token":"acp-catalog-test-refresh",
-            "account_id":"account","expires_at":0
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            directory.join("chatgpt-auth.json"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
-    let release = Arc::new(Notify::new());
-    let gate = release.clone();
-    let app = axum::Router::new().route(
-        "/api/models/providers/openai-codex",
-        axum::routing::get(move |headers: axum::http::HeaderMap| {
-            let gate = gate.clone();
-            async move {
-                assert!(headers.get("authorization").is_none());
-                assert!(headers.get("chatgpt-account-id").is_none());
-                gate.notified().await;
-                axum::Json(json!([model("remote-acp", true)]))
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    std::fs::write(
-        directory.join("config.json"),
-        serde_json::to_vec(&json!({
-            "defaultProvider":"a","defaultModel":"plain","enabledModels":["a/*","openai-codex/*"],
-            "modelCatalog":{"enabled":true,"baseUrl":base}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    let mut core = Core::start(home.path()).await;
-    let created = core
-        .call("session/new", json!({"cwd":home.path(),"mcpServers":[]}))
-        .await;
-    let id = created["sessionId"].as_str().unwrap();
-    assert!(!values(option(&created, "model")).contains(&"openai-codex/remote-acp"));
-    release.notify_one();
-    loop {
-        let event = core.read().await;
-        assert_eq!(event["method"], "session/update");
-        let update = &event["params"]["update"];
-        if update["sessionUpdate"] == "config_option_update"
-            && values(option(update, "model")).contains(&"openai-codex/remote-acp")
-        {
-            assert_eq!(event["params"]["sessionId"], id);
-            assert_eq!(option(update, "model")["currentValue"], "a/plain");
-            break;
-        }
-        core.events.push(event);
-    }
     core.stop().await;
     server.abort();
 }

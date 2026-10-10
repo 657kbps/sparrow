@@ -57,14 +57,12 @@ async fn acp_headless_reload_catalog_and_eof() {
     let pid = core.child.id();
     let models_path = home.path().join(".config/sparrow/models.json");
     let mut models: Value = serde_json::from_slice(&std::fs::read(&models_path).unwrap()).unwrap();
-    models["providers"]
-        .as_object_mut()
-        .unwrap()
-        .retain(|name, _| name == "xiaomi");
+    models["providers"]["deepseek"]["models"][0]["id"] = json!("deepseek-chat");
+    models["providers"]["deepseek"]["models"][0]["name"] = json!("deepseek-chat");
     std::fs::write(models_path, serde_json::to_vec(&models).unwrap()).unwrap();
     let reloaded = core.extension(&id, json!({"type":"reload"})).await;
     assert_eq!(reloaded["sessionId"], id);
-    assert_eq!(reloaded["modelName"], "mimo-v2.6-pro");
+    assert_eq!(reloaded["modelName"], "deepseek-chat");
     assert_eq!(core.child.id(), pid);
     let request = core
         .request(

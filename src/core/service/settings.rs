@@ -51,6 +51,9 @@ fn selectable_models(active: &Active) -> Result<Vec<Selection>> {
     Ok(choices)
 }
 impl Service {
+    pub(crate) fn authentication_changed(&self) {
+        self.settings_changed();
+    }
     pub fn subscribe_settings(&self) -> watch::Receiver<u64> {
         self.shared.settings_changes.subscribe()
     }
@@ -149,8 +152,7 @@ mod tests {
         tokio::fs::write(
             directory.join("config.json"),
             serde_json::to_vec(&json!({
-                "defaultProvider":"local","defaultModel":"plain","enabledModels":["local/*"],
-                "modelCatalog":{"enabled":false}
+                "defaultProvider":"local","defaultModel":"plain","enabledModels":["local/*"]
             }))
             .unwrap(),
         )
@@ -263,5 +265,84 @@ mod tests {
         assert_eq!(model_id(&selection), "provider%2Fname/org/model");
         selection.provider = "provider%2Fname".into();
         assert_eq!(model_id(&selection), "provider%252Fname/org/model");
+    }
+    #[tokio::test]
+    async fn empty_authenticated_choice_set_returns_a_useful_error_and_invalid_auth_stays_hidden() {
+        use crate::core::auth;
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let home = tempfile::tempdir().unwrap();
+        config::load(home.path()).await.unwrap();
+        tokio::fs::write(
+            home.path().join(".config/sparrow/models.json"),
+            br#"{"providers":{}}"#,
+        )
+        .await
+        .unwrap();
+        let service = Service::new(home.path().into(), home.path().into()).unwrap();
+        service.call("agent.initialize", json!({})).await.unwrap();
+        assert!(
+            service
+                .call("model.cycle", json!({}))
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("/login")
+        );
+        tokio::fs::write(
+            auth::path(home.path()),
+            br#"{"openai-codex":{"type":"oauth","access":"bad","refresh":"bad"}}"#,
+        )
+        .await
+        .unwrap();
+        assert!(service.call("model.cycle", json!({})).await.is_err());
+        let access = format!(
+            "header.{}.signature",
+            URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(
+                    &json!({"https://api.openai.com/auth":{"chatgpt_account_id":"account"}})
+                )
+                .unwrap()
+            )
+        );
+        tokio::fs::write(
+            auth::path(home.path()),
+            serde_json::to_vec(&json!({
+                "access_token":access,
+                "refresh_token":"refresh-private",
+                "expires_at":0,
+                "account_id":"account"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                auth::path(home.path()),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        let settings = service.subscribe_settings();
+        service.authentication_changed();
+        assert!(
+            settings.has_changed().unwrap(),
+            "login changes model availability without a prompt"
+        );
+        assert!(
+            service
+                .settings()
+                .await
+                .unwrap()
+                .models
+                .iter()
+                .any(|model| model.provider == auth::PROVIDER)
+        );
+        assert!(service.call("model.cycle", json!({})).await.is_ok());
+        service.close().await.unwrap();
     }
 }

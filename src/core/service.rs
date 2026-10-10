@@ -1,8 +1,6 @@
 //! Transport-independent command boundary and foreground job/session lifecycle.
 //! Domain modules share the session lock so durable checkpoints, replacements,
 //! permission replies and background title commits retain their ordering.
-#[path = "catalog_service.rs"]
-mod catalog_service;
 mod compaction;
 mod generation;
 #[path = "model_retry.rs"]
@@ -32,8 +30,6 @@ use crate::{
     protocol::{AgentState, ItemKind, PromptCommand},
 };
 use anyhow::{Context, Result, bail, ensure};
-#[cfg(test)]
-use serde_json::Value;
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
@@ -87,9 +83,6 @@ struct Shared {
     titles: TitleManager,
     job_cancel: std::sync::Mutex<CancellationToken>,
     client: reqwest::Client,
-    models_catalog: super::model_catalog::Catalog,
-    models_catalog_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    models_catalog_wake: tokio::sync::Notify,
 }
 #[derive(Clone)]
 pub struct Service {
@@ -103,15 +96,6 @@ pub enum Response {
 }
 impl Service {
     pub fn new(home: PathBuf, cwd: PathBuf) -> Result<Self> {
-        // Unit tests use local fixtures, never the public catalog. Catalog tests
-        // inject an enabled coordinator and a loopback server explicitly.
-        Self::with_catalog(home, cwd, super::model_catalog::Catalog::new(!cfg!(test))?)
-    }
-    fn with_catalog(
-        home: PathBuf,
-        cwd: PathBuf,
-        models_catalog: super::model_catalog::Catalog,
-    ) -> Result<Self> {
         let cwd = std::fs::canonicalize(cwd).context("Cannot resolve project directory")?;
         let (changes, _) = watch::channel(0);
         Ok(Self {
@@ -130,9 +114,6 @@ impl Service {
                 processes: ChildProcesses::default(),
                 titles: TitleManager::default(),
                 job_cancel: std::sync::Mutex::new(CancellationToken::new()),
-                models_catalog,
-                models_catalog_task: std::sync::Mutex::new(None),
-                models_catalog_wake: tokio::sync::Notify::new(),
                 client: reqwest::Client::builder()
                     .no_proxy()
                     .pool_max_idle_per_host(1)
@@ -430,8 +411,6 @@ impl Service {
         }
         self.changed();
         log(Level::Info, "Agent initialized", json!({"resume":resume}));
-        drop(data);
-        self.schedule_catalog_refresh();
         Ok(())
     }
     async fn start_job(&self, job: Job) -> Result<()> {
@@ -822,21 +801,6 @@ impl Service {
             );
         }
         // Prepare everything before touching the current manager, settings or history.
-        let (config, _) = config::reload(&self.shared.home).await?;
-        // Catalog errors are optional: keep the valid built-in/cached models.
-        if let Err(error) = self
-            .shared
-            .models_catalog
-            .refresh(
-                &self.shared.home,
-                &config.model_catalog,
-                true,
-                &self.shared.exit,
-            )
-            .await
-        {
-            self.log_catalog_failure(&error);
-        }
         let (config, models) = config::reload(&self.shared.home).await?;
         let cwd = PathBuf::from(
             self.shared
@@ -919,8 +883,6 @@ impl Service {
             "Configuration reloaded",
             json!({"modelFallback":model_fallback,"thinkingFallback":thinking_fallback}),
         );
-        drop(data);
-        self.schedule_catalog_refresh();
         Ok(())
     }
 
@@ -969,7 +931,6 @@ impl Service {
     pub(crate) fn request_exit(&self) {
         self.shared.closing.store(true, Ordering::Relaxed);
         self.shared.exit.cancel();
-        self.stop_catalog_refresh();
         self.shared.titles.cancel();
         self.shared.job_cancel.lock().unwrap().cancel();
     }
@@ -981,7 +942,6 @@ impl Service {
 
     pub async fn close(&self) -> Result<()> {
         self.shared.closing.store(true, Ordering::Relaxed);
-        self.stop_catalog_refresh();
         self.shared.titles.cancel();
         let _operation = self.shared.operations.lock().await;
         let result = if self.shared.data.lock().await.is_some() {

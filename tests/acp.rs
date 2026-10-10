@@ -74,7 +74,7 @@ impl Fixture {
         });
         let config = home.path().join(".config/sparrow");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("config.json"), serde_json::to_vec(&json!({"defaultProvider":"test","defaultModel":"test","permission":permission,"compaction":{"enabled":false},"modelCatalog":{"enabled":false}})).unwrap()).unwrap();
+        std::fs::write(config.join("config.json"), serde_json::to_vec(&json!({"defaultProvider":"test","defaultModel":"test","permission":permission,"compaction":{"enabled":false}})).unwrap()).unwrap();
         std::fs::write(config.join("models.json"), serde_json::to_vec(&json!({"providers":{"test":{"api":"openai-completions","baseUrl":format!("http://{address}"),"models":[{"id":"test","name":"test","reasoning":false,"contextWindow":100000,"maxTokens":10000}]}}})).unwrap()).unwrap();
         Self {
             home,

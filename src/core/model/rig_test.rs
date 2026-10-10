@@ -99,13 +99,18 @@ async fn encrypted_reasoning_survives_save_and_is_isolated_by_model_and_provider
     let mut selection = models
         .select(
             &config::Config::default(),
-            "openai-responses",
-            "gpt-5",
+            "openai-codex",
+            "gpt-5.5",
             Some("minimal"),
         )
         .unwrap();
-    let mut provider = models.providers["openai-responses"].clone();
+    selection.provider = "openai-responses".into();
+    selection.model.id = "gpt-5".into();
+    let mut provider = models.providers["openai-codex"].clone();
+    provider.rig_provider = Some("openai".into());
+    provider.api = "openai-responses".into();
     provider.api_key = Some("test-key".into());
+    provider.auth_path = None;
     let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
     let captured = requests.clone();
     let app = axum::Router::new().route("/responses", axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
@@ -229,12 +234,12 @@ async fn thinking_level_changes_keep_the_measured_context_calibration() {
     let (_, models) = config::load(home.path()).await.unwrap();
     let config = config::Config::default();
     let low = models
-        .select(&config, "openai-responses", "gpt-5", Some("minimal"))
+        .select(&config, "openai-codex", "gpt-5.5", Some("minimal"))
         .unwrap();
     let high = models
-        .select(&config, "openai-responses", "gpt-5", Some("high"))
+        .select(&config, "openai-codex", "gpt-5.5", Some("high"))
         .unwrap();
-    let provider = &models.providers["openai-responses"];
+    let provider = &models.providers["openai-codex"];
     let mut session = Session::new(home.path(), &low, String::new());
     session.messages.push(Message::user("code".repeat(10_000)));
     let mut usage = ContextEstimate::new(&session, &low, provider).measurement();

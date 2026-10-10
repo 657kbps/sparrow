@@ -18,17 +18,22 @@ struct Fixture {
 }
 async fn fixture(home: &Path, app: Router, subscription: bool) -> Fixture {
     let (_, models) = config::load(home).await.unwrap();
-    let (name, id) = if subscription {
-        (auth::PROVIDER, "gpt-5.5")
-    } else {
-        ("openai-responses", "gpt-5")
-    };
-    let selection = models
-        .select(&config::Config::default(), name, id, Some("minimal"))
+    let mut selection = models
+        .select(
+            &config::Config::default(),
+            auth::PROVIDER,
+            "gpt-5.5",
+            Some("minimal"),
+        )
         .unwrap();
-    let mut provider = models.providers[name].clone();
+    let mut provider = models.providers[auth::PROVIDER].clone();
     if !subscription {
+        selection.provider = "openai-responses".into();
+        selection.model.id = "gpt-5".into();
+        provider.rig_provider = Some("openai".into());
+        provider.api = "openai-responses".into();
         provider.api_key = Some("test-key".into());
+        provider.auth_path = None;
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     provider.base_url = format!(
