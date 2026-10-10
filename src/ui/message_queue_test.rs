@@ -282,6 +282,81 @@ fn failed_selected_submission_restores_its_position_and_pauses_automatic_sends()
 }
 
 #[test]
+fn failed_generation_holds_the_queue_until_a_manual_send_or_a_successful_turn() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.busy = true;
+    queue(&mut app, &tx, "first");
+    queue(&mut app, &tx, "second");
+    // The running turn fails: the queue must not take over by itself.
+    let mut failed = app.state.clone();
+    failed.busy = false;
+    failed.error = Some("provider unavailable".into());
+    app.update(Update::State(failed));
+    app.drain_queue(&tx);
+    assert!(rx.try_recv().is_err());
+    // Queuing more work is not a manual send and does not release the queue.
+    app.editor.insert_str("third");
+    press(&mut app, &tx, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.queue.messages.len(), 3);
+    app.drain_queue(&tx);
+    assert!(rx.try_recv().is_err());
+    // Ctrl+↑ still sends the head immediately.
+    press(&mut app, &tx, KeyCode::Up, KeyModifiers::CONTROL);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::QueuedPrompt { text, steer: true } if text == "first"
+    ));
+    // That manually started turn succeeds, so the rest drains.
+    let mut running = app.state.clone();
+    running.busy = true;
+    running.error = None;
+    app.update(Update::Applied(Action::QueuedPrompt, running));
+    app.drain_queue(&tx);
+    assert!(rx.try_recv().is_err());
+    let mut idle = app.state.clone();
+    idle.busy = false;
+    app.update(Update::State(idle));
+    app.drain_queue(&tx);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::QueuedPrompt { text, steer: false } if text == "second"
+    ));
+}
+
+#[test]
+fn a_successful_turn_resumes_a_queue_paused_by_a_rejected_submission() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.busy = true;
+    queue(&mut app, &tx, "queued");
+    app.state.busy = false;
+    // /compact is sent while the queue waits, and its rejection must not let the
+    // queue drain by itself.
+    app.editor.insert_str("/compact");
+    press(&mut app, &tx, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Compact));
+    app.update(Update::Error(
+        Some(Action::Compact),
+        "No conversation to compact".into(),
+    ));
+    app.drain_queue(&tx);
+    assert!(rx.try_recv().is_err());
+    // The next turn completes successfully, so the queue continues.
+    let mut running = app.state.clone();
+    running.busy = true;
+    app.update(Update::Applied(Action::Compact, running));
+    let mut idle = app.state.clone();
+    idle.busy = false;
+    app.update(Update::State(idle));
+    app.drain_queue(&tx);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::QueuedPrompt { text, steer: false } if text == "queued"
+    ));
+}
+
+#[test]
 fn full_command_channel_keeps_the_queued_message_and_sessions_clear_the_queue() {
     let (tx, _rx) = mpsc::channel(1);
     tx.try_send(Command::CycleModel).unwrap();

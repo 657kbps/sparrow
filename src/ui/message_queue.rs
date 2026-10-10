@@ -40,7 +40,18 @@ impl MessageQueue {
                 self.selected += 1;
             }
         }
+        self.pause();
+    }
+
+    /// A rejected submission holds the queue: the next message may only leave on
+    /// an explicit queue action or after a later turn completes successfully.
+    pub(super) fn pause(&mut self) {
         self.paused = true;
+    }
+
+    /// Restart automatic sending: the user acted on the queue or a turn completed.
+    pub(super) fn resume(&mut self) {
+        self.paused = false;
     }
 
     pub(super) fn height(&self) -> u16 {
@@ -170,7 +181,7 @@ impl App {
             let backup = self.queue.backup.take().unwrap_or_else(super::input::draft);
             self.queue.messages[index] = std::mem::replace(&mut self.editor, backup);
             self.queue.resume_at = Some(Instant::now() + Duration::from_secs(1));
-            self.queue.paused = false;
+            self.queue.resume();
             self.input_history.reset();
         }
     }
@@ -182,7 +193,7 @@ impl App {
         self.queue
             .messages
             .push_back(std::mem::replace(&mut self.editor, super::input::draft()));
-        self.queue.paused = false;
+        self.queue.resume();
         self.input_history.reset();
         self.slash = super::slash::Menu::default();
         self.mention = super::mention::Menu::default();
@@ -232,17 +243,20 @@ impl App {
                 .remove(index)
                 .map(|draft| (index, draft));
             self.queue.removed(index);
-            self.queue.paused = false;
+            self.queue.resume();
             self.pending_prompt = true;
             self.begin_working();
             self.scroll_from_bottom = 0;
         } else {
-            self.queue.paused = true;
+            self.queue.pause();
         }
     }
 
     pub(super) fn drain_queue(&mut self, commands: &mpsc::Sender<Command>) {
         if !self.busy()
+            // A turn that failed waits for the user: its error must not hand the
+            // queue to the next message automatically.
+            && self.state.error.is_none()
             && self.login.is_none()
             && !self.queue.paused
             && self.state.permission_request.is_none()

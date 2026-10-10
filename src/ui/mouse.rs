@@ -55,7 +55,9 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
                 && app.clipboard.is_none()
                 && matches!(app.screen, Screen::Conversation)
             {
-                if app.path_area.contains(position) {
+                if app.path_area.contains(position)
+                    && position.x < app.path_area.x.saturating_add(app.path_text_width)
+                {
                     // A plain click copies the whole path, not only its visible window.
                     app.clipboard = Some(app.full_path());
                 } else {

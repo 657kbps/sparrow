@@ -126,6 +126,42 @@ fn path_wheel_scrolling_stays_on_the_path_row() {
 }
 
 #[test]
+fn clicking_the_blank_tail_of_the_path_row_does_not_copy() {
+    let mut app = app();
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let label = "/core/project";
+    assert!(directory_row(&terminal, 23).trim_end().ends_with(label));
+    // The label starts after one padding column; the rest of the row is blank.
+    assert_eq!(app.path_area.x, 1);
+    let first_blank = app.path_area.x + UnicodeWidthStr::width(label) as u16;
+    for x in [first_blank, first_blank + 1, 59] {
+        app.handle(
+            mouse(MouseEventKind::Down(MouseButton::Left), x, 23),
+            &commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Up(MouseButton::Left), x, 23),
+            &commands,
+        );
+        assert_eq!(app.clipboard, None, "column {x} is blank");
+    }
+    // The last character column still copies the complete path.
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), first_blank - 1, 23),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), first_blank - 1, 23),
+        &commands,
+    );
+    assert_eq!(app.clipboard.as_deref(), Some("/core/project"));
+}
+
+#[test]
 fn clicking_the_path_copies_the_complete_path() {
     let mut app = app();
     let (commands, _) = tokio::sync::mpsc::channel(8);

@@ -282,6 +282,9 @@ Ctrl+↑ removes and immediately steers with the first message.
 The queue is local to the current TUI session and is cleared when switching sessions.
 If submitting a queued message fails, it stays at the front and automatic sending pauses;
 use Ctrl+↑ to retry immediately, or Enter to add another message and resume the queue.
+A turn that ends in an error holds the queue too: the next message starts
+automatically only after Ctrl+↑ sends one manually or a later turn completes
+successfully.
 Shift+Enter and Ctrl+J still insert newlines.
 
 ## Slash Commands

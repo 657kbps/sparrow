@@ -33,6 +33,7 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
     if app.login.is_some() {
         app.message_area = Rect::default();
         app.path_area = Rect::default();
+        app.path_text_width = 0;
         app.menu_region = Rect::default();
         return super::login::render(frame, app);
     }
@@ -127,6 +128,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     if !matches!(app.screen, Screen::Conversation) {
         app.message_area = Rect::default();
         app.path_area = Rect::default();
+        app.path_text_width = 0;
         overlays::render(frame, app, area);
         return (None, vec![area], Drawn::default());
     }

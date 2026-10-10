@@ -109,8 +109,14 @@ impl InputLayout {
         app.path_scroll = app.path_scroll.min(app.path_limit);
         app.path_area = self.directory;
         let visible = display::path_window(&path, width, app.path_scroll);
+        let label = format!("{visible}{branch}");
+        // A click only copies from the columns the label covers; the blank tail of
+        // the row is not text. Graphemes are measured like the renderer does.
+        app.path_text_width = u16::try_from(display::text_width(&label))
+            .unwrap_or(u16::MAX)
+            .min(self.directory.width);
         frame.render_widget(
-            Paragraph::new(format!("{visible}{branch}")).style(Theme::style(Role::Path)),
+            Paragraph::new(label).style(Theme::style(Role::Path)),
             self.directory,
         );
     }

@@ -72,6 +72,9 @@ pub struct App {
     pub(super) path_limit: usize,
     /// Screen row of the path label, for wheel and click hit testing.
     pub(super) path_area: Rect,
+    /// Columns of the path row covered by the path and branch text. The blank
+    /// tail of the row is not a copy target.
+    pub(super) path_text_width: u16,
     pub scroll_from_bottom: usize,
     pub(super) diagnostics: Vec<LocalMessage>,
     pub(super) help: Option<LocalMessage>,
@@ -122,6 +125,7 @@ impl App {
             path_scroll: 0,
             path_limit: 0,
             path_area: Rect::default(),
+            path_text_width: 0,
             scroll_from_bottom: 0,
             diagnostics: Vec::new(),
             help: None,
@@ -270,7 +274,11 @@ impl App {
 
     fn operation_failed(&mut self, action: Option<Action>, error: String) {
         match action {
-            Some(Action::Prompt | Action::Compact) => self.pending_prompt = false,
+            Some(Action::Prompt | Action::Compact) => {
+                self.pending_prompt = false;
+                // A rejected submission must not hand the queue to the next message.
+                self.queue.pause();
+            }
             Some(Action::QueuedPrompt) => {
                 self.pending_prompt = false;
                 self.queue.failed();
@@ -351,10 +359,11 @@ impl App {
         }
         // The prompt acknowledgement may already be idle for a very fast response.
         // Polls alone must not interpret startup/session restoration as completion.
-        if !new_session
+        let finished = !new_session
             && action != Some(Action::Rewind)
             && (self.state.busy || prompt_accepted)
-            && !state.busy
+            && !state.busy;
+        if finished
             && state.error.is_none()
             && state.permission_request.is_none()
             && !state.items.last().is_some_and(|item| {
@@ -366,6 +375,8 @@ impl App {
             })
         {
             self.notifications.push(Notification::completed(&state));
+            // A completed turn restarts automatic sending an earlier failure held.
+            self.queue.resume();
         }
         if state.permission_request.as_ref().map(|request| &request.id)
             != self

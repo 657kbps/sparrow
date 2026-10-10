@@ -22,12 +22,18 @@ pub fn home_path(cwd: &str, home: Option<&Path>) -> String {
     cwd.into()
 }
 
+/// Display columns of `text`, measured grapheme by grapheme.
+///
+/// Whole-string widths can merge script ligatures that terminals still draw in
+/// separate cells, so the renderers that lay text out grapheme by grapheme must
+/// measure it the same way.
+pub fn text_width(text: &str) -> usize {
+    text.graphemes(true).map(UnicodeWidthStr::width).sum()
+}
+
 /// Columns of `path` hidden on the right when it is scrolled as far left as it goes.
 pub fn path_limit(path: &str, width: usize) -> usize {
-    path.graphemes(true)
-        .map(UnicodeWidthStr::width)
-        .sum::<usize>()
-        .saturating_sub(width)
+    text_width(path).saturating_sub(width)
 }
 
 /// The part of `path` visible in `width` display columns, `scroll` columns back from its end.
@@ -42,10 +48,7 @@ pub fn path_window(path: &str, width: usize, scroll: usize) -> String {
     }
     // Match the per-grapheme columns below and in the renderer; whole-string widths
     // can merge script ligatures spanning multiple graphemes.
-    let total = path
-        .graphemes(true)
-        .map(UnicodeWidthStr::width)
-        .sum::<usize>();
+    let total = text_width(path);
     if total <= width {
         return path.to_owned();
     }
@@ -253,6 +256,7 @@ mod tests {
         // Lam and alef are separate graphemes rendered in separate cells, even though
         // unicode-width measures their ligature as one column in the complete string.
         assert_eq!(UnicodeWidthStr::width(path), 7);
+        assert_eq!(text_width(path), 8);
         assert_eq!(path_limit(path, 5), 3);
         assert_eq!(path_limit(path, 7), 1);
         assert_eq!(path_limit(path, 8), 0);
