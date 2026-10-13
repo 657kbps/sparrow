@@ -192,9 +192,9 @@ fn select(app: &mut App, commands: &mpsc::Sender<Command>) {
     let entry = &menu.entries[menu.selected.min(menu.entries.len() - 1)];
     let text = entry.text.clone();
     let index = entry.index;
-    // The chosen message refills the input box, ready to edit or resend.
+    // Restore plain text so even long messages remain directly editable.
     app.editor = super::input::draft();
-    app.insert_paste(&text);
+    app.editor.insert_str(&text);
     app.slash = super::slash::Menu::default();
     app.scroll_from_bottom = 0;
     app.send(commands, Command::Rewind { index });

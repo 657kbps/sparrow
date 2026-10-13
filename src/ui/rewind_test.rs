@@ -356,6 +356,28 @@ fn rewind_command_selects_the_message_fills_the_input_and_sends_its_index() {
 }
 
 #[test]
+fn rewind_restores_long_messages_as_plain_editable_text() {
+    for text in ["line\n".repeat(12), "x".repeat(1001)] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.state.items = vec![item("user", &text)];
+        assert!(super::rewind::open(&mut app));
+        press(&mut app, &tx, KeyCode::Enter);
+
+        assert_eq!(app.editor.lines().join("\n"), text);
+        assert_eq!(app.editor.expanded_text(), text);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Command::Rewind { index: 0 }
+        ));
+
+        press(&mut app, &tx, KeyCode::Char('!'));
+        assert_eq!(app.editor.lines().join("\n"), format!("{text}!"));
+        assert_eq!(app.editor.expanded_text(), format!("{text}!"));
+    }
+}
+
+#[test]
 fn escape_closes_the_picker_without_cancelling_or_touching_the_draft() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();
