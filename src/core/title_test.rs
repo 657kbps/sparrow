@@ -256,11 +256,17 @@ impl Fixture {
 }
 fn titled_input(body: &Value) -> String {
     let content = body["messages"][1]["content"].as_str().unwrap();
-    content
+    let start = content
         .strip_prefix("<user_message>\n")
-        .and_then(|text| text.strip_suffix("\n</user_message>"))
-        .unwrap_or_else(|| panic!("untagged title input: {content}"))
-        .to_string()
+        .unwrap_or_else(|| panic!("untagged title input: {content}"));
+    let end = start
+        .find("\n</user_message>")
+        .unwrap_or_else(|| panic!("missing </user_message> tag: {content}"));
+    assert!(
+        content.contains("\n</user_message>\n\nSummarize the user message above"),
+        "missing trailing instruction in title request: {content}"
+    );
+    start[..end].to_string()
 }
 
 #[tokio::test]
@@ -846,4 +852,41 @@ async fn title_failures_do_not_fail_the_conversation_and_retry_on_resume() {
         );
         f.stop().await;
     }
+}
+
+#[tokio::test]
+async fn title_truncates_long_input_to_prevent_prompt_injection() {
+    let f = Fixture::new(Some("aux/title"), false, 0).await;
+    let long_prompt = format!("请提交当前改动：{}", "很长的详细指令".repeat(200));
+    f.mock.block_main.store(true, Ordering::Relaxed);
+    f.service
+        .call("agent.prompt", json!({"text": long_prompt}))
+        .await
+        .unwrap();
+    f.wait_count(&f.mock.waiting, 1).await;
+    f.mock.permits.add_permits(1);
+    f.finished_titles().await;
+
+    let body = {
+        let requests = f.mock.requests.lock().await;
+        requests
+            .iter()
+            .find(|(_, _, body)| body["model"] == "title")
+            .unwrap()
+            .2
+            .clone()
+    };
+    let extracted = titled_input(&body);
+    assert_eq!(extracted.chars().count(), 800);
+
+    let system_instructions = body["messages"][0]["content"][0]["text"]
+        .as_str()
+        .or_else(|| body["messages"][0]["content"].as_str())
+        .unwrap();
+    assert!(system_instructions.contains("Examples:"));
+    assert!(system_instructions.contains("Commit Staged Changes"));
+
+    f.mock.main_permits.add_permits(1);
+    f.finished_turn().await;
+    f.stop().await;
 }
