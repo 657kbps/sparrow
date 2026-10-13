@@ -78,6 +78,12 @@ fn normalizes_pi_maps_capabilities_and_limits_without_accepting_remote_credentia
     assert_eq!(provider.api, API);
     assert!(provider.api_key.is_none());
     assert!(provider.models.len() > 1);
+    assert!(
+        provider
+            .models
+            .iter()
+            .all(|model| model.remote_compaction.as_deref() == Some("codex-v2"))
+    );
 }
 #[tokio::test]
 async fn user_overrides_are_additive_take_priority_and_remain_unchanged_on_disk() {
@@ -99,9 +105,11 @@ async fn user_overrides_are_additive_take_priority_and_remain_unchanged_on_disk(
     let custom = models.find(auth::PROVIDER, "custom-codex").unwrap();
     assert_eq!(custom.name, "User title");
     assert_eq!(custom.max_tokens, 128000);
+    assert_eq!(custom.remote_compaction.as_deref(), Some("codex-v2"));
     let model = models.find(auth::PROVIDER, "gpt-5.5").unwrap();
     assert_eq!(model.name, "User title");
     assert_eq!(model.max_tokens, 4096);
+    assert_eq!(model.remote_compaction.as_deref(), Some("codex-v2"));
     assert_eq!(models.overrides, user);
     assert_eq!(
         tokio::fs::read(directory.join("models.json"))
@@ -115,6 +123,87 @@ async fn user_overrides_are_additive_take_priority_and_remain_unchanged_on_disk(
     let invalid = json!({"providers":{"openai-codex":{"compat":{"supportsFinishReason":false}}}});
     assert!(super::super::config::catalog_models(home.path(), &invalid).is_err());
 }
+#[test]
+fn codex_defaults_choose_remote_in_auto_mode_and_local_mode_overrides_them() {
+    use super::super::{
+        compaction::{self, Strategy},
+        config::{CompactionConfig, CompactionMode, Selection},
+    };
+    let models = compose(&json!({"providers":{}})).unwrap();
+    let provider = &models.providers[auth::PROVIDER];
+    let mut config = CompactionConfig::default();
+    for model in &provider.models {
+        let selection = Selection {
+            provider: auth::PROVIDER.into(),
+            model: model.clone(),
+            thinking: "off".into(),
+        };
+        assert_eq!(
+            compaction::strategy(&config, &selection, provider).unwrap(),
+            Strategy::Remote
+        );
+        config.mode = CompactionMode::Local;
+        assert_eq!(
+            compaction::strategy(&config, &selection, provider).unwrap(),
+            Strategy::Local
+        );
+        config.mode = CompactionMode::Auto;
+    }
+}
+
+#[test]
+fn explicit_null_disables_remote_for_bundled_and_custom_codex_models() {
+    use super::super::{
+        compaction::{self, Strategy},
+        config::{CompactionConfig, Selection},
+    };
+    let user = json!({"providers":{"openai-codex":{"models":[
+        {"id":"gpt-5.5", "remoteCompaction":null},
+        {"id":"custom", "name":"Custom", "reasoning":false, "contextWindow":128000, "maxTokens":4096, "remoteCompaction":null}
+    ]}}});
+    let models = compose(&user).unwrap();
+    let provider = &models.providers[auth::PROVIDER];
+    for id in ["gpt-5.5", "custom"] {
+        let model = models.find(auth::PROVIDER, id).unwrap();
+        assert!(model.remote_compaction.is_none());
+        let selection = Selection {
+            provider: auth::PROVIDER.into(),
+            model: model.clone(),
+            thinking: "off".into(),
+        };
+        assert_eq!(
+            compaction::strategy(&CompactionConfig::default(), &selection, provider).unwrap(),
+            Strategy::Local
+        );
+    }
+    assert_eq!(models.overrides, user);
+    assert_eq!(
+        models
+            .find(auth::PROVIDER, "gpt-5.6-luna")
+            .unwrap()
+            .remote_compaction
+            .as_deref(),
+        Some("codex-v2")
+    );
+}
+
+#[test]
+fn remote_defaults_do_not_apply_to_other_providers_or_a_replaced_codex_protocol() {
+    let model = json!({"id":"custom", "name":"Custom", "reasoning":false, "contextWindow":128000, "maxTokens":4096});
+    let user = json!({"providers":{"other":{"api":API, "baseUrl":"https://other.invalid", "models":[model.clone()]}}});
+    assert!(
+        compose(&user).unwrap().providers["other"].models[0]
+            .remote_compaction
+            .is_none()
+    );
+    let user = json!({"providers":{"openai-codex":{"api":"openai-responses", "baseUrl":"https://other.invalid", "models":[model]}}});
+    assert!(
+        compose(&user).unwrap().providers[auth::PROVIDER].models[0]
+            .remote_compaction
+            .is_none()
+    );
+}
+
 #[test]
 fn user_thinking_level_map_replaces_the_catalog_map_instead_of_merging_into_it() {
     let user = json!({"providers":{"openai-codex":{"models":[

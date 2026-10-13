@@ -22,7 +22,7 @@ async fn automatic_noops_leave_session_and_revision_unchanged() {
     // eligible cut even when above threshold all avoid publishing a notice.
     for (enabled, window) in [(false, 1), (true, 0), (true, 1_000_000), (true, 1)] {
         config.compaction.enabled = enabled;
-        config.compaction.reserve_tokens = 0;
+        config.compaction.reserve_tokens = Some(0);
         selection.model.context_window = window;
         service
             .compact(&selection, &provider, &config, &cancel, false)

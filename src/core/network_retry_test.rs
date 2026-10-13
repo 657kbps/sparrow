@@ -496,10 +496,19 @@ async fn compaction_retries_use_fresh_summary_buffers_and_ephemeral_notices() {
         .await
         .unwrap()
         .unwrap();
-    assert!(saved.summary.contains("Turn Context (split turn)"));
-    assert!(saved.summary.ends_with("summary"));
+    assert!(saved.summary.is_empty());
+    assert!(
+        saved
+            .active_checkpoint()
+            .unwrap()
+            .replacement
+            .last()
+            .unwrap()
+            .text
+            .contains("summary")
+    );
     assert_eq!(saved.messages.len(), 2);
-    assert_eq!(saved.first_kept, 1);
+    assert_eq!(saved.first_kept, 2);
     assert!(
         !serde_json::to_string(&saved)
             .unwrap()

@@ -83,6 +83,7 @@ struct Shared {
     titles: TitleManager,
     job_cancel: std::sync::Mutex<CancellationToken>,
     client: reqwest::Client,
+    remote_compaction_unavailable: Mutex<std::collections::HashSet<super::compaction::Source>>,
 }
 #[derive(Clone)]
 pub struct Service {
@@ -114,6 +115,7 @@ impl Service {
                 processes: ChildProcesses::default(),
                 titles: TitleManager::default(),
                 job_cancel: std::sync::Mutex::new(CancellationToken::new()),
+                remote_compaction_unavailable: Mutex::new(Default::default()),
                 client: reqwest::Client::builder()
                     .no_proxy()
                     .pool_max_idle_per_host(1)
@@ -489,12 +491,7 @@ impl Service {
                 }
             }
             Job::Compact => ensure!(
-                active
-                    .session
-                    .messages
-                    .len()
-                    .saturating_sub(active.session.first_kept)
-                    > 1,
+                !active.session.messages.is_empty(),
                 "No conversation to compact"
             ),
         }

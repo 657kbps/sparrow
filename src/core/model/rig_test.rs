@@ -56,6 +56,87 @@ async fn summaries_preserve_the_selected_thinking_level() {
 }
 
 #[tokio::test]
+async fn input_recovery_removes_call_result_groups_and_never_the_current_task() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut request = CompletionRequest::new(&selection, provider, 8192);
+    request.inputs = vec![
+        Input::instructions("instructions".into()),
+        Input::user("old task".into()),
+        Input::Assistant {
+            text: String::new(),
+            reasoning: String::new(),
+            calls: vec![ToolCall {
+                id: "call".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            }],
+            state: None,
+        },
+        Input::ToolResult {
+            id: "call".into(),
+            text: "long result".repeat(2000),
+            structured: None,
+            images: vec![],
+            is_error: false,
+        },
+        Input::user("current task".into()),
+        Input::user(super::super::compaction::SUMMARY_PROMPT.into()),
+    ];
+    assert_eq!(trim_compaction_input(&mut request).unwrap(), 1);
+    assert_eq!(trim_compaction_input(&mut request).unwrap(), 2);
+    assert!(
+        request
+            .inputs
+            .iter()
+            .all(|input| !matches!(input, Input::Assistant { .. } | Input::ToolResult { .. }))
+    );
+    assert!(trim_compaction_input(&mut request).is_err());
+    assert_eq!(request.inputs.len(), 3);
+}
+
+#[tokio::test]
+async fn covered_input_mutations_and_account_changes_invalidate_measurement() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session.messages.push(Message::user("x".repeat(728_000)));
+    let mut usage = ContextEstimate::new(&session, &selection, provider).measurement();
+    usage.prompt_tokens = 74_591;
+    session.messages.push(Message {
+        tokens: Some(77_115),
+        context_usage: Some(usage),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    assert_eq!(
+        ContextEstimate::new(&session, &selection, provider).usage_source(),
+        UsageSource::Measured
+    );
+    let mut modified = session.clone();
+    modified.messages[0].text.replace_range(0..1, "y");
+    assert_eq!(
+        ContextEstimate::new(&modified, &selection, provider).usage_source(),
+        UsageSource::Estimated
+    );
+    let mut other_account = provider.clone();
+    other_account.api_key = Some("DIFFERENT_PRIVATE_CREDENTIAL".into());
+    assert_eq!(
+        ContextEstimate::new(&session, &selection, &other_account).usage_source(),
+        UsageSource::Estimated
+    );
+    session.context_generation += 1;
+    assert_eq!(
+        ContextEstimate::new(&session, &selection, provider).usage_source(),
+        UsageSource::Estimated
+    );
+}
+
+#[tokio::test]
 async fn summary_output_ceiling_reserves_context_slack_and_respects_the_model_limit() {
     use crate::core::config;
     let home = tempfile::tempdir().unwrap();
@@ -71,21 +152,19 @@ async fn summary_output_ceiling_reserves_context_slack_and_respects_the_model_li
         "transcript".repeat(1000),
         8192,
     );
-    let bytes = json!({"inputs": request.inputs, "tools": request.current_tools()})
-        .to_string()
-        .len() as u64
-        + 256;
+    let tokens =
+        context_usage::request_tokens(&request, &context_source(&selection, provider)).unwrap();
     selection.model.max_tokens = 100_000;
     selection.model.context_window = 12_000;
     assert_eq!(
         estimate.output_limit(&request, &selection),
-        12_000 - estimate.scale(bytes) - 4096
+        selection.model.effective_context_window() - tokens - 4096
     );
     selection.model.context_window = 200_000;
     assert_eq!(estimate.output_limit(&request, &selection), 100_000);
     selection.model.context_window = 4096;
-    // Estimates may overstate usage: like pi, still allow a minimal request.
-    assert_eq!(estimate.output_limit(&request, &selection), 1);
+    // Exhausted estimated capacity must be recovered, not advertised as one token.
+    assert_eq!(estimate.output_limit(&request, &selection), 0);
     selection.model.context_window = 0;
     assert_eq!(estimate.output_limit(&request, &selection), 100_000);
 }
@@ -261,6 +340,123 @@ async fn thinking_level_changes_keep_the_measured_context_calibration() {
         ContextEstimate::new(&session, &high, provider).tokens(),
         measured.tokens(),
         "thinking is output-side; a thinking-only change keeps the measurement"
+    );
+}
+
+#[tokio::test]
+async fn context_usage_anchors_to_server_total_not_encrypted_replay_bytes() {
+    use crate::core::config;
+    let home = tempfile::tempdir().unwrap();
+    let (config, models) = config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session.messages.push(Message::user("code".repeat(182_000)));
+    let mut usage = ContextEstimate::new(&session, &selection, provider).measurement();
+    usage.prompt_tokens = 74_591;
+    assert!(usage.input_bytes > usage.prompt_tokens * 8);
+    session.messages.push(Message {
+        tokens: Some(77_115),
+        context_usage: Some(usage),
+        provider_state: Some(ProviderState {
+            format_version: 1,
+            protocol: provider.api.clone(),
+            model: selection.model.id.clone(),
+            source: rig_backend::source(provider, &selection.provider),
+            items: vec![json!({"encrypted_content":"x".repeat(400_000)})],
+        }),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    let measured = ContextEstimate::new(&session, &selection, provider);
+    assert_eq!(measured.tokens(), 77_115);
+    assert!(measured.measurement().input_bytes > 1_000_000);
+    // Auxiliary requests also retain the real calibration beyond 8 bytes/token.
+    assert_eq!(measured.usage_source(), UsageSource::Measured);
+    session.messages.push(Message {
+        role: "tool".into(),
+        text: "x".repeat(28),
+        ..Message::default()
+    });
+    assert_eq!(
+        ContextEstimate::new(&session, &selection, provider).tokens(),
+        77_122
+    );
+    session.messages.push(Message::user("continue".into()));
+    assert_eq!(
+        ContextEstimate::new(&session, &selection, provider).tokens(),
+        77_124
+    );
+
+    // Model changes invalidate the sample; ciphertext cannot cross model scopes.
+    let mut other = selection.clone();
+    other.model.id = "other-model".into();
+    assert!(
+        ContextEstimate::new(&session, &other, provider)
+            .measured_tokens
+            .is_none()
+    );
+    // A context rewrite must not reuse an earlier server total either.
+    session.summary = "new checkpoint".into();
+    assert!(
+        ContextEstimate::new(&session, &selection, provider)
+            .measured_tokens
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn context_usage_counts_unmeasured_tail_and_does_not_cross_compaction() {
+    use crate::core::config;
+    let home = tempfile::tempdir().unwrap();
+    let (config, models) = config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session.messages.push(Message::user("start".into()));
+    let mut usage = ContextEstimate::new(&session, &selection, provider).measurement();
+    usage.prompt_tokens = 100;
+    session.messages.push(Message {
+        tokens: Some(120),
+        context_usage: Some(usage),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    session.messages.push(Message {
+        role: "tool".into(),
+        text: "x".repeat(400),
+        structured: Some(json!({"data":"xxxx"})),
+        ..Message::default()
+    });
+    assert_eq!(
+        ContextEstimate::new(&session, &selection, provider).tokens(),
+        224
+    );
+    // A reply without usage does not erase the last usable measurement: only
+    // its visible content and calls are estimated, not opaque replay metadata.
+    session.messages.push(Message {
+        text: "xxxx".into(),
+        reasoning: "xxxx".into(),
+        calls: vec![crate::core::session::ToolCall {
+            id: "transport-id".repeat(1000),
+            name: "bash".into(),
+            arguments: "xxxx".into(),
+        }],
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    assert_eq!(
+        ContextEstimate::new(&session, &selection, provider).tokens(),
+        228
+    );
+    let mut notice =
+        crate::core::session::item(crate::protocol::ItemKind::Notice, "compacted".into());
+    notice.status = Some("compacted".into());
+    session.notices.push((session.messages.len(), notice));
+    assert!(
+        ContextEstimate::new(&session, &selection, provider)
+            .measured_tokens
+            .is_none()
     );
 }
 

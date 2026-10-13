@@ -16,8 +16,9 @@
   },
   "compaction": {
     "enabled": true,
-    "reserveTokens": 16384,
-    "keepRecentTokens": 20000
+    "mode": "auto",
+    "autoCompactTokenLimit": null,
+    "summaryMaxTokens": 8192
   },
   "permissionTimeoutMs": 180000,
   "permission": {

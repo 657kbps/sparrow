@@ -63,6 +63,17 @@ impl Service {
             )
         };
         if manual_compaction {
+            {
+                let mut data = self.shared.data.lock().await;
+                let active = data.as_mut().context("Agent unavailable")?;
+                if sync_model_context(&mut active.session, &config, &manager)? {
+                    active
+                        .store
+                        .save(&active.session)
+                        .await
+                        .context("Cannot save context changes before manual compaction")?;
+                }
+            }
             return self
                 .compact(&selection, &provider, &config, cancel, true)
                 .await;
@@ -101,7 +112,12 @@ impl Service {
                         let estimate =
                             model::ContextEstimate::new(&active.session, &selection, &provider);
                         ensure!(
-                            estimate.tokens() < selection.model.context_window,
+                            estimate.usage_source() != model::UsageSource::Unknown,
+                            "Cannot estimate unsupported native context items or media"
+                        );
+                        ensure!(
+                            selection.model.context_window == 0
+                                || estimate.tokens() < selection.model.effective_context_window(),
                             "Context is full; start a new session or enable compaction"
                         );
                         let body = model::request(&active.session, &selection, &provider);

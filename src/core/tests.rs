@@ -224,7 +224,8 @@ async fn mock(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let summary = body.get("tools").is_none();
-    let summary_output_limited = body["max_tokens"].as_u64().unwrap_or(0) < 2048;
+    let summary_max_tokens = body["max_tokens"].as_u64().unwrap_or(0);
+    let summary_output_limited = summary_max_tokens < 2048;
     let mode = state.mode.strip_prefix("json-").unwrap_or(state.mode);
     // Long-loop tests only need the count; do not retain hundreds of full transcripts.
     if !matches!(state.mode, "many-tools" | "endless-tools") {
@@ -233,7 +234,16 @@ async fn mock(
     let count = state
         .count
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if summary && state.mode == "worktree-http-error" {
+    if summary
+        && ((state.mode == "summary-context-limit" && count == 0)
+            || state.mode == "summary-context-limit-always")
+    {
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error":{"code":"context_length_exceeded", "message":"mock input overflow"}}))).into_response();
+    }
+    if summary
+        && (state.mode == "worktree-http-error"
+            || (state.mode == "summary-error-after-checkpoint" && count == 2))
+    {
         return (
             axum::http::StatusCode::UNAUTHORIZED,
             axum::Json(json!({"error":{"message":"invalid credentials"}})),
@@ -521,6 +531,12 @@ async fn mock(
             _ => {}
         }
     }
+    if matches!(state.mode, "compaction" | "compaction-slow-next") && count == 0 && !summary {
+        // Automatic compaction now trusts server usage. Give the first turn a
+        // realistic near-limit sample instead of relying on its JSON byte size
+        // to override the mock's otherwise tiny 40-token total.
+        data["usage"] = json!({"prompt_tokens":9000,"completion_tokens":10,"total_tokens":9010});
+    }
     if state.mode == "missing-usage-after-compaction" && count == 2 && !summary {
         data.as_object_mut().unwrap().remove("usage");
     }
@@ -531,6 +547,12 @@ async fn mock(
                 data["choices"][0]["delta"] = json!({"reasoning_content":"still thinking",
                     "content":"incomplete checkpoint"});
                 data["choices"][0]["finish_reason"] = json!("length");
+            }
+            "summary-respects-budget" if summary_max_tokens < 10 => {
+                data["choices"][0]["delta"] = json!({"content":"incomplete"});
+                data["choices"][0]["finish_reason"] = json!("length");
+                data["usage"]["completion_tokens"] = json!(summary_max_tokens);
+                data["usage"]["total_tokens"] = json!(30 + summary_max_tokens);
             }
             "summary-length" => data["choices"][0]["finish_reason"] = json!("length"),
             "summary-filtered" => data["choices"][0]["finish_reason"] = json!("content_filter"),
@@ -600,7 +622,7 @@ async fn fixture_with_permission_timeout(
     tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
         .await
         .unwrap();
-    tokio::fs::write(home.path().join(".config/sparrow/config.json"),serde_json::to_vec(&json!({"defaultProvider":"test","defaultModel":"model","permission":permission,"permissionTimeoutMs":timeout_ms,"compaction":{"reserveTokens":1024,"keepRecentTokens":512}})).unwrap()).await.unwrap();
+    tokio::fs::write(home.path().join(".config/sparrow/config.json"),serde_json::to_vec(&json!({"defaultProvider":"test","defaultModel":"model","permission":permission,"permissionTimeoutMs":timeout_ms,"compaction":{"reserveTokens":1024,"keepRecentTokens":512,"summaryMaxTokens":819}})).unwrap()).await.unwrap();
     tokio::fs::write(home.path().join(".config/sparrow/models.json"),serde_json::to_vec(&json!({"providers":{"test":{"api":"openai-completions","baseUrl":url,"models":[{"id":"model","name":"Mock","reasoning":true,"contextWindow":if matches!(mode, "compaction" | "compaction-slow-next") { 12000 } else { 100000 },"maxTokens":4096}]}}})).unwrap()).await.unwrap();
     let service = Service::new(home.path().into(), home.path().into()).unwrap();
     initialize(&service).await;
@@ -1409,13 +1431,12 @@ async fn manual_compaction_ignores_automatic_settings_and_preserves_saved_histor
     let saved = store.load(None).await.unwrap().unwrap();
     assert_eq!(saved.messages.len(), 4);
     // The second user turn is split: history and turn prefix are merged.
-    assert!(saved.summary.contains("Turn Context (split turn)"));
-    assert!(saved.first_kept > 0);
-    assert_ne!(saved.messages[saved.first_kept].role, "tool");
+    assert!(saved.summary.is_empty());
+    assert_eq!(saved.checkpoints.len(), 1);
+    assert_eq!(saved.first_kept, saved.messages.len());
     let requests = mock.requests.lock().await;
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 3);
     assert!(requests[2].get("tools").is_none());
-    assert!(requests[3].get("tools").is_none());
     assert!(
         requests[2]["messages"][1]["content"]
             .as_str()
@@ -1437,14 +1458,12 @@ async fn manual_compaction_ignores_automatic_settings_and_preserves_saved_histor
     prompt_and_wait(&restored, "continue").await;
     assert_eq!(state(&restored).await.context_tokens, Some(40));
     assert!(
-        mock.requests.lock().await[4]["messages"]
+        mock.requests.lock().await[3]["messages"]
             .as_array()
             .unwrap()
             .iter()
             .any(|m| {
-                m["content"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("compacted into the following summary"))
+                message_text(&m["content"]).contains("compacted into the following summary")
             })
     );
     restored.close().await.unwrap();
@@ -1514,7 +1533,7 @@ async fn automatic_compaction_shows_unknown_while_the_next_request_is_pending_or
     let (_home, service, mock, server) =
         fixture("compaction-slow-next", json!({"*":"allow"})).await;
     prompt_and_wait(&service, &"a".repeat(9000)).await;
-    assert_eq!(state(&service).await.context_tokens, Some(40));
+    assert_eq!(state(&service).await.context_tokens, Some(9010));
     service
         .call("agent.prompt", json!({"text":"b".repeat(22000)}))
         .await
@@ -1596,9 +1615,8 @@ async fn failed_manual_compaction_keeps_the_previous_summary_and_boundary() {
     assert_eq!(after.first_kept, before.first_kept);
     assert_eq!(after.messages.len(), before.messages.len());
     assert_eq!(snapshot.context_tokens, Some(40));
-    // prompt, prompt, history summary, turn prefix summary, prompt, failed
-    // history summary (the turn-prefix call is never reached).
-    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 6);
+    // prompt, prompt, one handoff summary, prompt, failed handoff summary.
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 5);
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;
@@ -1723,9 +1741,18 @@ async fn complete_stream_summary_is_committed_without_an_extra_reply() {
         snapshot.items.last().unwrap().status.as_deref(),
         Some("compacted")
     );
-    assert!(saved.summary.contains("Turn Context (split turn)"));
-    assert!(saved.summary.ends_with("summary"));
-    assert_eq!(saved.first_kept, 1);
+    assert!(saved.summary.is_empty());
+    assert!(
+        saved
+            .active_checkpoint()
+            .unwrap()
+            .replacement
+            .last()
+            .unwrap()
+            .text
+            .contains("summary")
+    );
+    assert_eq!(saved.first_kept, saved.messages.len());
     assert_eq!(saved.messages.len(), 2);
     assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
@@ -1753,7 +1780,7 @@ async fn manual_summary_preserves_fixed_thinking_selection() {
     let _ = server.await;
     assert_eq!(request["messages"][0]["role"], "system");
     assert_eq!(request["reasoning_effort"], "none");
-    assert_eq!(request["max_tokens"], 512);
+    assert_eq!(request["max_tokens"], 819);
     for field in ["tools", "max_completion_tokens", "store"] {
         assert!(request.get(field).is_none(), "{field}");
     }

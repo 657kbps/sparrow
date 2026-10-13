@@ -29,6 +29,10 @@ pub struct ContextUsage {
     pub key: String,
     pub input_bytes: u64,
     pub prompt_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_context_window: Option<u64>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -155,10 +159,25 @@ pub struct Session {
     /// File lists carried cumulatively across compactions (pi's `CompactionDetails`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_details: Option<super::compaction::CompactionDetails>,
+    /// The last checkpoint is the sole authority; earlier versions support rewind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<super::compaction::ContextCheckpoint>,
+    #[serde(default)]
+    pub context_generation: u64,
     #[serde(default)]
     pub notices: Vec<(usize, ConversationItem)>,
 }
 impl Session {
+    pub fn ensure_message_ids(&mut self) {
+        for (index, message) in self.messages.iter_mut().enumerate() {
+            if message.id.is_empty() {
+                message.id = format!("{}-legacy-{index}", self.id);
+            }
+        }
+    }
+    pub fn active_checkpoint(&self) -> Option<&super::compaction::ContextCheckpoint> {
+        self.checkpoints.last()
+    }
     pub fn new(cwd: &Path, selection: &Selection, instructions: String) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -183,6 +202,8 @@ impl Session {
             summary: String::new(),
             first_kept: 0,
             compaction_details: None,
+            checkpoints: vec![],
+            context_generation: 0,
             notices: vec![],
         }
     }
@@ -446,6 +467,24 @@ impl Session {
     /// conversation state is rewound; the workspace and files stay as they are.
     pub fn rewind_to(&mut self, cut: usize) {
         self.messages.truncate(cut);
+        let ids: std::collections::HashSet<&str> = self
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect();
+        let had_checkpoint = !self.checkpoints.is_empty();
+        self.checkpoints
+            .retain(|checkpoint| ids.contains(checkpoint.covers_through_message_id.as_str()));
+        self.context_generation = self.context_generation.saturating_add(1);
+        if had_checkpoint {
+            self.summary.clear();
+            self.compaction_details = None;
+            self.first_kept = self
+                .checkpoints
+                .last()
+                .and_then(|checkpoint| checkpoint.boundary(self).ok())
+                .unwrap_or(0);
+        }
         // Records anchored after the cut described the removed turns. Anchors at
         // the cut stay: they rendered before the selected message and keep that
         // position when its turn returns.
@@ -466,7 +505,7 @@ impl Session {
             // The actual workspace stays put even if its recorded transition was removed.
             self.sync_workspace(self.cwd.clone(), self.git_branch.clone());
         }
-        if cut <= self.first_kept {
+        if self.checkpoints.is_empty() && cut <= self.first_kept {
             // The summary would otherwise describe the rewound conversation.
             self.first_kept = 0;
             self.summary.clear();
@@ -537,7 +576,11 @@ impl SessionHeader {
     /// disagree with the record it summarizes.
     fn of(session: &Session) -> Self {
         Self {
-            format_version: SESSION_FORMAT_VERSION,
+            format_version: if session.checkpoints.is_empty() {
+                SESSION_FORMAT_VERSION
+            } else {
+                2
+            },
             id: session.id.clone(),
             cwd: session.cwd.clone(),
             owner: session.owner.clone(),
@@ -812,6 +855,13 @@ impl Store {
             session.restored_input = Some(attempt.input);
         }
         repair_calls(&mut session, interrupted_at);
+        session.ensure_message_ids();
+        for checkpoint in &session.checkpoints {
+            checkpoint.validate(&session)?;
+        }
+        if let Some(checkpoint) = session.checkpoints.last() {
+            session.first_kept = checkpoint.boundary(&session)?;
+        }
         Ok(Some(session))
     }
     async fn read(&self, id: &str) -> Result<Session> {
@@ -823,6 +873,29 @@ impl Store {
             .context("Session reader failed")??;
         if session.owner.is_empty() {
             session.owner.clone_from(&self.cwd);
+        }
+        session.ensure_message_ids();
+        let ids = session
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        ensure!(
+            ids.len() == session.messages.len(),
+            "Duplicate session message IDs"
+        );
+        for checkpoint in &session.checkpoints {
+            checkpoint.validate(&session)?;
+        }
+        ensure!(
+            session
+                .checkpoints
+                .windows(2)
+                .all(|pair| pair[0].generation < pair[1].generation),
+            "Invalid checkpoint generation order"
+        );
+        if let Some(checkpoint) = session.active_checkpoint() {
+            session.first_kept = checkpoint.boundary(&session)?;
         }
         ensure!(
             session.id == id && session.owner == self.cwd,
@@ -1028,7 +1101,7 @@ where
         // during serialization or disk I/O must leave the pending snapshot intact.
         ensure!(
             cancel.as_ref().is_none_or(|token| !token.is_cancelled()),
-            "Worktree creation cancelled before session commit"
+            "Operation cancelled before session commit"
         );
         file.persist(&path).map_err(|e| e.error)?;
         Ok(())
@@ -1094,7 +1167,7 @@ fn read_snapshot(path: &Path) -> Result<Session> {
     let mut reader = std::io::BufReader::new(file);
     let header = read_header_line(&mut reader)?;
     ensure!(
-        header.format_version == SESSION_FORMAT_VERSION,
+        matches!(header.format_version, 1 | 2),
         "Unsupported session format version"
     );
     let session: Session = serde_json::from_reader(reader).context("Invalid session snapshot")?;
@@ -1148,7 +1221,7 @@ fn scan_headers(directory: &Path) -> Result<Vec<SessionHeader>> {
         let Ok(header) = read_header(&entry.path()) else {
             continue;
         };
-        if header.id == id && header.format_version == SESSION_FORMAT_VERSION {
+        if header.id == id && matches!(header.format_version, 1 | 2) {
             headers.push(header);
         }
     }

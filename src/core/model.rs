@@ -11,6 +11,7 @@ use std::{future::Future, sync::Arc};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+mod context_usage;
 mod rig_backend;
 mod rig_http;
 mod rig_wire;
@@ -70,11 +71,27 @@ fn projection(
     provider: &Provider,
     max_tokens: u64,
 ) -> CompletionRequest {
-    let mut input = vec![Input::instructions(system_prompt(
-        session,
-        session.first_kept,
-    ))];
-    if !session.summary.is_empty() {
+    let instructions = Input::instructions(system_prompt(session, session.first_kept));
+    let mut input = Vec::new();
+    if let Some(checkpoint) = session.active_checkpoint() {
+        let before = checkpoint
+            .replacement
+            .iter()
+            .rposition(|message| {
+                message.role == "user"
+                    && !message.text.starts_with(super::compaction::SUMMARY_PREFIX)
+            })
+            .unwrap_or(checkpoint.replacement.len().saturating_sub(1));
+        for (index, message) in checkpoint.replacement.iter().enumerate() {
+            if index == before {
+                input.push(instructions.clone());
+            }
+            input.push(Input::from_message(message));
+        }
+    } else {
+        input.push(instructions);
+    }
+    if session.active_checkpoint().is_none() && !session.summary.is_empty() {
         input.push(Input::user(format!(
             "{}{}{}",
             super::compaction::SUMMARY_PREFIX,
@@ -134,6 +151,11 @@ fn projection(
             input.push(projected);
         }
     }
+    if !images {
+        for item in &mut input {
+            omit_images(item);
+        }
+    }
     let mut request = CompletionRequest::new(selection, provider, max_tokens);
     request.inputs = input;
     request.tools = session.tools_at(session.first_kept);
@@ -141,11 +163,15 @@ fn projection(
     request
 }
 pub fn request(session: &Session, selection: &Selection, provider: &Provider) -> CompletionRequest {
-    let available = selection
-        .model
-        .context_window
-        .saturating_sub(ContextEstimate::new(session, selection, provider).tokens())
-        .max(1);
+    let available = if selection.model.context_window == 0 {
+        selection.model.max_tokens
+    } else {
+        selection
+            .model
+            .effective_context_window()
+            .saturating_sub(ContextEstimate::new(session, selection, provider).tokens())
+            .max(1)
+    };
     projection(
         session,
         selection,
@@ -179,14 +205,102 @@ pub fn title_request(user: &str, selection: &Selection, provider: &Provider) -> 
         ),
     )
 }
-pub fn summarization_request(
+#[cfg(test)]
+fn summarization_request(
     selection: &Selection,
     provider: &Provider,
-    system_prompt: &str,
-    user_prompt: String,
+    instructions: &str,
+    prompt: String,
     max_tokens: u64,
 ) -> CompletionRequest {
-    auxiliary_request(selection, provider, system_prompt, user_prompt, max_tokens)
+    auxiliary_request(selection, provider, instructions, prompt, max_tokens)
+}
+
+pub fn compaction_request(
+    session: &Session,
+    selection: &Selection,
+    provider: &Provider,
+    max_tokens: u64,
+    remote: bool,
+) -> CompletionRequest {
+    let mut request = projection(session, selection, provider, max_tokens);
+    if remote {
+        request.inputs.push(Input::CompactionTrigger);
+    } else {
+        request.tools.clear();
+        for input in &mut request.inputs {
+            if let Input::Instructions {
+                text,
+                added,
+                removed,
+            } = input
+            {
+                text.push_str(
+                    "\n\nSummarize this history only. Do not continue the task or execute tools.",
+                );
+                added.clear();
+                removed.clear();
+            }
+        }
+        request
+            .inputs
+            .push(Input::user(super::compaction::SUMMARY_PROMPT.into()));
+    }
+    request
+}
+
+pub fn context_source(selection: &Selection, provider: &Provider) -> super::compaction::Source {
+    source_for_model(&selection.provider, &selection.model.id, provider)
+}
+fn source_for_model(name: &str, model: &str, provider: &Provider) -> super::compaction::Source {
+    super::compaction::Source {
+        provider: name.into(),
+        model: model.into(),
+        protocol: provider.api.clone(),
+        fingerprint: rig_backend::source(provider, name),
+        adapter_version: "rig-0.44.0/codex-v2-1".into(),
+    }
+}
+
+pub fn validate_compaction_state(state: &ProviderState) -> Result<()> {
+    rig_backend::compaction_item(state)?;
+    let head: rig_core::message::AssistantMessage = serde_json::from_value(state.items[0].clone())?;
+    ensure!(
+        head.content.len() == 1,
+        "Checkpoint contains unexpected native output items"
+    );
+    Ok(())
+}
+
+pub async fn remote_compact(
+    client: &reqwest::Client,
+    provider: &Provider,
+    request: CompletionRequest,
+    timeouts: Timeouts,
+    cancel: &CancellationToken,
+) -> Result<ProviderState> {
+    let result = Arc::new(Mutex::new(None));
+    let response = stream_response(client, provider, request, timeouts, cancel, |event| {
+        let result = result.clone();
+        async move {
+            if let StreamEvent::State(state) = event {
+                *result.lock().await = Some(state);
+            }
+            Ok(())
+        }
+    })
+    .await?;
+    ensure!(
+        response.tool_calls().next().is_none(),
+        "Remote compaction returned tool calls"
+    );
+    ensure!(!cancel.is_cancelled(), "Compaction cancelled");
+    let state = result
+        .lock()
+        .await
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Missing remote compaction output"))?;
+    rig_backend::compaction_only_state(state)
 }
 pub async fn stream<F, Fut>(
     client: &reqwest::Client,
@@ -233,6 +347,23 @@ pub(super) fn rig_request(
 pub(super) fn is_network_error(error: &anyhow::Error) -> bool {
     error.is::<rig_backend::NetworkFailure>()
 }
+
+#[derive(Debug)]
+pub(super) struct InputContextLimit;
+impl std::fmt::Display for InputContextLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Compaction input exceeds the context window")
+    }
+}
+impl std::error::Error for InputContextLimit {}
+#[derive(Debug)]
+pub(super) struct CompactionUnsupported;
+impl std::fmt::Display for CompactionUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Provider does not support native compaction")
+    }
+}
+impl std::error::Error for CompactionUnsupported {}
 
 #[derive(Debug)]
 pub(super) struct OutputTokenLimit;
@@ -302,58 +433,117 @@ pub fn apply_event(message: &mut Message, event: &StreamEvent) -> Result<()> {
     }
     Ok(())
 }
+/// Remove one oldest complete group from the temporary auxiliary input only.
+/// Never remove the latest real user task, current instructions or native checkpoint.
+pub(super) fn trim_compaction_input(request: &mut CompletionRequest) -> Result<usize> {
+    let last_user = request.inputs.iter().enumerate().rev().find_map(|(index, input)| {
+        matches!(input, Input::User(parts) if !parts.iter().any(|part| matches!(part, Content::Text(text) if text == super::compaction::SUMMARY_PROMPT || text.starts_with(super::compaction::SUMMARY_PREFIX)))).then_some(index)
+    });
+    let index = request.inputs.iter().enumerate().find_map(|(index, input)| {
+        let removable = match input {
+            Input::User(parts) => !parts.iter().any(|part| matches!(part, Content::Text(text) if text == super::compaction::SUMMARY_PROMPT)),
+            Input::Assistant { state, .. } => state.as_ref().is_none_or(|state| validate_compaction_state(state).is_err()),
+            _ => false,
+        };
+        (Some(index) != last_user && removable).then_some(index)
+    }).ok_or_else(|| anyhow::anyhow!("Cannot safely reduce compaction input"))?;
+    let mut end = index + 1;
+    if matches!(&request.inputs[index], Input::Assistant { calls, .. } if !calls.is_empty()) {
+        while matches!(request.inputs.get(end), Some(Input::ToolResult { .. })) {
+            end += 1;
+        }
+    }
+    request.inputs.drain(index..end);
+    Ok(end - index)
+}
+
 pub async fn summarize(
     client: &reqwest::Client,
     provider: &Provider,
     mut request: CompletionRequest,
-    output_limit: u64,
+    output_budget: impl Fn(&CompletionRequest) -> u64,
     timeouts: Timeouts,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    ensure!(
-        output_limit > 0,
-        "No output capacity for compaction summary"
-    );
-    request.max_output_tokens = request.max_output_tokens.max(1).min(output_limit);
+    let initial_output_tokens = request.max_output_tokens;
+    let source = source_for_model(&request.provider_name, &request.model, provider);
+    let mut output_limit = output_budget(&request);
+    request.max_output_tokens = initial_output_tokens.max(1).min(output_limit);
+    let mut input_retries = 0;
+    let mut input_reductions = 0;
     loop {
-        let result = complete_text(
-            client,
-            provider,
-            request.clone(),
-            timeouts,
-            cancel,
-            "Compaction",
-        )
-        .await;
-        match result {
-            Err(error)
-                if error.is::<OutputTokenLimit>()
-                    && !cancel.is_cancelled()
-                    && request.max_output_tokens < output_limit =>
-            {
-                // Reasoning and text share the output budget. Retry from scratch
-                // with more room, never commit a truncated checkpoint or reduce
-                // the user's thinking level. Doubling bounds the number of calls.
-                let next = request
-                    .max_output_tokens
-                    .saturating_mul(2)
-                    .min(output_limit);
-                crate::logging::log(
-                    crate::logging::Level::Warn,
-                    "Compaction summary hit output limit; retrying with a larger budget",
-                    json!({"provider": request.provider_name, "model": request.model,
-                        "previousMaxTokens": request.max_output_tokens,
-                        "maxTokens": next, "outputLimit": output_limit}),
-                );
-                request.max_output_tokens = next;
+        ensure!(!cancel.is_cancelled(), "Compaction cancelled");
+        let recovery_reason;
+        if output_limit == 0 {
+            // Do not turn exhausted estimated capacity into a one-token request.
+            recovery_reason = "estimatedOutputCapacity";
+        } else {
+            let result = complete_text(
+                client,
+                provider,
+                request.clone(),
+                timeouts,
+                cancel,
+                "Compaction",
+            )
+            .await;
+            match result {
+                Err(error)
+                    if error.is::<InputContextLimit>()
+                        && input_retries < 8
+                        && !cancel.is_cancelled() =>
+                {
+                    input_retries += 1;
+                    recovery_reason = "providerInputLimit";
+                }
+                Err(error)
+                    if error.is::<OutputTokenLimit>()
+                        && !cancel.is_cancelled()
+                        && request.max_output_tokens < output_limit =>
+                {
+                    // Reasoning and text share the output budget. Retry from scratch
+                    // with more room, never commit a truncated checkpoint or reduce
+                    // the user's thinking level. Doubling bounds the number of calls.
+                    let next = request
+                        .max_output_tokens
+                        .saturating_mul(2)
+                        .min(output_limit);
+                    crate::logging::log(
+                        crate::logging::Level::Warn,
+                        "Compaction summary hit output limit; retrying with a larger budget",
+                        json!({"provider": request.provider_name, "model": request.model,
+                            "previousMaxTokens": request.max_output_tokens,
+                            "maxTokens": next, "outputLimit": output_limit}),
+                    );
+                    request.max_output_tokens = next;
+                    continue;
+                }
+                Err(error) if error.is::<OutputTokenLimit>() => {
+                    return Err(error.context(format!(
+                        "Compaction summary remained incomplete at its {output_limit}-token output ceiling"
+                    )));
+                }
+                result => return result,
             }
-            Err(error) if error.is::<OutputTokenLimit>() => {
-                return Err(error.context(format!(
-                    "Compaction summary remained incomplete at its {output_limit}-token output ceiling"
-                )));
-            }
-            result => return result,
         }
+        // Local recovery is bounded by removable history: every reduction deletes
+        // inputs. Only provider errors consume the eight-retry limit above.
+        ensure!(!cancel.is_cancelled(), "Compaction cancelled");
+        let before = context_usage::request_tokens(&request, &source);
+        let trimmed = trim_compaction_input(&mut request)?;
+        let trimmed_tokens = before
+            .zip(context_usage::request_tokens(&request, &source))
+            .map(|(before, after)| before.saturating_sub(after));
+        input_reductions += 1;
+        output_limit = output_budget(&request);
+        request.max_output_tokens = initial_output_tokens.max(1).min(output_limit);
+        crate::logging::log(
+            crate::logging::Level::Warn,
+            "Reducing oversized compaction input",
+            json!({"attempt": input_reductions, "inputRetries": input_retries, "reason": recovery_reason, "trimmedItemCount": trimmed, "estimatedTrimmedTokens": trimmed_tokens}),
+        );
+        // Let cancellation and the service's total deadline run between local reductions.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -437,16 +627,51 @@ pub(super) fn branch_request(
     )
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageSource {
+    Measured,
+    Estimated,
+    Unknown,
+}
+
 pub struct ContextEstimate {
     measurement: ContextUsage,
+    measured_tokens: Option<u64>,
+    server_total: Option<u64>,
+    measured_through: Option<usize>,
+    previous_window: Option<u64>,
+    estimated_tokens: Option<u64>,
+    source: super::compaction::Source,
     reasoning_required: bool,
     accepts_images: bool,
     replay_origin: Option<(String, String, String)>,
-    rate: (u64, u64),
 }
 impl ContextEstimate {
     pub fn new(session: &Session, selection: &Selection, provider: &Provider) -> Self {
         let mut projected = projection(session, selection, provider, selection.model.max_tokens);
+        let source = context_source(selection, provider);
+        let malformed_media = selection.model.input.iter().any(|input| input == "image")
+            && session.messages[session.first_kept..]
+                .iter()
+                .chain(
+                    session
+                        .active_checkpoint()
+                        .into_iter()
+                        .flat_map(|checkpoint| checkpoint.replacement.iter()),
+                )
+                .any(|message| {
+                    message
+                        .images
+                        .iter()
+                        .any(|image| !image["image_url"]["url"].is_string())
+                });
+        let estimated_tokens = if malformed_media {
+            None
+        } else {
+            context_usage::request_tokens(&projected, &source)
+        };
+        let content_revision = Self::content_revision(&projected);
         projected
             .inputs
             .retain(|input| matches!(input, Input::Instructions { .. }));
@@ -461,15 +686,38 @@ impl ContextEstimate {
             Sha256::digest(
                 json!({"provider":selection.provider,"api":provider.api,"url":provider.base_url,
             "model":selection.model.id,"images":selection.model.input,
-            "context":context,"summary":session.summary,"first_kept":session.first_kept})
+            "context":context,"summary":session.summary,"first_kept":session.first_kept,
+            "source":source,"generation":session.context_generation,"checkpoint":session.active_checkpoint().map(|checkpoint| &checkpoint.id)})
                 .to_string()
             )
         );
         let mut estimate = Self {
+            measured_tokens: None,
+            server_total: None,
+            measured_through: None,
+            previous_window: session
+                .messages
+                .iter()
+                .rev()
+                .filter(|message| {
+                    message.role == "assistant"
+                        && message.finished_at.is_some()
+                        && !message.is_error
+                })
+                .find_map(|message| {
+                    message
+                        .context_usage
+                        .as_ref()
+                        .and_then(|usage| usage.effective_context_window)
+                }),
+            estimated_tokens,
+            source,
             measurement: ContextUsage {
                 key,
                 input_bytes: context.to_string().len() as u64 + 256,
                 prompt_tokens: 0,
+                content_revision: Some(content_revision),
+                effective_context_window: Some(selection.model.effective_context_window()),
             },
             reasoning_required: true,
             accepts_images: selection.model.input.iter().any(|input| input == "image"),
@@ -478,7 +726,6 @@ impl ContextEstimate {
                 selection.model.id.clone(),
                 rig_backend::source(provider, &selection.provider),
             )),
-            rate: (1, 3),
         };
         if !session.summary.is_empty() {
             estimate.measurement.input_bytes += (session.summary.len() + 96) as u64;
@@ -501,19 +748,70 @@ impl ContextEstimate {
                     && message.finished_at.is_some()
                     && !message.is_error
             })
-            .find_map(|(_, message)| {
+            .find_map(|(index, message)| {
                 message
                     .context_usage
                     .as_ref()
                     .filter(|usage| usage.prompt_tokens > 0)
+                    .map(|usage| (index, message, usage))
             });
-        if let Some(usage) = usage
+        if let Some((index, message, usage)) = usage
+            && !malformed_media
             && usage.key == estimate.measurement.key
-            && usage.input_bytes >= usage.prompt_tokens
-            && usage.input_bytes <= usage.prompt_tokens.saturating_mul(8)
+            && usage.input_bytes > 0
             && usage.input_bytes <= estimate.measurement.input_bytes
         {
-            estimate.rate = (usage.prompt_tokens, usage.input_bytes);
+            if let Some(revision) = &usage.content_revision {
+                let mut covered = session.clone();
+                covered.messages.truncate(index);
+                let projected =
+                    projection(&covered, selection, provider, selection.model.max_tokens);
+                if *revision != Self::content_revision(&projected) {
+                    return estimate;
+                }
+            }
+            // Like Codex CLI's ContextManager::get_total_token_usage, the last
+            // server total already accounts for the prompt AND model output,
+            // including reasoning. Only local items added afterwards are unknown.
+            // In particular, never charge encrypted reasoning's JSON/base64 size
+            // a second time. The key/boundary checks prevent reuse after context
+            // replacement, tool changes, or a provider/model switch.
+            let output_estimate = estimate.unmeasured_tokens(message);
+            let Some(unmeasured) =
+                session.messages[index + 1..]
+                    .iter()
+                    .try_fold(0u64, |tokens, message| {
+                        estimate
+                            .unmeasured_tokens(message)
+                            .map(|added| tokens.saturating_add(added))
+                    })
+            else {
+                estimate.estimated_tokens = None;
+                return estimate;
+            };
+            let total = message
+                .tokens
+                .filter(|tokens| *tokens > 0)
+                .or_else(|| {
+                    message
+                        .usage
+                        .as_ref()
+                        .and_then(Usage::total)
+                        .filter(|tokens| *tokens > 0)
+                })
+                .unwrap_or_else(|| {
+                    usage
+                        .prompt_tokens
+                        .saturating_add(output_estimate.unwrap_or(u64::MAX))
+                })
+                .max(usage.prompt_tokens);
+            estimate.server_total = Some(total);
+            estimate.measured_through = Some(index);
+            if total == u64::MAX && output_estimate.is_none() {
+                estimate.estimated_tokens = None;
+                return estimate;
+            }
+            estimate.measured_tokens = Some(total.saturating_add(unmeasured));
         }
         estimate
     }
@@ -561,19 +859,50 @@ impl ContextEstimate {
         }
         bytes
     }
-    fn scale(&self, bytes: u64) -> u64 {
-        ((bytes as u128 * self.rate.0 as u128).div_ceil(self.rate.1 as u128)).min(u64::MAX as u128)
-            as u64
+    fn unmeasured_tokens(&self, message: &Message) -> Option<u64> {
+        let mut input = Input::from_message(message);
+        if !self.accepts_images {
+            omit_images(&mut input);
+        }
+        context_usage::input_bytes(&input, &self.source).map(|bytes| bytes.div_ceil(4))
     }
-    /// Bound an auxiliary request's output by both the model limit and the
-    /// estimated remaining context. Reuse the measured token/byte calibration,
-    /// but estimate its own inputs rather than the foreground conversation.
+    fn content_revision(request: &CompletionRequest) -> String {
+        let items = request
+            .inputs
+            .iter()
+            .filter(|input| !matches!(input, Input::Instructions { .. }))
+            .collect::<Vec<_>>();
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&items).expect("Serializable inputs"))
+        )
+    }
+    pub fn previous_window(&self) -> Option<u64> {
+        self.previous_window
+    }
+    pub fn diagnostics(&self) -> serde_json::Value {
+        json!({"usageSource": self.usage_source(), "measuredTokens": self.server_total,
+            "measurementBoundary": self.measured_through,
+            "unmeasuredTokens": self.server_total.map(|total| self.tokens().saturating_sub(total)),
+            "activeTokens": self.tokens()})
+    }
+    pub fn usage_source(&self) -> UsageSource {
+        if self.measured_tokens.is_some() {
+            UsageSource::Measured
+        } else if self.estimated_tokens.is_some() {
+            UsageSource::Estimated
+        } else {
+            UsageSource::Unknown
+        }
+    }
+    /// Bound auxiliary output using its own model-visible inputs, never treating
+    /// auxiliary usage as a measurement of the foreground replacement history.
+    pub fn input_tokens(&self, request: &CompletionRequest) -> Option<u64> {
+        context_usage::request_tokens(request, &self.source)
+    }
     pub fn output_limit(&self, request: &CompletionRequest, selection: &Selection) -> u64 {
-        let bytes = json!({"inputs": request.inputs, "tools": request.current_tools()})
-            .to_string()
-            .len() as u64
-            + 256;
-        // Like pi's auxiliary-request clamp, leave slack for estimator error
+        let tokens = self.input_tokens(request).unwrap_or(u64::MAX);
+        // Leave slack for estimator error
         // and provider framing instead of consuming the entire context window.
         const CONTEXT_SAFETY_TOKENS: u64 = 4096;
         let model_limit = selection.model.max_tokens;
@@ -583,15 +912,15 @@ impl ContextEstimate {
             model_limit.min(
                 selection
                     .model
-                    .context_window
-                    .saturating_sub(self.scale(bytes))
-                    .saturating_sub(CONTEXT_SAFETY_TOKENS)
-                    .max(1),
+                    .effective_context_window()
+                    .saturating_sub(tokens)
+                    .saturating_sub(CONTEXT_SAFETY_TOKENS),
             )
         }
     }
     pub fn tokens(&self) -> u64 {
-        self.scale(self.measurement.input_bytes)
+        self.measured_tokens
+            .unwrap_or_else(|| self.estimated_tokens.unwrap_or(u64::MAX))
     }
     pub fn measurement(&self) -> ContextUsage {
         self.measurement.clone()

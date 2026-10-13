@@ -151,6 +151,65 @@ otherwise choose the first scoped model. Existing/resumed conversations retain
 their current model, even outside the scope; the next Ctrl+P enters the scope.
 Auxiliary models are unaffected. Apply manual edits with `/reload`.
 
+### Context usage and automatic compaction
+
+The context percentage shows the latest completed model request's total token
+usage. Before each model call, automatic compaction follows Codex CLI's accounting:
+it starts with the latest compatible server total (input plus output, including
+reasoning), then estimates only subsequently added user messages and tool results.
+Local text uses a coarse four-bytes-per-token estimate; supported images have a
+separate bounded estimate. Encrypted reasoning and provider replay metadata are
+not charged again on top of measured usage.
+
+Without a compatible measurement, Sparrow estimates model-visible content, not
+transport JSON or base64 length. Model/provider/account changes, tool-context
+changes, and compaction invalidate the old measurement; changing only the thinking
+level does not. The displayed percentage can therefore lag newly added content.
+After compaction it stays unknown until the next ordinary response reports usage.
+
+The pinned Codex policy defaults to a 90% automatic limit and a 95% effective
+window, with model overrides (`autoCompactTokenLimit`,
+`effectiveContextWindowPercent`). Config `compaction.autoCompactTokenLimit` takes
+precedence; an explicitly supplied legacy `reserveTokens` instead preserves
+`contextWindow - reserveTokens` as the automatic limit. The effective window is
+checked independently. Equality triggers compaction. `summaryMaxTokens` (8,192 by
+default) is a separate local-summary budget. Legacy `keepRecentTokens` is accepted
+but no longer controls retention. `/compact` bypasses automatic limits and
+`enabled`, including for short conversations.
+
+Local compaction sends native history through Rig, makes one handoff summary, and
+keeps up to 20K tokens of recent user text rather than assistant/tool suffixes.
+The complete transcript and original attachments remain saved. Both backends
+install a versioned checkpoint only after an atomic save succeeds; new checkpoint
+snapshots use session format 2, which older Sparrow binaries cannot resume.
+Legacy sessions remain readable without a model call.
+
+**OpenAI Codex remote V2 compaction:** Rig's ChatGPT adapter carries native
+`compaction_trigger` and opaque compaction items without a separate HTTP/SSE/OAuth
+stack. It is enabled by default for the built-in `openai-codex` provider,
+including newly added models using its Codex protocol. No model override is needed.
+To disable it for one model, set `remoteCompaction` to `null` in `models.json`:
+
+```json
+{
+  "providers": {
+    "openai-codex": {
+      "models": [{"id": "gpt-5.5", "remoteCompaction": null}]
+    }
+  }
+}
+```
+
+`compaction.mode` defaults to `auto` (remote for Codex by default, otherwise based
+on the model capability). Use `local` to force local summaries, or
+`remote` (strict: requires the capability and never silently falls back). Remote
+V2 retains recent user messages/images with a 64K text budget. Only an explicit
+unsupported-capability response permits `auto` to fall back; authentication,
+network, malformed and incomplete responses do not. Native checkpoints are bound
+to the model, endpoint and account; switch back or rewind before the checkpoint
+when changing sources. Adapter/protocol tests use mocks; live account/model
+availability has not been verified. See [implementation and limitations](docs/codex-compaction-implementation.md).
+
 ### Prompt cache hit rate
 
 After cache activity, the input status shows the latest usable assistant request's

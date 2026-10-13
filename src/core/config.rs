@@ -80,21 +80,39 @@ pub struct Timeouts {
     pub idle: Option<Duration>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct CompactionConfig {
     pub enabled: bool,
-    pub reserve_tokens: u64,
+    /// Only an explicitly configured legacy value overrides the model policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserve_tokens: Option<u64>,
+    /// Legacy all-role retention budget, accepted but not reused for user retention.
     pub keep_recent_tokens: u64,
+    pub auto_compact_token_limit: Option<u64>,
+    pub summary_max_tokens: u64,
+    pub mode: CompactionMode,
 }
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            reserve_tokens: 16384,
+            reserve_tokens: None,
             keep_recent_tokens: 20000,
+            auto_compact_token_limit: None,
+            summary_max_tokens: 8192,
+            mode: CompactionMode::Auto,
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactionMode {
+    #[default]
+    Auto,
+    Local,
+    Remote,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputLimits {
@@ -144,6 +162,13 @@ pub struct Model {
     pub name: String,
     pub reasoning: bool,
     pub context_window: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_token_limit: Option<u64>,
+    #[serde(default = "effective_context_percent")]
+    pub effective_context_window_percent: u64,
+    /// Explicit opt-in to the adapter's Codex V2 opaque-item extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_compaction: Option<String>,
     pub max_tokens: u64,
     #[serde(default = "text_input")]
     pub input: Vec<String>,
@@ -151,6 +176,9 @@ pub struct Model {
     pub thinking_level_map: BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_limits: Option<InputLimits>,
+}
+fn effective_context_percent() -> u64 {
+    95
 }
 fn text_input() -> Vec<String> {
     vec!["text".into()]
@@ -336,6 +364,22 @@ impl Models {
     }
 }
 impl Model {
+    pub fn effective_context_window(&self) -> u64 {
+        ((u128::from(self.context_window) * u128::from(self.effective_context_window_percent))
+            / 100)
+            .min(u128::from(u64::MAX)) as u64
+    }
+    pub fn auto_compact_limit(&self) -> Option<u64> {
+        let default = ((u128::from(self.context_window) * 9) / 10) as u64;
+        if self.context_window == 0 {
+            self.auto_compact_token_limit
+        } else {
+            Some(
+                self.auto_compact_token_limit
+                    .map_or(default, |limit| limit.min(default)),
+            )
+        }
+    }
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             !self.id.is_empty()
@@ -347,6 +391,15 @@ impl Model {
         ensure!(
             self.max_tokens > 0 && self.max_tokens <= self.context_window,
             "Invalid model token limits"
+        );
+        ensure!(
+            (1..=100).contains(&self.effective_context_window_percent)
+                && self.auto_compact_token_limit != Some(0)
+                && self
+                    .remote_compaction
+                    .as_deref()
+                    .is_none_or(|value| value == "codex-v2"),
+            "Invalid model compaction policy"
         );
         ensure!(
             self.input.iter().any(|input| input == "text"),
@@ -513,6 +566,11 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
     ensure!(
         config.permission_timeout_ms > 0,
         "Invalid permissionTimeoutMs"
+    );
+    ensure!(
+        config.compaction.auto_compact_token_limit != Some(0)
+            && config.compaction.summary_max_tokens > 0,
+        "Invalid compaction token limits"
     );
     crate::core::permissions::validate(&config.permission)?;
     // Resolve references consistently at startup and reload, without rewriting

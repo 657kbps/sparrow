@@ -40,6 +40,8 @@ pub enum Content {
 }
 #[derive(Clone, Debug, Serialize)]
 pub enum Input {
+    /// Adapter-owned native trigger; never exposed as ordinary user text.
+    CompactionTrigger,
     Instructions {
         text: String,
         added: Vec<Declaration>,
