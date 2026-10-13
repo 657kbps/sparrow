@@ -57,7 +57,7 @@ async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_rem
                     let output = match count {
                         0 => json!([{"type":"function_call","id":"fc_1","call_id":"load","name":"mcp","arguments":"{\"describe\":\"server:echo\"}"}]),
                         1 => {
-                            assert_eq!(body["tools"].as_array().unwrap().len(), 6);
+                            assert_eq!(body["tools"].as_array().unwrap().len(), crate::core::tools::definitions().len() + 1);
                             let loaded = body["tools"].as_array().unwrap().iter().find(|tool| tool["name"].as_str().is_some_and(|name| name.starts_with("mcp_server_echo_"))).unwrap();
                             assert_eq!(loaded["type"], "function");
                             let name = &loaded["name"];
@@ -207,7 +207,10 @@ async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_rem
                 .unwrap()
                 .unwrap();
             assert_eq!(saved.context_changes.len(), change_count);
-            assert_eq!(saved.current_tools().len(), 6);
+            assert_eq!(
+                saved.current_tools().len(),
+                crate::core::tools::definitions().len() + 1
+            );
             assert!(saved.items().iter().any(|item| {
                 item.tool_name.as_deref() == Some("mcp")
                     && item.command.as_deref() == Some("server:echo")
@@ -233,7 +236,10 @@ async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_rem
             wait_idle(&resumed).await;
             let requests = requests.lock().await;
             let body = requests.last().unwrap();
-            assert_eq!(body["tools"].as_array().unwrap().len(), 5);
+            assert_eq!(
+                body["tools"].as_array().unwrap().len(),
+                crate::core::tools::definitions().len()
+            );
             assert!(body.to_string().contains("new system instruction"));
             assert!(body["input"].as_array().unwrap().iter().any(|item| item["type"] == "function_call_output" && item["call_id"] == "echo"));
             assert!(

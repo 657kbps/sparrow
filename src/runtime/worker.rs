@@ -28,6 +28,7 @@ impl Request {
             Some(Command::Compact) => (Operation::Compact, Some(Action::Compact)),
             Some(Command::Reload) => (Operation::Reload, Some(Action::Reload)),
             Some(Command::Cancel) => (Operation::Cancel, Some(Action::Selection)),
+            Some(Command::CancelTask(id)) => (Operation::CancelTask(id), Some(Action::Background)),
             Some(Command::RespondPermission {
                 id,
                 decision,
@@ -58,7 +59,12 @@ impl Request {
             Some(Command::CycleModel) => (Operation::CycleModel, Some(Action::Selection)),
             Some(Command::CycleThinking) => (Operation::CycleThinking, Some(Action::Selection)),
             Some(Command::ListSessions) => (Operation::ListSessions, Some(Action::Catalog)),
-            Some(Command::Exit | Command::Login { .. } | Command::CancelLogin(_)) => {
+            Some(
+                Command::Exit
+                | Command::Login { .. }
+                | Command::CancelLogin(_)
+                | Command::ViewTask(_),
+            ) => {
                 unreachable!("local commands are handled by the worker loop")
             }
             None => (Operation::State, None),
@@ -130,6 +136,7 @@ pub(crate) async fn run_worker(
     let mut catalog_changes = service.subscribe_catalog();
     let mut polling = PollState::default();
     let mut login = super::login::Login::default();
+    let mut viewed_task = None;
     loop {
         let command = tokio::select! {
             biased;
@@ -138,6 +145,7 @@ pub(crate) async fn run_worker(
                 Some(Command::Exit) | None => break,
                 Some(Command::Login { id, method }) => { login.start(service.auth_home(), id, method); continue; }
                 Some(Command::CancelLogin(id)) => { if login.id == id { login.stop(); } continue; }
+                Some(Command::ViewTask(id)) => { viewed_task = id; None }
                 command => command,
             },
             event = login.next(), if login.active() => {
@@ -169,6 +177,19 @@ pub(crate) async fn run_worker(
             tokio::select! {
                 _ = updates.closed() => break,
                 result = updates.send(update) => if result.is_err() { break; },
+            }
+        }
+        if let Some(id) = viewed_task.clone() {
+            let state = tokio::select! {
+                _ = updates.closed() => break,
+                state = service.task_state(&id) => state.ok().map(Box::new),
+            };
+            if state.is_none() {
+                viewed_task = None;
+            }
+            tokio::select! {
+                _ = updates.closed() => break,
+                sent = updates.send(Update::TaskView { id, state }) => { if sent.is_err() { break; } },
             }
         }
     }

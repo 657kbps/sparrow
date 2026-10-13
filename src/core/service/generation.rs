@@ -47,13 +47,14 @@ impl Service {
         manual_compaction: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let (provider, config, manager, prompt) = {
+        let (provider, config, manager, agents, prompt) = {
             let data = self.shared.data.lock().await;
             let active = data.as_ref().context("Agent unavailable")?;
             (
                 active.models.providers[&selection.provider].clone(),
                 active.config.clone(),
                 active.mcp.clone(),
+                active.agents.clone(),
                 active
                     .session
                     .messages
@@ -66,7 +67,7 @@ impl Service {
             {
                 let mut data = self.shared.data.lock().await;
                 let active = data.as_mut().context("Agent unavailable")?;
-                if sync_model_context(&mut active.session, &config, &manager)? {
+                if sync_model_context(&mut active.session, &config, &manager, &agents)? {
                     active
                         .store
                         .save(&active.session)
@@ -88,7 +89,7 @@ impl Service {
                     {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
-                        if sync_model_context(&mut active.session, &config, &manager)? {
+                        if sync_model_context(&mut active.session, &config, &manager, &agents)? {
                             active
                                 .store
                                 .save(&active.session)
@@ -101,7 +102,7 @@ impl Service {
                     let (body, at) = {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
-                        if sync_model_context(&mut active.session, &config, &manager)? {
+                        if sync_model_context(&mut active.session, &config, &manager, &agents)? {
                             active.store.save(&active.session).await?;
                         }
                         let estimate =

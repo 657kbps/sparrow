@@ -54,19 +54,11 @@ impl MessageQueue {
         self.paused = false;
     }
 
-    pub(super) fn height(&self) -> u16 {
-        if self.expanded {
-            CandidateMenu::height(self.messages.len().min(8))
-        } else {
-            0
-        }
-    }
-
     pub(super) fn heading(&self) -> String {
         let marker = if self.expanded { "[-]" } else { "[+]" };
         let count = self.messages.len();
         let noun = if count == 1 { "message" } else { "messages" };
-        format!("{marker} {count} {noun} queued")
+        format!("{marker} {count} queued {noun}")
     }
 
     pub(super) fn select(&mut self, delta: isize) {
@@ -81,8 +73,7 @@ impl MessageQueue {
             .min(self.messages.len().saturating_sub(1));
     }
 
-    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        let menu = CandidateMenu::draw(frame, area);
+    pub(super) fn draw(&mut self, frame: &mut Frame, menu: &CandidateMenu) {
         self.list_area = menu.rows;
         if menu.rows.is_empty() {
             return;
@@ -130,19 +121,19 @@ impl MessageQueue {
             self.selected -= 1;
         }
         self.selected = self.selected.min(self.messages.len().saturating_sub(1));
-        if self.messages.is_empty() {
-            self.expanded = false;
-        }
     }
 }
 
 impl App {
-    pub(super) fn toggle_queue(&mut self) {
+    pub(super) fn toggle_queue(&mut self, commands: &mpsc::Sender<Command>) {
         // The queue list and the rewind picker share the popup region.
         self.rewind = None;
         if self.queue.expanded {
-            self.close_queue();
-        } else if !self.queue.messages.is_empty() {
+            self.close_menu(commands);
+        } else if self.queue.messages.is_empty() && !self.state.background_tasks.is_empty() {
+            super::tasks::open_background(self);
+        } else {
+            self.tasks.tab = super::tasks::Tab::Queued;
             self.queue.expanded = true;
             self.slash = super::slash::Menu::default();
             self.mention = super::mention::Menu::default();
@@ -243,17 +234,25 @@ impl App {
                 .remove(index)
                 .map(|draft| (index, draft));
             self.queue.removed(index);
+            if self.queue.messages.is_empty() && self.tasks.tab == super::tasks::Tab::Queued {
+                // An empty list is all the queue tab can show, so the menu closes
+                // with it. `close_menu` is the one exit that also ends an open task
+                // view, so a viewer never outlives the menu that owns its keys.
+                self.close_menu(commands);
+            }
             self.queue.resume();
             self.pending_prompt = true;
             self.begin_working();
-            self.scroll_from_bottom = 0;
+            if self.viewed_task.is_none() {
+                self.scroll_from_bottom = 0;
+            }
         } else {
             self.queue.pause();
         }
     }
 
     pub(super) fn drain_queue(&mut self, commands: &mpsc::Sender<Command>) {
-        if !self.busy()
+        if !self.state.busy && !self.input_pending()
             // A turn that failed waits for the user: its error must not hand the
             // queue to the next message automatically.
             && self.state.error.is_none()

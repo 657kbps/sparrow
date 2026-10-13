@@ -78,6 +78,7 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
             "/reload",
             "/resume",
             "/rewind",
+            "/tasks",
             "/worktree"
         ]
     );
@@ -111,6 +112,7 @@ fn arrows_wrap_tab_completes_without_sending_and_enter_executes_selection() {
     let mut app = app();
     app.editor.insert_str("/");
     press(&mut app, &tx, KeyCode::Up); // Wrap to /worktree, then walk to /reload.
+    press(&mut app, &tx, KeyCode::Up); // /tasks
     press(&mut app, &tx, KeyCode::Up);
     press(&mut app, &tx, KeyCode::Up);
     press(&mut app, &tx, KeyCode::Up);
@@ -462,7 +464,7 @@ fn menu_overlays_the_working_band_on_a_layer_above_it() {
     assert!(!app.queue.expanded);
     // Dismissing the menu reveals the band and restores its click target.
     press(&mut app, &tx, KeyCode::Esc);
-    assert!(screen(&draw(&mut app)).contains("1 message queued"));
+    assert!(screen(&draw(&mut app)).contains("1 queued message"));
     mouse(
         &mut app,
         &tx,
@@ -624,7 +626,7 @@ fn menu_layout_handles_tiny_terminals_and_scrolls_selection_into_view() {
             if width == 80 && height == 9 {
                 assert!(screen(&terminal).contains("/worktree"));
                 assert!(!screen(&terminal).contains("/new"));
-                assert!(screen(&terminal).contains("/rewind"));
+                assert!(screen(&terminal).contains("/tasks"));
             }
         }
     }
@@ -1002,7 +1004,7 @@ fn descriptions_share_one_column_even_when_template_names_are_long() {
     };
     let shared = column("/code-review", "[focus] Review code changes");
     assert_eq!(column("/compact", "Summarize earlier context"), shared);
-    assert_eq!(column("/worktree", "Create a worktree"), shared);
+    assert_eq!(column("/tasks", "Inspect subagents"), shared);
     // Argument hints lead the description in the same shared column.
     let row = text
         .lines()
@@ -1034,7 +1036,7 @@ fn long_command_names_truncate_with_an_ellipsis_at_half_the_terminal() {
         .unwrap();
     let text = screen(&terminal);
     assert!(text.contains("/code-rev…"), "{text}");
-    assert!(text.contains("/worktree "), "{text}");
+    assert!(text.contains("/tasks "), "{text}");
 }
 
 #[test]

@@ -108,6 +108,7 @@ echo isolated
         let future = bash(
             BashArgs {
                 command,
+                background: false,
                 timeout: Some(if mode == "timeout" { 0.3 } else { 5.0 }),
             },
             root.path(),

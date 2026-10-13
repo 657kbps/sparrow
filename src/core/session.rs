@@ -129,6 +129,8 @@ pub type Session = SessionRecord<Message, super::compaction::ContextCheckpoint>;
 #[serde(bound(deserialize = "M: Deserialize<'de>, C: Deserialize<'de>"))]
 pub struct SessionRecord<M, C> {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     pub cwd: String,
     #[serde(default)]
     pub owner: String,
@@ -190,6 +192,7 @@ impl Session {
     pub fn new(cwd: &Path, selection: &Selection, instructions: String) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            parent_session_id: None,
             cwd: cwd.to_string_lossy().into_owned(),
             owner: cwd.to_string_lossy().into_owned(),
             worktree_identity: None,
@@ -569,8 +572,63 @@ pub fn tool_command(name: &str, args: &Value) -> String {
             }
             "status::all".into()
         }
+        // Control tools keep the `action::target` shape the mcp titles use, so
+        // the handle stays readable when a narrow heading cuts the tail.
+        "spawn_agent" => format!(
+            "spawn::{} >> {}",
+            args["agent_type"]
+                .as_str()
+                .filter(|kind| !kind.is_empty())
+                .unwrap_or("general"),
+            readable(args["message"].as_str().unwrap_or_default())
+        ),
+        "send_input" => format!(
+            "{}::{} >> {}",
+            if args["interrupt"].as_bool().unwrap_or(false) {
+                "interrupt"
+            } else {
+                "send"
+            },
+            args["id"].as_str().unwrap_or_default(),
+            readable(args["message"].as_str().unwrap_or_default())
+        ),
+        "wait_agent" => {
+            let ids = args["ids"]
+                .as_array()
+                .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                .unwrap_or_default();
+            match ids.as_slice() {
+                [] => "wait::?".into(),
+                ids => format!("wait::[{}]", ids.join(", ")),
+            }
+        }
+        "close_agent" => format!("close::{}", args["id"].as_str().unwrap_or_default()),
+        "task_output" => {
+            let selected = args["ids"].as_array().map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            let target = args["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .or(selected.as_deref())
+                .unwrap_or("all");
+            match args["wait_ms"].as_u64().filter(|wait| *wait > 0) {
+                Some(wait) => format!("output::{target} (wait {wait}ms)"),
+                None => format!("output::{target}"),
+            }
+        }
+        "cancel_task" => format!("cancel::{}", args["id"].as_str().unwrap_or_default()),
         _ => args.to_string(),
     }
+}
+
+/// Control tools take prompts, not paths or commands: the heading shows them on
+/// one line, without the escapes a raw JSON argument would carry.
+fn readable(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 type WritePermit = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
@@ -644,6 +702,53 @@ impl Store {
             shutdown: None,
             writer_order: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+    /// Child transcripts do not change the parent's latest-session pointer or
+    /// appear in the normal session picker. They remain available for auditing.
+    pub(super) fn for_subagent(mut self, parent: &str) -> Self {
+        self.directory = self.directory.join("agents").join(parent);
+        self
+    }
+    /// Immutable per-turn exports, separate from the resumable session snapshot.
+    pub(super) fn subagent_artifacts(&self, id: &str, turn: usize) -> (PathBuf, PathBuf) {
+        let directory = self.directory.join("exports");
+        (
+            directory.join(format!("{id}-{turn}.md")),
+            directory.join(format!("{id}-{turn}.json")),
+        )
+    }
+    pub(super) async fn export_subagent(&self, session: &Session) -> Result<()> {
+        let turn = session.messages.iter().filter(|m| m.role == "user").count();
+        let (reply_path, transcript_path) = self.subagent_artifacts(&session.id, turn);
+        tokio::fs::create_dir_all(reply_path.parent().unwrap()).await?;
+        let permit = self.write_permit().await?;
+        let reply = session
+            .messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role != "user")
+            .find(|m| m.role == "assistant" && !m.text.is_empty())
+            .map(|m| m.text.clone())
+            .unwrap_or_default();
+        atomic_write_guarded(
+            &reply_path,
+            None,
+            self.shutdown.as_ref(),
+            Some(permit.clone()),
+            move |writer| {
+                writer.write_all(reply.as_bytes())?;
+                Ok(())
+            },
+        )
+        .await?;
+        atomic_json_guarded(
+            &transcript_path,
+            session.clone(),
+            None,
+            self.shutdown.as_ref(),
+            Some(permit),
+        )
+        .await
     }
     pub(super) fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
         self.shutdown = Some(shutdown);
@@ -1242,6 +1347,59 @@ fn is_missing_file(error: &anyhow::Error) -> bool {
 mod tests {
     use super::*;
     use crate::core::config;
+
+    #[test]
+    fn control_tool_titles_lead_with_action_and_target_before_the_prompt() {
+        let title = |name: &str, args: Value| tool_command(name, &args);
+        assert_eq!(
+            title(
+                "spawn_agent",
+                json!({"message":"Review\nsrc/ui/render.rs  and report dead code.","agent_type":"reviewer"})
+            ),
+            "spawn::reviewer >> Review src/ui/render.rs and report dead code."
+        );
+        assert_eq!(
+            title("spawn_agent", json!({"message":"Fix the failing test."})),
+            "spawn::general >> Fix the failing test."
+        );
+        assert_eq!(
+            title(
+                "send_input",
+                json!({"id":"0e6a1c1e","message":"Also check the picker.","interrupt":false})
+            ),
+            "send::0e6a1c1e >> Also check the picker."
+        );
+        assert_eq!(
+            title(
+                "send_input",
+                json!({"id":"0e6a1c1e","message":"Stop now.","interrupt":true})
+            ),
+            "interrupt::0e6a1c1e >> Stop now."
+        );
+        assert_eq!(
+            title(
+                "wait_agent",
+                json!({"ids":["0e6a1c1e","3b1f","a1c9"],"timeout_ms":10000})
+            ),
+            "wait::[0e6a1c1e, 3b1f, a1c9]"
+        );
+        assert_eq!(
+            title("wait_agent", json!({"ids":["0e6a1c1e"],"timeout_ms":10000})),
+            "wait::[0e6a1c1e]"
+        );
+        assert_eq!(title("wait_agent", json!({"ids":[]})), "wait::?");
+        assert_eq!(
+            title("close_agent", json!({"id":"0e6a1c1e"})),
+            "close::0e6a1c1e"
+        );
+        assert_eq!(title("task_output", json!({})), "output::all");
+        assert_eq!(
+            title("task_output", json!({"id":"3b1f","wait_ms":5000})),
+            "output::3b1f (wait 5000ms)"
+        );
+        assert_eq!(title("task_output", json!({"wait_ms":0})), "output::all");
+        assert_eq!(title("cancel_task", json!({"id":"3b1f"})), "cancel::3b1f");
+    }
 
     #[tokio::test]
     async fn cache_rate_keeps_the_latest_usable_assistant_usage_and_survives_persistence() {

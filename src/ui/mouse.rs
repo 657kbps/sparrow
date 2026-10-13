@@ -1,7 +1,8 @@
-use super::{App, Screen};
+use super::{App, Command, Screen};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use tokio::sync::mpsc;
 
-pub fn handle(app: &mut App, mouse: MouseEvent) {
+pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>) {
     if app.worktree_creation().is_some() {
         return;
     }
@@ -12,11 +13,17 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
     }
     let position = (mouse.column, mouse.row).into();
     let over_menu = super::render::menu_popup(app).contains(position);
-    // The popup is a layer above the working band: clicks on covered band rows
-    // belong to the popup, not to the hidden hit targets underneath it.
+    if over_menu && app.queue.expanded {
+        app.selection.clear();
+        super::tasks::mouse(app, mouse);
+        return;
+    }
+    // The popup is a layer above the working band: a click on the covered band row
+    // belongs to the popup, not to the hidden hit target underneath it. The queue
+    // list never needs that test: it only exists inside the popup.
     if !over_menu
         && matches!(app.screen, Screen::Conversation)
-        && (app.queue.heading_area.contains(position) || app.queue.list_area.contains(position))
+        && app.queue.heading_area.contains(position)
     {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -25,11 +32,7 @@ pub fn handle(app: &mut App, mouse: MouseEvent) {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 app.selection.clear();
-                if app.queue.heading_area.contains(position) {
-                    app.toggle_queue();
-                } else {
-                    app.queue.click(mouse.row);
-                }
+                app.toggle_queue(commands);
                 return;
             }
             MouseEventKind::ScrollUp if app.queue.expanded => {

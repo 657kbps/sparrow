@@ -211,6 +211,7 @@ async fn bash_cancellation_works_with_open_and_closed_output_pipes() {
         let operation = bash(
             BashArgs {
                 command,
+                background: false,
                 timeout: Some(30.0),
             },
             root.path(),
@@ -242,6 +243,7 @@ async fn exit_deadline_kills_bash_children_without_polling_the_tool() {
     let mut operation = Box::pin(processes.clone().scope(bash(
         BashArgs {
             command: "(while [ ! -f release ]; do sleep 0.01; done; touch late) & printf ready > started; wait".into(),
+            background: false,
             timeout: Some(60.0),
         },
         root.path(),
@@ -282,6 +284,7 @@ async fn bash_cancellation_terminates_descendants_not_only_the_shell() {
     let operation = bash(
         BashArgs {
             command: "sleep 30 & printf '%s' $! > child; wait".into(),
+            background: false,
             timeout: Some(30.0),
         },
         root.path(),

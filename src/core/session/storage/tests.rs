@@ -74,6 +74,16 @@ fn round_trip(session: &Session) -> (String, Session) {
 }
 
 #[test]
+fn subagent_parent_identity_survives_disk_codec_round_trip() {
+    let mut session = fixture();
+    let parent = uuid::Uuid::new_v4().to_string();
+    session.parent_session_id = Some(parent.clone());
+    session.messages.push(Message::user("child task".into()));
+    let (_, restored) = round_trip(&session);
+    assert_eq!(restored.parent_session_id.as_deref(), Some(parent.as_str()));
+}
+
+#[test]
 fn native_and_canonical_payloads_are_stored_once_and_round_trip_losslessly() {
     let mut session = fixture();
     let text = "unique-answer-payload".repeat(5000);

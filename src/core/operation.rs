@@ -13,6 +13,7 @@ pub enum Operation {
     Compact,
     Reload,
     Cancel,
+    CancelTask(String),
     Rewind {
         index: usize,
     },
@@ -48,7 +49,7 @@ impl Operation {
                     return Err(super::InvalidSetting("Invalid selection value").into());
                 }
             }
-            Self::ResumeSession(id) | Self::DeleteSession(id) => {
+            Self::ResumeSession(id) | Self::DeleteSession(id) | Self::CancelTask(id) => {
                 uuid::Uuid::parse_str(id)?;
             }
             Self::RespondPermission {

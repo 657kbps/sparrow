@@ -56,6 +56,11 @@ pub struct App {
     pub editor: Draft,
     pub(super) input_history: InputHistory,
     pub(super) queue: super::message_queue::MessageQueue,
+    pub(super) tasks: super::tasks::Menu,
+    pub(super) viewed_task: Option<String>,
+    pub(super) task_view: Option<AgentState>,
+    pub(super) main_scroll: usize,
+    pub(super) view_diagnostics: Vec<LocalMessage>,
     pub(super) working: super::working::Working,
     /// Monotonic paste IDs; the editor owns the hidden content of its draft.
     pub(super) pastes: Pastes,
@@ -115,6 +120,11 @@ impl App {
             editor: editor(),
             input_history: InputHistory::default(),
             queue: super::message_queue::MessageQueue::default(),
+            tasks: super::tasks::Menu::default(),
+            viewed_task: None,
+            task_view: None,
+            main_scroll: 0,
+            view_diagnostics: Vec::new(),
             working: super::working::Working::default(),
             pastes: Pastes::default(),
             slash: super::slash::Menu::default(),
@@ -175,6 +185,23 @@ impl App {
                 self.connection_error = None;
                 self.set_state(state, None);
             }
+            Update::TaskView { id, state } => {
+                if self.viewed_task.as_deref() == Some(&id) {
+                    if let Some(state) = state {
+                        let error = state.error.clone().filter(|error| {
+                            self.task_view.as_ref().and_then(|view| view.error.as_ref())
+                                != Some(error)
+                        });
+                        self.task_view = Some(*state);
+                        self.cache.invalidate();
+                        if let Some(error) = error {
+                            self.record_error(error);
+                        }
+                    } else {
+                        self.return_to_main();
+                    }
+                }
+            }
             Update::Applied(action, state) => self.apply_action(action, state),
             Update::Sessions(entries) => self.show_sessions(entries),
             Update::Error(action, error) => self.operation_failed(action, error),
@@ -218,6 +245,9 @@ impl App {
             }
             Action::Mcp => self.mcp_pending = false,
             Action::Session => {
+                if self.viewed_task.is_some() {
+                    self.return_to_main();
+                }
                 self.pending_reset = false;
                 self.confirm = None;
                 self.queue = super::message_queue::MessageQueue::default();
@@ -273,6 +303,18 @@ impl App {
     }
 
     fn operation_failed(&mut self, action: Option<Action>, error: String) {
+        let in_view = match action {
+            None
+            | Some(
+                Action::Prompt
+                | Action::QueuedPrompt
+                | Action::Compact
+                | Action::Reload
+                | Action::Rewind
+                | Action::Session,
+            ) => false,
+            _ => self.viewed_task.is_some(),
+        };
         match action {
             Some(Action::Prompt | Action::Compact) => {
                 self.pending_prompt = false;
@@ -306,7 +348,7 @@ impl App {
                 line.strip_prefix("/worktree")
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
             });
-        self.record_error(error);
+        self.record_scoped_error(error, in_view);
         if worktree_submission {
             self.diagnostics.last_mut().unwrap().worktree_preparation = true;
         }
@@ -388,6 +430,15 @@ impl App {
             self.permission = super::permission::Dialog::default();
             self.selection.clear();
         }
+        self.tasks.sync(&self.state, &state);
+        if self.viewed_task.as_ref().is_some_and(|id| {
+            new_session || !state.background_tasks.iter().any(|task| &task.id == id)
+        }) {
+            self.return_to_main();
+            if new_session {
+                self.editor = editor();
+            }
+        }
         if state.mcp_servers != self.state.mcp_servers && matches!(self.screen, Screen::Mcp { .. })
         {
             self.selection.clear();
@@ -418,6 +469,7 @@ impl App {
             new_session || prompt_accepted || self.state.error.as_ref() != Some(error)
         });
         if new_session {
+            self.tasks = super::tasks::Menu::default();
             self.queue = super::message_queue::MessageQueue::default();
             self.slash = super::slash::Menu::default();
             self.mention = super::mention::Menu::default();
@@ -493,7 +545,7 @@ impl App {
         self.state = state;
         self.cache.invalidate();
         if let Some(error) = new_error {
-            self.record_error(error);
+            self.record_scoped_error(error, false);
         }
     }
 
@@ -575,13 +627,28 @@ impl App {
     }
 
     pub(super) fn record_error(&mut self, error: String) {
+        self.record_scoped_error(error, self.viewed_task.is_some());
+    }
+
+    fn record_scoped_error(&mut self, error: String, in_view: bool) {
         self.notifications.push(Notification::error(&error));
         // A failed deletion must not stay hidden: the next listing shows the
         // entry again.
         self.pending_delete.clear();
-        self.diagnostics.push(LocalMessage {
-            after: self.state.items.len(),
-            worktree_preparation: self.is_worktree_preparation(),
+        let after = if in_view {
+            self.conversation_state().items.len()
+        } else {
+            self.state.items.len()
+        };
+        let worktree_preparation = !in_view && self.is_worktree_preparation();
+        let diagnostics = if in_view {
+            &mut self.view_diagnostics
+        } else {
+            &mut self.diagnostics
+        };
+        diagnostics.push(LocalMessage {
+            after,
+            worktree_preparation,
             item: ConversationItem {
                 kind: ItemKind::Notice,
                 text: error,
@@ -595,7 +662,11 @@ impl App {
         });
         self.cache.invalidate();
         self.selection.clear();
-        self.scroll_from_bottom = 0;
+        if !in_view && self.viewed_task.is_some() {
+            self.main_scroll = 0;
+        } else {
+            self.scroll_from_bottom = 0;
+        }
         self.confirm = None;
         self.screen = Screen::Conversation;
     }
@@ -609,13 +680,17 @@ impl App {
     }
 
     pub fn busy(&self) -> bool {
-        self.state.busy || self.input_pending()
+        self.conversation_state().busy || self.input_pending()
     }
 
     /// The band above the input shows the running animation, or the last abort
     /// message until the next turn or session replaces it.
     pub(super) fn working_visible(&self) -> bool {
-        self.state.busy || self.pending_prompt || self.working.is_aborted()
+        if self.viewed_task.is_some() {
+            self.conversation_state().busy
+        } else {
+            self.state.busy || self.pending_prompt || self.working.is_aborted()
+        }
     }
 
     /// Restart the animations and the switching window with a new verb at the
@@ -664,6 +739,7 @@ impl App {
     pub(super) fn welcome(&self) -> bool {
         matches!(self.screen, Screen::Conversation)
             && self.state.permission_request.is_none()
+            && self.viewed_task.is_none()
             && self.state.items.is_empty()
             && self.diagnostics.is_empty()
             && self.help.is_none()
@@ -688,6 +764,8 @@ impl App {
     pub(super) fn request_clipboard_paste(&mut self) {
         if self.login.is_none()
             && matches!(self.screen, Screen::Conversation)
+            && !self.is_shell_view()
+            && (!self.queue.expanded || self.queue.editing.is_some())
             && !self.input_pending()
         {
             self.clipboard_paste_pending = true;
@@ -710,7 +788,11 @@ impl App {
             }
             return;
         }
-        if !matches!(self.screen, Screen::Conversation) || self.input_pending() {
+        if !matches!(self.screen, Screen::Conversation)
+            || self.is_shell_view()
+            || (self.queue.expanded && self.queue.editing.is_none())
+            || self.input_pending()
+        {
             return;
         }
         match result {
@@ -727,9 +809,11 @@ impl App {
             self.selection.clear();
         }
         match event {
-            Event::Paste(_) if self.login.is_some() => {}
+            Event::Paste(_)
+                if self.login.is_some()
+                    || (self.queue.expanded && self.queue.editing.is_none()) => {}
             Event::Mouse(_) if self.login.is_some() => {}
-            Event::Mouse(mouse) => super::mouse::handle(self, mouse),
+            Event::Mouse(mouse) => super::mouse::handle(self, mouse, commands),
             Event::Paste(text)
                 if self.state.permission_request.is_some() && !self.permission.pending =>
             {
@@ -740,6 +824,7 @@ impl App {
             }
             Event::Paste(text)
                 if matches!(self.screen, Screen::Conversation)
+                    && !self.is_shell_view()
                     && !self.input_pending()
                     && self.rewind.is_none()
                     && self.state.permission_request.is_none()
@@ -756,7 +841,7 @@ impl App {
     }
 
     pub(super) fn request_session(&mut self, commands: &mpsc::Sender<Command>, command: Command) {
-        if self.busy() {
+        if self.state.busy || self.input_pending() {
             self.record_error("Wait for the current operation or cancel generation first.".into());
         } else if self.send(commands, command) {
             self.pending_reset = true;

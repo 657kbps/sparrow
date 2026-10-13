@@ -187,6 +187,11 @@ fn details(request: &PermissionRequest) -> Text<'static> {
         "tool         : {}",
         request.tool
     )))];
+    if let Some(agent) = &request.agent_id {
+        lines.push(Line::from(markdown::sanitize(&format!(
+            "subagent     : {agent}"
+        ))));
+    }
     if let Some(surface) = &request.surface
         && surface != &request.tool
     {
@@ -585,6 +590,7 @@ impl PermissionLayout {
             input::draw_edge(
                 frame,
                 Rect::new(self.area.x, self.area.bottom() - 1, self.area.width, 1),
+                "▀",
             );
         }
         cursor

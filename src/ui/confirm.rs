@@ -69,7 +69,7 @@ fn accept(app: &mut App, commands: &mpsc::Sender<Command>) {
     let Some(confirm) = app.confirm.take() else {
         return;
     };
-    if app.busy() {
+    if app.state.busy || app.input_pending() {
         app.record_error("Wait for the current operation or cancel generation first.".into());
         return;
     }

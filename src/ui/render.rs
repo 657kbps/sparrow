@@ -83,6 +83,8 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     app.queue.heading_area = Rect::default();
     app.queue.list_area = Rect::default();
     app.menu_region = Rect::default();
+    app.tasks.region = Rect::default();
+    app.tasks.opening = None;
     frame.render_widget(Block::default().style(Theme::text()), area);
     if app.state.permission_request.is_some() && !app.permission.pending && !app.queue.expanded {
         let input = InputLayout::new(area, editor_rows(&app.editor, area.width), false);
@@ -95,7 +97,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         );
         // Same band rules as the conversation view. A single row above the popup stays
         // with the messages instead of becoming a lone band.
-        let band = StatusBand::reserve(transcript.height, transcript.height > 1, 0);
+        let band = StatusBand::reserve(transcript.height, transcript.height > 1);
         let resting = StatusBand::resting_rows(transcript.height);
         transcript.height = transcript.height.saturating_sub(band.reserved());
         let band_area = Rect::new(
@@ -106,9 +108,17 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         );
         app.message_area = transcript;
         app.cache.update_with_local_messages(
-            &app.state,
-            &app.diagnostics,
-            app.help.as_ref(),
+            app.task_view.as_ref().unwrap_or(&app.state),
+            if app.viewed_task.is_some() {
+                &app.view_diagnostics
+            } else {
+                &app.diagnostics
+            },
+            if app.viewed_task.is_some() {
+                None
+            } else {
+                app.help.as_ref()
+            },
             transcript,
             resting,
             &mut app.scroll_from_bottom,
@@ -135,11 +145,26 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
 
     let mut layout = InputLayout::new(area, editor_rows(&app.editor, area.width), app.welcome());
     let working = app.working_visible();
-    let has_status = working || !app.queue.messages.is_empty();
+    let has_status = working || super::tasks::summary(app).is_some();
     let available = layout.transcript.height;
-    let band = StatusBand::reserve(available, has_status, app.queue.height());
+    let band = StatusBand::reserve(available, has_status);
     let resting = StatusBand::resting_rows(available);
-    layout.transcript.height = available.saturating_sub(band.reserved());
+    // The expanded activity picker keeps exactly one blank row below the working
+    // band. Reserve the rows it needs above the input panel so the band and the
+    // container never overlap; a terminal without room shrinks the list instead.
+    let limit = available.saturating_sub(band.reserved() + 1);
+    let extra = super::tasks::reserved_rows(app, layout.panel.height, limit);
+    // The container opens upward through a half-block row, so it needs a blank row
+    // directly above the one it starts on: the band's own gap row, or a transcript
+    // row kept free here. A container that fits inside the input panel shares the
+    // panel's surface already and blends nothing.
+    let opening = if extra == 0 || (band.gap_below == 0 && extra >= limit) {
+        None
+    } else {
+        Some(layout.panel.y - extra - 1)
+    };
+    let blend = u16::from(extra > 0 && band.gap_below == 0 && extra < limit);
+    layout.transcript.height = available.saturating_sub(band.reserved() + extra + blend);
     let status_area = Rect::new(
         layout.transcript.x + layout.transcript.width.min(super::HORIZONTAL_PADDING),
         layout.transcript.bottom(),
@@ -148,12 +173,6 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             .width
             .saturating_sub(super::HORIZONTAL_PADDING * 2),
         band.height,
-    );
-    let queue_area = Rect::new(
-        layout.transcript.x,
-        status_area.bottom() + band.gap_below,
-        layout.transcript.width,
-        band.queue,
     );
     if !app.queue.expanded && app.queue.editing.is_none() {
         super::slash::sync(app);
@@ -171,11 +190,29 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         layout.transcript.width,
         layout.panel.y.saturating_sub(layout.transcript.y),
     );
+    app.tasks.region = Rect::new(
+        area.x,
+        layout.panel.y.saturating_sub(extra),
+        area.width,
+        layout
+            .panel
+            .bottom()
+            .saturating_sub(layout.panel.y.saturating_sub(extra)),
+    );
+    app.tasks.opening = opening;
     app.message_area = layout.transcript;
     app.cache.update_with_local_messages(
-        &app.state,
-        &app.diagnostics,
-        app.help.as_ref(),
+        app.task_view.as_ref().unwrap_or(&app.state),
+        if app.viewed_task.is_some() {
+            &app.view_diagnostics
+        } else {
+            &app.diagnostics
+        },
+        if app.viewed_task.is_some() {
+            None
+        } else {
+            app.help.as_ref()
+        },
         layout.transcript,
         resting,
         &mut app.scroll_from_bottom,
@@ -187,8 +224,16 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         super::logo::draw(frame, layout.header);
     }
     draw_working_band(frame, app, status_area);
-    app.queue.draw(frame, queue_area);
     let cursor = layout.draw(frame, app);
+    // Only the widget that owns text input keeps the caret. The activity menu and
+    // the rewind picker take every key, and the terminal's IME composes wherever
+    // the cursor is, so hiding it without moving it would leave the input line
+    // looking focused.
+    let cursor = if (app.queue.expanded && app.queue.editing.is_none()) || app.rewind.is_some() {
+        None
+    } else {
+        cursor
+    };
     let mut selectable = layout.selectable();
     // The popup covers messages without changing their viewport or scroll anchor.
     // Its rows below the viewport hide the working band instead, so only the
@@ -211,42 +256,35 @@ struct Drawn {
     blocks: Blocks,
 }
 
-/// Rows the working band and the queue list take out of the transcript viewport.
+/// Rows the working band takes out of the transcript viewport.
 ///
 /// Message blocks end with their own blank row, so the band sits directly on the
-/// viewport and only reserves one blank row below it. Short terminals shrink the queue
-/// list first, then that row, never the input panel.
+/// viewport and only reserves one blank row below it. Short terminals shrink that
+/// row, never the input panel.
 #[derive(Default)]
 struct StatusBand {
     /// The band row itself: the working line and the queue heading.
     height: u16,
-    /// Blank row between the band and the queue list or the input panel.
+    /// Blank row between the band and the input panel.
     gap_below: u16,
-    /// Rows handed to the expanded queue list, the first thing to shrink.
-    queue: u16,
 }
 
 impl StatusBand {
-    fn reserve(available: u16, visible: bool, queue: u16) -> Self {
+    fn reserve(available: u16, visible: bool) -> Self {
         let height = u16::from(visible && available > 0);
-        let queue = queue.min(available.saturating_sub(height + 1));
-        let gap_below = u16::from(visible && available.saturating_sub(height + queue) > 1);
-        Self {
-            height,
-            gap_below,
-            queue,
-        }
+        let gap_below = u16::from(visible && available.saturating_sub(height) > 1);
+        Self { height, gap_below }
     }
 
     fn reserved(&self) -> u16 {
-        self.height + self.gap_below + self.queue
+        self.height + self.gap_below
     }
 
     /// Rows the band occupies while it is visible. The conversation may keep the same
     /// number blank below itself once the band goes away, so the messages it shares the
     /// viewport with do not slide down.
     fn resting_rows(available: u16) -> u16 {
-        Self::reserve(available, true, 0).reserved()
+        Self::reserve(available, true).reserved()
     }
 }
 
@@ -254,12 +292,8 @@ fn draw_working_band(frame: &mut Frame, app: &mut App, area: Rect) {
     if area.is_empty() {
         return;
     }
-    let heading = app.queue.heading();
-    let heading_width = if app.queue.messages.is_empty() {
-        0
-    } else {
-        (heading.len() as u16).min(area.width)
-    };
+    let heading = super::tasks::summary(app).unwrap_or_default();
+    let heading_width = (heading.len() as u16).min(area.width);
     if heading_width > 0 {
         let right = Rect::new(area.right() - heading_width, area.y, heading_width, 1);
         frame.render_widget(
@@ -276,14 +310,29 @@ fn draw_working_band(frame: &mut Frame, app: &mut App, area: Rect) {
                 .saturating_sub(heading_width + u16::from(heading_width > 0)),
             1,
         );
-        frame.render_widget(
-            Paragraph::new(app.working.line(super::display::now_ms())),
-            left,
-        );
+        let line = if app.viewed_task.is_some() {
+            ratatui::text::Line::from(format!(
+                "{} {}",
+                thinking::spinner(super::display::now_ms()),
+                if app.is_shell_view() {
+                    "Shell task running"
+                } else {
+                    "Subagent working"
+                }
+            ))
+        } else {
+            app.working.line(super::display::now_ms())
+        };
+        frame.render_widget(Paragraph::new(line), left);
     }
 }
 
 fn draw_menu(frame: &mut Frame, app: &mut App) {
+    let area = super::tasks::popup(app);
+    if !area.is_empty() {
+        super::tasks::draw(frame, app, area);
+        return;
+    }
     // Draw last, above messages, selection highlights and notices. The rewind
     // picker and the slash popup never show at the same time.
     let area = super::rewind::popup(app);
@@ -304,6 +353,10 @@ fn draw_menu(frame: &mut Frame, app: &mut App) {
 /// The candidate popup currently on screen. Rewind, slash commands and `@`
 /// file mentions share the menu layer and placement, and never show at once.
 pub(super) fn menu_popup(app: &App) -> Rect {
+    let tasks = super::tasks::popup(app);
+    if !tasks.is_empty() {
+        return tasks;
+    }
     let rewind = super::rewind::popup(app);
     if !rewind.is_empty() {
         return rewind;

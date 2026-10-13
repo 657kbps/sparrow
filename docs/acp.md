@@ -116,7 +116,8 @@ Sparrow 在轮次中发送 `session/update`，必要时向客户端调用 `sessi
 
 | `action.type` | 额外字段 | 响应 |
 | --- | --- | --- |
-| `state` | 无 | 当前 Sparrow 状态快照；轮次进行中也可读取 |
+| `state` | 无 | 当前 Sparrow 状态快照，含 `backgroundTasks`；轮次进行中也可读取 |
+| `cancel_task` | `id` | 取消并移除后台任务/子代理，等待清理后返回状态；轮次进行中也可使用 |
 | `steer` | `text` | 先取消旧轮次，再执行新轮次，完成后返回停止原因 |
 | `compact` | 无 | 手动压缩；完成后返回停止原因 |
 | `reload` | 无 | 重载配置后的状态 |
@@ -126,9 +127,19 @@ Sparrow 在轮次中发送 `session/update`，必要时向客户端调用 `sessi
 | `set_mcp_enabled` | `server`, `enabled` | 更新后的状态 |
 | `discover_mcp` | `server` | 启动发现后的状态 |
 
-除 `state`、`steer` 外，这些操作要求会话没有活动轮次。`steer` 在取消旧轮次之前检查输入。回退改变 Sparrow 的历史，不存在对应的标准 ACP 历史删除通知；实现回退扩展的客户端应根据响应中的状态重建本地历史显示。
+除 `state`、`steer`、`cancel_task` 外，这些操作要求会话没有活动轮次。`steer` 在取消旧轮次之前检查输入。回退改变 Sparrow 的历史，不存在对应的标准 ACP 历史删除通知；实现回退扩展的客户端应根据响应中的状态重建本地历史显示。
 
 `session_info_update._meta["sparrow/state"]` 附带模型名称、推理等级、工作目录、busy 和缓存命中率。权限请求的 `_meta["sparrow/request"]` 包含 Sparrow 的规则和权限范围说明。客户端拒绝权限时，可以在权限响应的 `_meta["sparrow/reason"]` 提供 1–4000 个 UTF-16 单元的理由；该扩展不是授权依据。
+
+## 子代理与后台任务
+
+模型可使用 `spawn_agent`、`send_input` 管理独立子代理；`bash` 的 `background: true` 和 `spawn_agent` 都只返回统一 `id`，任务选择使用 `id` / `ids`，不兼容旧字段。`task_output` 查询或分页读取两类任务，`cancel_task` 关闭任一种 handle；`wait_agent` / `close_agent` 保留为 agent-only 入口。子代理继承模型、工作目录、指令、技能与权限，不继承主会话聊天记录；共享工作区文件，不能继续创建子代理或通过 `/worktree` 切换工作区。
+
+等待结果只返回短预览、进度、工具调用统计和完整回复/transcript 的导出路径。`task_output` 支持 `view: "reply" | "transcript"`、Unicode 字符分页 `offset` / `limit`，关闭后的 agent 仍可从当前父会话的归档读取。`mode: "all"` 等待全部完成，`until_done: true` 无截止时间；等待期间每秒刷新状态 revision（不是向模型流式发送中间 tool result），`backgroundTasks[].progress` 可供客户端展示阶段与计数。完成/失败/被中断的 agent 可用 `send_input` 在同一历史中开始下一轮；`interrupt: true` 等待当前轮取消后追加纠正，不回滚文件。详见 [后台任务语义](background-tasks.md)。
+
+主轮次结束不会停止后台任务；`session/cancel` 中止轮次时会中断该会话中所有正在运行的**子代理**（不限定为该轮创建），保留空闲会话供后续输入，但保留父会话后台 shell 命令继续运行。`state` 扩展的 `backgroundTasks` 包含任务 ID、种类、状态、描述与输出。客户端可以通过 `cancel_task` 扩展或 `session/close` 清理任务。会话重载、回退、切换工作区和进程退出会停止全部后台任务；旧 ID 不能在重启后恢复运行，但恢复父会话后仍可读取子代理归档。
+
+子代理的权限反向请求使用会话生命周期订阅，**主轮次结束后仍可能收到 `session/request_permission`**。`_meta["sparrow/request"].agentId` 标明来源，工具请求 ID 带子代理命名空间，避免与主轮次冲突。子代理的权限请求被取消时只拒绝该请求，不取消主轮次。子代理内容不混入主会话的文本流；结果通过管理工具或状态快照显式读取。
 
 ## 事件与退出
 

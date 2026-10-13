@@ -20,6 +20,7 @@ pub(crate) const RESERVED_COMMANDS: &[&str] = &[
     "/help",
     "/login",
     "/mcp",
+    "/tasks",
     "/new",
     "/reload",
     "/resume",

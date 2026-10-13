@@ -82,11 +82,20 @@ impl InputLayout {
 
     pub fn draw(&self, frame: &mut Frame, app: &mut App) -> Option<Position> {
         frame.render_widget(Block::default().style(Theme::panel()), self.panel);
-        let editor = app.editor.area_mut();
-        configure_editor(editor);
-        draw_editor(frame, editor, self.editor, self.content_rows);
-        let cursor = cursor_position(frame, self.editor);
-        draw_edge(frame, self.edge);
+        let cursor = if app.is_shell_view() {
+            frame.render_widget(
+                Paragraph::new("Shell output (read-only) · Esc: main conversation")
+                    .style(Theme::muted()),
+                self.editor.inner(Margin::new(HORIZONTAL_PADDING, 0)),
+            );
+            None
+        } else {
+            let editor = app.editor.area_mut();
+            configure_editor(editor);
+            draw_editor(frame, editor, self.editor, self.content_rows);
+            cursor_position(frame, self.editor)
+        };
+        draw_edge(frame, self.edge, "▀");
         draw_status(frame, app, self.status);
         self.draw_directory(frame, app);
         cursor
@@ -239,7 +248,10 @@ fn scroll_overshoot(
     Some(top.saturating_sub(last_top).min(limit)).filter(|overshoot| *overshoot > 0)
 }
 
-pub(super) fn draw_edge(frame: &mut Frame, area: Rect) {
+/// Half-block row blending one panel edge into the surface beyond it. `▀` fills
+/// the upper half with the panel background, as a panel closing downward does;
+/// `▄` fills the lower half, as a panel opening upward does.
+pub(super) fn draw_edge(frame: &mut Frame, area: Rect, symbol: &str) {
     let style = ratatui::style::Style::default()
         .fg(Theme::panel()
             .bg
@@ -248,13 +260,13 @@ pub(super) fn draw_edge(frame: &mut Frame, area: Rect) {
             .bg
             .expect("surface background must be defined"));
     frame.render_widget(
-        Paragraph::new("▀".repeat(usize::from(area.width))).style(style),
+        Paragraph::new(symbol.repeat(usize::from(area.width))).style(style),
         area,
     );
 }
 
 fn context_label(app: &App) -> Line<'static> {
-    let state = &app.state;
+    let state = app.conversation_state();
     let sent = state.items.iter().any(|item| item.kind == ItemKind::User);
     let usage = if sent { state.context_tokens } else { Some(0) };
     let percentage = usage.map_or_else(
@@ -298,17 +310,29 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(Paragraph::new(hint).style(Theme::muted()), area);
         return;
     }
-    let state = &app.state;
+    let state = app.conversation_state();
     let thinking = if state.thinking_level == "off" {
         String::new()
     } else {
         format!(" · {}", state.thinking_level)
     };
-    let right = format!(
-        "{}{}",
-        markdown::sanitize(&state.model_name),
-        markdown::sanitize(&thinking)
-    );
+    let right = if app.viewed_task.is_some() {
+        // A viewer is named by the task it shows, in the place the model and
+        // thinking level take in the main conversation. Returning to the main
+        // conversation is the menu's own Esc, so no hint belongs here.
+        let name = markdown::sanitize(&state.session_title)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let width = usize::from(area.width).saturating_sub(context_label(app).width() + 1);
+        display::list_row(&name, "", width as u16)
+    } else {
+        format!(
+            "{}{}",
+            markdown::sanitize(&state.model_name),
+            markdown::sanitize(&thinking)
+        )
+    };
     frame.render_widget(
         Paragraph::new(context_label(app)).style(Theme::panel()),
         area,

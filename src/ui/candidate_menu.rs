@@ -5,7 +5,7 @@ use ratatui::{
     Frame,
     layout::{Margin, Rect},
     style::{Modifier, Style},
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Block, Clear},
 };
 
 pub(super) struct CandidateMenu {
@@ -46,17 +46,7 @@ impl CandidateMenu {
             frame.render_widget(Clear, area);
             frame.render_widget(Block::default().style(Theme::panel()), area);
             if edge > 0 {
-                let style = Style::default()
-                    .fg(Theme::panel()
-                        .bg
-                        .expect("input background must be resolved"))
-                    .bg(Theme::text()
-                        .bg
-                        .expect("surface background must be defined"));
-                frame.render_widget(
-                    Paragraph::new("▄".repeat(usize::from(area.width))).style(style),
-                    Rect::new(area.x, area.y, area.width, 1),
-                );
+                super::input::draw_edge(frame, Rect::new(area.x, area.y, area.width, 1), "▄");
             }
         }
         Self { rows }

@@ -63,6 +63,12 @@
     "external_directory_write": {
       "~/.ssh/*": "deny"
     },
+    "spawn_agent": "allow",
+    "send_input": "allow",
+    "wait_agent": "allow",
+    "close_agent": "allow",
+    "task_output": "allow",
+    "cancel_task": "allow",
     "mcp": {
       "*": "ask",
       "mcp_status": "allow",

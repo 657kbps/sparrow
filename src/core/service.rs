@@ -1,6 +1,7 @@
 //! Transport-independent command boundary and foreground job/session lifecycle.
 //! Domain modules share the session lock so durable checkpoints, replacements,
 //! permission replies and background title commits retain their ordering.
+pub(crate) mod background;
 mod compaction;
 mod generation;
 #[path = "model_retry.rs"]
@@ -52,6 +53,7 @@ struct Active {
     models: Models,
     prompts: Vec<PromptTemplate>,
     skills: Discovery,
+    agents: Vec<super::agents::Definition>,
     selection: Selection,
     session: Session,
     store: Store,
@@ -84,6 +86,9 @@ struct Shared {
     job_cancel: std::sync::Mutex<CancellationToken>,
     client: reqwest::Client,
     remote_compaction_unavailable: Mutex<std::collections::HashSet<super::compaction::Source>>,
+    background: background::Tasks,
+    permission_gate: Arc<Mutex<()>>,
+    permission_parent: Option<std::sync::Weak<Shared>>,
 }
 #[derive(Clone)]
 pub struct Service {
@@ -116,6 +121,9 @@ impl Service {
                 titles: TitleManager::default(),
                 job_cancel: std::sync::Mutex::new(CancellationToken::new()),
                 remote_compaction_unavailable: Mutex::new(Default::default()),
+                background: background::Tasks::default(),
+                permission_gate: Arc::new(Mutex::new(())),
+                permission_parent: None,
                 client: reqwest::Client::builder()
                     .no_proxy()
                     .pool_max_idle_per_host(1)
@@ -157,8 +165,14 @@ impl Service {
         let active = data.as_ref().context("Initialize the agent first")?;
         active.store.save_created(&active.session).await
     }
+    /// Foreground-only cancellation, used when steering into a replacement turn.
     pub async fn cancel_prompt(&self) -> Result<()> {
         self.cancel().await
+    }
+    /// Explicit aborts interrupt running subagents but preserve the parent's shell jobs.
+    pub(crate) async fn abort_prompt(&self) -> Result<()> {
+        self.cancel().await?;
+        self.stop_agents().await
     }
     pub async fn history(&self) -> Result<Vec<Message>> {
         let data = self.shared.data.lock().await;
@@ -184,7 +198,21 @@ impl Service {
     pub async fn state(&self) -> Result<AgentState> {
         let data = self.shared.data.lock().await;
         let active = data.as_ref().context("Initialize the agent first")?;
+        // Keep task snapshots in the same session scope during replacement.
+        // Children release their own data lock before accessing the parent.
+        let mut background_tasks = self.background_summaries().await?;
+        if let Some(pending) = &active.permissions.pending {
+            for task in &mut background_tasks {
+                if pending.request.agent_id.as_deref() == Some(task.id.as_str())
+                    && let Some(progress) = &mut task.progress
+                {
+                    progress["phase"] = json!("awaiting_permission");
+                    progress["permission_tool"] = json!(pending.request.tool);
+                }
+            }
+        }
         Ok(AgentState {
+            background_tasks,
             session_id: active.session.id.clone(),
             session_title: active.session.title(),
             cwd: active.session.cwd.clone(),
@@ -306,7 +334,11 @@ impl Service {
                 self.start_job(Job::Prompt(text)).await?
             }
             Operation::Compact => self.start_job(Job::Compact).await?,
-            Operation::Cancel => self.cancel().await?,
+            Operation::Cancel => self.abort_prompt().await?,
+            Operation::CancelTask(id) => {
+                self.background_tool("cancel_task", json!({"id":id}), &CancellationToken::new())
+                    .await?;
+            }
             Operation::Rewind { index } => self.rewind(index).await?,
             Operation::NewSession => self.replace(None).await?,
             Operation::DeleteSession(id) => {
@@ -370,6 +402,7 @@ impl Service {
             "Agent is already initialized"
         );
         let (config, models) = config::load(&self.shared.home).await?;
+        let agents = super::agents::load(&self.shared.home).await?;
         let mut selection = models.default_selection(&config)?;
         let owner = worktree::owner(&self.shared.home, &self.shared.cwd).await?;
         let store = Store::new(&self.shared.home, &owner).with_shutdown(self.shared.exit.clone());
@@ -384,7 +417,7 @@ impl Service {
         session.select(&selection);
         let (mcp, directory_error, skills) = self.prepare_environment(&mut session).await?;
         mcp.restore_declarations(&session.current_tools())?;
-        session.sync_tools(available_tools(&config, &mcp)?);
+        session.sync_tools(available_tools(&config, &mcp, &agents)?);
         if resume {
             store.save(&session).await?;
         }
@@ -395,6 +428,7 @@ impl Service {
             models,
             prompts,
             skills,
+            agents,
             selection,
             session,
             store,
@@ -417,6 +451,10 @@ impl Service {
     }
     async fn start_job(&self, job: Job) -> Result<()> {
         let mut data = self.shared.data.lock().await;
+        ensure!(
+            !self.shared.closing.load(Ordering::Relaxed),
+            "Core is shutting down"
+        );
         let active = data.as_mut().context("Initialize the agent first")?;
         ensure!(!active.busy, "Wait for the active operation to finish");
         ensure!(
@@ -426,6 +464,11 @@ impl Service {
         let manual_compaction = matches!(job, Job::Compact);
         let first_prompt = matches!(job, Job::Prompt(_))
             && !active.session.messages.iter().any(|m| m.role == "user");
+        ensure!(
+            self.shared.permission_parent.is_none()
+                || !matches!(&job, Job::Prompt(text) if worktree::requirement(text).is_some()),
+            "Subagents cannot switch the shared workspace with /worktree"
+        );
         let worktree_input = match &job {
             Job::Prompt(text) if worktree::requirement(text).is_some() => {
                 ensure!(
@@ -507,7 +550,7 @@ impl Service {
             active.session.restored_input = previous_input;
             return Err(error).context("Cannot save session before starting generation");
         }
-        if first_prompt && worktree_input.is_none() {
+        if first_prompt && worktree_input.is_none() && self.shared.permission_parent.is_none() {
             // The title only needs the first user message, so it starts with the turn.
             self.schedule_title(active).await;
         }
@@ -515,11 +558,18 @@ impl Service {
             let index = active.session.messages.len() - 1;
             self.emit_message(index, &active.session.messages[index]);
         }
+        // Closing can race the awaited prompt checkpoint. Do not reset the
+        // cancellation token and launch orphan work after a task was closed.
+        ensure!(
+            !self.shared.closing.load(Ordering::Relaxed),
+            "Core is shutting down"
+        );
         active.busy = true;
         active.error = None;
-        active.cancel = CancellationToken::new();
+        active.cancel = self.shared.exit.child_token();
         *self.shared.job_cancel.lock().unwrap() = active.cancel.clone();
         let selection = active.selection.clone();
+        let session_id = active.session.id.clone();
         let service = self.clone();
         let cancel = active.cancel.clone();
         let (done, completion) = watch::channel(false);
@@ -530,6 +580,7 @@ impl Service {
             use futures_util::FutureExt;
             let result = std::panic::AssertUnwindSafe(async {
                 if let Some(input) = worktree_input {
+                    service.stop_background().await?;
                     service.create_worktree(&input, &cancel).await?;
                 }
                 service.run_job(selection, manual_compaction, &cancel).await
@@ -555,7 +606,9 @@ impl Service {
                     );
                     active.error = Some(error);
                 }
-                active.permissions.pending = None;
+                if active.permissions.pending.as_ref().is_some_and(|pending| pending.request.agent_id.is_none()) {
+                    active.permissions.pending = None;
+                }
                 let finished_at = now();
                 for (_, notice) in &mut active.retry_notices {
                     if notice.status.as_deref() == Some("retrying") {
@@ -603,11 +656,27 @@ impl Service {
                 {
                     active.error = Some(format!("Cannot save session: {error}"));
                 }
+                if active.session.parent_session_id.is_some()
+                    && !service.shared.exit.is_cancelled()
+                    && let Err(error) = active.store.export_subagent(&active.session).await
+                {
+                    active.error = Some(format!("Cannot export subagent artifacts: {error}"));
+                }
                 active.busy = false;
                 for (index, message) in active.session.messages.iter().enumerate() {
                     service.emit_message(index, message);
                 }
                 service.emit(Event::Finished { cancelled: cancel.is_cancelled(), error: active.error.clone() });
+            }
+            drop(data);
+            // A panic may have dropped a child's authorization future before
+            // it removed its parent-visible dialog. Never clear sibling asks.
+            if let Some(parent) = service.shared.permission_parent.as_ref().and_then(std::sync::Weak::upgrade) {
+                let mut data = parent.data.lock().await;
+                if let Some(active) = data.as_mut()
+                    && active.permissions.pending.as_ref().is_some_and(|pending| pending.request.agent_id.as_deref() == Some(&session_id)) {
+                    active.permissions.pending = None;
+                }
             }
             service.changed();
             log(
@@ -628,7 +697,14 @@ impl Service {
             let mut data = self.shared.data.lock().await;
             let active = data.as_mut().context("Initialize the agent first")?;
             active.cancel.cancel();
-            active.permissions.pending = None;
+            if active
+                .permissions
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.request.agent_id.is_none())
+            {
+                active.permissions.pending = None;
+            }
             active.job_done.clone()
         };
         // Keep the join handle owned by core while waiting. Dropping an HTTP/UI
@@ -685,6 +761,7 @@ impl Service {
             // cancelled first and its repairs are discarded with the rest.
             self.cancel().await?;
         }
+        self.stop_background().await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Agent unavailable")?;
         let cut = active
@@ -709,6 +786,18 @@ impl Service {
         Ok(())
     }
     async fn replace(&self, id: Option<&str>) -> Result<()> {
+        ensure!(
+            !self
+                .shared
+                .data
+                .lock()
+                .await
+                .as_ref()
+                .context("Initialize the agent first")?
+                .busy,
+            "Wait for the active operation to finish"
+        );
+        self.stop_background().await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
         ensure!(!active.busy, "Wait for the active operation to finish");
@@ -744,7 +833,7 @@ impl Service {
         let (manager, directory_error, skills) = self.prepare_environment(&mut next).await?;
         let prompts = prompts::load(&self.shared.home, Path::new(&next.cwd)).await?;
         manager.restore_declarations(&next.current_tools())?;
-        next.sync_tools(available_tools(&active.config, &manager)?);
+        next.sync_tools(available_tools(&active.config, &manager, &active.agents)?);
         if id.is_some() {
             active.store.save(&next).await?;
         }
@@ -799,6 +888,7 @@ impl Service {
         }
         // Prepare everything before touching the current manager, settings or history.
         let (config, models) = config::reload(&self.shared.home).await?;
+        let agents = super::agents::load(&self.shared.home).await?;
         let cwd = PathBuf::from(
             self.shared
                 .data
@@ -822,6 +912,7 @@ impl Service {
             &self.shared.client_servers,
         )
         .await?;
+        self.stop_background().await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
         ensure!(
@@ -837,7 +928,7 @@ impl Service {
             active.session.model.clone(),
             active.session.thinking_level.clone(),
         );
-        let declarations = available_tools(&config, &manager)?;
+        let declarations = available_tools(&config, &manager, &agents)?;
         let previous_context = (
             active.session.instructions.clone(),
             active.session.initial_instructions.clone(),
@@ -867,6 +958,7 @@ impl Service {
         active.mcp.close().await;
         active.config = config;
         active.models = models;
+        active.agents = agents;
         active.prompts = prompts;
         active.skills = skills;
         active.selection = selection;
@@ -930,6 +1022,7 @@ impl Service {
         self.shared.exit.cancel();
         self.shared.titles.cancel();
         self.shared.job_cancel.lock().unwrap().cancel();
+        self.shared.background.cancel_all(true);
     }
 
     pub(crate) fn force_exit(&self) {
@@ -943,9 +1036,10 @@ impl Service {
         let _operation = self.shared.operations.lock().await;
         let result = if self.shared.data.lock().await.is_some() {
             let result = self.cancel().await;
+            let background = self.stop_background().await;
             let manager = self.shared.data.lock().await.as_ref().unwrap().mcp.clone();
             manager.close().await;
-            result
+            result.and(background)
         } else {
             Ok(())
         };
@@ -953,14 +1047,50 @@ impl Service {
         result
     }
 }
-fn sync_model_context(session: &mut Session, config: &Config, manager: &Manager) -> Result<bool> {
-    let tools_changed = session.sync_tools(available_tools(config, manager)?);
+fn sync_model_context(
+    session: &mut Session,
+    config: &Config,
+    manager: &Manager,
+    agents: &[super::agents::Definition],
+) -> Result<bool> {
+    let mut declarations = available_tools(config, manager, agents)?;
+    if session.parent_session_id.is_some() {
+        declarations.retain(|tool| {
+            !matches!(
+                tool.name.as_str(),
+                "spawn_agent" | "send_input" | "wait_agent" | "close_agent"
+            )
+        });
+    }
+    let tools_changed = session.sync_tools(declarations);
     let catalog_changed = session.sync_mcp_catalog(manager.prompt_catalog());
     Ok(tools_changed || catalog_changed)
 }
 
-fn available_tools(_config: &Config, manager: &Manager) -> Result<Vec<registry::Declaration>> {
+fn available_tools(
+    _config: &Config,
+    manager: &Manager,
+    agents: &[super::agents::Definition],
+) -> Result<Vec<registry::Declaration>> {
     let mut declarations = tools::definitions();
+    if !agents.is_empty()
+        && let Some(tool) = declarations
+            .iter_mut()
+            .find(|tool| tool.name == "spawn_agent")
+    {
+        let catalog = agents
+            .iter()
+            .map(|agent| format!("{}: {}", agent.name, agent.description))
+            .collect::<Vec<_>>()
+            .join("; ");
+        tool.description
+            .push_str(&format!(" Available custom agent types: {catalog}."));
+        tool.parameters["properties"]["agent_type"]["enum"] = json!(
+            std::iter::once("general")
+                .chain(agents.iter().map(|agent| agent.name.as_str()))
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+    }
     declarations.extend(manager.declarations());
     Ok(declarations)
 }

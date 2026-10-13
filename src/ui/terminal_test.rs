@@ -88,4 +88,48 @@ fn long_streaming_diffs_never_render_with_a_visible_hardware_cursor() {
     };
     draw_frame(&mut terminal, &mut app).unwrap();
     assert!(!terminal.backend().inner.cursor_visible());
+    terminal
+        .backend_mut()
+        .inner
+        .assert_cursor_position(Position::ORIGIN);
+}
+
+#[test]
+fn no_text_focus_hides_and_parks_the_hardware_cursor() {
+    use super::{Update, rewind};
+    let mut app = app();
+    let backend = CursorBackend {
+        inner: TestBackend::new(80, 24),
+        events: vec![],
+        visible_during_draw: false,
+    };
+    let mut terminal = Terminal::new(backend).unwrap();
+    draw_frame(&mut terminal, &mut app).unwrap();
+    // The editor owns text input, so the caret is drawn where the draft is.
+    assert!(terminal.backend().inner.cursor_visible());
+    terminal.backend_mut().inner.assert_cursor_position((2, 19));
+    // The activity menu takes every key: nothing on screen accepts text, so the
+    // cursor is hidden and parked instead of waiting on the input line, where a
+    // terminal composes input-method text and shows its candidate window.
+    app.queue.expanded = true;
+    draw_frame(&mut terminal, &mut app).unwrap();
+    assert!(!terminal.backend().inner.cursor_visible());
+    terminal
+        .backend_mut()
+        .inner
+        .assert_cursor_position(Position::ORIGIN);
+    app.queue.expanded = false;
+    // The rewind picker is a list as well, and it owns the keys while it is open.
+    let mut state = app.state.clone();
+    state.items = vec![
+        serde_json::from_value(serde_json::json!({"kind":"user","text":"first message"})).unwrap(),
+    ];
+    app.update(Update::State(state));
+    assert!(rewind::open(&mut app), "the rewind picker did not open");
+    draw_frame(&mut terminal, &mut app).unwrap();
+    assert!(!terminal.backend().inner.cursor_visible());
+    terminal
+        .backend_mut()
+        .inner
+        .assert_cursor_position(Position::ORIGIN);
 }

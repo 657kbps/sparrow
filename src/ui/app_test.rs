@@ -23,6 +23,7 @@ fn state() -> AgentState {
         mcp_servers: vec![],
         prompts: vec![],
         skills: vec![],
+        background_tasks: vec![],
     }
 }
 #[test]

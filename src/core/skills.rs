@@ -104,7 +104,7 @@ impl Skill {
 
 /// Discovered skills plus lenient-validation warnings. Discovery never fails
 /// on a bad skill file; it warns and keeps going.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Discovery {
     pub entries: Vec<Skill>,
     pub warnings: Vec<String>,

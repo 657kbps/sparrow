@@ -119,6 +119,31 @@ fn up_recalls_each_user_message_including_duplicates_and_stops_at_the_oldest() {
 }
 
 #[test]
+fn down_at_an_empty_input_no_longer_opens_the_background_picker() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.busy = true;
+    app.state.background_tasks = vec![
+        serde_json::from_value(serde_json::json!({
+            "id": "agent",
+            "kind": "agent",
+            "status": "running",
+            "description": "General: task",
+            "output": ""
+        }))
+        .unwrap(),
+    ];
+    press(&mut app, &tx, KeyCode::Down);
+    assert!(!app.queue.expanded);
+    // Ctrl+O stays the only shortcut that opens it.
+    assert!(!app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+        &tx,
+    ));
+    assert!(app.queue.expanded);
+}
+
+#[test]
 fn down_browses_forward_and_restores_the_original_draft_cursor_and_undo() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = history_app();

@@ -667,6 +667,7 @@ impl<M, C> SessionRecord<M, C> {
             messages,
             checkpoints,
             id: self.id,
+            parent_session_id: self.parent_session_id,
             cwd: self.cwd,
             owner: self.owner,
             worktree_identity: self.worktree_identity,

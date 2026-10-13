@@ -1,3 +1,4 @@
+pub(crate) mod agents;
 pub(crate) mod auth;
 mod compaction;
 pub(crate) mod config;

@@ -1,0 +1,810 @@
+use super::*;
+use crate::{
+    core::{
+        Operation,
+        session::{Message, Store, ToolCall},
+    },
+    protocol::PermissionDecision,
+};
+use axum::{Json, Router, routing::post};
+
+#[path = "background_output_test.rs"]
+mod output_tests;
+
+async fn fixture(
+    permission: Value,
+) -> (
+    tempfile::TempDir,
+    Service,
+    Arc<tokio::sync::Mutex<Vec<Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let capture = requests.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        let capture = capture.clone();
+        async move {
+            capture.lock().await.push(body.clone());
+            let messages = body["messages"].as_array().unwrap();
+            let last = messages.last().unwrap();
+            let prompt = last["content"].as_str().unwrap_or_default();
+            let delta = if last["role"] != "tool" && prompt == "write-file" {
+                json!({"tool_calls":[{"index":0,"id":"child-write","type":"function","function":{"name":"write","arguments":"{\"path\":\"child.txt\",\"content\":\"child output\"}"}}]})
+            } else if last["role"] != "tool" && prompt == "hold" {
+                json!({"tool_calls":[{"index":0,"id":"child-hold","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sleep 30 & printf ready > agent-ready; wait\"}"}}]})
+            } else if prompt == "long-answer" {
+                json!({"content":long_answer()})
+            } else { json!({"content":"child answer"}) };
+            let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+            ([ ("content-type", "text/event-stream") ], format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}],"usage":{"prompt_tokens":20,"completion_tokens":5}})))
+        }
+    }));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
+        .await
+        .unwrap();
+    tokio::fs::write(
+        home.path().join(".config/sparrow/config.json"),
+        serde_json::to_vec(&json!({
+            "defaultProvider":"test","defaultModel":"inherited-model","permission":permission,
+            "compaction":{"reserveTokens":1024,"keepRecentTokens":512}
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(home.path().join(".config/sparrow/models.json"), serde_json::to_vec(&json!({"providers":{"test":{
+        "api":"openai-completions","baseUrl":url,"models":[{"id":"inherited-model","name":"Inherited","reasoning":false,"contextWindow":100000,"maxTokens":4096}]
+    }}})).unwrap()).await.unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    service
+        .execute(Operation::Initialize { resume: false })
+        .await
+        .unwrap();
+    {
+        let mut data = service.shared.data.lock().await;
+        let active = data.as_mut().unwrap();
+        active
+            .session
+            .sync_instructions("inherited instructions".into());
+        active
+            .session
+            .messages
+            .push(Message::user("private-parent-context".into()));
+        active.store.save(&active.session).await.unwrap();
+    }
+    (home, service, requests, server)
+}
+fn long_answer() -> String {
+    // Multibyte characters, control characters and JSON escapes expose both
+    // byte/character pagination bugs and output-budget expansion bugs.
+    "研究报告\n\"quoted\"\\\t\u{1}".repeat(6000)
+}
+/// Tool results are JSON text, the only payload the tools hand back.
+fn json(text: &str) -> Value {
+    serde_json::from_str(text).expect("tool results carry JSON text")
+}
+async fn tool(service: &Service, name: &str, args: Value) -> Value {
+    let output = service
+        .background_tool(name, args, &CancellationToken::new())
+        .await
+        .unwrap();
+    json(&output.text)
+}
+async fn dispatch(service: &Service, name: &str, args: Value) -> Message {
+    let call = ToolCall {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: name.into(),
+        arguments: args.to_string(),
+    };
+    let (config, manager, model) = {
+        let mut data = service.shared.data.lock().await;
+        let active = data.as_mut().unwrap();
+        let mut assistant = Message::assistant();
+        assistant.calls.push(call.clone());
+        assistant.finished_at = Some(crate::core::session::now());
+        active.session.messages.push(assistant);
+        (
+            active.config.clone(),
+            active.mcp.clone(),
+            active.selection.model.clone(),
+        )
+    };
+    service
+        .shared
+        .processes
+        .clone()
+        .scope(service.execute_tools(
+            vec![call],
+            &config,
+            &manager,
+            &CancellationToken::new(),
+            &model,
+        ))
+        .await
+        .unwrap();
+    service.history().await.unwrap().last().unwrap().clone()
+}
+async fn until(mut condition: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn schemas_and_validation_cover_background_and_agent_arguments() {
+    for (name, args) in [
+        ("spawn_agent", json!({"message":"task"})),
+        ("task_output", json!({})),
+        ("bash", json!({"command":"true","background":true})),
+    ] {
+        assert!(tools::validate(name, &args).is_ok());
+    }
+    for (name, args) in [
+        ("spawn_agent", json!({"message":" "})),
+        ("spawn_agent", json!({"message":"task","unknown":true})),
+        ("wait_agent", json!({"ids":[]})),
+        ("task_output", json!({"wait_ms":1})),
+        ("cancel_task", json!({"id":"../escape"})),
+        ("bash", json!({"command":"true","background":"yes"})),
+    ] {
+        assert!(tools::validate(name, &args).is_err(), "{name}: {args}");
+    }
+    let tools = tools::definitions();
+    for name in [
+        "spawn_agent",
+        "send_input",
+        "wait_agent",
+        "close_agent",
+        "task_output",
+        "cancel_task",
+    ] {
+        assert_eq!(tools.iter().filter(|tool| tool.name == name).count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn subagent_inherits_environment_not_history_and_keeps_parent_latest_pointer() {
+    let (home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    let parent_id = service.state().await.unwrap().session_id;
+    let result = dispatch(&service, "spawn_agent", json!({"message":"answer"})).await;
+    assert!(!result.is_error, "{}", result.text);
+    let id = json(&result.text)["id"].as_str().unwrap().to_owned();
+    let completed = tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    assert_eq!(completed["tasks"][0]["status"], "completed");
+    assert_eq!(completed["tasks"][0]["output"], "child answer");
+    let bodies = requests.lock().await;
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["model"], "inherited-model");
+    assert!(bodies[0].to_string().contains("inherited instructions"));
+    assert!(!bodies[0].to_string().contains("private-parent-context"));
+    assert!(
+        !bodies[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "spawn_agent")
+    );
+    drop(bodies);
+    let store = Store::new(home.path(), home.path());
+    assert_eq!(store.load(None).await.unwrap().unwrap().id, parent_id);
+    assert_eq!(store.list().await.unwrap().len(), 1);
+    let saved = store
+        .for_subagent(&parent_id)
+        .load(Some(&id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.parent_session_id.as_deref(), Some(parent_id.as_str()));
+    assert_eq!(saved.messages[0].text, "answer");
+    assert!(
+        !service
+            .history()
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message.text == "child answer")
+    );
+    tool(
+        &service,
+        "send_input",
+        json!({"id":id,"message":"follow up"}),
+    )
+    .await;
+    tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    let requests = requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].to_string().contains("child answer"));
+    assert!(requests[1].to_string().contains("follow up"));
+    assert!(requests[1].to_string().contains("answer"));
+    drop(requests);
+    let closed = tool(&service, "close_agent", json!({"id":id})).await;
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["last_turn_status"], "completed");
+    assert!(service.state().await.unwrap().background_tasks.is_empty());
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn child_permission_is_visible_survives_foreground_cancel_and_inherits_session_grants() {
+    let (home, service, _, server) = fixture(json!({"*":"allow","write":"ask"})).await;
+    let id = tool(&service, "spawn_agent", json!({"message":"write-file"})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    until(async || service.state().await.unwrap().permission_request.is_some()).await;
+    let request = service.state().await.unwrap().permission_request.unwrap();
+    assert_eq!(request.tool, "write");
+    let progress = tool(&service, "task_output", json!({"id":id})).await;
+    assert_eq!(
+        progress["tasks"][0]["progress"]["phase"],
+        "awaiting_permission"
+    );
+    assert_eq!(progress["tasks"][0]["tool_calls"]["write"], 1);
+    assert_eq!(
+        service.state().await.unwrap().background_tasks[0]
+            .progress
+            .as_ref()
+            .unwrap()["phase"],
+        "awaiting_permission"
+    );
+    service.cancel().await.unwrap();
+    assert_eq!(
+        service
+            .state()
+            .await
+            .unwrap()
+            .permission_request
+            .unwrap()
+            .id,
+        request.id
+    );
+    service
+        .execute(Operation::RespondPermission {
+            id: request.id,
+            decision: PermissionDecision::AllowSession,
+            reason: None,
+        })
+        .await
+        .unwrap();
+    let done = tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    assert_eq!(done["tasks"][0]["status"], "completed");
+    assert_eq!(done["tasks"][0]["tool_calls"]["write"], 1);
+    assert_eq!(done["tasks"][0]["tool_results"]["completed"], 1);
+    assert_eq!(done["tasks"][0]["tool_results"]["errors"], 0);
+    assert_eq!(
+        tokio::fs::read_to_string(home.path().join("child.txt"))
+            .await
+            .unwrap(),
+        "child output"
+    );
+    tool(
+        &service,
+        "send_input",
+        json!({"id":id,"message":"write-file"}),
+    )
+    .await;
+    let done = tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    assert_eq!(done["tasks"][0]["status"], "completed");
+    assert!(service.state().await.unwrap().permission_request.is_none());
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn wait_timeout_does_not_stop_agent_interrupt_replaces_turn_and_nesting_is_rejected() {
+    let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let id = tool(&service, "spawn_agent", json!({"message":"hold"})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    until(async || home.path().join("agent-ready").exists()).await;
+    let timeout = tool(&service, "wait_agent", json!({"ids":[id],"timeout_ms":10})).await;
+    assert_eq!(timeout["timed_out"], true);
+    assert_eq!(timeout["tasks"][0]["status"], "running");
+    assert_eq!(
+        timeout["tasks"][0]["progress"]["pending_tools"],
+        json!(["bash"])
+    );
+    let task = service.shared.background.get(&id).unwrap();
+    let Kind::Agent(child) = &task.kind else {
+        panic!()
+    };
+    assert!(child.spawn_subagent("nested".into(), None).await.is_err());
+    assert!(
+        service
+            .background_tool(
+                "send_input",
+                json!({"id":id,"message":"answer"}),
+                &CancellationToken::new()
+            )
+            .await
+            .is_err()
+    );
+    tool(
+        &service,
+        "send_input",
+        json!({"id":id,"message":"answer","interrupt":true}),
+    )
+    .await;
+    let done = tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    assert_eq!(done["tasks"][0]["status"], "completed");
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn aborting_the_main_turn_stops_its_subagents_and_keeps_background_commands() {
+    let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let launch = service
+        .background_bash(
+            json!({"command":"while [ ! -f release ]; do sleep 0.01; done; printf shell-done"}),
+            home.path(),
+        )
+        .await
+        .unwrap();
+    let shell = json(&launch.text)["id"].as_str().unwrap().to_owned();
+    let id = tool(&service, "spawn_agent", json!({"message":"hold"})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    until(async || home.path().join("agent-ready").exists()).await;
+    service.call("agent.cancel", json!({})).await.unwrap();
+    // The aborted turn stops the subagent it spawned...
+    let agent = tool(&service, "task_output", json!({"id":id})).await;
+    assert_eq!(agent["tasks"][0]["status"], "cancelled");
+    let resumed = tool(&service, "send_input", json!({"id":id,"message":"answer"})).await;
+    assert_eq!(resumed["conversation"], "continued");
+    assert_eq!(resumed["turn"], 2);
+    // ...and leaves the detached shell job alone to finish on its own.
+    let running = tool(&service, "task_output", json!({"id":shell})).await;
+    assert_eq!(running["tasks"][0]["status"], "running");
+    tokio::fs::write(home.path().join("release"), "")
+        .await
+        .unwrap();
+    until(async || {
+        tool(&service, "task_output", json!({"id":shell})).await["tasks"][0]["status"]
+            == "completed"
+    })
+    .await;
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn background_launch_is_permission_gated_and_results_survive_foreground_cancel() {
+    let (home, service, _, server) = fixture(json!({"*":"allow","bash":"deny"})).await;
+    let rejected = dispatch(
+        &service,
+        "bash",
+        json!({"command":"touch forbidden","background":true}),
+    )
+    .await;
+    assert!(rejected.is_error);
+    assert!(!home.path().join("forbidden").exists());
+    assert!(service.state().await.unwrap().background_tasks.is_empty());
+    service
+        .shared
+        .data
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .config
+        .permission = json!({"*":"allow"});
+    let launch = dispatch(&service, "bash", json!({"command":"while [ ! -f release ]; do sleep 0.01; done; printf background-result","background":true})).await;
+    assert!(!launch.is_error, "{}", launch.text);
+    let id = json(&launch.text)["id"].as_str().unwrap().to_owned();
+    service.cancel().await.unwrap();
+    let status = tool(&service, "task_output", json!({"id":id})).await;
+    assert_eq!(status["tasks"][0]["status"], "running");
+    tokio::fs::write(home.path().join("release"), "")
+        .await
+        .unwrap();
+    let done = tool(&service, "task_output", json!({"id":id,"wait_ms":5000})).await;
+    assert_eq!(done["tasks"][0]["status"], "completed");
+    assert_eq!(done["tasks"][0]["output"], "background-result");
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn background_timeout_and_session_replacement_cleanup() {
+    let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let launch = dispatch(
+        &service,
+        "bash",
+        json!({"command":"sleep 30 & wait","background":true,"timeout":0.05}),
+    )
+    .await;
+    let id = json(&launch.text)["id"].as_str().unwrap().to_owned();
+    let done = tool(&service, "task_output", json!({"id":id,"wait_ms":5000})).await;
+    assert_eq!(done["tasks"][0]["status"], "failed");
+    assert!(
+        done["tasks"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("timed out")
+    );
+    let launch = dispatch(&service, "bash", json!({"command":"(while [ ! -f release ]; do sleep 0.01; done; touch leaked) & printf ready > shell-ready; wait","background":true})).await;
+    let running_id = json(&launch.text)["id"].as_str().unwrap().to_owned();
+    until(async || home.path().join("shell-ready").exists()).await;
+    let wait_cancel = CancellationToken::new();
+    wait_cancel.cancel();
+    assert!(
+        service
+            .background_tool(
+                "task_output",
+                json!({"id":running_id,"wait_ms":1000}),
+                &wait_cancel
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        tool(&service, "task_output", json!({"id":running_id})).await["tasks"][0]["status"],
+        "running"
+    );
+    service.execute(Operation::NewSession).await.unwrap();
+    assert!(service.state().await.unwrap().background_tasks.is_empty());
+    tokio::fs::write(home.path().join("release"), "")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!home.path().join("leaked").exists());
+    assert!(
+        service
+            .background_tool(
+                "task_output",
+                json!({"id":running_id}),
+                &CancellationToken::new()
+            )
+            .await
+            .is_err()
+    );
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_agents_serialize_permissions_and_share_queued_session_approval() {
+    let (_home, service, requests, server) = fixture(json!({"*":"allow","write":"ask"})).await;
+    let first = tool(&service, "spawn_agent", json!({"message":"write-file"})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    until(async || service.state().await.unwrap().permission_request.is_some()).await;
+    let request = service.state().await.unwrap().permission_request.unwrap();
+    assert_eq!(request.agent_id.as_deref(), Some(first.as_str()));
+    tool(&service, "spawn_agent", json!({"message":"write-file"})).await;
+    until(async || requests.lock().await.len() >= 2).await;
+    // Both models dispatched write, but only the first agent may publish a
+    // dialog. The queued second agent must observe the resulting session grant.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        service
+            .state()
+            .await
+            .unwrap()
+            .permission_request
+            .unwrap()
+            .id,
+        request.id
+    );
+    service
+        .start_job(Job::Prompt("answer".into()))
+        .await
+        .unwrap();
+    until(async || !service.state().await.unwrap().busy).await;
+    assert_eq!(
+        service
+            .state()
+            .await
+            .unwrap()
+            .permission_request
+            .unwrap()
+            .id,
+        request.id
+    );
+    service
+        .execute(Operation::RespondPermission {
+            id: request.id,
+            decision: PermissionDecision::AllowSession,
+            reason: None,
+        })
+        .await
+        .unwrap();
+    until(async || {
+        service
+            .state()
+            .await
+            .unwrap()
+            .background_tasks
+            .iter()
+            .all(|task| task.status == "completed")
+    })
+    .await;
+    assert!(service.state().await.unwrap().permission_request.is_none());
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn exit_stops_owned_background_descendants_even_with_parent_session_lock_held() {
+    let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let id = tool(&service, "spawn_agent", json!({"message":"hold"})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    until(async || home.path().join("agent-ready").exists()).await;
+    let task = service.shared.background.get(&id).unwrap();
+    let Kind::Agent(child) = &task.kind else {
+        panic!()
+    };
+    child.background_bash(json!({"command":"(while [ ! -f release ]; do sleep 0.01; done; touch escaped) & printf ready > nested-ready; wait"}), home.path()).await.unwrap();
+    until(async || home.path().join("nested-ready").exists()).await;
+    let guard = service.shared.data.lock().await;
+    service.force_exit();
+    tokio::fs::write(home.path().join("release"), "")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!home.path().join("escaped").exists());
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(5), service.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(service.state().await.unwrap().background_tasks.is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn custom_profiles_select_models_thinking_and_prompts_without_changing_parent() {
+    let (home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    let directory = home.path().join(".config/sparrow/agents");
+    tokio::fs::create_dir_all(&directory).await.unwrap();
+    let profile = directory.join("reviewer.md");
+    tokio::fs::write(&profile, "---\nname: audit\ndisplay_name: Security reviewer\ndescription: Review code for vulnerabilities\nmodel: test/review-model\nthinking: high\n---\nYou are a security auditor.").await.unwrap();
+    let models_path = home.path().join(".config/sparrow/models.json");
+    let mut models: Value =
+        serde_json::from_slice(&tokio::fs::read(&models_path).await.unwrap()).unwrap();
+    models["providers"]["test"]["models"].as_array_mut().unwrap().push(json!({"id":"review-model","name":"Review","reasoning":true,"contextWindow":100000,"maxTokens":4096}));
+    tokio::fs::write(&models_path, serde_json::to_vec(&models).unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(
+        home.path().join("AGENTS.md"),
+        "Parent workspace instructions",
+    )
+    .await
+    .unwrap();
+    service.execute(Operation::Reload).await.unwrap();
+    let parent = service.state().await.unwrap();
+    {
+        let data = service.shared.data.lock().await;
+        let declarations = data.as_ref().unwrap().session.current_tools();
+        let spawn = declarations
+            .iter()
+            .find(|tool| tool.name == "spawn_agent")
+            .unwrap();
+        assert!(spawn.description.contains("audit: Review code"));
+        assert!(
+            spawn.parameters["properties"]["agent_type"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("audit"))
+        );
+    }
+    let launch = dispatch(
+        &service,
+        "spawn_agent",
+        json!({"message":"answer","agent_type":"audit"}),
+    )
+    .await;
+    assert!(!launch.is_error, "{}", launch.text);
+    let id = json(&launch.text)["id"].as_str().unwrap().to_owned();
+    tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    let bodies = requests.lock().await;
+    assert_eq!(bodies[0]["model"], "review-model");
+    assert_eq!(bodies[0]["reasoning_effort"], "high");
+    assert!(
+        bodies[0]
+            .to_string()
+            .contains("You are a security auditor.")
+    );
+    assert!(
+        bodies[0]
+            .to_string()
+            .contains("Parent workspace instructions")
+    );
+    drop(bodies);
+    let child = service.task_state(&id).await.unwrap();
+    assert_eq!(child.model_name, "Review");
+    assert_eq!(child.thinking_level, "high");
+    assert_eq!(child.session_title, "Security reviewer");
+    assert_eq!(service.state().await.unwrap().model_name, parent.model_name);
+    assert_eq!(
+        service.state().await.unwrap().thinking_level,
+        parent.thinking_level
+    );
+    assert!(
+        service
+            .background_tool(
+                "spawn_agent",
+                json!({"message":"answer","agent_type":"missing"}),
+                &CancellationToken::new()
+            )
+            .await
+            .is_err()
+    );
+    tokio::fs::write(
+        &profile,
+        "---\nname: audit\nunsupported_setting: true\n---\n",
+    )
+    .await
+    .unwrap();
+    assert!(service.execute(Operation::Reload).await.is_err());
+    assert!(
+        service
+            .shared
+            .data
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .agents
+            .iter()
+            .any(|agent| agent.name == "audit")
+    );
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn inspecting_and_messaging_a_child_does_not_block_or_replace_main_conversation() {
+    let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let parent = service.state().await.unwrap().session_id;
+    let id = tool(&service, "spawn_agent", json!({"message":"hold"})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    until(async || home.path().join("agent-ready").exists()).await;
+    assert!(service.task_state(&id).await.unwrap().busy);
+    service
+        .start_job(Job::Prompt("main independent work".into()))
+        .await
+        .unwrap();
+    until(async || !service.state().await.unwrap().busy).await;
+    assert!(service.task_state(&id).await.unwrap().busy);
+    assert_eq!(service.state().await.unwrap().session_id, parent);
+    service
+        .background_tool(
+            "send_input",
+            json!({"id":id,"message":"follow up","interrupt":true}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    let child = service.task_state(&id).await.unwrap();
+    assert!(!child.busy);
+    assert!(
+        child
+            .items
+            .iter()
+            .any(|item| item.kind == crate::protocol::ItemKind::User && item.text == "follow up")
+    );
+    assert!(
+        !service
+            .history()
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message.text == "follow up")
+    );
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn task_and_agent_limits_are_bounded_and_cancel_releases_slots() {
+    let (_home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let mut ids = Vec::new();
+    for _ in 0..MAX_AGENTS {
+        ids.push(
+            tool(&service, "spawn_agent", json!({"message":"answer"})).await["id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert!(
+        service
+            .spawn_subagent("one too many".into(), None)
+            .await
+            .is_err()
+    );
+    tool(&service, "close_agent", json!({"id":ids[0]})).await;
+    assert!(
+        service
+            .spawn_subagent("replacement".into(), None)
+            .await
+            .is_ok()
+    );
+    service.stop_background().await.unwrap();
+    for _ in 0..MAX_TASKS {
+        let task = Arc::new(Task {
+            name: String::new(),
+            description: String::new(),
+            kind: Kind::Shell {
+                cancel: CancellationToken::new(),
+                result: watch::channel(None).1,
+                job: Mutex::new(None),
+            },
+        });
+        service
+            .shared
+            .background
+            .insert(uuid::Uuid::new_v4().to_string(), task)
+            .unwrap();
+    }
+    assert!(
+        service
+            .background_bash(
+                json!({"command":"true"}),
+                Path::new(&service.state().await.unwrap().cwd)
+            )
+            .await
+            .is_err()
+    );
+    service.close().await.unwrap();
+    server.abort();
+}

@@ -39,26 +39,29 @@ fn queue_heading_counts_singular_messages_and_shows_minus_while_open() {
     let mut app = app();
     app.state.busy = true;
     queue(&mut app, &tx, "one");
-    assert_eq!(app.queue.heading(), "[+] 1 message queued");
+    assert_eq!(app.queue.heading(), "[+] 1 queued message");
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     let draw = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
         terminal.draw(|frame| render::render(frame, app)).unwrap();
     };
     draw(&mut terminal, &mut app);
     let band = app.queue.heading_area;
-    assert!(row(terminal.backend().buffer(), band.y).contains("[+] 1 message queued"));
+    assert!(row(terminal.backend().buffer(), band.y).contains("[+] 1 queued message"));
     queue(&mut app, &tx, "two");
-    assert_eq!(app.queue.heading(), "[+] 2 messages queued");
+    assert_eq!(app.queue.heading(), "[+] 2 queued messages");
     open(&mut app, &tx);
-    assert_eq!(app.queue.heading(), "[-] 2 messages queued");
+    assert_eq!(app.queue.heading(), "[-] 2 queued messages");
     draw(&mut terminal, &mut app);
-    assert!(
-        row(terminal.backend().buffer(), app.queue.heading_area.y)
-            .contains("[-] 2 messages queued")
-    );
+    assert!(terminal.backend().buffer().content.chunks(80).any(|cells| {
+        cells
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .contains("[-] 2 queued messages")
+    }));
     press(&mut app, &tx, KeyCode::Char('o'), KeyModifiers::CONTROL);
     assert!(!app.queue.expanded);
-    assert_eq!(app.queue.heading(), "[+] 2 messages queued");
+    assert_eq!(app.queue.heading(), "[+] 2 queued messages");
 }
 
 #[test]
@@ -427,7 +430,7 @@ fn working_and_collapsed_queue_share_a_band_with_blank_rows_and_click_to_open() 
     // Taller than the viewport, so the last wrapped row sits two rows above the
     // band: one blank row from the message block, then the band itself.
     assert!(row(buffer, band.y - 2).contains("end-marker"));
-    assert!(row(buffer, band.y).ends_with("[+] 6 messages queued  "));
+    assert!(row(buffer, band.y).ends_with("[+] 6 queued messages  "));
     assert!(row(buffer, band.y).contains("..."));
     assert_eq!(buffer[(band.x, band.y)].fg, Color::Cyan);
     for kind in [
@@ -462,7 +465,7 @@ fn working_and_collapsed_queue_share_a_band_with_blank_rows_and_click_to_open() 
             .iter()
             .map(|c| c.symbol())
             .collect::<String>()
-            .contains("Alt+Enter: steer")
+            .contains("Alt+Enter")
     }));
     assert!(!buffer.content.chunks(80).any(|cells| {
         cells
@@ -506,10 +509,44 @@ fn queued_candidates_match_slash_menu_chrome_and_move_the_full_row_highlight() {
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     let list = app.queue.list_area;
+    let popup = super::tasks::popup(&app);
     let buffer = terminal.backend().buffer();
-    // Both menus use the same half-block edge, padding and full-width row colors.
+    // The row the band keeps above the container is the half-block row that opens
+    // it, like the candidate menu's own top edge.
     for x in 0..80 {
-        assert_eq!(buffer[(x, list.y - 1)], slash_buffer[(x, slash_area.y)]);
+        assert_eq!(buffer[(x, popup.y - 1)].symbol(), "▄");
+        assert_eq!(
+            buffer[(x, popup.y - 1)].fg,
+            slash_buffer[(x, slash_area.y)].fg
+        );
+        assert_eq!(
+            buffer[(x, popup.y - 1)].bg,
+            slash_buffer[(x, slash_area.y)].bg
+        );
+    }
+    // The container keeps the picker's own surface: the tab row and the blank
+    // row above the list are plain panel rows, without a selected band.
+    for x in 0..80 {
+        assert_eq!(
+            buffer[(x, popup.y)].bg,
+            slash_buffer[(x, slash_area.y + 2)].bg
+        );
+        assert_eq!(buffer[(x, popup.y + 1)].bg, Theme::panel().bg.unwrap());
+    }
+    // Its last row is the input panel's own half-block blend row.
+    for x in 0..80 {
+        assert_eq!(buffer[(x, popup.bottom() - 1)].symbol(), "▀");
+        assert_eq!(
+            buffer[(x, popup.bottom() - 1)].fg,
+            Theme::panel().bg.unwrap()
+        );
+        assert_eq!(
+            buffer[(x, popup.bottom() - 1)].bg,
+            Theme::text().bg.unwrap()
+        );
+    }
+    // List rows keep the same padding and full-width row colors as the slash menu.
+    for x in 0..80 {
         for offset in 0..2 {
             assert_eq!(
                 buffer[(x, list.y + offset)].bg,
@@ -651,7 +688,7 @@ fn escape_with_queued_messages_hands_over_without_flashing_the_abort_warning() {
     assert!(
         screen(&terminal)
             .iter()
-            .any(|row| row.contains("[+] 2 messages queued"))
+            .any(|row| row.contains("[+] 2 queued messages"))
     );
     // The cancelled turn ends and the queue drains into a new turn with no warning.
     let mut idle = app.state.clone();

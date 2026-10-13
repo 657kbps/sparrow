@@ -36,11 +36,25 @@ struct PermissionReply {
 
 pub(super) struct PendingPermission {
     pub(super) request: PermissionRequest,
+    call_id: String,
     rule: permissions::Rule,
     reply: oneshot::Sender<PermissionReply>,
 }
 
 impl Service {
+    /// A lightweight snapshot for session-lifetime approval consumers. The
+    /// serial gate keeps a request pending until answered or cancelled, so
+    /// coalesced revisions cannot lose an actionable permission dialog.
+    pub(crate) async fn pending_permission(&self) -> Result<Option<(String, PermissionRequest)>> {
+        let data = self.shared.data.lock().await;
+        let active = data.as_ref().context("Initialize the agent first")?;
+        Ok(active
+            .permissions
+            .pending
+            .as_ref()
+            .map(|pending| (pending.call_id.clone(), pending.request.clone())))
+    }
+
     pub(super) fn tool_checks(
         &self,
         config: &Config,
@@ -68,9 +82,68 @@ impl Service {
         check: permissions::Check,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        // Child agents share the visible parent's approval queue, never a
+        // hidden dialog. Preserve provenance for transport-level routing.
+        if let Some(parent) = &self.shared.permission_parent {
+            let parent = parent.upgrade().context("Parent agent unavailable")?;
+            let id = self
+                .shared
+                .data
+                .lock()
+                .await
+                .as_ref()
+                .context("Agent unavailable")?
+                .session
+                .id
+                .clone();
+            return Service { shared: parent }
+                .authorize_for(call, args, check, cancel, Some(id))
+                .await;
+        }
+        self.authorize_for(call, args, check, cancel, None).await
+    }
+
+    async fn authorize_for(
+        &self,
+        call: &ToolCall,
+        args: &Value,
+        check: permissions::Check,
+        cancel: &CancellationToken,
+        agent_id: Option<String>,
+    ) -> Result<()> {
+        let _gate = tokio::select! {
+            _ = cancel.cancelled() => bail!("Permission confirmation cancelled"),
+            guard = self.shared.permission_gate.lock() => guard,
+        };
         let rule = {
             let data = self.shared.data.lock().await;
             let active = data.as_ref().context("Agent unavailable")?;
+            // Another agent may have granted this surface while we queued for
+            // the approval gate. Rebuild with the live session rules before
+            // publishing a redundant dialog; never ignore a newly denied gate.
+            if !active.permissions.rules.is_empty() {
+                let gates = self.tool_checks(
+                    &active.config,
+                    &active.mcp,
+                    &call.name,
+                    args,
+                    Path::new(&active.session.cwd),
+                    &active.permissions.rules,
+                )?;
+                ensure!(
+                    !gates
+                        .iter()
+                        .any(|gate| gate.state == permissions::State::Deny),
+                    "Permission denied"
+                );
+                if gates
+                    .iter()
+                    .filter(|gate| gate.surface == check.surface)
+                    .all(|gate| gate.state == permissions::State::Allow)
+                {
+                    return Ok(());
+                }
+            }
             let policy = permissions::Policy::new(
                 &active.config.permission,
                 &PathBuf::from(active.session.cwd.clone()),
@@ -85,8 +158,10 @@ impl Service {
             let mut data = self.shared.data.lock().await;
             let active = data.as_mut().context("Agent unavailable")?;
             active.permissions.pending = Some(PendingPermission {
+                call_id: call.id.clone(),
                 request: PermissionRequest {
                     id: id.clone(),
+                    agent_id,
                     tool: call.name.clone(),
                     input: args.to_string(),
                     rules: vec![check.rule],
@@ -111,7 +186,15 @@ impl Service {
         };
         let response = tokio::select! {
             biased;
-            _ = cancel.cancelled() => bail!("Permission confirmation cancelled"),
+            _ = cancel.cancelled() => {
+                let mut data = self.shared.data.lock().await;
+                if let Some(active) = data.as_mut()
+                    && active.permissions.pending.as_ref().is_some_and(|pending| pending.request.id == id) {
+                    active.permissions.pending = None;
+                    self.changed();
+                }
+                bail!("Permission confirmation cancelled")
+            },
             reply = &mut receive => reply.context("Permission confirmation interrupted")?,
             _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
                 let mut data = self.shared.data.lock().await;

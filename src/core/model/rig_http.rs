@@ -9,6 +9,12 @@ use rig_core::http_client::{
 };
 use std::{future::Future, time::Duration};
 
+/// `HttpClientExt` fixes its own `Error` as the trait's error type, and that
+/// type alone is at least 128 bytes. A `Result` carrying it by value makes every
+/// request, streamed chunk and deadline check move that much. The helpers box it
+/// and each trait method unpacks it once, at the boundary Rig dictates.
+type Boxed<T> = std::result::Result<T, Box<Error>>;
+
 /// Only this fixed, local message may escape provider-error sanitization.
 #[derive(Debug)]
 pub(super) struct DeadlineExceeded(&'static str);
@@ -61,12 +67,13 @@ async fn with_deadline<T>(
     deadline: Option<Duration>,
     operation: impl Future<Output = Result<T>>,
     message: &'static str,
-) -> Result<T> {
+) -> Boxed<T> {
     match deadline {
         Some(deadline) => tokio::time::timeout(deadline, operation)
             .await
-            .map_err(|_| Error::instance(DeadlineExceeded(message)))?,
-        None => operation.await,
+            .map_err(|_| Box::new(Error::instance(DeadlineExceeded(message))))?
+            .map_err(Box::new),
+        None => operation.await.map_err(Box::new),
     }
 }
 
@@ -75,7 +82,7 @@ async fn with_deadline<T>(
 async fn unary<U: Send + 'static>(
     operation: impl Future<Output = Result<Response<LazyBody<U>>>>,
     timeouts: Timeouts,
-) -> Result<Response<LazyBody<U>>> {
+) -> Boxed<Response<LazyBody<U>>> {
     let response = with_deadline(
         Some(timeouts.response),
         operation,
@@ -83,11 +90,13 @@ async fn unary<U: Send + 'static>(
     )
     .await?;
     Ok(response.map(|body| {
-        Box::pin(with_deadline(
-            timeouts.idle,
-            body,
-            "Model response body timed out",
-        )) as LazyBody<U>
+        // Rig reads this body lazily and expects its own error type back, so the
+        // deadline travelled with the body is unpacked here, once per body.
+        Box::pin(async move {
+            with_deadline(timeouts.idle, body, "Model response body timed out")
+                .await
+                .map_err(|error| *error)
+        }) as LazyBody<U>
     }))
 }
 
@@ -101,7 +110,10 @@ impl HttpClientExt for TimedClient {
         U: From<Bytes> + Send + 'static,
     {
         pin_session(&mut request, self.session.as_ref());
-        unary(self.inner.send(request), self.timeouts)
+        // Rig's trait fixes the error type it takes back: the helper boxes it to
+        // keep the awaited `Result` small on every request, and it returns here.
+        let response = unary(self.inner.send(request), self.timeouts);
+        async move { response.await.map_err(|error| *error) }
     }
 
     fn send_multipart<U>(
@@ -112,7 +124,8 @@ impl HttpClientExt for TimedClient {
         U: From<Bytes> + Send + 'static,
     {
         pin_session(&mut request, self.session.as_ref());
-        unary(self.inner.send_multipart(request), self.timeouts)
+        let response = unary(self.inner.send_multipart(request), self.timeouts);
+        async move { response.await.map_err(|error| *error) }
     }
 
     async fn send_streaming<T>(&self, mut request: Request<T>) -> Result<StreamingResponse>
@@ -125,7 +138,8 @@ impl HttpClientExt for TimedClient {
             self.inner.send_streaming(request),
             "Model response headers timed out",
         )
-        .await?;
+        .await
+        .map_err(|error| *error)?;
         let idle = self.timeouts.idle;
         Ok(response.map(|body| {
             let chunks = stream::unfold((body, false), move |(mut body, ended)| async move {
@@ -140,6 +154,7 @@ impl HttpClientExt for TimedClient {
                     "Model stream idle timeout",
                 )
                 .await
+                .map_err(|error| *error)
                 {
                     Ok(Some(chunk)) => Some((Ok(chunk), (body, false))),
                     Ok(None) => None,

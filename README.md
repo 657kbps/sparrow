@@ -6,7 +6,8 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 
 - **Terminal-native TUI** — Full-featured terminal interface built on Ratatui + Crossterm with keyboard shortcuts, Markdown rendering, and syntax highlighting.
 - **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and OpenAI Codex Responses, connecting to DeepSeek, OpenAI (including ChatGPT subscriptions), Xiaomi MiMo, and other providers.
-- **Built-in tools** — Five tools out of the box: `read`, `write`, `edit`, `bash`, and `mcp`. The model can read and write files, run shell commands, and interact with MCP servers directly.
+- **Built-in tools** — File operations (`read`, `write`, `edit`), shell execution (`bash`), MCP discovery/calls (`mcp`), and session-owned subagent/background-task management.
+- **Subagents and background jobs** — Delegate independent work to agents with separate conversations, or run shell commands in the background. Inspect results and cancel work with `/tasks`.
 - **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), dynamically discovering and invoking third-party tools.
 - **Permission control** — Configurable permission system with allow / ask / deny policies for file access, command execution, and MCP calls, with glob pattern matching.
 - **Session management** — Automatically persists conversation history. Resume the last session with `--resume` or start a new one.
@@ -291,7 +292,7 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 | ------------------------- | --------------------------------- |
 | `Enter`                   | Send message / queue while busy   |
 | `Alt+Enter`               | Cancel current task and send now  |
-| `Ctrl+O`                  | Expand / collapse message queue   |
+| `Ctrl+O`                  | Activity menu: queue / subagents / shell |
 | `Ctrl+↓`                  | Restore last queued message to input |
 | `Ctrl+↑`                  | Cancel task and send first queued message |
 | `Shift+Enter` / `Ctrl+J` | New line                          |
@@ -308,21 +309,177 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 | `Alt+↓` / `Alt+↑`        | Jump to bottom / previous message |
 | `Ctrl+D`                  | Exit                              |
 
-### Message Queue
+### Subagents and background commands
+
+The model can delegate independent work with `spawn_agent({"message":"…"})`. Like
+Codex CLI, spawning returns an `id` immediately; `wait_agent` collects
+compact statuses/previews and artifact paths, `send_input` starts a follow-up turn, and `close_agent`
+stops the agent and releases its slot. `send_input` requires an idle agent unless
+`interrupt: true` is supplied. Wait timeouts do **not** cancel the agent.
+
+Agents inherit the spawning session's model/thinking selection, instructions,
+skills, working directory, MCP tools and permission policy/session grants. They
+have separate conversations and do **not** inherit the parent's chat history:
+include necessary context in the delegated message. They share workspace files,
+so assign disjoint changes. Nested agents and child `/worktree` switches are
+blocked. Up to six agents can be retained at once; close finished agents to reuse
+slots. Child transcripts live under the parent session store's
+`agents/<parent-session-id>/` directory and never change its resume pointer or
+appear in the normal session picker.
+
+For long-running commands, the model can call:
+
+```json
+{"command":"cargo test --locked","background":true,"timeout":600}
+```
+
+`bash` and `spawn_agent` return a unified `id` after the normal permission checks.
+Only `id` / `ids` are accepted for task selection; there are no legacy ID aliases. Use
+`task_output({"id":"…","wait_ms":10000})` for compact status/results, or
+`task_output({"ids":["…","…"],"mode":"all","until_done":true})` to wait for
+all selected jobs without a deadline. Waiting is cancellable without stopping the
+jobs, and publishes a session-state heartbeat every second; model tool replies are
+not streamed during a wait. `task_output({})` lists retained live handles. Shell
+output is available when execution finishes; `view:"reply"` pages the retained
+output, and `full_output_path` names the private complete log when bash truncated.
+`cancel_task({"id":"…"})` terminates the process group, waits for cleanup and
+releases the task. The session retains at most 64 background tasks including
+agents and completed commands.
+
+In the TUI, activity is summarized at the right above the input, for example
+`[+] 1 queued message | 2 background tasks` or `[+] 1 background task`. Only
+running background tasks count toward this summary. **Ctrl+O** opens the shared
+**Queued messages / Subagents / Shell** picker. It is a compact popup over the
+input area, not a fullscreen screen; its list uses the existing queue styling.
+The picker keeps one blank row below the working band and opens the container with
+the half-block row that fills it, closing the same way on the input panel's own
+edge, so it reads as part of the same container. Without a band it keeps a
+blank transcript row for that half-block row, so the container opens the same way
+whether or not work is running; a container that fits inside the input panel
+shares the panel's surface and blends nothing. Its tab row shows
+the tabs on the left and the close label `[x] Esc` on the right, inset from that
+edge; the selected tab is only a text color, without a highlight band, and the
+hint row spells out `Tab / Left / Right switch tabs`. Tab/Shift+Tab or
+Left/Right switches tabs, Up/Down selects, Ctrl+A toggles inactive
+tasks, and Delete or Ctrl+D cancels/closes the selected background task. Esc
+closes the popup. `/tasks` opens the same picker, landing on the tab that has
+something to show. Status text is cyan for Running, green for Completed, red for
+Failed, and yellow/amber for Cancelled. Selected rows use darker shades of the
+same colors against the selection background.
+
+Enter on a subagent switches the transcript to that agent's live conversation,
+without changing or cancelling the main session. The picker stays open, and
+keeps every key while it is up: inspecting a child is read-only, so no input
+reaches the child. It also leaves the input line without focus — the caret is
+hidden and parked in the corner, so terminal input methods do not compose
+pinyin or pop their candidate window over the picker or the input. Closing the picker returns to the main conversation, whose
+draft and scroll position were kept untouched while the child was on screen. Enter on a shell task opens its output in
+the same transcript area (read-only). PageUp/PageDown scrolls the inspected
+conversation/output. While a viewer is shown, the status row under the input
+names the task (for example `Reviewer`) where the model and thinking level sit in
+the main conversation.
+
+Subagents are driven with `spawn_agent`, `send_input`, `wait_agent` and
+`close_agent`, not from the input line. `wait_agent` is an agent-only
+wrapper for the unified result interface; `cancel_task` closes either kind of handle.
+Main-session queued messages keep running independently while you inspect a child.
+
+Agent results return short previews, phase/counters, actual tool-call counts and
+`reply_path` / `transcript_path`, not entire reports. Complete replies (`.md`) and
+transcripts (`.json`) are automatically exported into private per-turn files under
+`~/.local/share/sparrow/sessions/<cwd-hash>/agents/<parent-session-id>/exports/`
+as `<agent-id>-<turn>.md` and `<agent-id>-<turn>.json`. `<cwd-hash>` is the first
+24 hexadecimal characters of SHA-256 of the parent session store's working-directory
+string. The returned artifact paths identify the exact files. The subagent is instructed to lead with a concise summary. Read full content with
+`task_output({"id":"…","view":"reply","offset":0,"limit":4096})`, or use
+`view:"transcript"` for the complete retained conversation and tool arguments/results.
+Offsets count Unicode characters, starting at zero; follow `page.next_offset` until
+it is null. Closed agents remain readable in the current parent session's archive,
+including after resuming that parent. Older turn exports are not overwritten.
+
+`send_input` continues the **same conversation** with its history, starting a new
+turn even after completion/failure/interruption. Running agents reject input unless
+`interrupt:true`: cancel and await the current turn before appending the correction.
+Already-written files are not rolled back, and detached child shell jobs keep
+running. Closing a handle is permanent and releases its slot; it is not interruption.
+See [background task semantics and review notes](docs/background-tasks.md).
+
+Child permission requests use the main session's approval queue; delegation
+never approves a child's filesystem, shell or MCP actions.
+
+Background work survives foreground completion and steering. Aborting the
+foreground turn (Esc) interrupts every currently running subagent in the session
+(not only agents created by that turn), preserving idle agents and allowing later
+follow-up. The parent's detached shell jobs keep running. Starting/resuming a session, rewinding, reloading
+configuration, switching worktrees, or exiting stops all of it. Task IDs are
+live-process handles, not resumable jobs: after restart, saved transcript results
+remain readable from the resumed parent's archive, but old live jobs cannot be
+polled or restarted automatically. Results are
+collected explicitly; they are not silently injected into the parent's
+conversation.
+
+### Custom subagent profiles
+
+Create Markdown files in `~/.config/sparrow/agents/`, using YAML frontmatter in
+the style of [pi-subagents](https://github.com/tintinweb/pi-subagents):
+
+```markdown
+---
+name: reviewer
+display_name: Code reviewer
+description: Review code for correctness and security
+model: openai-codex/gpt-5.5
+thinking: high
+prompt_mode: append
+---
+You are a code reviewer. Check correctness, regressions and security.
+Report findings with file paths and concrete suggestions.
+```
+
+Use a `model` present in your configured model catalog; omit `model` to inherit
+it from the parent. Omitted `thinking` inherits the parent's level when supported,
+otherwise uses the target model's configured default. `model` accepts an exact
+`provider/model-id` (including namespaced model IDs), or a bare model ID only
+when it is unambiguous. Explicit provider references never fall back to another
+provider. Unsupported
+thinking levels and unknown/ambiguous models are errors, not silent fallbacks.
+`thinking_level` and `thinkingLevel` are accepted aliases for `thinking`.
+
+`name` defaults to the filename and is the dispatch identity; `display_name`
+changes only the UI label. Names are matched case-insensitively, and duplicate
+names are rejected. The Markdown body is the agent prompt. `prompt_mode: append`
+(the default) adds it to the inherited workspace instructions; `replace` uses
+the body instead of those instructions, without changing the permission policy.
+Supported frontmatter fields are `name`, `display_name`, `description`, `model`,
+`thinking`, and `prompt_mode`. Other pi-specific settings, including tool or
+permission overrides, are rejected rather than silently ignored.
+
+Profiles load on initialization and `/reload`. A malformed profile aborts the
+reload and retains the previous catalog. The main model sees the available
+names/descriptions in `spawn_agent`, and can select one with:
+
+```json
+{"message":"Review the current diff","agent_type":"reviewer"}
+```
+
+`spawn_agent` is **non-blocking**: the main model may keep working while one or
+more subagents run in parallel. It only waits when it explicitly invokes
+`wait_agent`; there is no implicit wait-for-all barrier.
+
+### Queued input
 
 While a task is running (including tool calls), Enter queues messages in FIFO order.
 After the entire task finishes, the first queued message starts automatically. Alt+Enter
 uses **Steer** instead: it cancels the current generation and tool calls, waits for their
 cleanup, then sends the input immediately. Other queued messages remain in order.
 
-The queue appears between the transcript and input as a borderless, indented list,
-with one blank row before the input panel (reduced in short terminals). It is
-collapsed by default as `[+] 2 messages queued`, without a trailing rule or shortcut
-hint. Ctrl+O expands it under a `[-] -----` heading whose rule fills the available
-width. Below the heading are at most four single-line previews, indented four
-columns to align with the start of the rule: for longer queues, the first two
-messages, `⋮  N more`, and the last message.
-Long previews end with an ellipsis.
+The queue is collapsed by default as `[+] 2 queued messages`, combined with
+running background-task counts using ` | `. Ctrl+O opens the activity picker;
+its Queued messages tab shows up to eight numbered single-line previews, with
+scrolling for longer queues. Long previews end with an ellipsis. Enter edits a
+queued draft; while editing, the list moves above the input so the composer
+remains usable. Enter saves, Esc discards the edit and restores the original
+draft, and Alt+Enter steers with the selected queued message.
 Ctrl+↓ removes the last message and replaces the input with its complete draft;
 Ctrl+↑ removes and immediately steers with the first message.
 

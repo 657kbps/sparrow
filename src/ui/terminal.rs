@@ -126,12 +126,22 @@ pub(super) fn draw_frame<B: ratatui::backend::Backend>(
     terminal.draw(|frame| {
         cursor = render::render_frame(frame, app);
     })?;
-    if let Some(position) = cursor {
-        terminal.set_cursor_position(position)?;
-        terminal.show_cursor()?;
+    match cursor {
+        Some(position) => {
+            terminal.set_cursor_position(position)?;
+            terminal.show_cursor()?;
+        }
+        // A hidden cursor stays where it last was, and terminals place input-method
+        // composition and its candidate window at the cursor. Park it in the corner
+        // while no widget owns text input, so the input line and the activity menu
+        // are not left looking focused.
+        None => terminal.set_cursor_position(PARKED_CURSOR)?,
     }
     Ok(())
 }
+
+/// Where the hardware cursor waits while no widget offers text input.
+const PARKED_CURSOR: ratatui::layout::Position = ratatui::layout::Position::ORIGIN;
 
 /// Own terminal setup, input events and restoration, independently of core startup.
 pub(crate) async fn run(

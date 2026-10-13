@@ -129,6 +129,7 @@ pub(super) fn open(app: &mut App) -> bool {
         || app.input_pending()
         || app.state.permission_request.is_some()
         || app.worktree_creation().is_some()
+        || app.viewed_task.is_some()
         || app.queue.expanded
         || app.queue.editing.is_some()
     {

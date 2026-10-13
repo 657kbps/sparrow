@@ -86,6 +86,8 @@ struct Replacement {
 struct BashArgs {
     command: String,
     timeout: Option<f64>,
+    #[serde(default)]
+    background: bool,
 }
 impl BashArgs {
     fn timeout_duration(&self) -> Duration {
@@ -109,13 +111,18 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
         .collect()
 }
 pub fn declarations() -> Value {
-    json!([
+    let mut declarations = json!([
         {"type":"function","function":{"name":"read","description":"Read text (first 2000 lines/50 KiB) or an image. Use offset (1-based) and limit to continue large files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"write","description":"Create or overwrite a UTF-8 file. Creates parent directories.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file. Use a single edits array for multiple changes.","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"bash","description":"Run bash in the project directory. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 2000 lines/50 KiB; full truncated output saved on disk. Cancellation terminates the process group.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0,"default":60}},"required":["command"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"bash","description":"Run bash in the project directory. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 2000 lines/50 KiB; full truncated output saved on disk. Cancellation terminates the process group. Set background=true to return a unified id immediately; use task_output with id for compact status or paged results and cancel_task to stop it. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.","parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","default":false},"timeout":{"type":"number","exclusiveMinimum":0,"default":60}},"required":["command"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"mcp","description":"MCP gateway: {} status; {server} lists tools; {connect} connects; {search,server?} searches; {describe,server?} shows schema; {tool,server?,args} calls. Search, list and describe load selected schemas as directly callable model tools. Qualified gateway names are server:tool; search results also include modelName aliases. Do not automatically retry failed calls.","parameters":{"type":"object","properties":{"server":{"type":"string"},"connect":{"type":"string"},"search":{"type":"string"},"describe":{"type":"string"},"tool":{"type":"string"},"args":{"type":"object"},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}}}
-    ])
+    ]);
+    declarations
+        .as_array_mut()
+        .unwrap()
+        .extend(super::service::background::declarations());
+    declarations
 }
 pub fn validate(name: &str, args: &Value) -> Result<()> {
     match name {
@@ -147,6 +154,9 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
                         .is_none_or(|t| t.is_finite() && t > 0.0 && t <= 86400.0 * 365.0),
                 "Invalid bash parameters"
             );
+        }
+        name if super::service::background::is_tool(name) => {
+            super::service::background::validate(name, args)?;
         }
         "mcp" => super::mcp::validate_args(args)?,
         _ => bail!("Unknown tool: {name}"),
@@ -192,7 +202,14 @@ pub(super) async fn execute_unlocked(
         },
         "write" => write(serde_json::from_value(args)?, cwd, home, cancel).await,
         "edit" => edit(serde_json::from_value(args)?, cwd, home, cancel).await,
-        "bash" => bash(serde_json::from_value(args)?, cwd, cancel).await,
+        "bash" => {
+            let args: BashArgs = serde_json::from_value(args)?;
+            ensure!(
+                !args.background,
+                "Background bash requires the agent service"
+            );
+            bash(args, cwd, cancel).await
+        }
         _ => bail!("Unknown tool"),
     }
 }
@@ -1145,6 +1162,7 @@ mod tests {
         let result = bash(
             BashArgs {
                 command: "printf '%*s' 100000 ''".into(),
+                background: false,
                 timeout: Some(2.0),
             },
             root.path(),
@@ -1195,6 +1213,7 @@ mod tests {
         let result = bash(
             BashArgs {
                 command: "printf hello; exit 2".into(),
+                background: false,
                 timeout: Some(2.0),
             },
             root.path(),
@@ -1207,6 +1226,7 @@ mod tests {
         let result = bash(
             BashArgs {
                 command: "sleep 30 & wait".into(),
+                background: false,
                 timeout: Some(0.05),
             },
             root.path(),

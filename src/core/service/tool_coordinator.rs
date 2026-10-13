@@ -71,6 +71,12 @@ fn tool_calls_conflict(
     else {
         return false;
     };
+    // Lifecycle controls can acquire the foreground session lock (spawn takes
+    // an inherited snapshot). Run them alone so an unpolled queued mutex waiter
+    // cannot block the coordinator's result checkpoint.
+    if super::background::is_tool(&left_tool.name) || super::background::is_tool(&right_tool.name) {
+        return true;
+    }
     match (left_tool.file_target(), right_tool.file_target()) {
         (Some(left), Some(right)) => left.starts_with(right) || right.starts_with(left),
         (None, None) => false,
@@ -235,7 +241,7 @@ impl Service {
             }),
         );
         let result = async {
-            let (cwd, session) = {
+            let (cwd, mut session) = {
                 let data = self.shared.data.lock().await;
                 let active = data.as_ref().context("Agent unavailable")?;
                 (
@@ -243,12 +249,29 @@ impl Service {
                     active.permissions.rules.clone(),
                 )
             };
+            if let Some(parent) = self
+                .shared
+                .permission_parent
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+            {
+                session = parent
+                    .data
+                    .lock()
+                    .await
+                    .as_ref()
+                    .context("Parent agent unavailable")?
+                    .permissions
+                    .rules
+                    .clone();
+            }
             let original: Value =
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
             let (name, args, declaration) = if matches!(
                 call.name.as_str(),
                 "read" | "write" | "edit" | "bash" | "mcp"
-            ) {
+            ) || super::background::is_tool(&call.name)
+            {
                 (call.name.clone(), original, None)
             } else {
                 let (declaration, args) = manager.resolve_call(&call.name, &original)?;
@@ -420,7 +443,12 @@ impl Service {
                     "callId":call.id,"toolName":call.name,"waitMs":started.elapsed().as_millis(),
                 }),
             );
-            if prepared.name == "mcp" {
+            if super::background::is_tool(&prepared.name) {
+                self.background_tool(&prepared.name, prepared.args, cancel)
+                    .await
+            } else if prepared.name == "bash" && prepared.args["background"] == true {
+                self.background_bash(prepared.args, cwd).await
+            } else if prepared.name == "mcp" {
                 match prepared.declaration.as_deref() {
                     Some(expected) => {
                         manager
@@ -578,6 +606,23 @@ mod tests {
             &prepared("bash", None),
             &prepared("mcp", None)
         ));
+        for control in [
+            "spawn_agent",
+            "send_input",
+            "wait_agent",
+            "close_agent",
+            "task_output",
+            "cancel_task",
+        ] {
+            assert!(tool_calls_conflict(
+                &prepared(control, None),
+                &prepared("bash", None)
+            ));
+            assert!(tool_calls_conflict(
+                &prepared("mcp", None),
+                &prepared(control, None)
+            ));
+        }
         let rejected = (
             ToolCall::default(),
             PreparedToolCall::Rejected(ToolOutput::text("error".into())),

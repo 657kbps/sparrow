@@ -19,6 +19,7 @@ pub(super) enum Action {
     Reload,
     Rewind,
     Mcp,
+    Tasks,
     Resume,
     Help,
     Login,
@@ -88,6 +89,12 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
         description: "Open MCP servers",
         shortcut: Some("Ctrl+`"),
         action: Action::Mcp,
+    },
+    SlashCommand {
+        name: "/tasks",
+        description: "Inspect subagents and background commands",
+        shortcut: None,
+        action: Action::Tasks,
     },
     SlashCommand {
         name: "/resume",

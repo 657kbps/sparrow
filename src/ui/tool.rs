@@ -57,6 +57,8 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
         "SKILL".into()
     } else if tool_name.eq_ignore_ascii_case("mcp") {
         "MCP".into()
+    } else if let Some(family) = control_family(&tool_name) {
+        family.into()
     } else {
         chars.next().map_or_else(
             || "Tool".into(),
@@ -90,6 +92,23 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
 
 /// Marker of a collapsed read that loaded a skill's instructions.
 const SKILL_MARKER: &str = "^";
+
+/// Family shown instead of a control tool's own name, which would otherwise put
+/// an underscore in the heading. The action and target follow in the title.
+fn control_family(tool_name: &str) -> Option<&'static str> {
+    let any = |names: &[&str]| {
+        names
+            .iter()
+            .any(|name| tool_name.eq_ignore_ascii_case(name))
+    };
+    if any(&["spawn_agent", "send_input", "wait_agent", "close_agent"]) {
+        Some("Subagent")
+    } else if any(&["task_output", "cancel_task"]) {
+        Some("Task")
+    } else {
+        None
+    }
+}
 
 fn collapsed_marker(name: &str) -> &'static str {
     match name.to_ascii_lowercase().as_str() {
@@ -255,6 +274,44 @@ mod tests {
         let line = heading(&item, false, 80, 100);
         assert_eq!(line.spans[1].style.fg, Theme::tool_name().fg);
         assert_eq!(line.spans[2].style.fg, Theme::tool_command().fg);
+    }
+
+    #[test]
+    fn control_tools_are_titled_by_family_action_and_target_without_underscores() {
+        for (name, args, label) in [
+            ("spawn_agent", json!({"message":"Do the thing"}), "Subagent"),
+            (
+                "send_input",
+                json!({"id":"a","message":"Do the thing"}),
+                "Subagent",
+            ),
+            ("wait_agent", json!({"ids":["a","b"]}), "Subagent"),
+            ("close_agent", json!({"id":"a"}), "Subagent"),
+            ("task_output", json!({}), "Task"),
+            ("cancel_task", json!({"id":"a"}), "Task"),
+        ] {
+            let mut item = item("success");
+            item.tool_name = Some(name.into());
+            item.command = Some(crate::core::session::tool_command(name, &args));
+            let collapsed = heading(&item, false, 80, 100).to_string();
+            assert!(collapsed.starts_with(&format!("+ {label} ")), "{collapsed}");
+            assert!(!collapsed.contains('_'), "{collapsed}");
+            assert_eq!(
+                heading(&item, true, 80, 100).to_string(),
+                format!("- {}", &collapsed[2..])
+            );
+        }
+        // A spawn without a profile names the default one before the prompt.
+        let mut item = item("success");
+        item.tool_name = Some("spawn_agent".into());
+        item.command = Some(crate::core::session::tool_command(
+            "spawn_agent",
+            &json!({"message":"Fix the failing test in src/core/service.rs."}),
+        ));
+        assert_eq!(
+            heading(&item, false, 80, 100).to_string(),
+            "+ Subagent spawn::general >> Fix the failing test in src/core/service.rs."
+        );
     }
 
     #[test]

@@ -67,6 +67,7 @@ mod slash;
 #[cfg(test)]
 mod slash_test;
 mod source_map;
+mod tasks;
 mod terminal;
 mod terminal_integration;
 #[cfg(test)]

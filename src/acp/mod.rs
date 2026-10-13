@@ -1,5 +1,6 @@
 //! ACP v1 is an external adapter; the engine and TUI retain domain types.
 mod config;
+mod permissions;
 mod updates;
 
 use crate::{
@@ -36,6 +37,7 @@ struct Session {
     turn: Mutex<()>,
     closed: AtomicBool,
     config: Arc<config::ConfigUpdates>,
+    background_permissions: Arc<permissions::BackgroundPermissions>,
 }
 struct Server {
     home: PathBuf,
@@ -229,6 +231,7 @@ impl Server {
                 turn: Mutex::new(()),
                 closed: AtomicBool::new(false),
                 config: Arc::new(config::ConfigUpdates::default()),
+                background_permissions: Arc::new(permissions::BackgroundPermissions::default()),
             });
             self.sessions.lock().await.insert(id, session.clone());
             Ok(session)
@@ -245,6 +248,7 @@ impl Server {
     }
     async fn metadata(&self, session: &Session, cx: &ConnectionTo<Client>) -> AcpResult<()> {
         let state = session.service.state().await.map_err(domain_error)?;
+        self.background_permissions(session, &state.session_id, cx)?;
         let mut meta = Meta::new();
         meta.insert("sparrow/state".into(), json!({"cwd":state.cwd,"modelName":state.model_name,"thinkingLevel":state.thinking_level,"busy":state.busy,"cacheHitRate":state.cache_hit_rate}));
         notify(
@@ -350,45 +354,9 @@ impl Server {
                 };
                 for update in updates.event(&event) { notify(&cx, &id, update)?; }
                 match event {
-                    Event::Permission { call_id, request } => {
-                        let service = session.service.clone();
-                        let done = permissions_done.clone();
-                        let connection = cx.clone();
-                        let options = vec![
-                            PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
-                            PermissionOption::new("allow_session", "Allow for this session", PermissionOptionKind::AllowAlways),
-                            PermissionOption::new("deny", "Reject", PermissionOptionKind::RejectOnce),
-                        ];
-                        let fields = ToolCallUpdateFields::new().title(request.command.clone().unwrap_or(request.tool.clone())).raw_input(serde_json::from_str::<Value>(&request.input).unwrap_or(Value::Null));
-                        let mut meta = Meta::new();
-                        meta.insert("sparrow/request".into(), serde_json::to_value(&request).map_err(|error| Error::internal_error().data(error.to_string()))?);
-                        let permission = RequestPermissionRequest::new(SessionId::new(id.as_str()), ToolCallUpdate::new(ToolCallId::new(updates.call_id(&call_id)), fields), options).meta(meta);
-                        cx.spawn(async move {
-                            let response = tokio::select! {
-                                _ = done.cancelled() => return Ok(()),
-                                response = connection.send_request(permission).block_task() => response,
-                            };
-                            let (decision, reason) = match response {
-                                Ok(response) => match response.outcome {
-                                    RequestPermissionOutcome::Cancelled => { let _ = service.cancel_prompt().await; return Ok(()); }
-                                    RequestPermissionOutcome::Selected(selected) => {
-                                        let decision = match selected.option_id.to_string().as_str() {
-                                            "allow_once" => PermissionDecision::AllowOnce,
-                                            "allow_session" => PermissionDecision::AllowSession,
-                                            _ => PermissionDecision::Deny,
-                                        };
-                                        let reason = if decision == PermissionDecision::Deny { response.meta.as_ref().and_then(|m| m.get("sparrow/reason")).and_then(Value::as_str).map(str::to_owned) } else { None };
-                                        let reason = reason.filter(|reason| (1..=4000).contains(&reason.trim().encode_utf16().count()));
-                                        (decision, reason)
-                                    }
-                                    _ => (PermissionDecision::Deny, None),
-                                },
-                                Err(_) => (PermissionDecision::Deny, None),
-                            };
-                            // A reply can race cancellation or the configured permission deadline.
-                            let _ = service.execute(Operation::RespondPermission { id: request.id, decision, reason }).await;
-                            Ok(())
-                        })?;
+                    Event::Permission { call_id, request } if request.agent_id.is_none() => {
+                        permissions::request_permission(session.service.clone(), &id,
+                            updates.call_id(&call_id), request, permissions_done.clone(), &cx)?;
                     }
                     Event::Finished { cancelled, error } => {
                         self.metadata(session, &cx).await?;
@@ -527,6 +495,7 @@ impl Server {
                 let session = self.session(&request.session_id).await?;
                 session.closed.store(true, Ordering::Release);
                 session.config.close();
+                session.background_permissions.close();
                 session.service.close().await.map_err(domain_error)?;
                 let _turn = session.turn.lock().await;
                 self.sessions
@@ -658,10 +627,16 @@ impl Server {
                 &result,
             )?)));
         }
-        let _turn = session
-            .turn
-            .try_lock()
-            .map_err(|_| Error::new(-32000, "Session is busy"))?;
+        let _turn = if matches!(request.action, ExtensionAction::CancelTask { .. }) {
+            None
+        } else {
+            Some(
+                session
+                    .turn
+                    .try_lock()
+                    .map_err(|_| Error::new(-32000, "Session is busy"))?,
+            )
+        };
         if session.closed.load(Ordering::Acquire) {
             return Err(invalid("Session is closed"));
         }
@@ -670,6 +645,7 @@ impl Server {
             ExtensionAction::Reload => Operation::Reload,
             ExtensionAction::Compact => Operation::Compact,
             ExtensionAction::Rewind { index } => Operation::Rewind { index },
+            ExtensionAction::CancelTask { id } => Operation::CancelTask(id),
             ExtensionAction::CycleModel => Operation::CycleModel,
             ExtensionAction::CycleThinking => Operation::CycleThinking,
             ExtensionAction::SetMcpEnabled { server, enabled } => {
@@ -734,6 +710,7 @@ enum ExtensionAction {
     Rewind { index: usize },
     CycleModel,
     CycleThinking,
+    CancelTask { id: String },
     Steer { text: String },
     SetMcpEnabled { server: String, enabled: bool },
     DiscoverMcp { server: String },
@@ -769,7 +746,7 @@ pub(crate) async fn run(home: PathBuf) -> Result<()> {
             async move |notification: CancelNotification, cx| {
                 let session = cancel_server.session(&notification.session_id).await?;
                 cx.spawn(async move {
-                    let _ = session.service.cancel_prompt().await;
+                    let _ = session.service.abort_prompt().await;
                     Ok(())
                 })
             },
