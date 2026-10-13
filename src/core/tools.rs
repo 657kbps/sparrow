@@ -24,6 +24,8 @@ const LINE_LIMIT: usize = 2000;
 #[derive(Default)]
 pub struct ToolOutput {
     pub structured: Option<Value>,
+    /// Actual read ranges or replacement ranges in the original file (1-based).
+    pub line_ranges: Vec<(usize, usize)>,
     pub text: String,
     pub images: Vec<Value>,
     pub is_error: bool,
@@ -225,6 +227,7 @@ async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> 
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         return Ok(ToolOutput {
             structured: None,
+            line_ranges: vec![],
             text: format!("Image: {}", path.display()),
             images: vec![
                 json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{data}",kind.mime_type())}}),
@@ -290,7 +293,15 @@ async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> 
     if output.is_empty() {
         output = "[Empty file or offset beyond end of file]".into();
     }
-    Ok(ToolOutput::text(output))
+    Ok(ToolOutput {
+        text: output,
+        line_ranges: if lines > 0 {
+            vec![(offset, offset + lines - 1)]
+        } else {
+            vec![]
+        },
+        ..ToolOutput::default()
+    })
 }
 /// Serialize built-in accesses to one canonical path, including reads, so readers
 /// cannot observe an in-flight write. Missing ancestors and dangling symlinks use
@@ -403,6 +414,23 @@ async fn edit(
         replacements.windows(2).all(|p| p[0].1 <= p[1].0),
         "Replacements overlap"
     );
+    // Ranges refer to the original file, just like the exact replacements.
+    // A trailing newline belongs to the preceding line, not the next one.
+    let line_ranges = replacements
+        .iter()
+        .map(|(start, end, _)| {
+            let first = original[..*start].bytes().filter(|b| *b == b'\n').count() + 1;
+            let matched = &original[*start..*end];
+            let last = first
+                + matched
+                    .strip_suffix('\n')
+                    .unwrap_or(matched)
+                    .bytes()
+                    .filter(|b| *b == b'\n')
+                    .count();
+            (first, last)
+        })
+        .collect();
     let mut output = String::with_capacity(original.len());
     if bom {
         output.push('\u{feff}');
@@ -420,11 +448,15 @@ async fn edit(
     ensure!(!cancel.is_cancelled(), "Edit cancelled");
     // All validation is complete before mutating the file. Preserve its permissions and symlink.
     tokio::fs::write(&path, output).await?;
-    Ok(ToolOutput::text(format!(
-        "Successfully replaced {} block(s) in {}",
-        replacements.len(),
-        args.path
-    )))
+    Ok(ToolOutput {
+        text: format!(
+            "Successfully replaced {} block(s) in {}",
+            replacements.len(),
+            args.path
+        ),
+        line_ranges,
+        ..ToolOutput::default()
+    })
 }
 struct OutputBuffer {
     tail: VecDeque<u8>,
@@ -536,6 +568,7 @@ async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<
     }
     Ok(ToolOutput {
         structured: None,
+        line_ranges: vec![],
         text,
         is_error: stopped.is_some() || !status.success(),
         images: vec![],
@@ -848,6 +881,100 @@ mod tests {
         tokio::fs::write(&path, "after").await.unwrap();
         drop(guard);
         assert_eq!(reader.await.unwrap().text, "after");
+    }
+
+    #[tokio::test]
+    async fn read_line_ranges_report_only_returned_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        tokio::fs::write(&path, "one\ntwo\nthree").await.unwrap();
+        for (args, expected) in [
+            (json!({"path":"file"}), vec![(1, 3)]),
+            (json!({"path":"file", "offset":2, "limit":1}), vec![(2, 2)]),
+            (
+                json!({"path":"file", "offset":2, "limit":100}),
+                vec![(2, 3)],
+            ),
+            (json!({"path":"file", "offset":4}), vec![]),
+        ] {
+            let output = execute(
+                "read",
+                args,
+                root.path(),
+                root.path(),
+                &CancellationToken::new(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(output.line_ranges, expected);
+        }
+        for (text, expected) in [
+            (String::new(), vec![]),
+            ("x\n".repeat(LINE_LIMIT + 1), vec![(1, LINE_LIMIT)]),
+            (format!("short\n{}", "x".repeat(OUTPUT_LIMIT)), vec![(1, 1)]),
+            ("x".repeat(OUTPUT_LIMIT + 1), vec![]),
+        ] {
+            tokio::fs::write(&path, text).await.unwrap();
+            let output = execute(
+                "read",
+                json!({"path":"file"}),
+                root.path(),
+                root.path(),
+                &CancellationToken::new(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(output.line_ranges, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_line_ranges_use_original_lines_with_unicode_bom_and_crlf() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        tokio::fs::write(&path, "\u{feff}首行\r\nsecond\r\n\r\nfourth\r\ntail")
+            .await
+            .unwrap();
+        let output = execute(
+            "edit",
+            json!({"path":"file","edits":[
+                {"oldText":"tail","newText":""},
+                {"oldText":"首行","newText":"new\nextra\nlines"},
+                {"oldText":"second\r\n\r\nfourth\r\n","newText":"replacement\n"}
+            ]}),
+            root.path(),
+            root.path(),
+            &CancellationToken::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.line_ranges, vec![(1, 1), (2, 4), (5, 5)]);
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "\u{feff}new\r\nextra\r\nlines\r\nreplacement\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_line_ranges_count_blank_lines_before_a_trailing_newline() {
+        let root = tempfile::tempdir().unwrap();
+        tokio::fs::write(root.path().join("file"), "one\n\nthree\n")
+            .await
+            .unwrap();
+        let output = execute(
+            "edit",
+            json!({"path":"file","edits":[{"oldText":"one\n\n","newText":""}]}),
+            root.path(),
+            root.path(),
+            &CancellationToken::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.line_ranges, vec![(1, 2)]);
     }
 
     #[tokio::test]

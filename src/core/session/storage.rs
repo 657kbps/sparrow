@@ -237,6 +237,8 @@ enum Body {
         call_id: String,
         name: String,
         text: Payload,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        line_ranges: Vec<(usize, usize)>,
         structured: Option<EncodedValue>,
         images: EncodedValue,
         is_error: bool,
@@ -345,6 +347,7 @@ impl StoredMessage {
                 call_id: message.tool_call_id.clone(),
                 name: message.tool_name.clone(),
                 text: encoder.text(&message.text),
+                line_ranges: message.tool_line_ranges.clone(),
                 structured: message
                     .structured
                     .as_ref()
@@ -428,6 +431,7 @@ impl StoredMessage {
                 call_id,
                 name,
                 text,
+                line_ranges,
                 structured,
                 images,
                 is_error,
@@ -435,6 +439,7 @@ impl StoredMessage {
                 message.role = "tool".into();
                 message.tool_call_id = call_id;
                 message.tool_name = name;
+                message.tool_line_ranges = line_ranges;
                 message.text = text.decode(payloads)?;
                 message.structured = structured.map(|value| value.decode(payloads)).transpose()?;
                 message.images = decode_images(images, payloads)?;

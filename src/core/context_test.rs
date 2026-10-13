@@ -27,6 +27,68 @@ fn mcp_declaration() -> Declaration {
     }
 }
 #[test]
+fn file_tool_titles_use_recorded_ranges_but_write_shows_only_the_path() {
+    use serde_json::json;
+    for (name, args, ranges, expected) in [
+        (
+            "read",
+            json!({"path":"src/core/session.rs", "offset":10, "limit":11}),
+            vec![(10, 20)],
+            "src/core/session.rs:L10-20",
+        ),
+        (
+            "edit",
+            json!({"path":"src/core/session.rs", "edits":[]}),
+            vec![(10, 20), (30, 30)],
+            "src/core/session.rs:L10-20,L30-30",
+        ),
+        (
+            "write",
+            json!({"path":"docs/test.md", "content":"Some words...\nMore words"}),
+            vec![],
+            "docs/test.md",
+        ),
+        (
+            "read",
+            json!({"path":".agents/skills/pdf/SKILL.md"}),
+            vec![(1, 10)],
+            ".agents/skills/pdf/SKILL.md",
+        ),
+        ("read", json!({"path":"empty"}), vec![], "empty"),
+    ] {
+        let mut session = fixture();
+        session.messages.push(Message {
+            calls: vec![ToolCall {
+                id: "call".into(),
+                name: name.into(),
+                arguments: args.to_string(),
+            }],
+            ..Message::assistant()
+        });
+        session.messages.push(Message {
+            role: "tool".into(),
+            tool_call_id: "call".into(),
+            tool_name: name.into(),
+            tool_line_ranges: ranges,
+            text: "result".into(),
+            finished_at: Some(20),
+            ..Message::default()
+        });
+        let original = serde_json::to_value(&session).unwrap();
+        let items = session.items();
+        assert_eq!(items[0].command.as_deref(), Some(expected));
+        assert_eq!(items[0].output.as_deref(), Some("result"));
+        assert_eq!(serde_json::to_value(&session).unwrap(), original);
+        session.messages[1].is_error = true;
+        let failed = session.items();
+        assert_eq!(
+            failed[0].command.as_deref(),
+            Some(crate::core::session::tool_command(name, &args).as_str())
+        );
+    }
+}
+
+#[test]
 fn mcp_titles_use_saved_targets_without_changing_calls_or_results() {
     use crate::protocol::ItemKind;
     let mut session = fixture();

@@ -27,6 +27,7 @@ fn structured_output_limit_preserves_types_and_exact_byte_boundary() {
 fn oversized_structured_output_keeps_useful_text_images_and_error_status() {
     let images = vec![json!({"image_url":{"url":"data:image/png;base64,test"}})];
     let output = ToolOutput {
+        line_ranges: vec![],
         text: "useful text".into(),
         structured: Some(json!({"large":"中文".repeat(OUTPUT_LIMIT)})),
         images: images.clone(),

@@ -49,6 +49,9 @@ pub struct Message {
     pub calls: Vec<ToolCall>,
     pub tool_call_id: String,
     pub tool_name: String,
+    /// Read ranges or edited ranges in the original file, for transcript headings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_line_ranges: Vec<(usize, usize)>,
     pub is_error: bool,
     pub images: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -434,6 +437,23 @@ impl Session {
                             .iter()
                             .take_while(|m| m.role == "tool")
                             .find(|m| m.tool_call_id == call.id);
+                        if matches!(call.name.as_str(), "read" | "edit")
+                            && !(call.name == "read"
+                                && super::skills::loaded_skill(&tool.text).is_some())
+                            && let Some(result) = result.filter(|m| !m.is_error)
+                        {
+                            let ranges = result
+                                .tool_line_ranges
+                                .iter()
+                                .map(|(start, end)| format!("L{start}-{end}"))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            if !ranges.is_empty() {
+                                tool.text.push(':');
+                                tool.text.push_str(&ranges);
+                                tool.command = Some(tool.text.clone());
+                            }
+                        }
                         tool.status = Some(
                             result
                                 .map(|m| {

@@ -937,6 +937,7 @@ impl Manager {
                     }
                     Ok(ToolOutput {
                         structured: result.structured_content,
+                        line_ranges: vec![],
                         text: super::tools::truncate(text),
                         images,
                         is_error: result.is_error.unwrap_or(false),

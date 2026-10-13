@@ -299,6 +299,46 @@ fn partial_streams_and_non_native_messages_keep_their_exact_view() {
 }
 
 #[test]
+fn file_tool_ranges_round_trip_without_changing_result_text() {
+    let mut session = fixture();
+    session.messages.push(Message {
+        calls: vec![ToolCall {
+            id: "edit_1".into(),
+            name: "edit".into(),
+            arguments: json!({"path":"file", "edits":[{"oldText":"old", "newText":"new"}]})
+                .to_string(),
+        }],
+        ..Message::assistant()
+    });
+    session.messages.push(Message {
+        role: "tool".into(),
+        tool_call_id: "edit_1".into(),
+        tool_name: "edit".into(),
+        text: "Successfully replaced 1 block(s) in file".into(),
+        tool_line_ranges: vec![(10, 20)],
+        finished_at: Some(3),
+        ..Message::default()
+    });
+    let (json, restored) = round_trip(&session);
+    assert!(json.contains("\"line_ranges\":[[10,20]]"));
+    assert_eq!(restored.items(), session.items());
+    assert_eq!(restored.items()[0].command.as_deref(), Some("file:L10-20"));
+    assert_eq!(
+        restored.messages[1].result_text(),
+        "Successfully replaced 1 block(s) in file"
+    );
+
+    // Old snapshots have no range metadata and remain readable.
+    let old = json.replace(",\"line_ranges\":[[10,20]]", "");
+    let restored = serde_json::from_str::<StoredSession>(&old)
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert!(restored.messages[1].tool_line_ranges.is_empty());
+    assert_eq!(restored.items()[0].command.as_deref(), Some("file"));
+}
+
+#[test]
 fn user_display_images_and_typed_tool_results_share_exact_payloads() {
     let mut session = fixture();
     let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,unique-image","detail":"auto"}});

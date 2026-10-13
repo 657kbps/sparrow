@@ -368,6 +368,37 @@ mod tests {
     }
 
     #[test]
+    fn file_tool_details_keep_ranges_and_write_paths_on_one_line() {
+        for (name, command, expected) in [
+            (
+                "read",
+                "src/core/session.rs:L10-20",
+                "% Read src/core/session.rs:L10-20",
+            ),
+            (
+                "edit",
+                "src/core/session.rs:L10-20,L30-30",
+                "& Edit src/core/session.rs:L10-20,L30-30",
+            ),
+            ("write", "docs/test.md", "! Write docs/test.md"),
+        ] {
+            let mut item = item("success");
+            item.tool_name = Some(name.into());
+            item.command = Some(command.into());
+            assert_eq!(heading(&item, false, 100, 0).to_string(), expected);
+            assert_eq!(
+                heading(&item, true, 100, 0).to_string(),
+                format!("-{}", &expected[1..])
+            );
+            for width in 0..60 {
+                let title = heading(&item, false, width, 0);
+                assert!(title.width() <= usize::from(width));
+                assert!(!title.to_string().contains('\n'));
+            }
+        }
+    }
+
+    #[test]
     fn ellipsis_continues_the_color_of_the_span_it_truncates() {
         let mut item = item("success");
         item.tool_name = Some("bash".into());

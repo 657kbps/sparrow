@@ -331,6 +331,7 @@ impl Service {
             // The coordinator handles cancellation and persistence failures.
             Err(error) => PreparedToolCall::Rejected(ToolOutput {
                 structured: None,
+                line_ranges: vec![],
                 text: logging::redact(&error.to_string()),
                 is_error: true,
                 images: vec![],
@@ -464,6 +465,7 @@ impl Service {
             Ok(output) => output,
             Err(error) => ToolOutput {
                 structured: None,
+                line_ranges: vec![],
                 text: logging::redact(&error.to_string()),
                 is_error: true,
                 images: vec![],
@@ -509,6 +511,7 @@ impl Service {
         };
         message.images = if images { output.images } else { vec![] };
         message.structured = output.structured;
+        message.tool_line_ranges = output.line_ranges;
         message.is_error = output.is_error;
         message.finished_at = Some(now());
         active.session.select(&active.selection);
