@@ -11,13 +11,15 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod storage;
+
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -117,8 +119,12 @@ pub struct WorkspaceChange {
     pub to: String,
     pub baseline: String,
 }
+pub type Session = SessionRecord<Message, super::compaction::ContextCheckpoint>;
+
+/// Runtime history is a view; the store substitutes its single-body disk types.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Session {
+#[serde(bound(deserialize = "M: Deserialize<'de>, C: Deserialize<'de>"))]
+pub struct SessionRecord<M, C> {
     pub id: String,
     pub cwd: String,
     #[serde(default)]
@@ -137,7 +143,7 @@ pub struct Session {
     pub model: String,
     #[serde(rename = "thinkingLevel")]
     pub thinking_level: String,
-    pub messages: Vec<Message>,
+    pub messages: Vec<M>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -161,7 +167,7 @@ pub struct Session {
     pub compaction_details: Option<super::compaction::CompactionDetails>,
     /// The last checkpoint is the sole authority; earlier versions support rewind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub checkpoints: Vec<super::compaction::ContextCheckpoint>,
+    pub checkpoints: Vec<C>,
     #[serde(default)]
     pub context_generation: u64,
     #[serde(default)]
@@ -550,9 +556,9 @@ type WritePermit = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
 /// Saved sessions are JSON-lines files: a summary header on the first line and
 /// the whole session snapshot on the second. Listing reads only the headers, so
-/// it never parses conversation history. Files in retired formats carry a
-/// different extension and are left untouched and ignored.
-const SESSION_FORMAT_VERSION: u32 = 1;
+/// it never parses conversation history. Retired versions/extensions are left
+/// untouched and excluded from the catalog.
+const SESSION_FORMAT_VERSION: u32 = 3;
 const SESSION_EXTENSION: &str = "jsonl";
 const SESSION_FILE_SUFFIX: &str = ".jsonl";
 
@@ -576,11 +582,7 @@ impl SessionHeader {
     /// disagree with the record it summarizes.
     fn of(session: &Session) -> Self {
         Self {
-            format_version: if session.checkpoints.is_empty() {
-                SESSION_FORMAT_VERSION
-            } else {
-                2
-            },
+            format_version: SESSION_FORMAT_VERSION,
             id: session.id.clone(),
             cwd: session.cwd.clone(),
             owner: session.owner.clone(),
@@ -709,7 +711,10 @@ impl Store {
                 .directory
                 .join(format!("{}.{SESSION_EXTENSION}", session.id)),
             SessionHeader::of(session),
-            session.clone(),
+            {
+                let snapshot = session.clone();
+                move || Ok(snapshot)
+            },
             cancel,
             self.shutdown.as_ref(),
             Some(permit.clone()),
@@ -727,22 +732,6 @@ impl Store {
             .await?;
         }
         Ok(())
-    }
-    /// Version-bound diagnostic checkpoint, never loaded as long-lived history
-    /// or automatically replayed (an interrupted tool may already have effects).
-    pub async fn save_run(&self, id: &str, run: &rig_agent::run::AgentRun) -> Result<()> {
-        uuid::Uuid::parse_str(id).context("Invalid session ID")?;
-        let permit = self.write_permit().await?;
-        let directory = self.directory.join("runs");
-        tokio::fs::create_dir_all(&directory).await?;
-        atomic_json_guarded(
-            &directory.join(format!("{id}.json")),
-            json!({"formatVersion":1,"rigVersion":"0.44.0","sessionId":id,"run":run}),
-            None,
-            self.shutdown.as_ref(),
-            Some(permit),
-        )
-        .await
     }
     // Order the read with saves too: an abandoned worker may still be committing
     // history. Updating a title must preserve it and not move the latest pointer.
@@ -762,7 +751,7 @@ impl Store {
         atomic_session_guarded(
             &self.directory.join(format!("{id}.{SESSION_EXTENSION}")),
             SessionHeader::of(&session),
-            session,
+            move || Ok(session),
             None,
             self.shutdown.as_ref(),
             Some(permit),
@@ -1050,7 +1039,7 @@ async fn atomic_json_guarded<T: Serialize + Send + 'static>(
 }
 /// One JSON value per line: the summary header, then the session snapshot.
 /// The header stays small and independent so listing never decodes history.
-async fn atomic_session_guarded<T: Serialize + Send + 'static>(
+async fn atomic_session_guarded<T: FnOnce() -> Result<Session> + Send + 'static>(
     path: &Path,
     header: SessionHeader,
     snapshot: T,
@@ -1061,6 +1050,7 @@ async fn atomic_session_guarded<T: Serialize + Send + 'static>(
     atomic_write_guarded(path, cancel, shutdown, permit, move |writer| {
         serde_json::to_writer(&mut *writer, &header)?;
         writer.write_all(b"\n")?;
+        let snapshot = storage::StoredSession::encode(snapshot()?)?;
         serde_json::to_writer(&mut *writer, &snapshot)?;
         writer.write_all(b"\n")?;
         Ok(())
@@ -1162,24 +1152,18 @@ pub fn repair_calls(session: &mut Session, interrupted_at: u64) {
         index += 1;
     }
 }
-fn read_snapshot(path: &Path) -> Result<Session> {
+pub(super) fn read_snapshot(path: &Path) -> Result<Session> {
     let file = std::fs::File::open(path).context("Cannot read saved session")?;
     let mut reader = std::io::BufReader::new(file);
     let header = read_header_line(&mut reader)?;
     ensure!(
-        matches!(header.format_version, 1 | 2),
-        "Unsupported session format version"
+        header.format_version == SESSION_FORMAT_VERSION,
+        "Unsupported session format version; start a new session"
     );
-    let session: Session = serde_json::from_reader(reader).context("Invalid session snapshot")?;
+    let snapshot: storage::StoredSession =
+        serde_json::from_reader(reader).context("Invalid session snapshot")?;
+    let session = snapshot.decode().context("Invalid session snapshot")?;
     ensure!(session.id == header.id, "Invalid session identity");
-    ensure!(
-        session
-            .messages
-            .iter()
-            .filter_map(|message| message.provider_state.as_ref())
-            .all(|state| state.format_version == 1),
-        "This session contains unsupported legacy provider state. Start a new session; the original history was not modified."
-    );
     Ok(session)
 }
 /// Read only the summary line, never the snapshot behind it.
@@ -1221,7 +1205,7 @@ fn scan_headers(directory: &Path) -> Result<Vec<SessionHeader>> {
         let Ok(header) = read_header(&entry.path()) else {
             continue;
         };
-        if header.id == id && matches!(header.format_version, 1 | 2) {
+        if header.id == id && header.format_version == SESSION_FORMAT_VERSION {
             headers.push(header);
         }
     }
@@ -1398,7 +1382,22 @@ mod tests {
         let mut writer = Box::pin(atomic_session_guarded(
             &path,
             SessionHeader::of(session),
-            snapshot,
+            move || {
+                snapshot
+                    .started
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(std::thread::current().id())
+                    .unwrap();
+                snapshot
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))?;
+                Ok(snapshot.value)
+            },
             None,
             store.shutdown.as_ref(),
             Some(permit),
@@ -1766,21 +1765,15 @@ mod tests {
         let mut first = Session::new(home.path(), &selection, String::new());
         first.messages.push(Message::user("first".into()));
         store.save(&first).await.unwrap();
-        store
-            .save_run(&first.id, &rig_agent::run::AgentRun::new("first"))
-            .await
-            .unwrap();
         let checkpoint = store
             .directory
             .join("runs")
             .join(format!("{}.json", first.id));
-        assert!(checkpoint.exists());
         assert!(
-            store
-                .save_run("../unsafe", &rig_agent::run::AgentRun::new("bad"))
-                .await
-                .is_err()
+            !checkpoint.exists(),
+            "Runtime history must not be saved a second time"
         );
+        assert!(store.delete("../unsafe").await.is_err());
         let mut second = Session::new(home.path(), &selection, String::new());
         second.messages.push(Message::user("second".into()));
         store.save(&second).await.unwrap();
@@ -1848,9 +1841,11 @@ mod tests {
         store.delete(&session.id).await.unwrap();
     }
     #[tokio::test]
-    async fn legacy_provider_state_is_rejected_without_rewriting_history() {
+    async fn invalid_provider_state_is_rejected_without_overwriting_history() {
         let home = tempfile::tempdir().unwrap();
         let (store, mut session) = store_fixture(home.path()).await;
+        let path = store.directory.join(format!("{}.jsonl", session.id));
+        let before = tokio::fs::read(&path).await.unwrap();
         let mut assistant = Message::assistant();
         assistant.finished_at = Some(now());
         assistant.provider_state = Some(crate::core::model::ProviderState {
@@ -1861,17 +1856,13 @@ mod tests {
             items: vec![json!({"type":"reasoning","encrypted_content":"old-private-state"})],
         });
         session.messages.push(assistant);
-        store.save(&session).await.unwrap();
-        let path = store.directory.join(format!("{}.jsonl", session.id));
-        let before = tokio::fs::read(&path).await.unwrap();
         assert!(
             store
-                .load(Some(&session.id))
+                .save(&session)
                 .await
-                .err()
-                .unwrap()
+                .unwrap_err()
                 .to_string()
-                .contains("unsupported legacy provider state")
+                .contains("Unsupported provider state")
         );
         assert_eq!(tokio::fs::read(path).await.unwrap(), before);
     }
@@ -1905,7 +1896,7 @@ mod tests {
         let text = std::str::from_utf8(&before).unwrap();
         let (header, snapshot) = text.split_once('\n').unwrap();
         let header: Value = serde_json::from_str(header).unwrap();
-        assert_eq!(header["formatVersion"], 1);
+        assert_eq!(header["formatVersion"], SESSION_FORMAT_VERSION);
         assert_eq!(header["title"], "hello");
         assert_eq!(header["updatedAt"], session.last_activity_at());
         let value: Value = serde_json::from_str(snapshot).unwrap();
@@ -2033,6 +2024,32 @@ mod tests {
             Some(0),
             "zero is a real report, not unknown"
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_both_retired_jsonl_versions_without_listing_or_rewriting_them() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, session) = store_fixture(home.path()).await;
+        let path = store.directory.join(format!("{}.jsonl", session.id));
+        for version in [1, 2] {
+            let mut header = SessionHeader::of(&session);
+            header.format_version = version;
+            let bytes = format!(
+                "{}\n{}\n",
+                serde_json::to_string(&header).unwrap(),
+                serde_json::to_string(&session).unwrap()
+            )
+            .into_bytes();
+            std::fs::write(&path, &bytes).unwrap();
+            let error = store.load(Some(&session.id)).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Unsupported session format version")
+            );
+            assert!(store.list().await.unwrap().is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[tokio::test]

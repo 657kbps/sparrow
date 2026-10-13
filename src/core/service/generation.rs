@@ -83,12 +83,7 @@ impl Service {
         loop {
             ensure!(!cancel.is_cancelled(), "Generation cancelled");
             match run.next_step()? {
-                AgentRunStep::Done(_) => {
-                    let data = self.shared.data.lock().await;
-                    let active = data.as_ref().context("Agent unavailable")?;
-                    active.store.save_run(&active.session.id, &run).await?;
-                    return Ok(());
-                }
+                AgentRunStep::Done(_) => return Ok(()),
                 AgentRunStep::CallModel { turn, .. } => {
                     {
                         let mut data = self.shared.data.lock().await;
@@ -232,7 +227,6 @@ impl Service {
                         .save(&active.session)
                         .await
                         .context("Cannot save model response before executing tools")?;
-                    active.store.save_run(&active.session.id, &run).await?;
                     self.emit_message(at, &active.session.messages[at]);
                     self.changed();
                 }
@@ -323,7 +317,6 @@ impl Service {
                         })
                         .collect();
                     run.tool_results(results)?;
-                    active.store.save_run(&active.session.id, &run).await?;
                 }
             }
         }

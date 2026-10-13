@@ -11,7 +11,7 @@
 TUI / ACP 适配层 → Service → Rig AgentRun
                  ├─ CallModel → 统一模型服务 → Rig Provider
                  ├─ CallTools → Sparrow 工具协调器 → 权限 / 文件 / 命令 / MCP
-                 └─ Done → 保存会话及运行检查点
+                 └─ Done → 结束运行（消息和工具结果已保存）
 ```
 
 - `core/model.rs`：对话、工作目录、当前指令和工具目录的应用层投影；上下文估算；标题、压缩和其他辅助请求。
@@ -20,7 +20,7 @@ TUI / ACP 适配层 → Service → Rig AgentRun
 - `core/service/generation.rs`：执行 `AgentRunStep` 的 IO 薄驱动。调用模型、执行工具、结束运行均由 Rig 的状态机决定，驱动不通过工具数量自行决定是否继续生成。
 - `core/service/tool_coordinator.rs`：保留整批审批、文件冲突顺序、独立工具并发、取消和持久化失败后的安全收尾。
 - `core/auth.rs`：Rig ChatGPT Authenticator 的产品生命周期包装，包括私有缓存、跨进程锁、原子提交和错误脱敏。
-- `core/session.rs`：长期会话的唯一权威来源；另存运行检查点。
+- `core/session.rs`：长期会话的唯一权威来源；`core/session/storage.rs` 实现单份消息及引用化存储。
 
 ### 为什么使用 AgentRun 薄驱动
 
@@ -83,14 +83,16 @@ TUI / ACP 适配层 → Service → Rig AgentRun
 
 ## 会话和检查点
 
-长期会话仍采用 Sparrow 的 `Session` / `Message`：文本、调用、结果、图片和结构化内容属于对话；目录变化、审批、显示文本、时间、错误、usage 等属于产品数据。
-Rig 接受的供应商消息保存在版本为 1 的 `provider_state` 中，包含 canonical blocks、origin 和 native payload，以保留推理签名/加密内容。
-回放还要求目录名称、Rig Provider 配置、协议、端点/账户来源和模型相同。切换来源或模型不会发送原供应商的私有状态。
-流中的文本只用于临时展示；正常完成后保存的 Provider 消息用于后续请求。
+会话文件采用版本 3：第一行为目录元数据，第二行为 `payloads` 加 `record` 的单份快照。每条消息只有 `metadata` 和按角色区分的 `body`，不再同时保存扁平 assistant 正文及完整 `provider_state`。
 
-`AgentRun` 的序列化状态另外放在会话目录的 `runs/<session-id>.json`，标记 `rigVersion: "0.44.0"`。这是版本绑定的运行诊断检查点，不是长期会话格式。
-它不会自动加载或跨版本恢复，也不会自动重新执行中断的工具。重新打开会话仍由 Sparrow 修复未完成调用，避免重复副作用。
-未来升级 Rig 时，长期 Provider 消息格式也需要显式迁移或拒绝；不能假设其 serde 格式天然稳定。
+完成的 assistant 消息保存可逆编码的 Rig head（canonical blocks、origin、stop、native fingerprint 和原生字段）。canonical 与 native 中重复的文本、推理、图片及紧凑 JSON 工具参数引用同一会话内负载；加载时还原完整 Rig 对象及 Sparrow 的运行时显示视图。中断增量或显示内容确实不同时，仅保存差异。无原生状态的消息保存规范消息体。
+
+压缩检查点通过消息 ID 引用已保留的用户消息；截断文本、图片省略等作为视图差异，摘要和远程压缩密文作为新内容。历史检查点仍支持回退。保存时只收集当前消息及所有剩余检查点使用的负载。
+
+回放仍要求目录名称、Rig Provider 配置、协议、端点/账户来源和模型相同。切换来源或模型不会发送原供应商的私有状态。Sparrow 不实现供应商编解码器，引用编码只属于存储层。
+
+不再生成 `runs/<session-id>.json`：`AgentRun` 是运行时状态，其完整历史既不用于恢复，也不应作为第二份会话保存。重新打开会话仍由 Sparrow 修复未完成调用，避免重复副作用。
+版本 1、2 会话明确拒绝加载并从列表排除，不迁移、不覆盖、不自动删除。格式细节见 [会话存储](session-storage.md)。未来升级 Rig 时仍需显式处理格式版本；不能假设其 serde 格式天然稳定。
 
 ## 破坏性变更
 
@@ -98,7 +100,7 @@ Rig 接受的供应商消息保存在版本为 1 的 `provider_state` 中，包�
 - 删除 Provider / Model 的全部 `compat` 字段，以及 `config.json` 的 `toolGrammars`。旧字段和未知配置字段会报错，不自动改写文件。
 - 旧 `auth.json` 不自动迁移、不删除。请通过设备码重新登录 Rig。浏览器 PKCE 和手工粘贴授权码已删除。
 - Codex 配置必须使用新的完整端点前缀 `/backend-api/codex`。
-- 没有旧 Provider 回放状态的文本、工具和图片会话沿用原格式；带旧回放状态或旧 grammar 声明的会话明确拒绝加载，不静默丢失重要状态。
+- 会话格式统一升级至版本 3；所有版本 1、2 会话均拒绝加载，不需要兼容旧会话。
 - 删除自研 Chat / Responses / Codex 编解码器、SSE/专用 WebSocket/zstd 传输、JWT/设备码/PKCE/刷新算法和模型—工具决策循环。
 - 删除直接依赖 `async-openai`、`eventsource-stream`、`tokio-tungstenite`、`zstd`。依赖树中的 WebSocket crate 可能仍由 rmcp 引入，不代表保留旧模型传输。
 - 旧 wire 实现细节测试移除；保留工具、权限、MCP、工作目录、取消、压缩、持久化、TUI/RPC 测试，并迁移对新格式的断言。
@@ -112,7 +114,7 @@ Rig 接受的供应商消息保存在版本为 1 的 `provider_state` 中，包�
 - 无原生 grammar/custom tools、供应商 tool-search/additional-tools 注入、旧 Codex WebSocket 增量上下文或 zstd。
 - 结束事件及供应商字段接受范围由 Rig 发布版决定，不保留旧解析器的全部非标准别名或 finish-reason opt-out。
 - OAuth 本次只验证模拟服务，不依赖真实账号。其他供应商和自定义代理仍需验证其实际支持的 Rig 方言。
-- 运行检查点不提供崩溃后自动恢复；未完成工具必须保持“结果不确定”，不能自动再执行。
+- 不保存独立的 AgentRun 运行检查点；未完成工具必须保持“结果不确定”，不能自动再执行。
 
 ## 验证
 

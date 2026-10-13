@@ -82,16 +82,29 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
         .join(".local/share/sparrow/sessions")
         .join(&hash[..24])
         .join(format!("{session_id}.jsonl"));
-    let saved_text = std::fs::read_to_string(path).unwrap();
+    let saved_text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !path.parent().unwrap().join("runs").exists(),
+        "AgentRun must not duplicate saved history"
+    );
     // The first line is the summary header; the snapshot follows it.
     let snapshot = saved_text.split_once('\n').unwrap().1;
     let saved: Value = serde_json::from_str(snapshot).unwrap();
-    assert_eq!(saved["messages"].as_array().unwrap().len(), 3);
-    assert_eq!(saved["messages"][0]["text"], "record an effect");
-    assert_eq!(saved["messages"][1]["calls"][0]["id"], "effect-call");
-    assert_eq!(saved["messages"][2]["tool_call_id"], "effect-call");
-    assert!(saved["messages"][2]["finished_at"].is_number());
-    assert_eq!(saved["messages"][2]["is_error"], false);
+    let messages = &saved["record"]["messages"];
+    assert_eq!(messages.as_array().unwrap().len(), 3);
+    let text_ref = messages[0]["body"]["text"].as_u64().unwrap() as usize;
+    assert_eq!(saved["payloads"][text_ref], "record an effect");
+    assert_eq!(messages[1]["body"]["content"]["kind"], "native");
+    assert!(
+        saved["payloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "effect-call")
+    );
+    assert_eq!(messages[2]["body"]["call_id"], "effect-call");
+    assert!(messages[2]["metadata"]["finished_at"].is_number());
+    assert_eq!(messages[2]["body"]["is_error"], false);
 
     let mut resumed = Core::start(home.path()).await;
     resumed

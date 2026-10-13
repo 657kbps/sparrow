@@ -43,9 +43,11 @@ pub struct Source {
 }
 
 /// Copies contain only replacement context, never a transport body or UI transcript.
+pub type ContextCheckpoint = CheckpointRecord<Message>;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContextCheckpoint {
+pub struct CheckpointRecord<M> {
     pub format_version: u32,
     pub id: String,
     pub generation: u64,
@@ -53,7 +55,7 @@ pub struct ContextCheckpoint {
     pub strategy: Strategy,
     pub source: Source,
     pub covers_through_message_id: String,
-    pub replacement: Vec<Message>,
+    pub replacement: Vec<M>,
     pub estimated_context_tokens: u64,
     pub reference_context_revision: String,
     pub reference_commit: String,

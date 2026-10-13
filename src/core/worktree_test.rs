@@ -1306,7 +1306,7 @@ async fn concurrent_creations_use_distinct_names_and_share_the_catalog() {
 }
 
 #[tokio::test]
-async fn legacy_sessions_keep_ownership_activity_and_history_after_sharing() {
+async fn retired_sessions_are_rejected_without_rewriting_ownership_or_history() {
     let (home, repo, service, _, server) = repo_fixture("worktree").await;
     prompt(&service, "legacy task").await;
     let old = saved(home.path(), &repo).await;
@@ -1329,42 +1329,25 @@ async fn legacy_sessions_keep_ownership_activity_and_history_after_sharing() {
     let mut legacy = serde_json::to_value(&old).unwrap();
     legacy.as_object_mut().unwrap().remove("owner");
     std::fs::write(&path, format!("{header}\n{legacy}\n")).unwrap();
-    let restored = Store::new(home.path(), &repo)
-        .load(Some(&old.id))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(restored.owner, repo.to_string_lossy());
-    assert_eq!(restored.items(), old.items());
-    assert_eq!(restored.last_activity_at(), timestamp);
+    let before = std::fs::read(&path).unwrap();
+    let store = Store::new(home.path(), &repo);
+    assert!(
+        store
+            .load(Some(&old.id))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Unsupported session format version")
+    );
+    assert!(store.list().await.unwrap().is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     let written = std::fs::read_to_string(&path).unwrap();
     let snapshot = written.split_once('\n').unwrap().1;
     assert_eq!(
         serde_json::from_str::<Value>(snapshot.trim_end()).unwrap(),
         legacy
     );
-    service.call("session.new", json!({})).await.unwrap();
-    prompt(&service, "/worktree new task").await;
-    let target = PathBuf::from(state(&service).await.cwd);
-    let derived = Service::new(home.path().into(), target).unwrap();
-    initialize(&derived).await;
-    derived
-        .call("session.resume", json!({"id":old.id}))
-        .await
-        .unwrap();
-    assert_eq!(state(&derived).await.cwd, repo.to_string_lossy());
-    assert_eq!(state(&derived).await.items, old.items());
-    assert_eq!(
-        Store::new(home.path(), &repo)
-            .load(Some(&old.id))
-            .await
-            .unwrap()
-            .unwrap()
-            .last_activity_at(),
-        timestamp
-    );
     service.close().await.unwrap();
-    derived.close().await.unwrap();
     server.abort();
     let _ = server.await;
 }

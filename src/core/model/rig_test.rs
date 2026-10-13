@@ -235,6 +235,15 @@ async fn encrypted_reasoning_survives_save_and_is_isolated_by_model_and_provider
     let store = Store::new(home.path(), home.path());
     store.save(&session).await.unwrap();
     let mut restored = store.load(Some(&session.id)).await.unwrap().unwrap();
+    let before =
+        rig_backend::project(&request(&session, &selection, &provider), &provider).unwrap();
+    let after =
+        rig_backend::project(&request(&restored, &selection, &provider), &provider).unwrap();
+    assert_eq!(
+        serde_json::to_value(&before.chat_history).unwrap(),
+        serde_json::to_value(&after.chat_history).unwrap(),
+        "Storage must preserve exactly the Rig history used for native replay"
+    );
     restored.messages.push(Message::user("continue".into()));
     for scope in ["same", "model", "provider"] {
         if scope == "model" {
