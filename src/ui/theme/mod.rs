@@ -12,11 +12,26 @@ use std::sync::{LazyLock, RwLock};
 
 static PALETTE: LazyLock<RwLock<Palette>> = LazyLock::new(|| RwLock::new(Palette::default()));
 
-pub(super) fn initialize() -> std::io::Result<String> {
-    let mut palette = Palette::environment();
-    let result = query::detect(&mut palette);
-    *PALETTE.write().expect("palette lock poisoned") = palette;
-    result
+pub(super) fn initialize() -> std::io::Result<()> {
+    *PALETTE.write().expect("palette lock poisoned") = Palette::environment();
+    #[cfg(unix)]
+    query::send(
+        &mut std::io::stdout().lock(),
+        std::env::var_os("TMUX").is_some(),
+    )?;
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct ColorProbe(query::Probe);
+
+impl ColorProbe {
+    /// Apply late replies as well as immediate ones. Invalidate rendered text
+    /// when this returns true; terminal colors are not keyboard input.
+    pub fn apply(&mut self, body: &str) -> bool {
+        self.0
+            .apply(body, &mut PALETTE.write().expect("palette lock poisoned"))
+    }
 }
 
 fn color(role: Role, foreground: bool, palette: &Palette) -> Color {
@@ -24,7 +39,12 @@ fn color(role: Role, foreground: bool, palette: &Palette) -> Color {
     let rgb = match item.base {
         Base::Inherit => return color(role.parent(), foreground, palette),
         Base::Foreground if foreground && item.lightness == 0.0 => return Color::Reset,
-        Base::Background if !foreground && item.lightness == 0.0 => return Color::Reset,
+        Base::Background if !foreground && (item.lightness == 0.0 || palette.limit <= 16) => {
+            // With only ANSI colors available, an adjusted background cannot
+            // be approximated reliably from guessed/customized palette slots.
+            // Keep the terminal background rather than painting a tinted panel.
+            return Color::Reset;
+        }
         Base::Ansi(index) if item.lightness == 0.0 && usize::from(index) < palette.limit => {
             return Color::Indexed(index);
         }

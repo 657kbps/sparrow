@@ -54,6 +54,18 @@ fn approved_recipe_uses_nearest_palette_fallback() {
     ));
 }
 #[test]
+fn limited_palette_keeps_gray_text_neutral_and_panels_background_free() {
+    let palette = Palette {
+        limit: 8,
+        ..Palette::default()
+    };
+    assert_eq!(palette.output([127; 3]), Color::Indexed(7));
+    assert_eq!(color(Role::Path, true, &palette), Color::Indexed(7));
+    assert_eq!(color(Role::Input, false, &palette), Color::Reset);
+    assert_eq!(color(Role::User, false, &palette), Color::Reset);
+}
+
+#[test]
 fn compiled_recipes_match_the_approved_export() {
     use recipes::Base;
     let export: serde_json::Value = serde_json::from_str(include_str!("colors.json")).unwrap();

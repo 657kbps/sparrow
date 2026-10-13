@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use crossterm::{
@@ -25,6 +28,14 @@ use serde_json::json;
 #[path = "terminal_job_control.rs"]
 mod job_control;
 use job_control::JobControl;
+
+#[path = "terminal_responses.rs"]
+mod responses;
+use responses::{ColorResponses, Input};
+
+#[cfg(all(test, unix))]
+#[path = "terminal_palette_test.rs"]
+mod palette_tests;
 
 #[cfg(all(test, unix))]
 #[path = "terminal_job_control_test.rs"]
@@ -165,6 +176,24 @@ pub(crate) async fn run(
     result
 }
 
+fn route_input(
+    input: Vec<Input>,
+    colors: &mut super::theme::ColorProbe,
+    pending: &mut VecDeque<crossterm::event::Event>,
+    app: &mut App,
+) {
+    for item in input {
+        match item {
+            Input::Event(event) => pending.push_back(event),
+            Input::Color(body) => {
+                if colors.apply(&body) {
+                    app.cache.invalidate();
+                }
+            }
+        }
+    }
+}
+
 fn notify(integration: &Integration, notification: &Notification) {
     if let Err(error) = integration.notify(&mut std::io::stdout().lock(), notification) {
         // Notification failures must not stop the task or recursively notify errors.
@@ -198,19 +227,22 @@ async fn run_terminal(
     let mut terminal = ratatui::try_init()?;
     sync_title(&mut guard.integration, &app.state.session_title);
     execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
-    match super::theme::initialize() {
-        Ok(pending) => {
-            if !pending.is_empty() {
-                app.editor.insert_str(pending);
-            }
-        }
-        Err(error) => log(
+    // One input owner throughout startup and normal operation. The response
+    // adapter stays alive across SSH delays and suspend/resume; there is no
+    // probe timeout that can flush an unfinished OSC payload into the editor.
+    let mut colors = super::theme::ColorProbe::default();
+    let mut responses = ColorResponses::new(
+        std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some(),
+    );
+    let mut pending_events = VecDeque::new();
+    if let Err(error) = super::theme::initialize() {
+        log(
             Level::Warn,
             "Terminal palette unavailable; using fallback colors",
             json!({"error":error.to_string()}),
-        ),
+        );
     }
-    // Enable focus reports after palette probing, so its parser cannot consume them.
+    // Focus reports are independent of the color response adapter.
     // Report modified characters such as Ctrl+backtick distinctly.
     guard.enable_keyboard()?;
     log(Level::Info, "Terminal initialized", json!({}));
@@ -222,7 +254,26 @@ async fn run_terminal(
     git_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut git_cwd = app.state.cwd.clone();
     let mut git_task = Some(Box::pin(super::git::branch(git_cwd.clone())));
-    loop {
+    'terminal: loop {
+        while let Some(event) = pending_events.pop_front() {
+            // Raw mode disables ISIG, so Ctrl+Z is an input event. OSC
+            // terminators have already been consumed before any shortcuts.
+            if job_control::is_suspend_key(&event) {
+                if matches!(&event, crossterm::event::Event::Key(key)
+                    if key.kind == crossterm::event::KeyEventKind::Press)
+                {
+                    responses.reset();
+                    guard
+                        .suspend(&job_control, &mut terminal, &mut events)
+                        .await?;
+                }
+                continue;
+            }
+            guard.integration.handle_focus(&event);
+            if app.handle(event, commands) {
+                break 'terminal;
+            }
+        }
         app.drain_queue(commands);
         app.tick(std::time::Instant::now(), commands);
         if git_cwd != app.state.cwd {
@@ -247,22 +298,19 @@ async fn run_terminal(
             // Apply a ready focus change before a simultaneous core update.
             biased;
             _ = job_control.requested() => {
+                // The shell takes input ownership while stopped. Do not retain
+                // an unfinished frame whose tail it may consume in cooked mode.
+                responses.reset();
                 guard.suspend(&job_control, &mut terminal, &mut events).await?;
             },
             event = events.as_mut().expect("Active terminal event stream").next() => match event {
                 Some(Ok(event)) => {
-                    // Raw mode disables ISIG, so Ctrl+Z arrives as a key event
-                    // instead of a kernel SIGTSTP. Handle it before any overlays.
-                    if job_control::is_suspend_key(&event) {
-                        if matches!(&event, crossterm::event::Event::Key(key)
-                            if key.kind == crossterm::event::KeyEventKind::Press)
-                        {
-                            guard.suspend(&job_control, &mut terminal, &mut events).await?;
-                        }
-                        continue;
-                    }
-                    guard.integration.handle_focus(&event);
-                    if app.handle(event, commands) { break; }
+                    route_input(
+                        responses.push(event, Instant::now()),
+                        &mut colors,
+                        &mut pending_events,
+                        app,
+                    );
                 },
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
@@ -300,7 +348,9 @@ async fn run_terminal(
                     git_task = Some(Box::pin(super::git::branch(git_cwd.clone())));
                 }
             },
-            _ = tick.tick() => {},
+            _ = tick.tick() => {
+                route_input(responses.expire(Instant::now()), &mut colors, &mut pending_events, app);
+            },
         }
     }
     Ok(())

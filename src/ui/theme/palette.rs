@@ -57,8 +57,10 @@ impl Palette {
         let color = std::env::var("COLORTERM")
             .unwrap_or_default()
             .to_lowercase();
-        palette.truecolor = matches!(color.as_str(), "truecolor" | "24bit");
-        let term = std::env::var("TERM").unwrap_or_default();
+        let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
+        // SSH normally forwards TERM but not COLORTERM. A *-direct terminfo
+        // entry is an explicit RGB hint too; xterm-256color alone is not.
+        palette.truecolor = supports_truecolor(&term, &color);
         palette.limit = if palette.truecolor || term.contains("256") {
             256
         } else {
@@ -71,17 +73,36 @@ impl Palette {
         if self.truecolor {
             return Color::Rgb(rgb[0], rgb[1], rgb[2]);
         }
+        // Keep derived gray UI colors neutral on limited palettes. Weighted
+        // RGB distance alone maps middle gray to ANSI yellow when only eight
+        // colors are available. Do not tint the logo/path as a side effect of
+        // missing SSH capability hints or an unanswered palette query.
+        let neutral = is_neutral(rgb);
+        let has_neutral = self
+            .colors
+            .iter()
+            .take(self.limit)
+            .any(|color| is_neutral(*color));
         let nearest = self
             .colors
             .iter()
             .take(self.limit)
             .enumerate()
+            .filter(|(_, color)| !neutral || !has_neutral || is_neutral(**color))
             .min_by(|(_, left), (_, right)| {
                 distance(rgb, **left).total_cmp(&distance(rgb, **right))
             })
             .map_or(0, |(index, _)| index);
         Color::Indexed(nearest as u8)
     }
+}
+
+fn supports_truecolor(term: &str, colorterm: &str) -> bool {
+    matches!(colorterm, "truecolor" | "24bit") || term.ends_with("-direct")
+}
+
+fn is_neutral(rgb: Rgb) -> bool {
+    rgb.iter().max().unwrap() - rgb.iter().min().unwrap() <= 12
 }
 
 fn distance(left: Rgb, right: Rgb) -> f64 {
@@ -107,4 +128,18 @@ pub fn adjust(rgb: Rgb, amount: f64) -> Rgb {
         };
         value.clamp(0.0, 255.0).floor() as u8
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_term_is_a_hint_not_a_truecolor_guarantee() {
+        assert!(!supports_truecolor("xterm-256color", ""));
+        assert!(supports_truecolor("xterm-direct", ""));
+        assert!(supports_truecolor("screen-256color", "truecolor"));
+        assert!(supports_truecolor("xterm", "24bit"));
+        assert!(!supports_truecolor("xterm", ""));
+    }
 }
