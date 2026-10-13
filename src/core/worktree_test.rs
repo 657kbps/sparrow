@@ -1748,3 +1748,39 @@ done
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn branch_request_truncates_long_input_and_includes_trailing_prompt() {
+    let (_home, _repo, service, mock, server) = repo_fixture("worktree").await;
+    let long_req = format!("/worktree 任务需求：{}", "详细长指令".repeat(200));
+    prompt(&service, &long_req).await;
+
+    let requests = mock.requests.lock().await;
+    let branch_request = requests
+        .iter()
+        .find(|req| {
+            req["messages"][1]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("<requirement>"))
+        })
+        .unwrap();
+
+    let content = branch_request["messages"][1]["content"].as_str().unwrap();
+    let start = content.find("<requirement>\n").unwrap() + "<requirement>\n".len();
+    let end = content.find("\n</requirement>").unwrap();
+    let requirement_text = &content[start..end];
+    assert_eq!(requirement_text.chars().count(), 800);
+    assert!(content.contains("\n</requirement>\n\nGenerate a 2-3 word lowercase git branch name"));
+
+    let system_instructions = branch_request["messages"][0]["content"][0]["text"]
+        .as_str()
+        .or_else(|| branch_request["messages"][0]["content"].as_str())
+        .unwrap();
+    assert!(system_instructions.contains("Examples:"));
+    assert!(system_instructions.contains("implement-oauth-login"));
+    drop(requests);
+
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
