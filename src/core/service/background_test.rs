@@ -19,6 +19,18 @@ async fn fixture(
     Arc<tokio::sync::Mutex<Vec<Value>>>,
     tokio::task::JoinHandle<()>,
 ) {
+    fixture_with_config(permission, json!({})).await
+}
+
+async fn fixture_with_config(
+    permission: Value,
+    overrides: Value,
+) -> (
+    tempfile::TempDir,
+    Service,
+    Arc<tokio::sync::Mutex<Vec<Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
     let home = tempfile::tempdir().unwrap();
     let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let capture = requests.clone();
@@ -50,19 +62,43 @@ async fn fixture(
     tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
         .await
         .unwrap();
+    let mut config = json!({
+        "defaultProvider":"test","defaultModel":"inherited-model","permission":permission,
+        "compaction":{"reserveTokens":1024,"keepRecentTokens":512}
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(overrides.as_object().unwrap().clone());
     tokio::fs::write(
         home.path().join(".config/sparrow/config.json"),
-        serde_json::to_vec(&json!({
-            "defaultProvider":"test","defaultModel":"inherited-model","permission":permission,
-            "compaction":{"reserveTokens":1024,"keepRecentTokens":512}
-        }))
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .await
+    .unwrap();
+    let model = |id: &str, name: &str| json!({"id":id,"name":name,"reasoning":false,"contextWindow":100000,"maxTokens":4096});
+    tokio::fs::write(
+        home.path().join(".config/sparrow/models.json"),
+        serde_json::to_vec(&json!({"providers":{
+            "test":{
+                "api":"openai-completions","baseUrl":url,"models":[
+                    model("inherited-model", "Inherited"),
+                    model("selected-model", "Selected"),
+                    model("subagent-model", "Subagent"),
+                    model("ambiguous-model", "Ambiguous")
+                ]
+            },
+            "other":{
+                "api":"openai-completions","baseUrl":url,"models":[
+                    model("other-model", "Other"),
+                    model("ambiguous-model", "Other ambiguous")
+                ]
+            }
+        }}))
         .unwrap(),
     )
     .await
     .unwrap();
-    tokio::fs::write(home.path().join(".config/sparrow/models.json"), serde_json::to_vec(&json!({"providers":{"test":{
-        "api":"openai-completions","baseUrl":url,"models":[{"id":"inherited-model","name":"Inherited","reasoning":false,"contextWindow":100000,"maxTokens":4096}]
-    }}})).unwrap()).await.unwrap();
     let service = Service::new(home.path().into(), home.path().into()).unwrap();
     service
         .execute(Operation::Initialize { resume: false })
@@ -245,6 +281,504 @@ async fn subagent_inherits_environment_not_history_and_keeps_parent_latest_point
     assert!(service.state().await.unwrap().background_tasks.is_empty());
     service.close().await.unwrap();
     server.abort();
+}
+
+async fn spawn_and_wait(service: &Service, args: Value) -> String {
+    let launch = dispatch(service, "spawn_agent", args).await;
+    assert!(!launch.is_error, "{}", launch.text);
+    let id = json(&launch.text)["id"].as_str().unwrap().to_owned();
+    let done = tool(service, "wait_agent", json!({"ids":[id],"timeout_ms":5000})).await;
+    assert_eq!(done["tasks"][0]["status"], "completed", "{done}");
+    id
+}
+
+async fn enable_test_model_reasoning(home: &Path) {
+    let path = home.join(".config/sparrow/models.json");
+    let mut models: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    for model in models["providers"]["test"]["models"]
+        .as_array_mut()
+        .unwrap()
+    {
+        model["reasoning"] = json!(true);
+    }
+    tokio::fs::write(path, serde_json::to_vec(&models).unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn configured_subagent_model_is_sent_for_general_and_model_less_profiles() {
+    for (reference, expected, expected_name) in [
+        ("test/subagent-model", "subagent-model", "Subagent"),
+        ("test/subagent-model/off", "subagent-model", "Subagent"),
+        ("other/other-model", "other-model", "Other"),
+        // Qualified references remain valid even when the bare ID is ambiguous.
+        (
+            "other/ambiguous-model",
+            "ambiguous-model",
+            "Other ambiguous",
+        ),
+    ] {
+        let (home, service, requests, server) =
+            fixture_with_config(json!({"*":"allow"}), json!({"subagentModel":reference})).await;
+        enable_test_model_reasoning(home.path()).await;
+        let directory = home.path().join(".config/sparrow/agents");
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        tokio::fs::write(
+            directory.join("helper.md"),
+            "---\nname: helper\ndescription: Help with tasks\n---\nUse the configured default model.",
+        )
+        .await
+        .unwrap();
+        service.execute(Operation::Reload).await.unwrap();
+        service
+            .execute(Operation::SetModel("test/selected-model".into()))
+            .await
+            .unwrap();
+        service
+            .execute(Operation::SetThinking("high".into()))
+            .await
+            .unwrap();
+        let parent = service.state().await.unwrap();
+        let mut ids = Vec::new();
+        for args in [
+            json!({"message":"answer"}),
+            json!({"message":"answer","agent_type":"general"}),
+            json!({"message":"answer","agent_type":"helper"}),
+        ] {
+            let id = spawn_and_wait(&service, args).await;
+            assert_eq!(
+                service.task_state(&id).await.unwrap().model_name,
+                expected_name,
+                "{reference}"
+            );
+            ids.push(id);
+        }
+        {
+            let bodies = requests.lock().await;
+            assert_eq!(bodies.len(), 3, "{reference}");
+            for (body, effort) in bodies.iter().zip(["none", "none", "high"]) {
+                assert_eq!(body["model"], expected, "{reference}: {body}");
+                if reference.starts_with("test/") {
+                    // No suffix means off for general agents, not parent inheritance.
+                    // Model-less custom profiles retain parent thinking instead.
+                    assert_eq!(body["reasoning_effort"], effort, "{reference}: {body}");
+                }
+            }
+        }
+        assert_eq!(service.state().await.unwrap().model_name, parent.model_name);
+        assert_eq!(service.state().await.unwrap().session_id, parent.session_id);
+        assert_eq!(
+            service.state().await.unwrap().thinking_level,
+            parent.thinking_level
+        );
+        service
+            .start_job(Job::Prompt("parent answer".into()))
+            .await
+            .unwrap();
+        until(async || !service.state().await.unwrap().busy).await;
+        assert_eq!(requests.lock().await[3]["model"], "selected-model");
+        assert_eq!(requests.lock().await[3]["reasoning_effort"], "high");
+
+        // A continued child keeps its selection, not the parent's new selection
+        // or a newly changed subagent default.
+        service
+            .execute(Operation::SetModel("test/inherited-model".into()))
+            .await
+            .unwrap();
+        {
+            let mut data = service.shared.data.lock().await;
+            let active = data.as_mut().unwrap();
+            let mut config = serde_json::to_value(&active.config).unwrap();
+            config["subagentModel"] = json!("test/selected-model");
+            active.config = serde_json::from_value(config).unwrap();
+        }
+        tool(
+            &service,
+            "send_input",
+            json!({"id":ids[0],"message":"follow up"}),
+        )
+        .await;
+        let done = tool(
+            &service,
+            "wait_agent",
+            json!({"ids":[ids[0]],"timeout_ms":5000}),
+        )
+        .await;
+        assert_eq!(done["tasks"][0]["status"], "completed");
+        let bodies = requests.lock().await;
+        assert_eq!(bodies.len(), 5);
+        assert_eq!(bodies[4]["model"], expected, "{reference}");
+        if reference.starts_with("test/") {
+            assert_eq!(bodies[4]["reasoning_effort"], "none", "{reference}");
+        }
+        assert!(bodies[4].to_string().contains("follow up"));
+        drop(bodies);
+        let fresh = spawn_and_wait(&service, json!({"message":"fresh child"})).await;
+        assert_eq!(requests.lock().await[5]["model"], "selected-model");
+        assert_eq!(requests.lock().await[5]["reasoning_effort"], "none");
+        assert_ne!(fresh, ids[0]);
+        assert_eq!(service.state().await.unwrap().model_name, "Inherited");
+        service.close().await.unwrap();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn configured_thinking_only_applies_to_general_subagents() {
+    let (home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    enable_test_model_reasoning(home.path()).await;
+    tokio::fs::write(
+        home.path().join(".config/sparrow/config.json"),
+        serde_json::to_vec(&json!({
+            "defaultProvider":"test", "defaultModel":"inherited-model", "permission":{"*":"allow"},
+            "subagentModel":"test/subagent-model/high"
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let directory = home.path().join(".config/sparrow/agents");
+    tokio::fs::create_dir_all(&directory).await.unwrap();
+    tokio::fs::write(
+        directory.join("helper.md"),
+        "---\nname: helper\n---\nHelp with tasks.",
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(
+        directory.join("reviewer.md"),
+        "---\nname: reviewer\nthinking: low\n---\nReview code.",
+    )
+    .await
+    .unwrap();
+    service.execute(Operation::Reload).await.unwrap();
+    let parent = service.state().await.unwrap();
+    let mut ids = Vec::new();
+    for args in [
+        json!({"message":"answer"}),
+        json!({"message":"answer","agent_type":"general"}),
+        json!({"message":"answer","agent_type":"helper"}),
+        json!({"message":"answer","agent_type":"reviewer"}),
+    ] {
+        ids.push(spawn_and_wait(&service, args).await);
+    }
+    {
+        let bodies = requests.lock().await;
+        assert_eq!(bodies.len(), 4);
+        for (body, effort) in bodies.iter().zip(["high", "high", "none", "low"]) {
+            assert_eq!(body["model"], "subagent-model");
+            assert_eq!(body["reasoning_effort"], effort);
+        }
+    }
+    // Continuing a child preserves both its selected model and suffix thinking.
+    tool(
+        &service,
+        "send_input",
+        json!({"id":ids[0],"message":"follow up"}),
+    )
+    .await;
+    let done = tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[ids[0]],"timeout_ms":5000}),
+    )
+    .await;
+    assert_eq!(done["tasks"][0]["status"], "completed");
+    assert_eq!(requests.lock().await[4]["model"], "subagent-model");
+    assert_eq!(requests.lock().await[4]["reasoning_effort"], "high");
+    let state = service.state().await.unwrap();
+    assert_eq!(state.model_name, parent.model_name);
+    assert_eq!(state.session_id, parent.session_id);
+    assert_eq!(state.thinking_level, "off");
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn configured_subagent_effort_value_encodes_high_with_custom_labels() {
+    let (home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    enable_test_model_reasoning(home.path()).await;
+    let config_path = home.path().join(".config/sparrow/config.json");
+    let mut config: Value =
+        serde_json::from_slice(&tokio::fs::read(&config_path).await.unwrap()).unwrap();
+    config["subagentModel"] = json!("test/subagent-model/high");
+    tokio::fs::write(&config_path, serde_json::to_vec(&config).unwrap())
+        .await
+        .unwrap();
+    let models_path = home.path().join(".config/sparrow/models.json");
+    let mut models: Value =
+        serde_json::from_slice(&tokio::fs::read(&models_path).await.unwrap()).unwrap();
+    let model = models["providers"]["test"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|model| model["id"] == "subagent-model")
+        .unwrap();
+    model["thinkingLevelMap"] = json!({"Thinking off":"off", "Thinking on":"high"});
+    tokio::fs::write(&models_path, serde_json::to_vec(&models).unwrap())
+        .await
+        .unwrap();
+    let directory = home.path().join(".config/sparrow/agents");
+    tokio::fs::create_dir_all(&directory).await.unwrap();
+    for (name, metadata) in [
+        ("helper", ""),
+        ("reviewer", "thinking: Thinking on\n"),
+        ("invalid", "thinking: high\n"),
+    ] {
+        tokio::fs::write(
+            directory.join(format!("{name}.md")),
+            format!("---\nname: {name}\n{metadata}---\nHelp with tasks."),
+        )
+        .await
+        .unwrap();
+    }
+    service.execute(Operation::Reload).await.unwrap();
+    let parent = service.state().await.unwrap();
+    {
+        let data = service.shared.data.lock().await;
+        assert_eq!(
+            data.as_ref().unwrap().config.subagent_model.as_deref(),
+            Some("test/subagent-model/high")
+        );
+    }
+    for (args, expected_label) in [
+        (json!({"message":"answer"}), "Thinking on"),
+        (
+            json!({"message":"answer", "agent_type":"general"}),
+            "Thinking on",
+        ),
+        (
+            json!({"message":"answer", "agent_type":"helper"}),
+            "Thinking off",
+        ),
+        (
+            json!({"message":"answer", "agent_type":"reviewer"}),
+            "Thinking on",
+        ),
+    ] {
+        let id = spawn_and_wait(&service, args).await;
+        let child = service.task_state(&id).await.unwrap();
+        assert_eq!(child.model_name, "Subagent");
+        assert_eq!(child.thinking_level, expected_label);
+    }
+    {
+        let bodies = requests.lock().await;
+        assert_eq!(bodies.len(), 4);
+        for (body, effort) in bodies.iter().zip(["high", "high", "none", "high"]) {
+            assert_eq!(body["model"], "subagent-model");
+            assert_eq!(body["reasoning_effort"], effort, "{body}");
+        }
+    }
+    // Profile thinking still accepts internal labels, not optional-model effort values.
+    let rejected = dispatch(
+        &service,
+        "spawn_agent",
+        json!({"message":"answer", "agent_type":"invalid"}),
+    )
+    .await;
+    assert!(rejected.is_error, "{}", rejected.text);
+    assert_eq!(requests.lock().await.len(), 4);
+    let state = service.state().await.unwrap();
+    assert_eq!(state.session_id, parent.session_id);
+    assert_eq!(state.model_name, parent.model_name);
+    assert_eq!(state.thinking_level, parent.thinking_level);
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn absent_null_and_blank_subagent_models_inherit_current_session_selection() {
+    for overrides in [
+        json!({}),
+        json!({"subagentModel":null}),
+        json!({"subagentModel":""}),
+        json!({"subagentModel":" \t\n "}),
+    ] {
+        let (home, service, requests, server) =
+            fixture_with_config(json!({"*":"allow"}), overrides.clone()).await;
+        enable_test_model_reasoning(home.path()).await;
+        let directory = home.path().join(".config/sparrow/agents");
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        tokio::fs::write(
+            directory.join("helper.md"),
+            "---\nname: helper\n---\nInherit the current session selection.",
+        )
+        .await
+        .unwrap();
+        service.execute(Operation::Reload).await.unwrap();
+        service
+            .execute(Operation::SetModel("test/selected-model".into()))
+            .await
+            .unwrap();
+        service
+            .execute(Operation::SetThinking("high".into()))
+            .await
+            .unwrap();
+        for args in [
+            json!({"message":"answer"}),
+            json!({"message":"answer","agent_type":"general"}),
+            json!({"message":"answer","agent_type":"helper"}),
+        ] {
+            spawn_and_wait(&service, args).await;
+        }
+        let bodies = requests.lock().await;
+        assert_eq!(bodies.len(), 3);
+        for body in bodies.iter() {
+            assert_eq!(body["model"], "selected-model", "{overrides}: {body}");
+            assert_eq!(body["reasoning_effort"], "high", "{overrides}: {body}");
+        }
+        drop(bodies);
+        assert_eq!(service.state().await.unwrap().model_name, "Selected");
+        assert_eq!(service.state().await.unwrap().thinking_level, "high");
+        service.close().await.unwrap();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn bare_and_malformed_subagent_models_are_rejected_on_load_and_reload() {
+    for reference in [
+        "subagent-model",
+        "other-model",
+        "ambiguous-model",
+        "test/",
+        "/subagent-model",
+        "test/subagent-model/",
+        "test/subagent-model/high/extra",
+    ] {
+        let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
+        let path = home.path().join(".config/sparrow/config.json");
+        let mut config: Value =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        config["subagentModel"] = json!(reference);
+        tokio::fs::write(&path, serde_json::to_vec(&config).unwrap())
+            .await
+            .unwrap();
+        let parent = service.state().await.unwrap();
+        assert!(
+            service.execute(Operation::Reload).await.is_err(),
+            "{reference}"
+        );
+        assert_eq!(service.state().await.unwrap().model_name, parent.model_name);
+        assert_eq!(service.state().await.unwrap().session_id, parent.session_id);
+        service.close().await.unwrap();
+        let loaded = Service::new(home.path().into(), home.path().into()).unwrap();
+        assert!(
+            loaded
+                .execute(Operation::Initialize { resume: false })
+                .await
+                .is_err(),
+            "{reference}"
+        );
+        loaded.close().await.unwrap();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn stale_subagent_models_are_disabled_on_load_and_reload() {
+    for reference in ["test/missing-model/high", "missing/subagent-model"] {
+        let (home, service, requests, server) =
+            fixture_with_config(json!({"*":"allow"}), json!({"subagentModel":reference})).await;
+        let id = spawn_and_wait(&service, json!({"message":"answer"})).await;
+        assert_eq!(
+            service.task_state(&id).await.unwrap().model_name,
+            "Inherited"
+        );
+        assert_eq!(requests.lock().await[0]["model"], "inherited-model");
+        service
+            .execute(Operation::SetModel("test/selected-model".into()))
+            .await
+            .unwrap();
+        service.execute(Operation::Reload).await.unwrap();
+        spawn_and_wait(&service, json!({"message":"answer","agent_type":"general"})).await;
+        assert_eq!(requests.lock().await[1]["model"], "selected-model");
+        assert_eq!(service.state().await.unwrap().model_name, "Selected");
+        // Also disable a previously valid default when its model disappears.
+        let config_path = home.path().join(".config/sparrow/config.json");
+        let mut config: Value =
+            serde_json::from_slice(&tokio::fs::read(&config_path).await.unwrap()).unwrap();
+        config["subagentModel"] = json!("test/subagent-model");
+        tokio::fs::write(&config_path, serde_json::to_vec(&config).unwrap())
+            .await
+            .unwrap();
+        service.execute(Operation::Reload).await.unwrap();
+        spawn_and_wait(&service, json!({"message":"answer"})).await;
+        assert_eq!(requests.lock().await[2]["model"], "subagent-model");
+        let models_path = home.path().join(".config/sparrow/models.json");
+        let mut models: Value =
+            serde_json::from_slice(&tokio::fs::read(&models_path).await.unwrap()).unwrap();
+        models["providers"]["test"]["models"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|model| model["id"] != "subagent-model");
+        tokio::fs::write(&models_path, serde_json::to_vec(&models).unwrap())
+            .await
+            .unwrap();
+        service.execute(Operation::Reload).await.unwrap();
+        spawn_and_wait(&service, json!({"message":"answer"})).await;
+        assert_eq!(requests.lock().await[3]["model"], "selected-model");
+        assert_eq!(service.state().await.unwrap().model_name, "Selected");
+        service.close().await.unwrap();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn unsupported_subagent_thinking_is_normalized_off_on_load_and_reload() {
+    for reference in ["test/subagent-model/high", "test/subagent-model/unknown"] {
+        let (home, service, requests, server) =
+            fixture_with_config(json!({"*":"allow"}), json!({"subagentModel":reference})).await;
+        let id = spawn_and_wait(&service, json!({"message":"answer"})).await;
+        let child = service.task_state(&id).await.unwrap();
+        assert_eq!(child.model_name, "Subagent");
+        assert_eq!(child.thinking_level, "off");
+        // Unknown thinking remains off even on a reasoning-capable model.
+        // Supported high becomes high on reload, then off if support disappears.
+        enable_test_model_reasoning(home.path()).await;
+        service.execute(Operation::Reload).await.unwrap();
+        let id = spawn_and_wait(&service, json!({"message":"answer"})).await;
+        let expected = if reference.ends_with("/high") {
+            "high"
+        } else {
+            "off"
+        };
+        assert_eq!(
+            service.task_state(&id).await.unwrap().thinking_level,
+            expected
+        );
+        let models_path = home.path().join(".config/sparrow/models.json");
+        let mut models: Value =
+            serde_json::from_slice(&tokio::fs::read(&models_path).await.unwrap()).unwrap();
+        for model in models["providers"]["test"]["models"]
+            .as_array_mut()
+            .unwrap()
+        {
+            model["reasoning"] = json!(false);
+        }
+        tokio::fs::write(models_path, serde_json::to_vec(&models).unwrap())
+            .await
+            .unwrap();
+        service.execute(Operation::Reload).await.unwrap();
+        let id = spawn_and_wait(&service, json!({"message":"answer","agent_type":"general"})).await;
+        assert_eq!(service.task_state(&id).await.unwrap().thinking_level, "off");
+        let bodies = requests.lock().await;
+        assert_eq!(bodies.len(), 3);
+        for body in bodies.iter() {
+            assert_eq!(body["model"], "subagent-model");
+        }
+        assert!(bodies[0].get("reasoning_effort").is_none());
+        assert_eq!(
+            bodies[1]["reasoning_effort"],
+            if expected == "off" { "none" } else { expected }
+        );
+        assert!(bodies[2].get("reasoning_effort").is_none());
+        drop(bodies);
+        assert_eq!(service.state().await.unwrap().thinking_level, "off");
+        service.close().await.unwrap();
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -598,7 +1132,11 @@ async fn exit_stops_owned_background_descendants_even_with_parent_session_lock_h
 
 #[tokio::test]
 async fn custom_profiles_select_models_thinking_and_prompts_without_changing_parent() {
-    let (home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    let (home, service, requests, server) = fixture_with_config(
+        json!({"*":"allow"}),
+        json!({"subagentModel":"test/subagent-model"}),
+    )
+    .await;
     let directory = home.path().join(".config/sparrow/agents");
     tokio::fs::create_dir_all(&directory).await.unwrap();
     let profile = directory.join("reviewer.md");

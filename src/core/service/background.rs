@@ -408,7 +408,7 @@ pub(crate) fn declarations() -> Vec<Value> {
     let specs = [
         (
             "spawn_agent",
-            "Delegate an independent task to a subagent and immediately return a unified id. Inherits the current model, instructions, cwd and permission policy, but not conversation history. Include all necessary context in message. Agents share files; assign disjoint work. At most six agents; nesting is disabled. Use wait_agent only when you need a result; you may continue your own work in parallel without waiting. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait/task_output returns a short preview and artifact paths. Ask for a concise final summary; use task_output view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
+            "Delegate an independent task to a subagent and immediately return a unified id. Uses the configured subagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in subagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Include all necessary context in message. Agents share files; assign disjoint work. At most six agents; nesting is disabled. Use wait_agent only when you need a result; you may continue your own work in parallel without waiting. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait/task_output returns a short preview and artifact paths. Ask for a concise final summary; use task_output view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
             json!({"message":{"type":"string"},"agent_type":{"type":"string"}}),
             vec!["message"],
         ),
@@ -629,10 +629,15 @@ impl Service {
                 "Unknown custom agent type: {}",
                 agent_type.as_deref().unwrap_or_default()
             );
-            let selection = profile
-                .map(|agent| agent.selection(&parent.config, &parent.models, &parent.selection))
-                .transpose()?
-                .unwrap_or_else(|| parent.selection.clone());
+            let selection = if let Some(agent) = profile {
+                agent.selection(&parent.config, &parent.models, &parent.selection)?
+            } else {
+                super::super::agents::default_selection(
+                    &parent.config,
+                    &parent.models,
+                    &parent.selection,
+                )?
+            };
             let instructions = profile
                 .map(|agent| agent.instructions(&parent.session.instructions))
                 .unwrap_or_else(|| parent.session.instructions.clone());

@@ -3,6 +3,7 @@
   "defaultModel": "deepseek-flash",
   "defaultThinkingLevel": "off",
   "auxiliaryModel": null,
+  "subagentModel": null,
   "enabledModels": [],
   "modelThinkingLevels": {
     "deepseek/deepseek-flash": "max"

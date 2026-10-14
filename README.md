@@ -317,8 +317,10 @@ compact statuses/previews and artifact paths, `send_input` starts a follow-up tu
 stops the agent and releases its slot. `send_input` requires an idle agent unless
 `interrupt: true` is supplied. Wait timeouts do **not** cancel the agent.
 
-Agents inherit the spawning session's model/thinking selection, instructions,
-skills, working directory, MCP tools and permission policy/session grants. They
+Agents use `subagentModel` when configured, otherwise inherit the spawning
+session's current model/thinking selection; custom profiles keep their own
+model/thinking rules (see below). They inherit instructions, skills, working
+directory, MCP tools and permission policy/session grants. They
 have separate conversations and do **not** inherit the parent's chat history:
 include necessary context in the delegated message. They share workspace files,
 so assign disjoint changes. Nested agents and child `/worktree` switches are
@@ -418,6 +420,38 @@ polled or restarted automatically. Results are
 collected explicitly; they are not silently injected into the parent's
 conversation.
 
+### Default subagent model and thinking level
+
+Set `subagentModel` in `~/.config/sparrow/config.json` to choose the default model
+for newly spawned subagents:
+
+```json
+{
+  "subagentModel": "openai-codex/gpt-5.5/high"
+}
+```
+
+It uses the same syntax and resolution/normalization rules as `auxiliaryModel`:
+`provider/model` or `provider/model/thinkingLevel`. The thinking suffix in both
+`subagentModel` and `auxiliaryModel` is a **value** from `thinkingLevelMap`, not a
+label/key. For example, with `{"Thinking off": "off", "Thinking on": "high"}`,
+write `/high`, not `/Thinking on`. If there is no map, use the model's supported
+standard effort values. Bare model IDs are not accepted.
+For default/general agents, omitting the thinking suffix selects **`off`**, independent
+of the parent's thinking level and per-model defaults. Omitted, `null`, empty or
+whitespace-only settings instead inherit the **current session's model/thinking
+selection**, including changes made with `/model`.
+
+A stale configured model is disabled on startup or `/reload`, restoring inheritance;
+unsupported thinking levels are normalized to `off`. Malformed syntax is a
+configuration loading/reloading error. Apply changes with `/reload`.
+
+The suffix (or its omitted-suffix `off` default) applies **only to default/general
+agents**: no `agent_type`, or `agent_type: "general"` without a matching custom
+profile. It does not change the main session or custom profiles' thinking rules.
+A custom profile's explicit `model` wins; profiles without one use `subagentModel`
+but preserve their own thinking/inheritance behavior, as described below.
+
 ### Custom subagent profiles
 
 Create Markdown files in `~/.config/sparrow/agents/`, using YAML frontmatter in
@@ -436,9 +470,13 @@ You are a code reviewer. Check correctness, regressions and security.
 Report findings with file paths and concrete suggestions.
 ```
 
-Use a `model` present in your configured model catalog; omit `model` to inherit
-it from the parent. Omitted `thinking` inherits the parent's level when supported,
-otherwise uses the target model's configured default. `model` accepts an exact
+Use a `model` present in your configured model catalog; an explicit profile model
+wins over `subagentModel`. Omit `model` to use `subagentModel`, or inherit the
+parent's model when that setting is unset or disabled. Custom profiles ignore the
+`subagentModel` thinking suffix and its omitted-suffix `off` default: omitted
+`thinking` inherits the parent's level when supported, otherwise uses the target
+model's configured default. These rules also apply to a custom profile named
+`general`. Profile `model` syntax is unchanged: it accepts an exact
 `provider/model-id` (including namespaced model IDs), or a bare model ID only
 when it is unambiguous. Explicit provider references never fall back to another
 provider. Unsupported
