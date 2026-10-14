@@ -16,7 +16,7 @@ use ratatui::{
     Frame,
     buffer::Buffer,
     layout::{Alignment, Margin, Position, Rect},
-    style::{Color, Style},
+    style::Style,
     widgets::{Block, Paragraph},
 };
 
@@ -297,7 +297,7 @@ fn draw_working_band(frame: &mut Frame, app: &mut App, area: Rect) {
     if heading_width > 0 {
         let right = Rect::new(area.right() - heading_width, area.y, heading_width, 1);
         frame.render_widget(
-            Paragraph::new(heading).style(Theme::text().fg(Color::Cyan)),
+            Paragraph::new(heading).style(Theme::style(Role::TaskSummary)),
             right,
         );
         app.queue.heading_area = right;
@@ -385,9 +385,7 @@ fn draw_notice(frame: &mut Frame, app: &mut App) {
     let width = usize::from(area.width).min(label_width) as u16;
     let x = area.right().saturating_sub(width);
     let padding = " ".repeat(NOTICE_PADDING);
-    let style = Style::default()
-        .bg(Color::Rgb(224, 224, 224))
-        .fg(Color::Rgb(32, 32, 32));
+    let style = Theme::selected();
     let label = Paragraph::new(format!("{padding}{text}{padding}")).style(style);
     let rows = if area.height < 3 {
         // A terminal without the room for the half rows keeps the label on the first row.

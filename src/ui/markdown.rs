@@ -15,7 +15,7 @@ use syntect::{
     highlighting::{Theme as SyntaxTheme, ThemeSet},
     parsing::SyntaxSet,
 };
-use tui_markdown::{CodeTheme, Options, StyleSheet};
+use tui_markdown::{AlertKind, CodeTheme, Options, StyleSheet};
 use two_face::syntax::extra_newlines;
 
 static CODE_THEME: LazyLock<CodeTheme> = LazyLock::new(|| {
@@ -68,14 +68,16 @@ pub(super) fn shell(source: &str) -> Vec<Line<'static>> {
     lines
 }
 
-/// Translate Syntect's internal token IDs to the approved semantic recipes.
+/// Translate Syntect's internal token IDs to the configured semantic recipes.
 fn terminal_style(mut style: Style) -> Style {
-    if let Some(Color::Rgb(_, _, token)) = style.fg {
-        style.fg = Theme::syntax(token).fg;
-        style = style.remove_modifier(Modifier::DIM);
-    }
+    // Syntect backgrounds are internal placeholders, not theme colors. Clear
+    // them before applying semantic colors so configured token backgrounds survive.
     if matches!(style.bg, Some(Color::Rgb(..))) {
-        style.bg = Some(Color::Reset);
+        style.bg = None;
+    }
+    if let Some(Color::Rgb(_, _, token)) = style.fg {
+        style = style.patch(Theme::syntax(token));
+        style = style.remove_modifier(Modifier::DIM);
     }
     style
 }
@@ -120,6 +122,60 @@ impl StyleSheet for TerminalStyles {
 
     fn table_border(&self) -> Style {
         Theme::overlay(Role::MarkdownTableBorder)
+    }
+
+    fn heading_meta(&self) -> Style {
+        Theme::overlay(Role::MarkdownHeadingMeta).add_modifier(Modifier::DIM)
+    }
+
+    fn metadata_block(&self) -> Style {
+        Theme::overlay(Role::MarkdownMetadata)
+    }
+
+    fn html(&self) -> Style {
+        Theme::overlay(Role::MarkdownHtml).add_modifier(Modifier::DIM)
+    }
+
+    fn math_inline(&self) -> Style {
+        Theme::overlay(Role::MarkdownMathInline).add_modifier(Modifier::ITALIC)
+    }
+
+    fn math_display(&self) -> Style {
+        Theme::overlay(Role::MarkdownMathDisplay)
+    }
+
+    fn footnote_ref(&self) -> Style {
+        Theme::overlay(Role::MarkdownFootnoteRef).add_modifier(Modifier::DIM | Modifier::ITALIC)
+    }
+
+    fn footnote_def(&self) -> Style {
+        Theme::overlay(Role::MarkdownFootnoteDef).add_modifier(Modifier::DIM)
+    }
+
+    fn definition_term(&self) -> Style {
+        Theme::overlay(Role::MarkdownDefinitionTerm).add_modifier(Modifier::BOLD)
+    }
+
+    fn definition_description(&self) -> Style {
+        Theme::overlay(Role::MarkdownDefinitionDescription)
+    }
+
+    fn alert(&self, kind: AlertKind) -> Style {
+        Theme::overlay(match kind {
+            AlertKind::Note => Role::MarkdownAlertNote,
+            AlertKind::Tip => Role::MarkdownAlertTip,
+            AlertKind::Important => Role::MarkdownAlertImportant,
+            AlertKind::Warning => Role::MarkdownAlertWarning,
+            AlertKind::Caution => Role::MarkdownAlertCaution,
+        })
+    }
+
+    fn table_cell(&self) -> Style {
+        Theme::overlay(Role::MarkdownTableCell)
+    }
+
+    fn image_alt(&self) -> Style {
+        Theme::overlay(Role::MarkdownImageAlt).add_modifier(Modifier::DIM | Modifier::ITALIC)
     }
 }
 
@@ -200,12 +256,20 @@ fn alias_languages(source: &str) -> (Cow<'_, str>, Vec<Option<String>>) {
 /// The clipboard needs the joins to put the logical line back instead of copying the
 /// breaks the width added.
 pub(super) fn render_joined(source: &str, width: u16) -> (Text<'static>, Vec<Join>) {
+    render_joined_with_styles(source, width, TerminalStyles)
+}
+
+fn render_joined_with_styles(
+    source: &str,
+    width: u16,
+    styles: impl StyleSheet,
+) -> (Text<'static>, Vec<Join>) {
     let clean = sanitize(source);
     let normalized = markdown_emphasis::normalize(&clean);
     let (aliased, fences) = alias_languages(&normalized);
     let text = tui_markdown::from_str_with_options(
         &aliased,
-        &Options::new(TerminalStyles)
+        &Options::new(styles.clone())
             .table_width(width)
             .syntax_set(&SYNTAX_SET)
             .code_theme(CODE_THEME.clone()),
@@ -255,7 +319,7 @@ pub(super) fn render_joined(source: &str, width: u16) -> (Text<'static>, Vec<Joi
                                 // tui-markdown emits markers as separate spans, including indentation.
                                 let unordered = span.style == Style::default()
                                     && matches!(content.trim_start(), "- " | "- [ ] " | "- [x] ");
-                                let ordered = span.style == TerminalStyles.list_marker()
+                                let ordered = span.style == styles.list_marker()
                                     && content.trim_start().strip_suffix(". ").is_some_and(
                                         |number| {
                                             !number.is_empty()
@@ -264,7 +328,7 @@ pub(super) fn render_joined(source: &str, width: u16) -> (Text<'static>, Vec<Joi
                                     );
                                 if unordered || ordered {
                                     list_marker = Some(index);
-                                    style = style.patch(TerminalStyles.list_marker());
+                                    style = style.patch(styles.list_marker());
                                 }
                             }
                             if !code_line {
@@ -283,7 +347,9 @@ pub(super) fn render_joined(source: &str, width: u16) -> (Text<'static>, Vec<Joi
                 owned.style = if fence_line {
                     Theme::style(Role::MarkdownCodeFence)
                 } else if code_line {
-                    Theme::style(Role::Code).patch(terminal_style(line.style))
+                    // Syntax token IDs live on spans. Line styles come from
+                    // enclosing Markdown regions and may contain configured RGB.
+                    Theme::style(Role::Code).patch(line.style)
                 } else if owned.to_string() == "---" {
                     line.style.patch(Theme::overlay(Role::MarkdownRule))
                 } else {
@@ -463,7 +529,10 @@ mod tests {
                 .lines
                 .iter()
                 .flat_map(|line| &line.spans)
-                .any(|span| matches!(span.style.fg, Some(Color::Indexed(2 | 3 | 8 | 12 | 13)))),
+                .any(|span| matches!(
+                    span.style.fg,
+                    Some(Color::Indexed(2 | 3 | 6 | 8 | 11 | 12 | 13))
+                )),
             "{source}"
         );
     }
@@ -508,6 +577,44 @@ mod tests {
     }
 
     #[test]
+    fn quoted_unhighlighted_code_preserves_rgb_region_colors() {
+        #[derive(Clone)]
+        struct QuoteStyles(Style);
+
+        impl StyleSheet for QuoteStyles {
+            fn blockquote(&self) -> Style {
+                self.0
+            }
+
+            fn code_block_fence(&self) -> &str {
+                TerminalStyles.code_block_fence()
+            }
+        }
+
+        // Include an RGB color identical to an internal token ID: region styles
+        // must not pass through syntax conversion even when their values collide.
+        for foreground in [Color::Rgb(255, 0, 0), Color::Rgb(0, 0, 3)] {
+            let quote = Style::default()
+                .fg(foreground)
+                .bg(Color::Rgb(17, 34, 51))
+                .add_modifier(Modifier::ITALIC);
+            let (output, joins) = render_joined_with_styles(
+                "> ```unknown-language\n> plain_value\n> ```",
+                80,
+                QuoteStyles(quote),
+            );
+            let body = output
+                .lines
+                .iter()
+                .find(|line| line.to_string().contains("plain_value"))
+                .expect("quoted code body must render");
+            assert_eq!(body.to_string(), "> plain_value");
+            assert_eq!(body.style, quote);
+            assert_eq!(joins.len(), output.lines.len());
+        }
+    }
+
+    #[test]
     fn code_block_tokens_use_the_confirmed_ansi_palette() {
         let output = render(
             "```rust\n// sample comment\nstruct Widget {}\nfn build() -> Widget {\n    let answer = 42;\n    let label = \"hello\";\n    Widget {}\n}\n```",
@@ -517,7 +624,7 @@ mod tests {
             ("struct", 13),
             ("build", 12),
             ("hello", 2),
-            ("42", 15),
+            ("42", 11),
             ("sample comment", 8),
             ("answer", 15),
         ] {
@@ -531,11 +638,136 @@ mod tests {
             assert_eq!(span.style.bg, None, "{token}");
         }
         // Check every semantic token ID independently of language grammar scopes.
-        for (token, index) in [(0, 15), (1, 13), (2, 2), (3, 12), (4, 15), (5, 3), (6, 8)] {
+        for (token, index) in [
+            (0, 15),
+            (1, 13),
+            (2, 2),
+            (3, 12),
+            (4, 11),
+            (5, 3),
+            (6, 8),
+            (7, 11),
+            (8, 7),
+            (9, 6),
+            (10, 7),
+            (11, 7),
+            (12, 11),
+            (13, 6),
+            (14, 12),
+            (15, 3),
+        ] {
             let style = terminal_style(Style::default().fg(Color::Rgb(0, 0, token)));
             assert_eq!(style.fg, Some(Color::Indexed(index)), "token ID {token}");
             assert_eq!(style.bg, None, "token ID {token}");
         }
+    }
+
+    #[test]
+    fn syntax_scopes_select_distinct_semantic_tokens() {
+        use syntect::{highlighting::Highlighter, parsing::Scope};
+
+        let theme = ThemeSet::load_from_reader(&mut std::io::Cursor::new(include_str!(
+            "code-tokens.tmTheme"
+        )))
+        .unwrap();
+        let highlighter = Highlighter::new(&theme);
+        // Cover specificity as well as plain scopes: numeric constants, member
+        // variables, operators and string escapes must beat their broader groups.
+        for (scopes, token) in [
+            (vec!["keyword.control.rust"], 1),
+            (vec!["string.quoted.double.js"], 2),
+            (vec!["entity.name.function.rust"], 3),
+            (vec!["constant.numeric.integer.rust"], 4),
+            (vec!["entity.name.type.rust"], 5),
+            (vec!["comment.line.rust"], 6),
+            (vec!["constant.language.boolean.js"], 7),
+            (vec!["entity.name.constant.rust"], 7),
+            (vec!["variable.other.constant.js"], 7),
+            (vec!["variable.other.readwrite.js"], 8),
+            (vec!["variable.other.member.js"], 9),
+            (vec!["support.type.property-name.json"], 9),
+            (vec!["meta.mapping.key.yaml", "string.unquoted.yaml"], 9),
+            (vec!["keyword.operator.arithmetic.js"], 10),
+            (vec!["punctuation.separator.comma.js"], 11),
+            (
+                vec!["string.quoted.double.js", "constant.character.escape.js"],
+                12,
+            ),
+            (vec!["support.function.builtin.python"], 13),
+            (vec!["support.constant.js"], 13),
+            (vec!["variable.language.js"], 13),
+            (vec!["entity.name.tag.html"], 14),
+            (vec!["entity.other.attribute-name.html"], 15),
+        ] {
+            let stack = scopes
+                .iter()
+                .map(|scope| Scope::new(scope).unwrap())
+                .collect::<Vec<_>>();
+            let color = highlighter.style_for_stack(&stack).foreground;
+            assert_eq!((color.r, color.g, color.b), (0, 0, token), "{scopes:?}");
+            let style = terminal_style(Style::default().fg(Color::Rgb(0, 0, token)));
+            assert!(matches!(style.fg, Some(Color::Indexed(0..=15))));
+            assert_eq!(style.bg, None);
+        }
+    }
+
+    #[test]
+    fn extended_syntax_roles_render_in_common_languages() {
+        for (source, token, role) in [
+            (
+                "```json\n{\"name\": true, \"count\": 42}\n```",
+                "name",
+                Role::Property,
+            ),
+            ("```json\n{\"enabled\": true}\n```", "true", Role::Constant),
+            (
+                "```rust\nconst LIMIT: usize = 42;\n```",
+                "LIMIT",
+                Role::Constant,
+            ),
+            ("```js\nlet value = 1 + 2;\n```", "+", Role::Operator),
+            ("```js\nlet value = 1;\n```", "value", Role::Variable),
+            (
+                "```js\nconst result = obj.name;\n```",
+                "name",
+                Role::Property,
+            ),
+            ("```html\n<div>hello</div>\n```", "<", Role::Punctuation),
+            ("```python\nprint(\"hello\")\n```", "print", Role::Builtin),
+            (
+                "```html\n<div class=\"demo\">hello</div>\n```",
+                "div",
+                Role::Tag,
+            ),
+            (
+                "```html\n<div class=\"demo\">hello</div>\n```",
+                "class",
+                Role::Attribute,
+            ),
+            (
+                "```js\nconst text = \"hello\\nworld\";\n```",
+                "\\n",
+                Role::Escape,
+            ),
+        ] {
+            let output = render(source, 80);
+            let span = output
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains(token))
+                .expect("highlighted token must render");
+            assert_eq!(span.style.fg, Theme::style(role).fg, "{source}: {token}");
+            assert_eq!(span.style.bg, None, "{source}: {token}");
+        }
+        // Command previews use the same semantic mapping as fenced code.
+        let output = shell("echo \"hello\"");
+        let command = output
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("echo"))
+            .expect("shell builtin must render");
+        assert_eq!(command.style.fg, Theme::style(Role::Builtin).fg);
     }
 
     #[test]
@@ -1108,5 +1340,314 @@ mod tests {
         // Plain two-byte escapes and character set selections.
         assert_eq!(sanitize("a\x1b7b\x1b8c\x1b(Bd"), "abcd");
         assert_eq!(sanitize("tail\x1b"), "tail");
+    }
+
+    #[test]
+    fn style_methods_overlay_theme_roles_with_expected_modifiers() {
+        let styles = TerminalStyles;
+        for (actual, role, modifiers) in [
+            (styles.heading(2), Role::MarkdownHeading, Modifier::BOLD),
+            (styles.code(), Role::MarkdownInlineCode, Modifier::empty()),
+            (styles.link(), Role::MarkdownLink, Modifier::UNDERLINED),
+            (styles.blockquote(), Role::MarkdownQuote, Modifier::ITALIC),
+            (
+                styles.list_marker(),
+                Role::MarkdownListMarker,
+                Modifier::empty(),
+            ),
+            (
+                styles.table_header(),
+                Role::MarkdownTableHeader,
+                Modifier::BOLD,
+            ),
+            (
+                styles.table_border(),
+                Role::MarkdownTableBorder,
+                Modifier::empty(),
+            ),
+            (
+                styles.heading_meta(),
+                Role::MarkdownHeadingMeta,
+                Modifier::DIM,
+            ),
+            (
+                styles.metadata_block(),
+                Role::MarkdownMetadata,
+                Modifier::empty(),
+            ),
+            (styles.html(), Role::MarkdownHtml, Modifier::DIM),
+            (
+                styles.math_inline(),
+                Role::MarkdownMathInline,
+                Modifier::ITALIC,
+            ),
+            (
+                styles.math_display(),
+                Role::MarkdownMathDisplay,
+                Modifier::empty(),
+            ),
+            (
+                styles.footnote_ref(),
+                Role::MarkdownFootnoteRef,
+                Modifier::DIM | Modifier::ITALIC,
+            ),
+            (
+                styles.footnote_def(),
+                Role::MarkdownFootnoteDef,
+                Modifier::DIM,
+            ),
+            (
+                styles.definition_term(),
+                Role::MarkdownDefinitionTerm,
+                Modifier::BOLD,
+            ),
+            (
+                styles.definition_description(),
+                Role::MarkdownDefinitionDescription,
+                Modifier::empty(),
+            ),
+            (
+                styles.alert(AlertKind::Note),
+                Role::MarkdownAlertNote,
+                Modifier::empty(),
+            ),
+            (
+                styles.alert(AlertKind::Tip),
+                Role::MarkdownAlertTip,
+                Modifier::empty(),
+            ),
+            (
+                styles.alert(AlertKind::Important),
+                Role::MarkdownAlertImportant,
+                Modifier::empty(),
+            ),
+            (
+                styles.alert(AlertKind::Warning),
+                Role::MarkdownAlertWarning,
+                Modifier::empty(),
+            ),
+            (
+                styles.alert(AlertKind::Caution),
+                Role::MarkdownAlertCaution,
+                Modifier::empty(),
+            ),
+            (
+                styles.table_cell(),
+                Role::MarkdownTableCell,
+                Modifier::empty(),
+            ),
+            (
+                styles.image_alt(),
+                Role::MarkdownImageAlt,
+                Modifier::DIM | Modifier::ITALIC,
+            ),
+        ] {
+            assert_eq!(
+                actual,
+                Theme::overlay(role).add_modifier(modifiers),
+                "{role:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlaid_styles_keep_the_library_default_modifiers() {
+        use tui_markdown::DefaultStyleSheet;
+        let styles = TerminalStyles;
+        let defaults = DefaultStyleSheet;
+        for (actual, default) in [
+            (styles.heading_meta(), defaults.heading_meta()),
+            (styles.metadata_block(), defaults.metadata_block()),
+            (styles.html(), defaults.html()),
+            (styles.math_inline(), defaults.math_inline()),
+            (styles.math_display(), defaults.math_display()),
+            (styles.footnote_ref(), defaults.footnote_ref()),
+            (styles.footnote_def(), defaults.footnote_def()),
+            (styles.definition_term(), defaults.definition_term()),
+            (
+                styles.definition_description(),
+                defaults.definition_description(),
+            ),
+            (
+                styles.alert(AlertKind::Note),
+                defaults.alert(AlertKind::Note),
+            ),
+            (styles.alert(AlertKind::Tip), defaults.alert(AlertKind::Tip)),
+            (
+                styles.alert(AlertKind::Important),
+                defaults.alert(AlertKind::Important),
+            ),
+            (
+                styles.alert(AlertKind::Warning),
+                defaults.alert(AlertKind::Warning),
+            ),
+            (
+                styles.alert(AlertKind::Caution),
+                defaults.alert(AlertKind::Caution),
+            ),
+            (styles.table_cell(), defaults.table_cell()),
+            (styles.image_alt(), defaults.image_alt()),
+        ] {
+            assert_eq!(actual.add_modifier, default.add_modifier);
+            assert_eq!(actual.sub_modifier, default.sub_modifier);
+        }
+    }
+
+    #[test]
+    fn alerts_use_per_kind_theme_colors() {
+        for (marker, label, index) in [
+            ("NOTE", "Note", 6),
+            ("TIP", "Tip", 2),
+            ("IMPORTANT", "Important", 12),
+            ("WARNING", "Warning", 3),
+            ("CAUTION", "Caution", 1),
+        ] {
+            let output = render(&format!("> [!{marker}]\n> body"), 80);
+            let heading = output
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains(label))
+                .expect("alert heading");
+            assert_eq!(heading.style.fg, Some(Color::Indexed(index)), "{marker}");
+            assert!(
+                heading.style.add_modifier.contains(Modifier::BOLD),
+                "{marker}"
+            );
+            let body = output
+                .lines
+                .iter()
+                .find(|line| line.to_string().contains("body"))
+                .expect("alert body");
+            assert_eq!(body.style.fg, Some(Color::Indexed(index)), "{marker}");
+        }
+    }
+
+    #[test]
+    fn math_metadata_and_html_use_their_theme_styles() {
+        let output = render("Formula $E=mc^2$ done.", 80);
+        let inline = output
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("E=mc^2"))
+            .expect("inline math");
+        assert_eq!(inline.style.fg, Some(Color::Indexed(6)));
+        assert!(inline.style.add_modifier.contains(Modifier::ITALIC));
+
+        let output = render("$$\nx = y\n$$", 80);
+        let display = output
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("x = y"))
+            .expect("display math");
+        assert_eq!(display.style.fg, Some(Color::Indexed(6)));
+        assert!(!display.style.add_modifier.contains(Modifier::ITALIC));
+
+        let output = render("---\ntitle: Demo\n---", 80);
+        let metadata = output
+            .lines
+            .iter()
+            .find(|line| line.to_string().contains("title: Demo"))
+            .expect("metadata body");
+        assert_eq!(metadata.style.fg, Some(Color::Indexed(8)));
+
+        let output = render("Text <b>hi</b>", 80);
+        let tag = output
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content == "<b>")
+            .expect("inline html");
+        assert_eq!(tag.style.add_modifier, Modifier::DIM);
+        assert_eq!(tag.style.fg, Some(Color::Indexed(7)));
+    }
+
+    #[test]
+    fn footnotes_definitions_images_and_heading_meta_use_their_theme_styles() {
+        let output = render("Text[^one]\n\n[^one]: Note body", 80);
+        let spans = output
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .collect::<Vec<_>>();
+        let reference = spans
+            .iter()
+            .find(|span| span.content == "[one]")
+            .expect("footnote reference");
+        assert!(
+            reference
+                .style
+                .add_modifier
+                .contains(Modifier::DIM | Modifier::ITALIC)
+        );
+        assert_eq!(reference.style.fg, Some(Color::Indexed(6)));
+        let definition = spans
+            .iter()
+            .find(|span| span.content == "[one]: ")
+            .expect("footnote definition");
+        assert!(definition.style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(definition.style.fg, Some(Color::Indexed(7)));
+
+        let output = render("Term\n: Description", 80);
+        let spans = output
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .collect::<Vec<_>>();
+        let term = spans
+            .iter()
+            .find(|span| span.content == "Term")
+            .expect("definition term");
+        assert!(term.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(term.style.fg, Some(Color::Indexed(12)));
+        let description = spans
+            .iter()
+            .find(|span| span.content == ": ")
+            .expect("definition description");
+        assert_eq!(description.style.add_modifier, Modifier::empty());
+        assert_eq!(description.style.fg, None);
+
+        let output = render("![Alt](pic.png)", 80);
+        let spans = output
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .collect::<Vec<_>>();
+        for content in ["[img] ", "Alt"] {
+            let alt = spans
+                .iter()
+                .find(|span| span.content == content)
+                .expect("image fallback");
+            assert!(
+                alt.style
+                    .add_modifier
+                    .contains(Modifier::DIM | Modifier::ITALIC),
+                "{content}"
+            );
+            assert_eq!(alt.style.fg, Some(Color::Indexed(7)), "{content}");
+        }
+
+        let output = render("# Title {#anchor}", 80);
+        let meta = output
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("{#anchor}"))
+            .expect("heading metadata");
+        assert!(meta.style.add_modifier.contains(Modifier::DIM));
+        assert!(!meta.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(meta.style.fg, Some(Color::Indexed(7)));
+
+        let output = render("| head |\n| --- |\n| body |", 80);
+        let cell = output
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("body"))
+            .expect("table body cell");
+        assert_eq!(cell.style.fg, None);
+        assert!(!cell.style.add_modifier.contains(Modifier::BOLD));
     }
 }

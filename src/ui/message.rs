@@ -133,9 +133,7 @@ fn item_style(item: &ConversationItem) -> ratatui::style::Style {
         ItemKind::Notice if tool::is_retry(item) => Theme::tool(),
         ItemKind::Notice if compaction::is_compaction(item) => Theme::style(Role::Compaction),
         ItemKind::Notice if help::is_help(item) => Theme::text(),
-        ItemKind::Notice if item.status.as_deref() == Some("worked") => {
-            Theme::text().fg(ratatui::style::Color::Indexed(7))
-        }
+        ItemKind::Notice if item.status.as_deref() == Some("worked") => Theme::style(Role::Worked),
         ItemKind::Notice => Theme::error(),
         _ => Theme::style(Role::Assistant),
     }
@@ -255,6 +253,15 @@ mod tests {
             None
         );
         assert_eq!(source_of(json!({"kind":"notice","text":"   \n"})), None);
+    }
+
+    #[test]
+    fn the_worked_notice_binds_the_worked_role() {
+        let item: ConversationItem = serde_json::from_value(json!(
+            {"kind":"notice","text":"Worked for","status":"worked",
+             "startedAt":100,"finishedAt":200}))
+        .unwrap();
+        assert_eq!(item_style(&item), Theme::style(Role::Worked));
     }
 
     #[test]

@@ -235,6 +235,13 @@ async fn run_terminal(
         std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some(),
     );
     let mut pending_events = VecDeque::new();
+    if let Err(error) = super::theme::load_user_theme() {
+        log(
+            Level::Warn,
+            "Cannot load theme.json; using default theme",
+            json!({"error": error.to_string()}),
+        );
+    }
     if let Err(error) = super::theme::initialize() {
         log(
             Level::Warn,

@@ -71,6 +71,78 @@ Example:
 `chatgpt`), independently of the catalog label. `api` selects the route. API keys
 can be written directly or referenced from environment variables with `$ENV_VAR`.
 
+**TUI theme.** An optional `~/.config/sparrow/theme.json` customizes TUI colors.
+It is loaded once at TUI startup and is never created automatically; edit the
+file and restart Sparrow to apply changes (no hot reload). Values merge
+recursively and partially over the built-in defaults in
+`src/ui/theme/colors.json`, so overriding a single channel is enough:
+
+```json
+{
+  "colors": {
+    "compaction": { "foreground": "#ffffff", "background": "#000000" },
+    "input": { "background": { "lightness": 0.15 } }
+  }
+}
+```
+
+The built-in theme uses terminal color recipes and the basic 16 ANSI colors
+(`ansi.0`–`ansi.15`), including selected task status text. Each channel can be
+overridden with a `#RRGGBB` string (rendered as explicit RGB), or a recipe object
+with `base` and `lightness`:
+
+- `base` — `terminal.foreground`, `terminal.background`, `inherit`, or
+  `ansi.0`–`ansi.255`.
+- `lightness` — adjustment from `-1` to `1`, inclusive.
+
+Recipe objects also merge partially with the defaults: setting only `lightness`
+keeps the default `base` (as in the `input` background above). Colors derived
+from `terminal.*` or `ansi.*` follow the terminal palette and its fallbacks.
+Besides the text roles, `selected`, `accent`, and `warning` are configurable
+roles. The remaining UI and extended Markdown colors are configurable too:
+
+| Elements | Color roles |
+| --- | --- |
+| Activity summary and completed-turn notice | `taskSummary`, `worked` |
+| Text selected inside an editor (including permission reasons) | `inputSelection` |
+| Subagent and shell task status text | `taskRunning`, `taskCompleted`, `taskFailed`, `taskCancelled` |
+| Status text on a selected task row | `taskRunningSelected`, `taskCompletedSelected`, `taskFailedSelected`, `taskCancelledSelected` |
+| Markdown heading metadata, YAML metadata and HTML | `markdownHeadingMeta`, `markdownMetadata`, `markdownHtml` |
+| Inline and display math | `markdownMathInline`, `markdownMathDisplay` |
+| Footnotes and definition lists | `markdownFootnoteRef`, `markdownFootnoteDef`, `markdownDefinitionTerm`, `markdownDefinitionDescription` |
+| GFM alert blocks | `markdownAlertNote`, `markdownAlertTip`, `markdownAlertImportant`, `markdownAlertWarning`, `markdownAlertCaution` |
+| Table body cells and image fallback text | `markdownTableCell`, `markdownImageAlt` |
+| Code base text, keywords, functions and types | `code`, `keyword`, `function`, `type` |
+| Strings, numeric literals, constants and comments | `string`, `number`, `constant`, `comment` |
+| Variables, properties / mapping keys, operators and punctuation | `variable`, `property`, `operator`, `punctuation` |
+| Escape sequences and built-in functions / variables | `escape`, `builtin` |
+| Markup tags and attributes | `tag`, `attribute` |
+
+Extended Markdown defaults use a restrained blue/cyan/gray palette: math,
+footnote references and note alerts share cyan; definition terms and important
+alerts share heading blue; metadata and supporting annotations use gray.
+Tip, warning and caution alerts retain green, yellow and red respectively.
+
+Code highlighting distinguishes numeric literals and other constants from plain
+text (bright yellow), properties and built-ins (cyan), and neutral variables,
+operators and punctuation (light gray). Each category is independently
+configurable, including backgrounds. Syntax roles inherit from `code` when
+`base` is `inherit`; inherited backgrounds stay transparent. Classification
+depends on the language grammar's scopes, so unclassified tokens use `code`.
+Fenced code blocks and shell command previews use the same syntax color roles.
+
+Task status roles and inline Markdown roles keep inherited channels transparent,
+so they preserve the enclosing row or text region unless explicitly overridden.
+Selected task status roles are separate from their unselected counterparts;
+when changing the `selected` background, adjust their foregrounds for contrast.
+`inputSelection` keeps the editor foreground by default and uses a light-blue
+background. These roles customize colors; semantic bold, italic, dim and
+underline modifiers remain unchanged.
+
+`surface` is the root role, so its channels cannot use `inherit`. A missing file
+simply uses the built-in defaults. An invalid or unreadable file logs a warning
+and falls back to those defaults.
+
 ### OpenAI Codex subscription login
 
 Run `/login` and confirm **ChatGPT subscription — Device code**. Rig 0.44.0

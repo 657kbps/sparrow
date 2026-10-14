@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin, Position, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Clear, Paragraph, Wrap},
 };
@@ -384,9 +384,7 @@ fn session_label(request: &PermissionRequest) -> String {
 
 /// Matches the selected slash menu row: a bright band with dark text.
 fn selected_style() -> Style {
-    Style::default()
-        .bg(Color::Rgb(224, 224, 224))
-        .fg(Color::Rgb(32, 32, 32))
+    Theme::selected()
 }
 
 fn options(app: &App, request: &PermissionRequest) -> Text<'static> {

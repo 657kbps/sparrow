@@ -147,6 +147,10 @@ fn configure_editor(area: &mut TextArea<'_>) {
     area.set_cursor_style(Theme::panel().add_modifier(Modifier::REVERSED));
     area.set_cursor_line_style(Theme::panel());
     area.set_placeholder_style(Theme::muted());
+    // Replace the library's hardcoded light blue so the theme may configure the
+    // selection band. The overlay keeps the inherited foreground transparent:
+    // selected text keeps the editor's own color under the band.
+    area.set_selection_style(Theme::overlay(Role::InputSelection));
     area.set_block(
         Block::default()
             .style(Theme::panel())
@@ -373,7 +377,7 @@ fn token_count(tokens: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{buffer::Buffer, widgets::Widget};
+    use ratatui::{buffer::Buffer, style::Color, widgets::Widget};
     use ratatui_textarea::CursorMove;
 
     #[test]
@@ -407,5 +411,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn selection_style_binds_the_input_selection_role_and_keeps_selected_text_colors() {
+        let selection = Theme::overlay(Role::InputSelection);
+        // The inherited foreground stays transparent while the explicit
+        // background paints the band, matching the widget's old light blue.
+        assert_eq!(selection.fg, None);
+        assert_eq!(selection.bg, Some(Color::Indexed(12)));
+        let mut editor = editor();
+        assert_eq!(editor.selection_style(), selection);
+
+        editor.insert_str("draft");
+        editor.select_all();
+        let area = Rect::new(0, 0, 20, 3);
+        let mut buffer = Buffer::empty(area);
+        (&editor).render(area, &mut buffer);
+        for (offset, ch) in "draft".chars().enumerate() {
+            let cell = &buffer[(HORIZONTAL_PADDING + offset as u16, 0)];
+            assert_eq!(cell.symbol(), ch.to_string());
+            // Selected text keeps the panel's own foreground under the band.
+            assert_eq!(cell.fg, Theme::panel().fg.unwrap());
+            assert_eq!(cell.bg, selection.bg.unwrap());
+        }
+        // Outside the selection the editor keeps the panel's own surface.
+        assert_eq!(
+            buffer[(HORIZONTAL_PADDING + 10, 0)].bg,
+            Theme::panel().bg.unwrap()
+        );
     }
 }

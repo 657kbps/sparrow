@@ -113,8 +113,8 @@ fn copied_notice_is_top_right_expires_after_one_second_and_preserves_the_editor(
     assert!(lines.next().unwrap().ends_with("  Copied  "));
     assert!(lines.next().unwrap().ends_with(&"▀".repeat(10)));
     let (bright, dark) = (
-        ratatui::style::Color::Rgb(224, 224, 224),
-        ratatui::style::Color::Rgb(32, 32, 32),
+        ratatui::style::Color::Indexed(15),
+        ratatui::style::Color::Indexed(0),
     );
     let surface = super::theme::Theme::text().bg.unwrap();
     let buffer = terminal.backend().buffer();
@@ -380,7 +380,7 @@ fn copied_toast_erases_a_double_width_symbol_split_by_its_left_edge() {
         .unwrap();
     let after = terminal.backend().buffer().clone();
     let label_row = 1;
-    let bright = ratatui::style::Color::Rgb(224, 224, 224);
+    let bright = ratatui::style::Color::Indexed(15);
     let left = (0..40)
         .find(|&x| after[(x, label_row)].bg == bright)
         .unwrap();
@@ -437,8 +437,8 @@ fn tiny_terminals_keep_the_toast_label_on_the_first_row_without_halves() {
         assert!(!text.contains('▄') && !text.contains('▀'));
         assert!(text.lines().next().unwrap().ends_with("  Copied  "));
         let label = &terminal.backend().buffer()[(39, 0)];
-        assert_eq!(label.bg, ratatui::style::Color::Rgb(224, 224, 224));
-        assert_eq!(label.fg, ratatui::style::Color::Rgb(32, 32, 32));
+        assert_eq!(label.bg, ratatui::style::Color::Indexed(15));
+        assert_eq!(label.fg, ratatui::style::Color::Indexed(0));
     }
 }
 

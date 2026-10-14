@@ -1,4 +1,9 @@
-#[derive(Clone, Copy)]
+use super::palette::Rgb;
+use serde::{Deserialize, Deserializer, de};
+use std::{collections::HashMap, io, path::Path};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub enum Role {
     Surface,
     User,
@@ -15,6 +20,20 @@ pub enum Role {
     Model,
     Path,
     Notice,
+    Selected,
+    Accent,
+    Warning,
+    TaskSummary,
+    Worked,
+    InputSelection,
+    TaskRunning,
+    TaskCompleted,
+    TaskFailed,
+    TaskCancelled,
+    TaskRunningSelected,
+    TaskCompletedSelected,
+    TaskFailedSelected,
+    TaskCancelledSelected,
     MarkdownHeading,
     MarkdownStrong,
     MarkdownEmphasis,
@@ -26,6 +45,22 @@ pub enum Role {
     MarkdownTableBorder,
     MarkdownRule,
     MarkdownCodeFence,
+    MarkdownHeadingMeta,
+    MarkdownMetadata,
+    MarkdownHtml,
+    MarkdownMathInline,
+    MarkdownMathDisplay,
+    MarkdownFootnoteRef,
+    MarkdownFootnoteDef,
+    MarkdownDefinitionTerm,
+    MarkdownDefinitionDescription,
+    MarkdownAlertNote,
+    MarkdownAlertTip,
+    MarkdownAlertImportant,
+    MarkdownAlertWarning,
+    MarkdownAlertCaution,
+    MarkdownTableCell,
+    MarkdownImageAlt,
     Code,
     Keyword,
     Function,
@@ -33,20 +68,173 @@ pub enum Role {
     Number,
     Type,
     Comment,
+    Constant,
+    Variable,
+    Property,
+    Operator,
+    Punctuation,
+    Escape,
+    Builtin,
+    Tag,
+    Attribute,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Base {
     Foreground,
     Background,
     Ansi(u8),
     Inherit,
+    Rgb(Rgb),
 }
 
-#[derive(Clone, Copy)]
+impl<'de> Deserialize<'de> for Base {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            "terminal.foreground" => Ok(Self::Foreground),
+            "terminal.background" => Ok(Self::Background),
+            "inherit" => Ok(Self::Inherit),
+            _ => value
+                .strip_prefix("ansi.")
+                .filter(|index| {
+                    !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .and_then(|index| index.parse::<u8>().ok())
+                .map(Self::Ansi)
+                .ok_or_else(|| de::Error::custom(format!("invalid color base: {value}"))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Recipe {
     pub base: Base,
     pub lightness: f64,
+}
+
+impl<'de> Deserialize<'de> for Recipe {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Derived {
+            base: Base,
+            #[serde(default)]
+            lightness: f64,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            Hex(String),
+            Derived(Derived),
+        }
+        match Input::deserialize(deserializer)? {
+            Input::Hex(hex) => {
+                let digits = hex.strip_prefix('#').unwrap_or_default();
+                if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(de::Error::custom("expected a #RRGGBB color"));
+                }
+                let rgb = u32::from_str_radix(digits, 16).map_err(de::Error::custom)?;
+                Ok(Self {
+                    base: Base::Rgb([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]),
+                    lightness: 0.0,
+                })
+            }
+            Input::Derived(item) => {
+                if !(-1.0..=1.0).contains(&item.lightness) {
+                    return Err(de::Error::custom("lightness must be between -1 and 1"));
+                }
+                Ok(Self {
+                    base: item.base,
+                    lightness: item.lightness,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Channels {
+    foreground: Recipe,
+    background: Recipe,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recipes {
+    algorithm: String,
+    colors: HashMap<Role, Channels>,
+}
+
+impl Default for Recipes {
+    fn default() -> Self {
+        Self::merged("{}").expect("embedded theme must be valid")
+    }
+}
+
+impl Recipes {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(content) => Self::merged(&content).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: {error}", path.display()),
+                )
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", path.display()),
+            )),
+        }
+    }
+
+    /// Merge objects recursively; scalar values (including hex colors) replace
+    /// the entire default at that location. Validate the complete result.
+    pub fn merged(overrides: &str) -> Result<Self, serde_json::Error> {
+        fn merge(default: &mut serde_json::Value, overrides: serde_json::Value) {
+            match (default, overrides) {
+                (serde_json::Value::Object(default), serde_json::Value::Object(overrides)) => {
+                    for (key, value) in overrides {
+                        merge(default.entry(key).or_insert(serde_json::Value::Null), value);
+                    }
+                }
+                (default, overrides) => *default = overrides,
+            }
+        }
+        let overrides: serde_json::Value = serde_json::from_str(overrides)?;
+        // Serde accepts structs as arrays too; replacing the root would bypass
+        // the default role map and let missing roles panic during resolution.
+        if !overrides.is_object() {
+            return Err(de::Error::custom("theme overrides must be an object"));
+        }
+        let mut value = serde_json::from_str(include_str!("colors.json"))?;
+        merge(&mut value, overrides);
+        let recipes: Self = serde_json::from_value(value)?;
+        if recipes.algorithm != "weighted-rgb-lightness-v1" {
+            return Err(de::Error::custom("unsupported theme algorithm"));
+        }
+        // Surface is the inheritance root. Allowing it to inherit would recurse forever.
+        for foreground in [true, false] {
+            if matches!(
+                recipes.recipe(Role::Surface, foreground).base,
+                Base::Inherit
+            ) {
+                return Err(de::Error::custom("surface colors cannot inherit"));
+            }
+        }
+        Ok(recipes)
+    }
+
+    pub fn recipe(&self, role: Role, foreground: bool) -> Recipe {
+        let channels = &self.colors[&role];
+        if foreground {
+            channels.foreground
+        } else {
+            channels.background
+        }
+    }
 }
 
 impl Role {
@@ -54,7 +242,18 @@ impl Role {
         match self {
             Self::ThinkingBorder | Self::Compaction => Self::Thinking,
             Self::ToolName | Self::ToolCommand => Self::Tool,
-            Self::Context | Self::ContextDetail | Self::Model => Self::Input,
+            Self::Context
+            | Self::ContextDetail
+            | Self::Model
+            | Self::InputSelection
+            | Self::TaskRunning
+            | Self::TaskCompleted
+            | Self::TaskFailed
+            | Self::TaskCancelled => Self::Input,
+            Self::TaskRunningSelected
+            | Self::TaskCompletedSelected
+            | Self::TaskFailedSelected
+            | Self::TaskCancelledSelected => Self::Selected,
             Self::Code
             | Self::MarkdownHeading
             | Self::MarkdownStrong
@@ -66,53 +265,39 @@ impl Role {
             | Self::MarkdownTableHeader
             | Self::MarkdownTableBorder
             | Self::MarkdownRule
-            | Self::MarkdownCodeFence => Self::Assistant,
+            | Self::MarkdownCodeFence
+            | Self::MarkdownHeadingMeta
+            | Self::MarkdownMetadata
+            | Self::MarkdownHtml
+            | Self::MarkdownMathInline
+            | Self::MarkdownMathDisplay
+            | Self::MarkdownFootnoteRef
+            | Self::MarkdownFootnoteDef
+            | Self::MarkdownDefinitionTerm
+            | Self::MarkdownDefinitionDescription
+            | Self::MarkdownAlertNote
+            | Self::MarkdownAlertTip
+            | Self::MarkdownAlertImportant
+            | Self::MarkdownAlertWarning
+            | Self::MarkdownAlertCaution
+            | Self::MarkdownTableCell
+            | Self::MarkdownImageAlt => Self::Assistant,
             Self::Keyword
             | Self::Function
             | Self::String
             | Self::Number
             | Self::Type
-            | Self::Comment => Self::Code,
+            | Self::Comment
+            | Self::Constant
+            | Self::Variable
+            | Self::Property
+            | Self::Operator
+            | Self::Punctuation
+            | Self::Escape
+            | Self::Builtin
+            | Self::Tag
+            | Self::Attribute => Self::Code,
             _ => Self::Surface,
         }
-    }
-
-    pub fn recipe(self, foreground: bool) -> Recipe {
-        use Base::*;
-        let (base, lightness) = if foreground {
-            match self {
-                Self::Surface => (Foreground, 0.0),
-                Self::Thinking | Self::Compaction | Self::Tool | Self::ToolName => (Ansi(7), 0.0),
-                Self::ToolCommand => (Ansi(8), 0.0),
-                Self::Context | Self::Model => (Foreground, -0.3),
-                Self::ContextDetail => (Foreground, -0.5),
-                Self::Path => (Foreground, -0.5),
-                Self::Notice => (Ansi(1), 0.0),
-                Self::MarkdownHeading => (Ansi(12), 0.0),
-                Self::MarkdownListMarker => (Ansi(5), 0.0),
-                Self::MarkdownInlineCode => (Ansi(2), 0.0),
-                Self::MarkdownLink => (Ansi(6), 0.0),
-                Self::MarkdownQuote => (Ansi(7), 0.0),
-                Self::MarkdownTableHeader => (Ansi(3), 0.0),
-                Self::MarkdownRule => (Foreground, 0.0),
-                Self::MarkdownCodeFence => (Ansi(8), 0.0),
-                Self::Code => (Ansi(15), 0.0),
-                Self::Keyword => (Ansi(13), 0.0),
-                Self::Function => (Ansi(12), 0.0),
-                Self::String => (Ansi(2), 0.0),
-                Self::Number => (Ansi(15), 0.0),
-                Self::Type => (Ansi(3), 0.0),
-                Self::Comment => (Ansi(8), 0.0),
-                _ => (Inherit, 0.0),
-            }
-        } else {
-            match self {
-                Self::Surface => (Background, 0.0),
-                Self::User => (Background, 0.05),
-                Self::Input => (Background, 0.1),
-                _ => (Inherit, 0.0),
-            }
-        };
-        Recipe { base, lightness }
     }
 }

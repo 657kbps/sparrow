@@ -1,8 +1,10 @@
 //! Compact, input-anchored activity picker. Queue, subagents and shell jobs
 //! share the same menu chrome; inspecting a child never switches core sessions.
 use super::{
-    App, Command, HORIZONTAL_PADDING, Screen, candidate_menu::CandidateMenu, display, markdown,
-    theme::Theme,
+    App, Command, HORIZONTAL_PADDING, Screen,
+    candidate_menu::CandidateMenu,
+    display, markdown,
+    theme::{Role, Theme},
 };
 use crate::protocol::{AgentState, BackgroundTask};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -285,18 +287,22 @@ pub(super) fn popup(app: &App) -> Rect {
     )
 }
 
-/// Status colors only override the foreground, preserving the row's selection band.
-/// Selected rows use darker shades so status text stays readable on the bright band.
+/// Each status and selection state maps onto its own theme role. [`Theme::overlay`]
+/// keeps inherited channels transparent, so the row's own selection band survives
+/// while explicit foreground and background overrides still apply.
 fn task_status(status: &str, selected: bool) -> (&str, Style) {
-    let (label, normal, highlighted) = match status {
-        "running" => ("Running", Color::Indexed(6), Color::Rgb(0, 96, 112)),
-        "completed" => ("Completed", Color::Indexed(2), Color::Rgb(24, 104, 40)),
-        "failed" => ("Failed", Color::Indexed(1), Color::Rgb(176, 32, 32)),
-        "cancelled" => ("Cancelled", Color::Indexed(3), Color::Rgb(128, 88, 0)),
-        other => return (other, Style::default()),
+    let (label, role) = match (status, selected) {
+        ("running", false) => ("Running", Role::TaskRunning),
+        ("running", true) => ("Running", Role::TaskRunningSelected),
+        ("completed", false) => ("Completed", Role::TaskCompleted),
+        ("completed", true) => ("Completed", Role::TaskCompletedSelected),
+        ("failed", false) => ("Failed", Role::TaskFailed),
+        ("failed", true) => ("Failed", Role::TaskFailedSelected),
+        ("cancelled", false) => ("Cancelled", Role::TaskCancelled),
+        ("cancelled", true) => ("Cancelled", Role::TaskCancelledSelected),
+        (other, _) => return (other, Style::default()),
     };
-    let color = if selected { highlighted } else { normal };
-    (label, Style::default().fg(color))
+    (label, Theme::overlay(role))
 }
 
 /// Normal text color without a background: the selected tab keeps the
@@ -768,29 +774,19 @@ mod tests {
     #[test]
     fn task_status_colors_preserve_titles_alignment_and_selection_backgrounds() {
         let statuses = [
-            (
-                "running",
-                "Running",
-                Color::Indexed(6),
-                Color::Rgb(0, 96, 112),
-            ),
+            ("running", "Running", Color::Indexed(6), Color::Indexed(6)),
             (
                 "completed",
                 "Completed",
                 Color::Indexed(2),
-                Color::Rgb(24, 104, 40),
+                Color::Indexed(2),
             ),
-            (
-                "failed",
-                "Failed",
-                Color::Indexed(1),
-                Color::Rgb(176, 32, 32),
-            ),
+            ("failed", "Failed", Color::Indexed(1), Color::Indexed(1)),
             (
                 "cancelled",
                 "Cancelled",
                 Color::Indexed(3),
-                Color::Rgb(128, 88, 0),
+                Color::Indexed(3),
             ),
             ("unknown", "unknown", Color::Reset, Color::Reset),
         ];
@@ -848,32 +844,49 @@ mod tests {
     }
 
     #[test]
+    fn task_status_maps_statuses_onto_roles_without_overriding_row_backgrounds() {
+        for (status, selected, role) in [
+            ("running", false, Role::TaskRunning),
+            ("running", true, Role::TaskRunningSelected),
+            ("completed", false, Role::TaskCompleted),
+            ("completed", true, Role::TaskCompletedSelected),
+            ("failed", false, Role::TaskFailed),
+            ("failed", true, Role::TaskFailedSelected),
+            ("cancelled", false, Role::TaskCancelled),
+            ("cancelled", true, Role::TaskCancelledSelected),
+        ] {
+            let (label, style) = task_status(status, selected);
+            assert!(!label.is_empty(), "{status}");
+            assert_eq!(style, Theme::overlay(role), "{status}, selected={selected}");
+        }
+        // The selected roles inherit their background, which the overlay keeps
+        // transparent so the row's selection band shows through untouched.
+        for selected in [true, false] {
+            for status in ["running", "completed", "failed", "cancelled"] {
+                assert_eq!(task_status(status, selected).1.bg, None, "{status}");
+            }
+        }
+        // An unknown status keeps its raw label and leaves the row untouched.
+        assert_eq!(task_status("unknown", true), ("unknown", Style::default()));
+    }
+
+    #[test]
     fn narrow_task_rows_keep_truncated_status_text_colored() {
         for kind in ["agent", "bash"] {
             for (status, label, normal, highlighted) in [
-                (
-                    "running",
-                    "Running",
-                    Color::Indexed(6),
-                    Color::Rgb(0, 96, 112),
-                ),
+                ("running", "Running", Color::Indexed(6), Color::Indexed(6)),
                 (
                     "completed",
                     "Completed",
                     Color::Indexed(2),
-                    Color::Rgb(24, 104, 40),
+                    Color::Indexed(2),
                 ),
-                (
-                    "failed",
-                    "Failed",
-                    Color::Indexed(1),
-                    Color::Rgb(176, 32, 32),
-                ),
+                ("failed", "Failed", Color::Indexed(1), Color::Indexed(1)),
                 (
                     "cancelled",
                     "Cancelled",
                     Color::Indexed(3),
-                    Color::Rgb(128, 88, 0),
+                    Color::Indexed(3),
                 ),
             ] {
                 for width in [1, 4, 5, 8, 10] {
@@ -1415,6 +1428,11 @@ mod tests {
             .map(|x| terminal.backend().buffer()[(x, heading.y)].symbol())
             .collect::<String>();
         assert!(row.ends_with("[+] 1 queued message | 2 background tasks  "));
+        // The summary heading binds the TaskSummary role.
+        assert_eq!(
+            terminal.backend().buffer()[(heading.x, heading.y)].fg,
+            Theme::style(Role::TaskSummary).fg.unwrap()
+        );
         open_background(&mut app);
         app.tasks.tab = Tab::Shell;
         for width in [5, 8, 12, 20, 30, 80] {

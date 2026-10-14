@@ -7,9 +7,18 @@
     <dict><key>settings</key><dict><key>foreground</key><string>#000000</string></dict></dict>
     <dict><key>scope</key><string>keyword, storage</string><key>settings</key><dict><key>foreground</key><string>#000001</string></dict></dict>
     <dict><key>scope</key><string>string</string><key>settings</key><dict><key>foreground</key><string>#000002</string></dict></dict>
-    <dict><key>scope</key><string>entity.name.function, support.function</string><key>settings</key><dict><key>foreground</key><string>#000003</string></dict></dict>
-    <dict><key>scope</key><string>constant</string><key>settings</key><dict><key>foreground</key><string>#000004</string></dict></dict>
+    <dict><key>scope</key><string>entity.name.function</string><key>settings</key><dict><key>foreground</key><string>#000003</string></dict></dict>
+    <dict><key>scope</key><string>constant.numeric</string><key>settings</key><dict><key>foreground</key><string>#000004</string></dict></dict>
     <dict><key>scope</key><string>entity.name.type, support.type</string><key>settings</key><dict><key>foreground</key><string>#000005</string></dict></dict>
     <dict><key>scope</key><string>comment</string><key>settings</key><dict><key>foreground</key><string>#000006</string><key>fontStyle</key><string>italic</string></dict></dict>
+    <dict><key>scope</key><string>constant, entity.name.constant, variable.other.constant</string><key>settings</key><dict><key>foreground</key><string>#000007</string></dict></dict>
+    <dict><key>scope</key><string>variable</string><key>settings</key><dict><key>foreground</key><string>#000008</string></dict></dict>
+    <dict><key>scope</key><string>variable.other.member, variable.other.property, support.type.property-name, meta.mapping.key string</string><key>settings</key><dict><key>foreground</key><string>#000009</string></dict></dict>
+    <dict><key>scope</key><string>keyword.operator</string><key>settings</key><dict><key>foreground</key><string>#00000a</string></dict></dict>
+    <dict><key>scope</key><string>punctuation</string><key>settings</key><dict><key>foreground</key><string>#00000b</string></dict></dict>
+    <dict><key>scope</key><string>constant.character.escape</string><key>settings</key><dict><key>foreground</key><string>#00000c</string></dict></dict>
+    <dict><key>scope</key><string>support.function, support.constant, support.variable, variable.language</string><key>settings</key><dict><key>foreground</key><string>#00000d</string></dict></dict>
+    <dict><key>scope</key><string>entity.name.tag</string><key>settings</key><dict><key>foreground</key><string>#00000e</string></dict></dict>
+    <dict><key>scope</key><string>entity.other.attribute-name</string><key>settings</key><dict><key>foreground</key><string>#00000f</string></dict></dict>
   </array>
 </dict></plist>

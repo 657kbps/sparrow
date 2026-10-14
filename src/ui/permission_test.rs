@@ -263,8 +263,8 @@ fn selected_options_use_the_slash_menu_highlight_without_a_left_arrow() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = App::new(state(Some("one")));
     let (bright, dark) = (
-        ratatui::style::Color::Rgb(224, 224, 224),
-        ratatui::style::Color::Rgb(32, 32, 32),
+        ratatui::style::Color::Indexed(15),
+        ratatui::style::Color::Indexed(0),
     );
     for label in [
         "(y) Yes",
@@ -453,7 +453,7 @@ fn bottom_overlay_keeps_the_transcript_and_directory_but_covers_the_editor_and_s
     assert_eq!(app.message_area.bottom() + 2, app.permission.area.y);
     assert!(output.contains("..."));
     assert!(cursor.is_none());
-    let bright = ratatui::style::Color::Rgb(224, 224, 224);
+    let bright = ratatui::style::Color::Indexed(15);
     for y in app.permission.area.y..app.permission.area.bottom() - 1 {
         if buffer[(0, y)].bg == bright {
             // The selected option is a bright slash-menu style band.

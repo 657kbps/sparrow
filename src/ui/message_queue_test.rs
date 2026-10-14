@@ -2,7 +2,7 @@ use super::{Action, App, Command, Update, render, render_test::app, theme::Theme
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, style::Color};
+use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -432,7 +432,9 @@ fn working_and_collapsed_queue_share_a_band_with_blank_rows_and_click_to_open() 
     assert!(row(buffer, band.y - 2).contains("end-marker"));
     assert!(row(buffer, band.y).ends_with("[+] 6 queued messages  "));
     assert!(row(buffer, band.y).contains("..."));
-    assert_eq!(buffer[(band.x, band.y)].fg, Color::Cyan);
+    let summary_style = Theme::style(super::theme::Role::TaskSummary);
+    assert_eq!(buffer[(band.x, band.y)].fg, summary_style.fg.unwrap());
+    assert_eq!(buffer[(band.x, band.y)].bg, summary_style.bg.unwrap());
     for kind in [
         MouseEventKind::Down(MouseButton::Left),
         MouseEventKind::Up(MouseButton::Left),

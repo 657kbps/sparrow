@@ -61,6 +61,62 @@
       "foreground": { "base": "ansi.1", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     },
+    "selected": {
+      "foreground": { "base": "ansi.0", "lightness": 0 },
+      "background": { "base": "ansi.15", "lightness": 0 }
+    },
+    "accent": {
+      "foreground": { "base": "ansi.4", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "warning": {
+      "foreground": { "base": "ansi.11", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "taskSummary": {
+      "foreground": { "base": "ansi.6", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "worked": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "inputSelection": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "ansi.12", "lightness": 0 }
+    },
+    "taskRunning": {
+      "foreground": { "base": "ansi.6", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "taskCompleted": {
+      "foreground": { "base": "ansi.2", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "taskFailed": {
+      "foreground": { "base": "ansi.1", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "taskCancelled": {
+      "foreground": { "base": "ansi.3", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "taskRunningSelected": {
+      "foreground": { "base": "ansi.6", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "taskCompletedSelected": {
+      "foreground": { "base": "ansi.2", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "taskFailedSelected": {
+      "foreground": { "base": "ansi.1", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "taskCancelledSelected": {
+      "foreground": { "base": "ansi.3", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
     "markdownHeading": {
       "foreground": { "base": "ansi.12", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
@@ -105,6 +161,70 @@
       "foreground": { "base": "ansi.8", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     },
+    "markdownHeadingMeta": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownMetadata": {
+      "foreground": { "base": "ansi.8", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownHtml": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownMathInline": {
+      "foreground": { "base": "ansi.6", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownMathDisplay": {
+      "foreground": { "base": "ansi.6", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownFootnoteRef": {
+      "foreground": { "base": "ansi.6", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownFootnoteDef": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownDefinitionTerm": {
+      "foreground": { "base": "ansi.12", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownDefinitionDescription": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownAlertNote": {
+      "foreground": { "base": "ansi.6", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownAlertTip": {
+      "foreground": { "base": "ansi.2", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownAlertImportant": {
+      "foreground": { "base": "ansi.12", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownAlertWarning": {
+      "foreground": { "base": "ansi.3", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownAlertCaution": {
+      "foreground": { "base": "ansi.1", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownTableCell": {
+      "foreground": { "base": "inherit", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "markdownImageAlt": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
     "code": {
       "foreground": { "base": "ansi.15", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
@@ -122,7 +242,7 @@
       "background": { "base": "inherit", "lightness": 0 }
     },
     "number": {
-      "foreground": { "base": "ansi.15", "lightness": 0 },
+      "foreground": { "base": "ansi.11", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     },
     "type": {
@@ -131,6 +251,42 @@
     },
     "comment": {
       "foreground": { "base": "ansi.8", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "constant": {
+      "foreground": { "base": "ansi.11", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "variable": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "property": {
+      "foreground": { "base": "ansi.6", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "operator": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "punctuation": {
+      "foreground": { "base": "ansi.7", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "escape": {
+      "foreground": { "base": "ansi.11", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "builtin": {
+      "foreground": { "base": "ansi.6", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "tag": {
+      "foreground": { "base": "ansi.12", "lightness": 0 },
+      "background": { "base": "inherit", "lightness": 0 }
+    },
+    "attribute": {
+      "foreground": { "base": "ansi.3", "lightness": 0 },
       "background": { "base": "inherit", "lightness": 0 }
     }
   }

@@ -86,7 +86,7 @@ fn delete_key_opens_a_centered_confirmation_for_the_selected_session() {
     // The selected option owns a full-width highlight band like the
     // permission dialog; the unselected one keeps the panel background.
     let (bright, panel) = (
-        ratatui::style::Color::Rgb(224, 224, 224),
+        ratatui::style::Color::Indexed(15),
         super::theme::Theme::panel().bg.unwrap(),
     );
     let buffer = terminal.backend().buffer();

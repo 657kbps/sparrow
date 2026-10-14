@@ -338,8 +338,8 @@ fn menu_has_no_hint_footer_and_selection_uses_light_gray_with_dark_text() {
             for x in 0..80 {
                 let cell = &buffer[(x, menu.y + 1 + index)];
                 if index == selected {
-                    assert_eq!(cell.bg, ratatui::style::Color::Rgb(224, 224, 224));
-                    assert_eq!(cell.fg, ratatui::style::Color::Rgb(32, 32, 32));
+                    assert_eq!(cell.bg, ratatui::style::Color::Indexed(15));
+                    assert_eq!(cell.fg, ratatui::style::Color::Indexed(0));
                 } else {
                     assert_eq!(cell.bg, super::theme::Theme::panel().bg.unwrap());
                 }

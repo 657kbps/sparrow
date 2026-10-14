@@ -792,7 +792,7 @@ fn selected_session_row_uses_the_picker_highlight_without_bold_text() {
         .unwrap();
     // Same inversion as the slash menu highlight: bright background, dark text,
     // but never bold.
-    let (bright, dark) = (Color::Rgb(224, 224, 224), Color::Rgb(32, 32, 32));
+    let (bright, dark) = (Color::Indexed(15), Color::Indexed(0));
     let surface = super::theme::Theme::text().bg.unwrap();
     let buffer = terminal.backend().buffer();
     for x in 0..80 {
