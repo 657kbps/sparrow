@@ -320,7 +320,7 @@ async fn reads_of_skill_files_reach_clients_titled_by_the_skill() {
         .find(|event| event["params"]["update"]["sessionUpdate"] == "tool_call")
         .expect("the skill read must reach the client");
     assert_eq!(
-        call["params"]["update"]["title"], "SKILL [pdf-tools]",
+        call["params"]["update"]["title"], "Skill [pdf-tools]",
         "{call}"
     );
     // The tool that ran is still the reader, so clients keep showing a read.

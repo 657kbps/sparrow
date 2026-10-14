@@ -36,7 +36,7 @@ fn title(name: &str, input: &serde_json::Value) -> String {
     if name == "read"
         && let Some(skill) = input["path"].as_str().and_then(loaded_skill)
     {
-        return format!("SKILL [{skill}]");
+        return format!("Skill [{skill}]");
     }
     name.to_owned()
 }
@@ -282,7 +282,7 @@ mod tests {
                 .unwrap()
         };
         let skill = call("skill");
-        assert_eq!(skill["title"], "SKILL [pdf-tools]");
+        assert_eq!(skill["title"], "Skill [pdf-tools]");
         // The reader is still the tool that ran, so clients keep the read kind.
         assert_eq!(skill["name"], "read");
         assert_eq!(skill["kind"], "read");
