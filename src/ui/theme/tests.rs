@@ -766,23 +766,23 @@ fn non_object_theme_documents_are_rejected_without_panicking() {
 }
 
 #[test]
-fn unknown_roles_and_fields_are_rejected() {
-    let error = invalid(r##"{"colors":{"nope":{"foreground":"#000000","background":"#000000"}}}"##);
-    assert!(error.to_string().contains("nope"), "{error}");
-    let error = invalid(r##"{"palette":{}}"##);
-    assert!(error.to_string().contains("unknown field"), "{error}");
-    let error = invalid(r##"{"colors":{"user":{"hint":{"base":"inherit","lightness":0}}}}"##);
-    assert!(error.to_string().contains("hint"), "{error}");
-    let error = invalid(r##"{"colors":{"user":{"foregound":{"base":"inherit","lightness":0}}}}"##);
-    assert!(error.to_string().contains("foregound"), "{error}");
-    // Unknown fields inside a recipe object are rejected too.
-    assert!(
-        Recipes::merged(
-            r##"{"colors":{"user":{"foreground":{"base":"inherit","lightness":0,"extra":1}}}}"##
-        )
-        .is_err()
+fn unknown_roles_and_fields_are_ignored() {
+    // Unknown color roles are ignored without affecting valid roles.
+    let recipes = merged(
+        r##"{"colors":{"nope":{"foreground":"#000000","background":"#000000"},"futureRole":null,"anotherRole":[1,2],"user":{"foreground":"#123456"}}}"##,
     );
-    // Malformed JSON never reaches the merge.
+    assert_eq!(
+        recipes.recipe(Role::User, true).base,
+        Base::Rgb([18, 52, 86])
+    );
+    // Unknown root struct fields are ignored.
+    assert!(Recipes::merged(r##"{"palette":{},"$schema":"theme.json"}"##).is_ok());
+    // Unknown fields inside channel containers and recipe objects are ignored.
+    let recipes = merged(
+        r##"{"colors":{"user":{"hint":{"base":"inherit","lightness":0},"foreground":{"base":"inherit","lightness":0,"extra":1}}}}"##,
+    );
+    assert_eq!(recipes.recipe(Role::User, true).base, Base::Inherit);
+    // Malformed JSON is still rejected.
     assert!(Recipes::merged("{not json").is_err());
 }
 

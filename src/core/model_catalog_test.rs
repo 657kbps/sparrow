@@ -120,8 +120,9 @@ async fn user_overrides_are_additive_take_priority_and_remain_unchanged_on_disk(
     let duplicate =
         json!({"providers":{"openai-codex":{"models":[{"id":"gpt-5.5"},{"id":"gpt-5.5"}]}}});
     assert!(compose(&duplicate).is_err());
-    let invalid = json!({"providers":{"openai-codex":{"compat":{"supportsFinishReason":false}}}});
-    assert!(super::super::config::catalog_models(home.path(), &invalid).is_err());
+    let legacy = json!({"providers":{"openai-codex":{"compat":{"supportsFinishReason":false}}}});
+    let models = super::super::config::catalog_models(home.path(), &legacy).unwrap();
+    assert_eq!(models.overrides, legacy);
 }
 #[test]
 fn codex_defaults_choose_remote_in_auto_mode_and_local_mode_overrides_them() {
@@ -232,9 +233,12 @@ fn user_thinking_level_map_replaces_the_catalog_map_instead_of_merging_into_it()
     );
 }
 #[test]
-fn legacy_provider_compat_is_rejected_without_rewriting_user_data() {
+fn legacy_provider_compat_is_ignored_and_preserved_in_overrides() {
     let home = tempfile::tempdir().unwrap();
     let user = json!({"providers":{"openai-codex":{"compat":{"supportsOpenAIGrammarTools":false},
         "models":[{"id":"gpt-5.5","compat":{"supportsOpenAIGrammarTools":true}}]}}});
-    assert!(super::super::config::catalog_models(home.path(), &user).is_err());
+    let models = super::super::config::catalog_models(home.path(), &user).unwrap();
+    assert_eq!(models.overrides, user);
+    assert_eq!(models.providers[auth::PROVIDER].api, API);
+    assert!(models.find(auth::PROVIDER, "gpt-5.5").is_some());
 }

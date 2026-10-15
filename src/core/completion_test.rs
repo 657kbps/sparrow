@@ -68,15 +68,22 @@ async fn incomplete_text_responses_are_not_successful_turns() {
     }
 }
 #[tokio::test]
-async fn legacy_finish_reason_opt_out_is_rejected_without_rewriting_config() {
-    let (home, service, _, server) = fixture("normal", json!({"*":"allow"})).await;
+async fn legacy_finish_reason_opt_out_is_ignored_without_rewriting_config() {
+    let (home, service, _, server) = fixture("text-length", json!({"*":"allow"})).await;
     let path = home.path().join(".config/sparrow/models.json");
     let mut models: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     models["providers"]["test"]["compat"] = json!({"supportsFinishReason":false});
     let bytes = serde_json::to_vec(&models).unwrap();
     std::fs::write(&path, &bytes).unwrap();
-    assert!(service.call("agent.reload", json!({})).await.is_err());
+    service.call("agent.reload", json!({})).await.unwrap();
     assert_eq!(std::fs::read(path).unwrap(), bytes);
+    // Ignoring the legacy flag must not disable completion validation.
+    service
+        .call("agent.prompt", json!({"text":"reply"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    assert!(state(&service).await.error.is_some());
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;

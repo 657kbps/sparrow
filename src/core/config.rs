@@ -8,7 +8,7 @@ use std::{
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Config {
     pub default_provider: String,
     pub default_model: String,
@@ -46,7 +46,7 @@ impl Default for Config {
 }
 /// Configuring a SearXNG endpoint enables both native web tools.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchConfig {
     pub base_url: String,
     pub api_key: Option<String>,
@@ -70,7 +70,7 @@ impl SearchConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ImagesConfig {
     pub auto_resize: bool,
 }
@@ -110,7 +110,7 @@ pub struct Timeouts {
     pub idle: Option<Duration>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default)]
 pub struct CompactionConfig {
     pub enabled: bool,
     /// Only an explicitly configured legacy value overrides the model policy.
@@ -144,17 +144,17 @@ pub enum CompactionMode {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct InputLimits {
     pub images: Option<ImageLimits>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ImageLimits {
     pub resize: Option<ImageResize>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ImageResize {
     pub max_width: u32,
     pub max_height: u32,
@@ -186,7 +186,7 @@ impl ImageResize {
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Model {
     pub id: String,
     pub name: String,
@@ -214,7 +214,7 @@ fn text_input() -> Vec<String> {
     vec!["text".into()]
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Provider {
     /// Rig dialect, independent of this provider's user-visible catalog name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -924,8 +924,6 @@ mod tests {
             "[]",
             "{",
             r#"{"agent":{"requestTimeoutMs":0}}"#,
-            r#"{"toolGrammars":{}}"#,
-            r#"{"modelCatalog":{"enabled":false}}"#,
             r#"{"agent":{"streamIdleTimeoutMs":3600001}}"#,
             r#"{"permissionTimeoutMs":0}"#,
             r#"{"permissionTimeoutMs":-1}"#,
@@ -938,6 +936,79 @@ mod tests {
             assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), invalid);
         }
     }
+    #[tokio::test]
+    async fn unknown_configuration_fields_are_ignored_without_rewriting() {
+        let home = tempfile::tempdir().unwrap();
+        load(home.path()).await.unwrap();
+        let path = home.path().join(".config/sparrow/config.json");
+        let bytes = serde_json::to_vec(&json!({
+            "unknown": {"nested": [null, true, 42]},
+            "toolGrammars": {"read": {"syntax": "unknown"}},
+            "modelCatalog": {"enabled": false},
+            "permissionTimeoutMs": 75,
+            "agent": {"requestTimeoutMs": 1000, "unknown": []},
+            "images": {"autoResize": false, "unknown": true},
+            "compaction": {"summaryMaxTokens": 1024, "unknown": null},
+            "search": {"baseUrl": "https://example.com", "unknown": {}}
+        }))
+        .unwrap();
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        for (config, _) in [
+            load(home.path()).await.unwrap(),
+            reload(home.path()).await.unwrap(),
+        ] {
+            assert_eq!(config.permission_timeout_ms, 75);
+            assert_eq!(config.agent.request_timeout_ms, 1000);
+            assert_eq!(config.agent.stream_idle_timeout_ms, 300_000);
+            assert!(!config.images.auto_resize);
+            assert_eq!(config.compaction.summary_max_tokens, 1024);
+            assert!(config.compaction.enabled);
+            assert_eq!(config.search.unwrap().base_url, "https://example.com");
+        }
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn unknown_model_fields_are_ignored_without_rewriting() {
+        let home = tempfile::tempdir().unwrap();
+        load(home.path()).await.unwrap();
+        let path = home.path().join(".config/sparrow/models.json");
+        let mut document = responses_models();
+        document["unknown"] = json!([null, {"anything": true}]);
+        let provider = &mut document["providers"]["openai-responses"];
+        provider["unknown"] = json!(42);
+        let model = &mut provider["models"][0];
+        model["unknown"] = json!(false);
+        model["inputLimits"]["unknown"] = json!({});
+        model["inputLimits"]["images"]["unknown"] = json!([]);
+        model["inputLimits"]["images"]["resize"] = json!({"maxWidth": 1000, "unknown": "ignored"});
+        let bytes = serde_json::to_vec(&document).unwrap();
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        for (_, models) in [
+            load(home.path()).await.unwrap(),
+            reload(home.path()).await.unwrap(),
+        ] {
+            let provider = &models.providers["openai-responses"];
+            assert_eq!(provider.api, "openai-responses");
+            let model = &provider.models[0];
+            assert_eq!(model.id, "gpt-5");
+            let resize = model
+                .input_limits
+                .as_ref()
+                .unwrap()
+                .images
+                .as_ref()
+                .unwrap()
+                .resize
+                .as_ref()
+                .unwrap();
+            assert_eq!(resize.max_width, 1000);
+            assert_eq!(resize.max_height, 2000);
+            assert_eq!(resize.jpeg_quality, 80);
+        }
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+    }
+
     #[tokio::test]
     async fn auxiliary_selection_is_optional_strict_and_independent_of_main_thinking() {
         let home = tempfile::tempdir().unwrap();
@@ -1420,7 +1491,8 @@ mod tests {
         assert_eq!(resize.max_bytes, 4_718_592);
         let mut legacy = serde_json::to_value(provider).unwrap();
         legacy["compat"] = json!({"supportsFinishReason":false});
-        assert!(serde_json::from_value::<Provider>(legacy).is_err());
+        let legacy: Provider = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.api, provider.api);
         for invalid in [
             json!({"maxWidth":0}),
             json!({"maxHeight":0}),
@@ -1430,7 +1502,6 @@ mod tests {
             json!({"maxWidth":-1}),
             json!({"maxBytes":1.5}),
             json!({"jpegQuality":"80"}),
-            json!({"unknown":1}),
         ] {
             let mut document = responses_models();
             document["providers"]["openai-responses"]["models"][0]["inputLimits"]["images"]["resize"] =
@@ -1464,7 +1535,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn image_switch_and_grammar_definitions_are_validated_at_load_and_reload() {
+    async fn image_switch_is_validated_at_load_and_reload() {
         let home = tempfile::tempdir().unwrap();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
@@ -1476,11 +1547,7 @@ mod tests {
         assert!(!config.images.auto_resize);
         for invalid in [
             json!({"images":{"autoResize":1}}),
-            json!({"toolGrammars":{"read":{"syntax":"unknown","definition":"rule","inputProperty":"path"}}}),
-            json!({"toolGrammars":{"read":{"syntax":"regex","definition":"","inputProperty":"path"}}}),
-            json!({"toolGrammars":{"read":{"syntax":"regex","definition":"rule","inputProperty":"wrong"}}}),
-            json!({"toolGrammars":{"write":{"syntax":"regex","definition":"rule","inputProperty":"content"}}}),
-            json!({"toolGrammars":{"unknown":{"syntax":"regex","definition":"rule","inputProperty":"input"}}}),
+            json!({"images":{"autoResize":null}}),
         ] {
             tokio::fs::write(&path, serde_json::to_vec(&invalid).unwrap())
                 .await
@@ -1500,6 +1567,7 @@ mod tests {
             json!(null),
             json!({"baseUrl":"http://127.0.0.1:8080"}),
             json!({"baseUrl":"https://search.example.com/prefix/search", "apiKey":"$SPARROW_MISSING_SEARCH_TEST_KEY"}),
+            json!({"baseUrl":"https://example.com", "unknown":true}),
         ] {
             let bytes = serde_json::to_vec(&json!({"search":search})).unwrap();
             tokio::fs::write(&path, &bytes).await.unwrap();
@@ -1518,7 +1586,6 @@ mod tests {
             json!({"baseUrl":"file:///tmp/search"}),
             json!({"baseUrl":"https://user:secret@example.com"}),
             json!({"baseUrl":"https://example.com/#fragment"}),
-            json!({"baseUrl":"https://example.com", "unknown":true}),
             json!({"baseUrl":"https://example.com", "apiKey":42}),
         ] {
             let bytes = serde_json::to_vec(&json!({"search":search})).unwrap();

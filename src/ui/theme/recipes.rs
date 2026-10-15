@@ -116,7 +116,6 @@ pub struct Recipe {
 impl<'de> Deserialize<'de> for Recipe {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct Derived {
             base: Base,
             #[serde(default)]
@@ -154,14 +153,12 @@ impl<'de> Deserialize<'de> for Recipe {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Channels {
     foreground: Recipe,
     background: Recipe,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Recipes {
     algorithm: String,
     colors: HashMap<Role, Channels>,
@@ -211,6 +208,16 @@ impl Recipes {
         }
         let mut value = serde_json::from_str(include_str!("colors.json"))?;
         merge(&mut value, overrides);
+        // Unknown roles are configuration keys too; discard their entire value
+        // before deserializing so even an unfamiliar role format is harmless.
+        if let Some(colors) = value
+            .get_mut("colors")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            colors.retain(|name, _| {
+                serde_json::from_value::<Role>(serde_json::Value::String(name.clone())).is_ok()
+            });
+        }
         let recipes: Self = serde_json::from_value(value)?;
         if recipes.algorithm != "weighted-rgb-lightness-v1" {
             return Err(de::Error::custom("unsupported theme algorithm"));
