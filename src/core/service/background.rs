@@ -173,6 +173,9 @@ pub(crate) fn is_tool(name: &str) -> bool {
 struct SpawnArgs {
     message: String,
     agent_type: Option<String>,
+    tools: Option<Vec<String>>,
+    writable_paths: Option<Vec<String>>,
+    mcp_servers: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -341,6 +344,19 @@ pub(crate) fn validate(name: &str, args: &Value) -> Result<()> {
         "spawn_agent" => {
             let args: SpawnArgs = serde_json::from_value(args.clone())?;
             valid_message(&args.message)?;
+            for (field, values) in [
+                ("tools", &args.tools),
+                ("writable_paths", &args.writable_paths),
+                ("mcp_servers", &args.mcp_servers),
+            ] {
+                ensure!(
+                    values.as_ref().is_none_or(|values| values.len() <= 256
+                        && values.iter().all(|value| !value.trim().is_empty()
+                            && value.len() <= 4096
+                            && !value.chars().any(char::is_control))),
+                    "Invalid subagent {field}"
+                );
+            }
             ensure!(
                 args.agent_type
                     .as_ref()
@@ -408,8 +424,11 @@ pub(crate) fn declarations() -> Vec<Value> {
     let specs = [
         (
             "spawn_agent",
-            "Delegate an independent task to a subagent and immediately return a unified id. Uses the configured subagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in subagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Include all necessary context in message. Agents share files; assign disjoint work. At most six agents; nesting is disabled. Use wait_agent only when you need a result; you may continue your own work in parallel without waiting. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait/task_output returns a short preview and artifact paths. Ask for a concise final summary; use task_output view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
-            json!({"message":{"type":"string"},"agent_type":{"type":"string"}}),
+            "Delegate an independent task to a subagent and immediately return a unified id. Uses the configured subagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in subagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Optional tools is a built-in tool allowlist (mcp also permits loaded MCP aliases); writable_paths limits built-in write/edit to the listed files or directory trees; mcp_servers limits MCP discovery and calls to listed server names. Omitted lists inherit; empty lists deny all. These restrictions never grant permissions and persist across send_input. Writable paths are not a sandbox for bash or MCP side effects; exclude those tools for file-only work. Include all necessary context in message. Agents share files; assign disjoint work. At most six agents; nesting is disabled. Use wait_agent only when you need a result; you may continue your own work in parallel without waiting. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait/task_output returns a short preview and artifact paths. Ask for a concise final summary; use task_output view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
+            json!({"message":{"type":"string"},"agent_type":{"type":"string"},
+                "tools":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
+                "writable_paths":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
+                "mcp_servers":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256}}),
             vec!["message"],
         ),
         (
@@ -605,10 +624,16 @@ impl Service {
     // Explicit boxing breaks the recursive type through run_job -> tools -> spawn.
     fn spawn_subagent<'a>(
         &'a self,
-        message: String,
-        agent_type: Option<String>,
+        args: SpawnArgs,
     ) -> Pin<Box<dyn Future<Output = Result<ToolOutput>> + Send + 'a>> {
         Box::pin(async move {
+            let SpawnArgs {
+                message,
+                agent_type,
+                tools,
+                writable_paths,
+                mcp_servers,
+            } = args;
             ensure!(
                 self.shared.permission_parent.is_none(),
                 "Subagents cannot spawn nested agents"
@@ -638,9 +663,15 @@ impl Service {
                     &parent.selection,
                 )?
             };
-            let instructions = profile
+            let mut instructions = profile
                 .map(|agent| agent.instructions(&parent.session.instructions))
                 .unwrap_or_else(|| parent.session.instructions.clone());
+            if tools.is_some() || writable_paths.is_some() || mcp_servers.is_some() {
+                instructions.push_str(&format!(
+                    "\n\nSubagent task limits (null inherits; empty arrays deny all): {}. These ceilings cannot be widened by permission approvals. Writable paths constrain built-in write/edit, not shell or MCP side effects.",
+                    json!({"tools":&tools,"writable_paths":&writable_paths,"mcp_servers":&mcp_servers})
+                ));
+            }
             let instructions = format!(
                 "{instructions}\n\nSubagent reporting: Begin your final reply with a concise summary of findings and blockers, then include any detailed report and evidence references. Sparrow automatically exports the complete reply and transcript per turn; the parent sees only a short preview and can read the artifacts. Do not rely on self-reported tool usage as evidence; actual calls are recorded in the transcript."
             );
@@ -649,9 +680,18 @@ impl Service {
                 .unwrap_or("General")
                 .to_owned();
             let cwd = Path::new(&parent.session.cwd);
+            let scope = super::subagent_scope::ToolScope::new(
+                tools,
+                writable_paths,
+                &parent.session.current_tools(),
+                cwd,
+                &self.shared.home,
+            )?;
+            let manager = parent.mcp.scoped(mcp_servers.as_deref())?;
             let mut child = Service::new(self.shared.home.clone(), cwd.to_owned())?;
             let shared = Arc::get_mut(&mut child.shared).unwrap();
             shared.permission_parent = Some(Arc::downgrade(&self.shared));
+            shared.tool_scope = scope;
             shared.permission_gate = self.shared.permission_gate.clone();
             shared.processes = self.shared.processes.clone();
             shared.exit = self.shared.exit.child_token();
@@ -664,8 +704,13 @@ impl Service {
             session.owner = parent.session.owner.clone();
             session.worktree_identity = parent.session.worktree_identity.clone();
             session.git_branch = parent.session.git_branch.clone();
-            session.sync_tools(parent.session.current_tools());
-            session.sync_mcp_catalog(parent.mcp.prompt_catalog());
+            super::sync_model_context(
+                &mut session,
+                &parent.config,
+                &manager,
+                &[],
+                &shared.tool_scope,
+            )?;
             let id = session.id.clone();
             let store = parent
                 .store
@@ -681,7 +726,7 @@ impl Service {
                 selection,
                 session,
                 store,
-                mcp: parent.mcp.clone(),
+                mcp: manager,
                 busy: false,
                 error: None,
                 retry_notices: vec![],
@@ -731,7 +776,7 @@ impl Service {
             match name {
                 "spawn_agent" => {
                     let args: SpawnArgs = serde_json::from_value(args)?;
-                    self.spawn_subagent(args.message, args.agent_type).await
+                    self.spawn_subagent(args).await
                 }
                 "send_input" => {
                     let args: InputArgs = serde_json::from_value(args)?;

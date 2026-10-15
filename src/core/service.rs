@@ -8,6 +8,7 @@ mod generation;
 mod model_retry;
 mod permissions;
 mod settings;
+mod subagent_scope;
 mod title_manager;
 mod tool_coordinator;
 #[path = "worktree_service.rs"]
@@ -89,6 +90,7 @@ struct Shared {
     background: background::Tasks,
     permission_gate: Arc<Mutex<()>>,
     permission_parent: Option<std::sync::Weak<Shared>>,
+    tool_scope: subagent_scope::ToolScope,
 }
 #[derive(Clone)]
 pub struct Service {
@@ -124,6 +126,7 @@ impl Service {
                 background: background::Tasks::default(),
                 permission_gate: Arc::new(Mutex::new(())),
                 permission_parent: None,
+                tool_scope: subagent_scope::ToolScope::default(),
                 client: reqwest::Client::builder()
                     .no_proxy()
                     .pool_max_idle_per_host(1)
@@ -1052,6 +1055,7 @@ fn sync_model_context(
     config: &Config,
     manager: &Manager,
     agents: &[super::agents::Definition],
+    scope: &subagent_scope::ToolScope,
 ) -> Result<bool> {
     let mut declarations = available_tools(config, manager, agents)?;
     if session.parent_session_id.is_some() {
@@ -1062,8 +1066,13 @@ fn sync_model_context(
             )
         });
     }
+    scope.filter(&mut declarations);
     let tools_changed = session.sync_tools(declarations);
-    let catalog_changed = session.sync_mcp_catalog(manager.prompt_catalog());
+    let catalog_changed = session.sync_mcp_catalog(if scope.allows_tool("mcp") {
+        manager.prompt_catalog()
+    } else {
+        vec![]
+    });
     Ok(tools_changed || catalog_changed)
 }
 
@@ -1193,11 +1202,25 @@ mod worker_tests {
                 api_key: None,
             });
             assert!(
-                sync_model_context(&mut active.session, &active.config, &active.mcp, &[]).unwrap()
+                sync_model_context(
+                    &mut active.session,
+                    &active.config,
+                    &active.mcp,
+                    &[],
+                    &service.shared.tool_scope
+                )
+                .unwrap()
             );
             let changes = active.session.context_changes.len();
             assert!(
-                !sync_model_context(&mut active.session, &active.config, &active.mcp, &[]).unwrap()
+                !sync_model_context(
+                    &mut active.session,
+                    &active.config,
+                    &active.mcp,
+                    &[],
+                    &service.shared.tool_scope
+                )
+                .unwrap()
             );
             assert_eq!(active.session.context_changes.len(), changes);
             let tools = active.session.current_tools();
@@ -1210,10 +1233,24 @@ mod worker_tests {
                 .push(Message::user("disable search".into()));
             active.config.search = None;
             assert!(
-                sync_model_context(&mut active.session, &active.config, &active.mcp, &[]).unwrap()
+                sync_model_context(
+                    &mut active.session,
+                    &active.config,
+                    &active.mcp,
+                    &[],
+                    &service.shared.tool_scope
+                )
+                .unwrap()
             );
             assert!(
-                !sync_model_context(&mut active.session, &active.config, &active.mcp, &[]).unwrap()
+                !sync_model_context(
+                    &mut active.session,
+                    &active.config,
+                    &active.mcp,
+                    &[],
+                    &service.shared.tool_scope
+                )
+                .unwrap()
             );
             assert!(
                 !active

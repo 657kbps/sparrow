@@ -67,7 +67,13 @@ impl Service {
             {
                 let mut data = self.shared.data.lock().await;
                 let active = data.as_mut().context("Agent unavailable")?;
-                if sync_model_context(&mut active.session, &config, &manager, &agents)? {
+                if sync_model_context(
+                    &mut active.session,
+                    &config,
+                    &manager,
+                    &agents,
+                    &self.shared.tool_scope,
+                )? {
                     active
                         .store
                         .save(&active.session)
@@ -89,7 +95,13 @@ impl Service {
                     {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
-                        if sync_model_context(&mut active.session, &config, &manager, &agents)? {
+                        if sync_model_context(
+                            &mut active.session,
+                            &config,
+                            &manager,
+                            &agents,
+                            &self.shared.tool_scope,
+                        )? {
                             active
                                 .store
                                 .save(&active.session)
@@ -102,7 +114,13 @@ impl Service {
                     let (body, at) = {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
-                        if sync_model_context(&mut active.session, &config, &manager, &agents)? {
+                        if sync_model_context(
+                            &mut active.session,
+                            &config,
+                            &manager,
+                            &agents,
+                            &self.shared.tool_scope,
+                        )? {
                             active.store.save(&active.session).await?;
                         }
                         let estimate =

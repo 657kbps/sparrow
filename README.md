@@ -41,6 +41,10 @@ On first run Sparrow generates default configuration files under `~/.config/spar
 - **`config.json`** — Default model, thinking level, timeouts, permission rules, and other global settings.
 - **`models.json`** — Model providers, API endpoints, keys, and model definitions.
 
+Unknown fields in these files, including nested settings, are silently ignored.
+Known fields still undergo type and value validation, and loading does not rewrite existing files.
+The same unknown-field tolerance applies to `mcp.json` and `theme.json`.
+
 Example:
 
 ```jsonc
@@ -400,6 +404,35 @@ blocked. Up to six agents can be retained at once; close finished agents to reus
 slots. Child transcripts live under the parent session store's
 `agents/<parent-session-id>/` directory and never change its resume pointer or
 appear in the normal session picker.
+
+Each `spawn_agent` call can narrow the child's capabilities:
+
+```json
+{
+  "message": "Update the theme parser and its tests; leave checks to the parent.",
+  "tools": ["read", "edit"],
+  "writable_paths": ["src/ui/theme/recipes.rs", "src/ui/theme/tests.rs"],
+  "mcp_servers": []
+}
+```
+
+- `tools`: built-in tool names available to the child. Include `mcp` to permit
+  the MCP gateway and loaded MCP tool aliases from its allowed servers. Unknown,
+  unavailable, and nested-agent tool names are rejected.
+- `writable_paths`: literal files or directory trees that built-in `write` and
+  `edit` may change. Relative paths resolve against the inherited working
+  directory; absolute paths and `~/` paths are also supported. Targets are
+  symlink-resolved and checked again before execution. These are not glob patterns.
+- `mcp_servers`: configured server names the child may discover or call. Status,
+  search, tool schemas, prompt metadata, and direct MCP aliases are limited to
+  this set, including tools subsequently discovered by other agents.
+
+Omitting a list inherits access; `[]` denies everything in that dimension.
+Restrictions persist across `send_input` turns, do not change the parent's
+capabilities, and cannot override ordinary permission denials or be widened by
+session approvals. **This is not an OS sandbox:** `writable_paths` does not
+constrain indirect writes by Bash or MCP. For file-only tasks, leave those tools
+out of `tools`, as in the example above.
 
 For long-running commands, the model can call:
 

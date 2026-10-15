@@ -182,6 +182,14 @@ async fn until(mut condition: impl AsyncFnMut() -> bool) {
 fn schemas_and_validation_cover_background_and_agent_arguments() {
     for (name, args) in [
         ("spawn_agent", json!({"message":"task"})),
+        (
+            "spawn_agent",
+            json!({"message":"task","tools":[],"writable_paths":[],"mcp_servers":[]}),
+        ),
+        (
+            "spawn_agent",
+            json!({"message":"task","tools":["read","edit"],"writable_paths":["src"],"mcp_servers":["docs"]}),
+        ),
         ("task_output", json!({})),
         ("bash", json!({"command":"true","background":true})),
     ] {
@@ -190,6 +198,21 @@ fn schemas_and_validation_cover_background_and_agent_arguments() {
     for (name, args) in [
         ("spawn_agent", json!({"message":" "})),
         ("spawn_agent", json!({"message":"task","unknown":true})),
+        ("spawn_agent", json!({"message":"task","tools":"read"})),
+        ("spawn_agent", json!({"message":"task","tools":[""]})),
+        (
+            "spawn_agent",
+            json!({"message":"task","writable_paths":[" "]}),
+        ),
+        ("spawn_agent", json!({"message":"task","mcp_servers":[1]})),
+        (
+            "spawn_agent",
+            json!({"message":"task","mcp_servers":["bad\nname"]}),
+        ),
+        (
+            "spawn_agent",
+            json!({"message":"task","writable_paths":vec!["a"; 257]}),
+        ),
         ("wait_agent", json!({"ids":[]})),
         ("task_output", json!({"wait_ms":1})),
         ("cancel_task", json!({"id":"../escape"})),
@@ -208,6 +231,259 @@ fn schemas_and_validation_cover_background_and_agent_arguments() {
     ] {
         assert_eq!(tools.iter().filter(|tool| tool.name == name).count(), 1);
     }
+}
+
+#[tokio::test]
+async fn dynamic_scope_filters_requests_enforces_writes_and_survives_followups() {
+    let (home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    let result = dispatch(
+        &service,
+        "spawn_agent",
+        json!({
+            "message":"answer", "tools":["read","write","edit"],
+            "writable_paths":["allowed"], "mcp_servers":[]
+        }),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
+    let id = json(&result.text)["id"].as_str().unwrap().to_owned();
+    tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    let task = service.shared.background.get(&id).unwrap();
+    let Kind::Agent(child) = &task.kind else {
+        panic!("expected agent")
+    };
+    let names = requests.lock().await[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["read", "write", "edit"]);
+    let allowed = dispatch(
+        child,
+        "write",
+        json!({"path":"allowed/new.txt","content":"before"}),
+    )
+    .await;
+    assert!(!allowed.is_error, "{}", allowed.text);
+    let edited = dispatch(
+        child,
+        "edit",
+        json!({"path":"allowed/new.txt","edits":[{"oldText":"before","newText":"after"}]}),
+    )
+    .await;
+    assert!(!edited.is_error, "{}", edited.text);
+    assert_eq!(
+        tokio::fs::read_to_string(home.path().join("allowed/new.txt"))
+            .await
+            .unwrap(),
+        "after"
+    );
+    for (name, args) in [
+        ("write", json!({"path":"outside.txt","content":"bad"})),
+        (
+            "write",
+            json!({"path":"allowed/../escape.txt","content":"bad"}),
+        ),
+        (
+            "edit",
+            json!({"path":"outside.txt","edits":[{"oldText":"x","newText":"bad"}]}),
+        ),
+        (
+            "bash",
+            json!({"command":"touch shell-escape","background":true}),
+        ),
+        ("mcp", json!({})),
+    ] {
+        let rejected = dispatch(child, name, args).await;
+        assert!(rejected.is_error, "{name}: {}", rejected.text);
+        assert!(
+            rejected.text.contains("scope") || rejected.text.contains("writable paths"),
+            "{}",
+            rejected.text
+        );
+    }
+    assert!(!home.path().join("outside.txt").exists());
+    assert!(!home.path().join("escape.txt").exists());
+    assert!(!home.path().join("shell-escape").exists());
+    let parent_write = dispatch(
+        &service,
+        "write",
+        json!({"path":"parent.txt","content":"parent still unrestricted"}),
+    )
+    .await;
+    assert!(!parent_write.is_error, "{}", parent_write.text);
+    tool(
+        &service,
+        "send_input",
+        json!({"id":id,"message":"write-file"}),
+    )
+    .await;
+    tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    assert!(!home.path().join("child.txt").exists());
+    assert!(
+        child
+            .history()
+            .await
+            .unwrap()
+            .iter()
+            .any(|message| message.is_error && message.text.contains("writable paths"))
+    );
+    for body in requests.lock().await.iter() {
+        assert!(!body["tools"].to_string().contains("\"bash\""));
+        assert!(!body["tools"].to_string().contains("\"mcp\""));
+    }
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn empty_tool_scope_and_invalid_tool_names_are_handled_explicitly() {
+    let (_home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    for args in [
+        json!({"message":"answer","tools":["typo"]}),
+        json!({"message":"answer","tools":["spawn_agent"]}),
+        json!({"message":"answer","mcp_servers":["unknown"]}),
+    ] {
+        assert!(dispatch(&service, "spawn_agent", args).await.is_error);
+    }
+    assert!(service.shared.background.0.lock().unwrap().is_empty());
+    let result = dispatch(
+        &service,
+        "spawn_agent",
+        json!({"message":"answer","tools":[]}),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
+    let id = json(&result.text)["id"].as_str().unwrap().to_owned();
+    tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    let bodies = requests.lock().await;
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0]["tools"].is_null() || bodies[0]["tools"].as_array().is_some_and(Vec::is_empty)
+    );
+    drop(bodies);
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn scoped_capabilities_do_not_override_permission_denials() {
+    let (home, service, _requests, server) = fixture(json!({"*":"allow","write":"deny"})).await;
+    let result = dispatch(
+        &service,
+        "spawn_agent",
+        json!({
+            "message":"answer", "tools":["write"], "writable_paths":["."]
+        }),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
+    let id = json(&result.text)["id"].as_str().unwrap().to_owned();
+    tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    let task = service.shared.background.get(&id).unwrap();
+    let Kind::Agent(child) = &task.kind else {
+        panic!("expected agent")
+    };
+    let rejected = dispatch(child, "write", json!({"path":"denied.txt","content":"bad"})).await;
+    assert!(rejected.is_error, "{}", rejected.text);
+    assert!(
+        rejected.text.contains("Permission denied"),
+        "{}",
+        rejected.text
+    );
+    assert!(!home.path().join("denied.txt").exists());
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn subagent_mcp_scope_hides_other_servers_and_denies_gateway_targets() {
+    let (home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    tokio::fs::write(home.path().join(".config/sparrow/mcp.json"), serde_json::to_vec(&json!({
+        "mcpServers":{
+            "allowed":{"url":"http://127.0.0.1:1/mcp","description":"allowed-server-description"},
+            "blocked":{"url":"http://127.0.0.1:1/mcp","description":"blocked-server-description"}
+        }
+    })).unwrap()).await.unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    let result = dispatch(
+        &service,
+        "spawn_agent",
+        json!({"message":"answer","tools":["mcp"],"mcp_servers":["allowed"]}),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
+    let id = json(&result.text)["id"].as_str().unwrap().to_owned();
+    tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"timeout_ms":5000}),
+    )
+    .await;
+    let task = service.shared.background.get(&id).unwrap();
+    let Kind::Agent(child) = &task.kind else {
+        panic!("expected agent")
+    };
+    let bodies = requests.lock().await;
+    assert!(bodies[0].to_string().contains("allowed-server-description"));
+    assert!(!bodies[0].to_string().contains("blocked-server-description"));
+    drop(bodies);
+    let status = dispatch(child, "mcp", json!({})).await;
+    assert!(!status.is_error, "{}", status.text);
+    let states: Value = serde_json::from_str(&status.text).unwrap();
+    assert_eq!(states.as_array().unwrap().len(), 1);
+    assert_eq!(states[0]["name"], "allowed");
+    for args in [
+        json!({"server":"blocked"}),
+        json!({"connect":"blocked"}),
+        json!({"search":"anything","server":"blocked"}),
+        json!({"describe":"blocked:tool"}),
+        json!({"tool":"blocked:tool","args":{}}),
+    ] {
+        let rejected = dispatch(child, "mcp", args).await;
+        assert!(rejected.is_error, "{}", rejected.text);
+        assert!(
+            rejected.text.contains("Unknown MCP server"),
+            "{}",
+            rejected.text
+        );
+    }
+    assert_eq!(
+        service
+            .shared
+            .data
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .mcp
+            .prompt_catalog()
+            .len(),
+        2
+    );
+    service.close().await.unwrap();
+    server.abort();
 }
 
 #[tokio::test]
@@ -876,7 +1152,12 @@ async fn wait_timeout_does_not_stop_agent_interrupt_replaces_turn_and_nesting_is
     let Kind::Agent(child) = &task.kind else {
         panic!()
     };
-    assert!(child.spawn_subagent("nested".into(), None).await.is_err());
+    assert!(
+        child
+            .spawn_subagent(serde_json::from_value(json!({"message":"nested"})).unwrap())
+            .await
+            .is_err()
+    );
     assert!(
         service
             .background_tool(
@@ -1306,14 +1587,14 @@ async fn task_and_agent_limits_are_bounded_and_cancel_releases_slots() {
     }
     assert!(
         service
-            .spawn_subagent("one too many".into(), None)
+            .spawn_subagent(serde_json::from_value(json!({"message":"one too many"})).unwrap())
             .await
             .is_err()
     );
     tool(&service, "close_agent", json!({"id":ids[0]})).await;
     assert!(
         service
-            .spawn_subagent("replacement".into(), None)
+            .spawn_subagent(serde_json::from_value(json!({"message":"replacement"})).unwrap())
             .await
             .is_ok()
     );

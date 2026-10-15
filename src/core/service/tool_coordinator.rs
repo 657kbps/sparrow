@@ -377,6 +377,11 @@ impl Service {
         cwd: &Path,
         session: &permissions::Ruleset,
     ) -> Result<ToolPermission> {
+        // A task ceiling cannot be widened by parent/session approvals. Reused
+        // both before permission prompts and under the execution-time file lock.
+        self.shared
+            .tool_scope
+            .check(&call.name, args, cwd, &self.shared.home)?;
         let target = args["path"]
             .as_str()
             .or_else(|| args["args"]["path"].as_str())
