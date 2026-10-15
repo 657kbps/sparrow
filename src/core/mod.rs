@@ -25,6 +25,7 @@ mod test_support;
 mod tests;
 mod title;
 pub(crate) mod tools;
+mod web;
 mod worktree;
 pub(crate) use operation::Operation;
 pub(crate) use service::{Response, Service};

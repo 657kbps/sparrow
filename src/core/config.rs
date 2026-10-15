@@ -20,6 +20,7 @@ pub struct Config {
     pub enabled_models: Vec<String>,
     pub agent: AgentConfig,
     pub images: ImagesConfig,
+    pub search: Option<SearchConfig>,
     pub compaction: CompactionConfig,
     pub permission: Value,
     pub permission_timeout_ms: u64,
@@ -36,12 +37,38 @@ impl Default for Config {
             enabled_models: Vec::new(),
             agent: AgentConfig::default(),
             images: ImagesConfig::default(),
+            search: None,
             compaction: CompactionConfig::default(),
             permission: json!({"*":"ask"}),
             permission_timeout_ms: 180_000,
         }
     }
 }
+/// Configuring a SearXNG endpoint enables both native web tools.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchConfig {
+    pub base_url: String,
+    pub api_key: Option<String>,
+}
+impl SearchConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let url = reqwest::Url::parse(&self.base_url).context("Invalid search.baseUrl")?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && self.base_url.len() <= 4096
+                && url.as_str().len() <= 4096,
+            "search.baseUrl must be an HTTP(S) URL without credentials or fragment"
+        );
+        // Credentials are resolved lazily, just like model-provider API keys.
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ImagesConfig {
@@ -595,6 +622,9 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
         "Invalid compaction token limits"
     );
     crate::core::permissions::validate(&config.permission)?;
+    if let Some(search) = &config.search {
+        search.validate()?;
+    }
     // Resolve references consistently at startup and reload, without rewriting
     // files. Otherwise a successful reload could leave the next resume unusable.
     // Malformed documents, syntax and limits still fail rather than falling back.
@@ -1457,6 +1487,45 @@ mod tests {
                 .unwrap();
             assert!(load(home.path()).await.is_err());
             assert!(reload(home.path()).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn search_configuration_is_optional_validated_and_not_rewritten() {
+        let home = tempfile::tempdir().unwrap();
+        let (config, _) = load(home.path()).await.unwrap();
+        assert!(config.search.is_none());
+        let path = home.path().join(".config/sparrow/config.json");
+        for search in [
+            json!(null),
+            json!({"baseUrl":"http://127.0.0.1:8080"}),
+            json!({"baseUrl":"https://search.example.com/prefix/search", "apiKey":"$SPARROW_MISSING_SEARCH_TEST_KEY"}),
+        ] {
+            let bytes = serde_json::to_vec(&json!({"search":search})).unwrap();
+            tokio::fs::write(&path, &bytes).await.unwrap();
+            for (config, _) in [
+                load(home.path()).await.unwrap(),
+                reload(home.path()).await.unwrap(),
+            ] {
+                assert_eq!(config.search.is_some(), !search.is_null());
+            }
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+        }
+        for search in [
+            json!({}),
+            json!(true),
+            json!({"baseUrl":42}),
+            json!({"baseUrl":"file:///tmp/search"}),
+            json!({"baseUrl":"https://user:secret@example.com"}),
+            json!({"baseUrl":"https://example.com/#fragment"}),
+            json!({"baseUrl":"https://example.com", "unknown":true}),
+            json!({"baseUrl":"https://example.com", "apiKey":42}),
+        ] {
+            let bytes = serde_json::to_vec(&json!({"search":search})).unwrap();
+            tokio::fs::write(&path, &bytes).await.unwrap();
+            assert!(load(home.path()).await.is_err(), "accepted {search}");
+            assert!(reload(home.path()).await.is_err(), "accepted {search}");
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
         }
     }
 

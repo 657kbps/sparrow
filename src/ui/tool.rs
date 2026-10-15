@@ -57,6 +57,10 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
         "Skill".into()
     } else if tool_name.eq_ignore_ascii_case("mcp") {
         "MCP".into()
+    } else if tool_name.eq_ignore_ascii_case("web_search") {
+        "Web Search".into()
+    } else if tool_name.eq_ignore_ascii_case("web_fetch") {
+        "Web Fetch".into()
     } else if let Some(family) = control_family(&tool_name) {
         family.into()
     } else {
@@ -277,6 +281,37 @@ mod tests {
     }
 
     #[test]
+    fn web_tool_titles_use_readable_labels_in_every_state() {
+        for (name, label, command) in [
+            ("web_search", "Web Search", "Rust async"),
+            ("web_fetch", "Web Fetch", "https://example.com"),
+        ] {
+            for kind in [ItemKind::ToolCall, ItemKind::ToolResult] {
+                for status in ["pending", "running", "success", "error"] {
+                    let mut tool = item(status);
+                    tool.kind = kind;
+                    tool.tool_name = Some(name.into());
+                    tool.command = Some(command.into());
+                    let marker = if finished(&tool) { "+" } else { "~" };
+                    assert_eq!(
+                        heading(&tool, false, 100, 100).to_string(),
+                        format!("{marker} {label} {command}")
+                    );
+                    let marker = if finished(&tool) { "-" } else { "~" };
+                    assert_eq!(
+                        heading(&tool, true, 100, 100).to_string(),
+                        format!("{marker} {label} {command}")
+                    );
+                    for width in 0..40 {
+                        assert!(heading(&tool, false, width, 100).width() <= usize::from(width));
+                    }
+                    assert_eq!(tool.tool_name.as_deref(), Some(name));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn control_tools_are_titled_by_family_action_and_target_without_underscores() {
         for (name, args, label) in [
             ("spawn_agent", json!({"message":"Do the thing"}), "Subagent"),
@@ -323,6 +358,8 @@ mod tests {
             ("mcp", "MCP", "#"),
             ("edit", "Edit", "&"),
             ("custom", "Custom", "+"),
+            ("web_search", "Web Search", "+"),
+            ("web_fetch", "Web Fetch", "+"),
         ] {
             for status in ["success", "error"] {
                 let mut item = item(status);

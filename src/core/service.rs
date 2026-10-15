@@ -1068,11 +1068,14 @@ fn sync_model_context(
 }
 
 fn available_tools(
-    _config: &Config,
+    config: &Config,
     manager: &Manager,
     agents: &[super::agents::Definition],
 ) -> Result<Vec<registry::Declaration>> {
     let mut declarations = tools::definitions();
+    if config.search.is_some() {
+        declarations.extend(super::web::definitions());
+    }
     if !agents.is_empty()
         && let Some(tool) = declarations
             .iter_mut()
@@ -1163,8 +1166,185 @@ fn log_skill_warnings(discovery: &Discovery) {
 #[cfg(test)]
 mod worker_tests {
     use super::*;
-    use crate::{runtime::run_worker, ui::Command};
+    use crate::{core::session::ToolCall, runtime::run_worker, ui::Command};
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn web_tools_follow_search_configuration_and_session_catalog_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let service = Service::new(home.path().into(), home.path().into()).unwrap();
+        service.call("agent.initialize", json!({})).await.unwrap();
+        {
+            let mut data = service.shared.data.lock().await;
+            let active = data.as_mut().unwrap();
+            assert!(
+                !active
+                    .session
+                    .current_tools()
+                    .iter()
+                    .any(|tool| super::super::web::is_tool(&tool.name))
+            );
+            active
+                .session
+                .messages
+                .push(Message::user("enable search".into()));
+            active.config.search = Some(super::super::config::SearchConfig {
+                base_url: "http://127.0.0.1:8080".into(),
+                api_key: None,
+            });
+            assert!(
+                sync_model_context(&mut active.session, &active.config, &active.mcp, &[]).unwrap()
+            );
+            let changes = active.session.context_changes.len();
+            assert!(
+                !sync_model_context(&mut active.session, &active.config, &active.mcp, &[]).unwrap()
+            );
+            assert_eq!(active.session.context_changes.len(), changes);
+            let tools = active.session.current_tools();
+            for name in ["web_search", "web_fetch"] {
+                assert_eq!(tools.iter().filter(|tool| tool.name == name && tool.target == registry::Target::Builtin).count(), 1);
+            }
+            active
+                .session
+                .messages
+                .push(Message::user("disable search".into()));
+            active.config.search = None;
+            assert!(
+                sync_model_context(&mut active.session, &active.config, &active.mcp, &[]).unwrap()
+            );
+            assert!(
+                !sync_model_context(&mut active.session, &active.config, &active.mcp, &[]).unwrap()
+            );
+            assert!(
+                !active
+                    .session
+                    .current_tools()
+                    .iter()
+                    .any(|tool| super::super::web::is_tool(&tool.name))
+            );
+            assert!(
+                active
+                    .session
+                    .tools_at(1)
+                    .iter()
+                    .any(|tool| tool.name == "web_search")
+            );
+        }
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn web_tools_dispatch_natively_and_reject_disabled_calls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route(
+                "/search",
+                axum::routing::get(|| async {
+                    axum::Json(
+                        json!({"results":[{"title":"Native search", "url":"https://example.com"}]}),
+                    )
+                }),
+            )
+            .route("/page", axum::routing::get(|| async { "Local page" }));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let home = tempfile::tempdir().unwrap();
+        let service = Service::new(home.path().into(), home.path().into()).unwrap();
+        service.call("agent.initialize", json!({})).await.unwrap();
+        for (enabled, name, args, expected, is_error) in [
+            (
+                true,
+                "web_search",
+                json!({"query":"Rust"}),
+                "Native search",
+                false,
+            ),
+            (
+                true,
+                "web_fetch",
+                json!({"url":format!("{endpoint}/page")}),
+                "Local page",
+                false,
+            ),
+            (
+                false,
+                "web_search",
+                json!({"query":"Rust"}),
+                "Web tools are disabled",
+                true,
+            ),
+        ] {
+            let call = ToolCall {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.into(),
+                arguments: args.to_string(),
+            };
+            let (config, manager, model) = {
+                let mut data = service.shared.data.lock().await;
+                let active = data.as_mut().unwrap();
+                active.config.permission = json!({"*":"allow"});
+                active.config.search = enabled.then(|| super::super::config::SearchConfig {
+                    base_url: endpoint.clone(),
+                    api_key: None,
+                });
+                let mut message = Message::assistant();
+                message.calls.push(call.clone());
+                active.session.messages.push(message);
+                (
+                    active.config.clone(),
+                    active.mcp.clone(),
+                    active.selection.model.clone(),
+                )
+            };
+            service
+                .execute_tools(
+                    vec![call],
+                    &config,
+                    &manager,
+                    &CancellationToken::new(),
+                    &model,
+                )
+                .await
+                .unwrap();
+            let data = service.shared.data.lock().await;
+            let message = data.as_ref().unwrap().session.messages.last().unwrap();
+            assert_eq!(message.tool_name, name);
+            assert_eq!(message.is_error, is_error);
+            assert!(message.text.contains(expected), "{}", message.text);
+        }
+        service.close().await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn web_tools_use_normal_permission_rules() {
+        let home = tempfile::tempdir().unwrap();
+        let policy = crate::core::permissions::Policy::new(
+            &json!({"*":"ask", "web_search":"allow", "web_fetch":"deny"}),
+            home.path(),
+            home.path(),
+            vec![],
+        )
+        .unwrap();
+        for (name, args, expected) in [
+            (
+                "web_search",
+                json!({"query":"Rust"}),
+                crate::core::permissions::State::Allow,
+            ),
+            (
+                "web_fetch",
+                json!({"url":"https://example.com"}),
+                crate::core::permissions::State::Deny,
+            ),
+        ] {
+            let gates = policy.gates(name, &args).unwrap();
+            assert_eq!(gates.len(), 1);
+            assert_eq!(gates[0].state, expected);
+        }
+    }
 
     #[tokio::test]
     async fn protocol_events_preserve_order_and_report_lag_explicitly() {

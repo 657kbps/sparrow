@@ -34,6 +34,8 @@ fn completed_tool_titles_share_colors_padding_and_capitalization_in_every_state(
         ("write", "Write", "!"),
         ("edit", "Edit", "&"),
         ("mcp", "MCP", "#"),
+        ("web_search", "Web Search", "+"),
+        ("web_fetch", "Web Fetch", "+"),
     ] {
         for status in ["success", "error"] {
             let mut app = app();

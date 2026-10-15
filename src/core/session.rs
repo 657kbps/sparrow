@@ -558,6 +558,8 @@ pub fn tool_command(name: &str, args: &Value) -> String {
     match name {
         "read" | "write" | "edit" => args["path"].as_str().unwrap_or("").into(),
         "bash" => args["command"].as_str().unwrap_or("").into(),
+        "web_search" => args["query"].as_str().unwrap_or("").into(),
+        "web_fetch" => args["url"].as_str().unwrap_or("").into(),
         "mcp" => {
             for (action, field) in [
                 ("search", "search"),

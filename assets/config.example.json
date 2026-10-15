@@ -12,6 +12,7 @@
     "requestTimeoutMs": 120000,
     "streamIdleTimeoutMs": 300000
   },
+  "search": null,
   "images": {
     "autoResize": true
   },

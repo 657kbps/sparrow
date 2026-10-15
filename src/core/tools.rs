@@ -159,6 +159,7 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
             super::service::background::validate(name, args)?;
         }
         "mcp" => super::mcp::validate_args(args)?,
+        name if super::web::is_tool(name) => super::web::validate(name, args)?,
         _ => bail!("Unknown tool: {name}"),
     }
     Ok(())

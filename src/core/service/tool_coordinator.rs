@@ -271,6 +271,7 @@ impl Service {
                 call.name.as_str(),
                 "read" | "write" | "edit" | "bash" | "mcp"
             ) || super::background::is_tool(&call.name)
+                || crate::core::web::is_tool(&call.name)
             {
                 (call.name.clone(), original, None)
             } else {
@@ -282,6 +283,12 @@ impl Service {
                 ..call.clone()
             };
             tools::validate(&name, &args)?;
+            if crate::core::web::is_tool(&name) {
+                ensure!(
+                    config.search.is_some(),
+                    "Web tools are disabled; configure search.baseUrl in config.json"
+                );
+            }
             let mut approved = HashSet::new();
             for attempt in 0..16 {
                 let permission = self
@@ -457,6 +464,14 @@ impl Service {
                     }
                     None => manager.execute(prepared.args, cancel).await,
                 }
+            } else if crate::core::web::is_tool(&prepared.name) {
+                crate::core::web::execute(
+                    &prepared.name,
+                    prepared.args,
+                    config.search.as_ref().context("Web tools are disabled")?,
+                    cancel,
+                )
+                .await
             } else if prepared.name == "bash" {
                 tools::execute(
                     &prepared.name,
@@ -532,7 +547,12 @@ impl Service {
                 && message.finished_at.is_none(),
             "Invalid tool result placeholder"
         );
-        message.text = if message.tool_name == "bash" {
+        // Bounded web output owns its pagination metadata; a second line limit
+        // would discard content while leaving nextOffset beyond what the model
+        // received. Oversized errors still need the generic output safety net.
+        let bounded_web_output = crate::core::web::is_tool(&message.tool_name)
+            && output.text.len() <= tools::OUTPUT_LIMIT;
+        message.text = if message.tool_name == "bash" || bounded_web_output {
             output.text
         } else {
             tools::truncate(output.text)
@@ -629,6 +649,72 @@ mod tests {
         );
         assert!(!tool_calls_conflict(&read, &rejected));
         assert!(!tool_calls_conflict(&rejected, &read));
+    }
+
+    #[tokio::test]
+    async fn web_results_preserve_long_pages_and_their_continuation_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(root.path().into(), root.path().into()).unwrap();
+        service
+            .call("agent.initialize", json!({"resume":false}))
+            .await
+            .unwrap();
+        let body = "short line\n".repeat(3000);
+        for (name, next_offset, oversized) in [
+            ("web_fetch", None, false),
+            ("web_fetch", Some(body.chars().count()), false),
+            ("read", None, false),
+            ("web_fetch", None, true),
+        ] {
+            let call = ToolCall {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.into(),
+                arguments: "{}".into(),
+            };
+            let metadata = json!({"nextOffset":next_offset, "truncated":next_offset.is_some()});
+            let mut text = format!("{metadata}\n\n[Untrusted web content]\n{body}");
+            assert!(text.len() < tools::OUTPUT_LIMIT);
+            if oversized {
+                text.push_str(&"x".repeat(tools::OUTPUT_LIMIT));
+            }
+            let index = {
+                let mut data = service.shared.data.lock().await;
+                let active = data.as_mut().unwrap();
+                active
+                    .session
+                    .messages
+                    .push(Message::user("read page".into()));
+                let index = active.session.messages.len();
+                active.session.messages.push(Message {
+                    role: "tool".into(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    started_at: now(),
+                    ..Message::default()
+                });
+                index
+            };
+            let mut output = ToolOutput::text(text.clone());
+            output.is_error = oversized;
+            service
+                .record_tool_result(index, &call, output, false)
+                .await
+                .unwrap();
+            let data = service.shared.data.lock().await;
+            let recorded = &data.as_ref().unwrap().session.messages[index].text;
+            if name == "web_fetch" && !oversized {
+                assert_eq!(recorded, &text);
+                let (meta, page) = recorded
+                    .split_once("\n\n[Untrusted web content]\n")
+                    .unwrap();
+                assert_eq!(serde_json::from_str::<Value>(meta).unwrap(), metadata);
+                assert_eq!(page, body);
+            } else {
+                assert_eq!(recorded, &tools::truncate(text));
+                assert!(recorded.ends_with("[Output truncated]"));
+            }
+        }
+        service.close().await.unwrap();
     }
 
     #[tokio::test]

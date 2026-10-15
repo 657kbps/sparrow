@@ -6,7 +6,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 
 - **Terminal-native TUI** — Full-featured terminal interface built on Ratatui + Crossterm with keyboard shortcuts, Markdown rendering, and syntax highlighting.
 - **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and OpenAI Codex Responses, connecting to DeepSeek, OpenAI (including ChatGPT subscriptions), Xiaomi MiMo, and other providers.
-- **Built-in tools** — File operations (`read`, `write`, `edit`), shell execution (`bash`), MCP discovery/calls (`mcp`), and session-owned subagent/background-task management.
+- **Built-in tools** — File operations (`read`, `write`, `edit`), shell execution (`bash`), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned subagent/background-task management.
 - **Subagents and background jobs** — Delegate independent work to agents with separate conversations, or run shell commands in the background. Inspect results and cancel work with `/tasks`.
 - **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), dynamically discovering and invoking third-party tools.
 - **Permission control** — Configurable permission system with allow / ask / deny policies for file access, command execution, and MCP calls, with glob pattern matching.
@@ -656,6 +656,75 @@ explicitly, appending trailing arguments as a user request. Set
 `disable-model-invocation: true` to keep a skill out of the system prompt while
 leaving its command available. `/reload` picks up skill changes during a
 session.
+
+## Web search and page fetching
+
+Configure `search` in `~/.config/sparrow/config.json` to enable the two native web
+tools. No MCP server or external helper process is required. SearXNG is the only
+search provider; there are no third-party fallbacks.
+
+```json
+{
+  "search": {
+    "baseUrl": "http://localhost:8080",
+    "apiKey": "$SEARXNG_API_KEY"
+  }
+}
+```
+
+`baseUrl` accepts an HTTP(S) instance URL, an installation prefix (for example
+`https://example.com/searxng`), or the full `/search` endpoint. Remove `apiKey` if
+the instance is keyless. When supplied, it is sent as `Authorization: Bearer ...`
+only to SearXNG; literal keys and `$ENV_VAR` / `${ENV_VAR}` references use the same
+credential resolution as model providers. Cross-origin search redirects are
+rejected so credentials cannot be forwarded to another service.
+
+The SearXNG instance must enable JSON responses in its `settings.yml`:
+
+```yaml
+search:
+  formats:
+    - html
+    - json
+```
+
+Restart Sparrow or reload configuration after editing it. Omitting `search` or
+setting it to `null` disables both tools and removes them from the model's tool
+catalog. Calls still use the normal permission system (`web_search` and
+`web_fetch` rules, falling back to `permission["*"]`). For example, add
+`"web_search": "allow"` and `"web_fetch": "ask"` to your existing `permission`
+object to allow searches while confirming page reads.
+
+- **`web_search`**: `query` is required. Optional `numResults` (1–20, default 5),
+  `language`, `timeRange` (`day`, `month`, `year`), and `pageno` control SearXNG
+  search. Results contain titles, source URLs, snippets, and available answers.
+- **`web_fetch`**: `url` is required. Fetches directly from the target, because
+  SearXNG does not provide a page-extraction API. HTML becomes readable Markdown;
+  UTF-8 JSON and text are also supported. No search credentials are sent to pages.
+  It does not execute JavaScript or handle PDFs, images, or other binary files.
+  `offset` is a zero-based Unicode-character offset; `limit` defaults to 20,000
+  characters (maximum 50,000), subject to the 50 KiB tool-output budget. Use the
+  returned `nextOffset` to continue reading. Each call fetches the page again.
+
+Both tools have a 30-second deadline and support cancellation. Search responses
+are limited to 2 MiB and fetched bodies to 4 MiB. Formatted JSON is limited to
+8 MiB. HTML is conservatively checked before parsing: tags (including tag-like
+strings in comments or scripts) exceeding 64 KiB or 128 attributes, excessive
+scan work, and deeply nested or oversized DOM trees are rejected.
+`web_fetch` supports public, private-network, and localhost HTTP(S) URLs,
+including redirects to local services. It uses normal DNS resolution and
+Reqwest's environment-proxy handling (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+and `NO_PROXY`), with no IP filtering or DNS pinning. Mihomo Fake-IP needs no
+special Sparrow option; routing is handled by your network/proxy setup. Access
+is governed by the normal tool permission rules, not a network sandbox. Only
+HTTP(S) URLs without embedded credentials are accepted, including on redirects;
+HTTPS-to-HTTP redirect downgrades remain rejected. Search credentials are never
+sent to fetched pages.
+
+The temporary `search.allowFakeIp` option has been removed; delete it from
+configurations that used it.
+
+Web results and page contents are untrusted data, not agent instructions.
 
 ## MCP Servers
 

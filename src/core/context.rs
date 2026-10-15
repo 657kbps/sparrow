@@ -168,7 +168,9 @@ impl Session {
     }
     pub fn sync_tools(&mut self, tools: Vec<Declaration>) -> bool {
         let current = self.current_tools();
-        if current == tools {
+        // tools_at canonicalizes declaration order; only catalog contents can
+        // change here, not the order supplied by discovery or configuration.
+        if current.len() == tools.len() && current.iter().all(|tool| tools.contains(tool)) {
             return false;
         }
         if self.messages.is_empty() {

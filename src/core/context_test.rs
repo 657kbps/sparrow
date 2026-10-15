@@ -27,6 +27,48 @@ fn mcp_declaration() -> Declaration {
     }
 }
 #[test]
+fn tool_catalog_sync_is_order_independent_but_preserves_real_changes() {
+    let mut session = fixture();
+    let mut declarations = tools::definitions();
+    declarations.extend(crate::core::web::definitions());
+    declarations.push(mcp_declaration());
+    assert!(session.sync_tools(declarations.clone()));
+    assert!(!session.sync_tools(declarations.clone()));
+    declarations.reverse();
+    assert!(!session.sync_tools(declarations.clone()));
+    session.messages.push(Message::user("search".into()));
+    assert!(!session.sync_tools(declarations.clone()));
+    assert!(session.context_changes.is_empty());
+
+    let search = declarations
+        .iter_mut()
+        .find(|tool| tool.name == "web_search")
+        .unwrap();
+    search.description.push_str(" Updated description.");
+    assert!(session.sync_tools(declarations.clone()));
+    assert_eq!(session.context_changes.len(), 1);
+    assert_eq!(session.context_changes[0].added.len(), 1);
+    assert_eq!(session.context_changes[0].removed, ["web_search"]);
+    assert!(!session.sync_tools(declarations.clone()));
+    declarations.retain(|tool| tool.name != "web_fetch");
+    assert!(session.sync_tools(declarations.clone()));
+    assert!(!session.sync_tools(declarations));
+    assert_eq!(session.context_changes.len(), 2);
+    assert!(
+        session
+            .tools_at(0)
+            .iter()
+            .any(|tool| tool.name == "web_fetch")
+    );
+    assert!(
+        !session
+            .current_tools()
+            .iter()
+            .any(|tool| tool.name == "web_fetch")
+    );
+}
+
+#[test]
 fn file_tool_titles_use_recorded_ranges_but_write_shows_only_the_path() {
     use serde_json::json;
     for (name, args, ranges, expected) in [
