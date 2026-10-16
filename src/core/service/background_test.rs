@@ -226,6 +226,7 @@ fn schemas_and_validation_cover_background_and_agent_arguments() {
         "send_input",
         "wait_agent",
         "close_agent",
+        "task_wait",
         "task_output",
         "cancel_task",
     ] {

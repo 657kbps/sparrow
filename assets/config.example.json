@@ -69,6 +69,7 @@
     "send_input": "allow",
     "wait_agent": "allow",
     "close_agent": "allow",
+    "task_wait": "allow",
     "task_output": "allow",
     "cancel_task": "allow",
     "mcp": {

@@ -173,26 +173,41 @@ async fn unified_wait_all_heartbeats_and_wait_cancellation_do_not_cancel_work() 
     let shell_id = shell["id"].as_str().unwrap();
     assert!(shell.get("task_id").is_none());
     assert!(shell.get("agent_id").is_none());
-    tool(
+    let waited = dispatch(
         &service,
-        "task_output",
+        "task_wait",
         json!({"id":shell_id,"until_done":true}),
     )
     .await;
+    assert!(!waited.is_error, "{}", waited.text);
+    assert_eq!(json(&waited.text)["tasks"][0]["status"], "completed");
     let agent = tool(&service, "spawn_agent", json!({"message":"hold"})).await;
     let agent_id = agent["id"].as_str().unwrap();
     until(async || home.path().join("agent-ready").exists()).await;
+    let agent_timeout = tool(&service, "task_wait", json!({"id":agent_id,"timeout_ms":0})).await;
+    assert_eq!(agent_timeout["timed_out"], true);
+    assert_eq!(agent_timeout["tasks"][0]["status"], "running");
+    assert!(
+        service
+            .background_tool(
+                "task_wait",
+                json!({"id":uuid::Uuid::new_v4().to_string()}),
+                &CancellationToken::new(),
+            )
+            .await
+            .is_err()
+    );
     let any = tool(
         &service,
-        "task_output",
-        json!({"ids":[shell_id,agent_id],"wait_ms":10}),
+        "task_wait",
+        json!({"ids":[shell_id,agent_id],"timeout_ms":10}),
     )
     .await;
     assert_eq!(any["timed_out"], false);
     let all = tool(
         &service,
-        "task_output",
-        json!({"ids":[shell_id,agent_id],"wait_ms":10,"mode":"all"}),
+        "task_wait",
+        json!({"ids":[shell_id,agent_id],"timeout_ms":10,"mode":"all"}),
     )
     .await;
     assert_eq!(all["timed_out"], true);
@@ -207,7 +222,7 @@ async fn unified_wait_all_heartbeats_and_wait_cancellation_do_not_cancel_work() 
         let service = service.clone();
         let cancel = cancel.clone();
         let ids = json!({"ids":[shell_id,agent_id],"mode":"all","until_done":true});
-        tokio::spawn(async move { service.background_tool("task_output", ids, &cancel).await })
+        tokio::spawn(async move { service.background_tool("task_wait", ids, &cancel).await })
     };
     tokio::time::timeout(Duration::from_secs(3), changes.changed())
         .await
@@ -228,7 +243,7 @@ async fn unified_wait_all_heartbeats_and_wait_cancellation_do_not_cancel_work() 
     .await;
     let done = tool(
         &service,
-        "task_output",
+        "task_wait",
         json!({"ids":[shell_id,agent_id],"mode":"all","until_done":true}),
     )
     .await;
@@ -365,6 +380,48 @@ fn output_is_always_bounded_valid_json_and_pagination_is_unicode_safe() {
     assert_eq!(page("甲乙丙", 1, 1)["next_offset"], 2);
     assert_eq!(page("甲乙丙", usize::MAX, 4096)["complete"], true);
     assert!(page("", 0, 1)["next_offset"].is_null());
+}
+
+#[test]
+fn task_wait_schema_defaults_and_validation_require_an_explicit_selection() {
+    let id = uuid::Uuid::new_v4().to_string();
+    let declaration = declarations()
+        .into_iter()
+        .find(|tool| tool["function"]["name"] == "task_wait")
+        .unwrap();
+    let properties = &declaration["function"]["parameters"]["properties"];
+    assert_eq!(properties["timeout_ms"]["default"], 10_000);
+    assert!(properties.get("view").is_none());
+    assert!(properties.get("wait_ms").is_none());
+    let defaults: TaskWaitArgs = serde_json::from_value(json!({"id":id})).unwrap();
+    assert_eq!(defaults.timeout_ms, 10_000);
+    assert!(defaults.mode == WaitMode::Any);
+    assert!(!defaults.until_done);
+    for args in [
+        json!({"id":id}),
+        json!({"ids":[id],"timeout_ms":0}),
+        json!({"ids":[id],"mode":"all","until_done":true}),
+        json!({"id":id,"timeout_ms":86400000}),
+        json!({"ids":vec![id.clone();MAX_TASKS]}),
+    ] {
+        assert!(tools::validate("task_wait", &args).is_ok(), "{args}");
+    }
+    for args in [
+        json!({}),
+        json!({"until_done":true}),
+        json!({"id":id,"ids":[id]}),
+        json!({"ids":[]}),
+        json!({"ids":vec![id.clone();MAX_TASKS+1]}),
+        json!({"id":"not-an-id"}),
+        json!({"id":id,"mode":"invalid"}),
+        json!({"id":id,"timeout_ms":86400001}),
+        json!({"id":id,"timeout_ms":-1}),
+        json!({"id":id,"wait_ms":10}),
+        json!({"id":id,"view":"reply"}),
+        json!({"id":id,"offset":0}),
+    ] {
+        assert!(tools::validate("task_wait", &args).is_err(), "{args}");
+    }
 }
 
 #[test]

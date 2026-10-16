@@ -9,7 +9,7 @@
 | 高：agent 回复直接截断，归档没有工具读取入口 | 无法找回不可重现的长报告 | 每轮结束自动导出完整回复和保留的 transcript；`task_output` 分页读取，关闭后仍可读取归档 |
 | 高：等待返回多份大报告；JSON 转义后还可能触发协调器 50 KiB 截断 | 上下文膨胀，甚至产生不可解析 JSON | 默认只返回 JSON 编码后不超过 512 字节的正文预览；完整内容走文件/分页；异常大元数据降级为有效 JSON，而不是切断 JSON |
 | 中：运行中的新 turn 可能显示上一轮答案 | 将旧结果误认为当前进度 | 只显示最新用户输入之后的 assistant 内容，并提供 turn、阶段、待处理工具、完成数与时间戳 |
-| 中：ID 和管理工具重叠 | 调用方必须辨认 ID 类型 | 统一 `id`，`task_output` / `cancel_task` 适用于两类任务；移除旧 ID 字段，仅保留 `wait_agent` / `close_agent` 作为 agent-only 入口 |
+| 中：ID 和管理工具重叠 | 调用方必须辨认 ID 类型 | 统一 `id`，`task_wait` / `task_output` / `cancel_task` 适用于两类任务；移除旧 ID 字段，仅保留 `wait_agent` / `close_agent` 作为 agent-only 入口 |
 | 中：完成、续聊、中断、关闭混淆 | 不敢依赖续聊；前台取消曾把 agent 永久设为 closing | 明确同一会话的新 turn；中断可续聊，关闭不可重启；关闭返回 `closed` 与 `last_turn_status`，不把已完成报告改标为 cancelled |
 | 中：只有 agent 自述，没有调用审计 | 难以核对证据来源 | 从实际持久化的 calls/results 生成统计，MCP 调用细分到服务/工具；完整参数和结果在 transcript 中 |
 | 中：只有任一完成、300 秒上限 | 多任务/长调研需要不断重复 wait | `mode: "all"`、`until_done: true`，可取消等待，向 session observer 每秒发布心跳 |
@@ -21,20 +21,23 @@
 两种启动方式都只返回 `id`。任务选择使用 `id` / `ids`，旧 `agent_id` / `task_id` 字段不再接受或返回。`wait_agent` / `close_agent` 保留为 agent-only 入口。
 
 ```json
-{"message":"调研 X；先写简短结论，再附详细报告与证据引用"}
+{"message":"只读调研现有任务等待调用链，为后续接口修改确认影响范围；从 src/core/service/background.rs 开始，交付简短结论及文件引用，不改文件也不执行测试。","tools":["read"],"writable_paths":[],"mcp_servers":[]}
 ```
 
-上例为 `spawn_agent` 参数。后台 bash 使用 `bash` 的 `background: true`。查询/等待都使用 `task_output`：
+上例为 `spawn_agent` 参数。委派前应确认前置文件、接口和环境已就绪；任务消息要自包含，明确做什么、为什么、当前状态、输入、负责文件、交付标准和验证责任。显式使用 `tools`、`writable_paths`、`mcp_servers` 分配最小权限；只写文件的任务不要开放 Bash/MCP，路径限制不是其副作用的沙箱。不要让子代理回滚其他工作者的修改。
+
+后台 bash 使用 `bash` 的 `background: true`。即时查询与分页读取使用 `task_output`，需要结果时使用 `task_wait` 一次等待，避免反复短轮询：
 
 ```json
 {"ids":["<agent-or-shell-id>","<another-id>"],"mode":"all","until_done":true}
 ```
 
 - 默认 `mode: "any"`，任一任务已结束就返回；`all` 要求全部任务进入非 running 状态。失败/取消也属于结束，不意味着全部成功。
-- 默认 `wait_ms: 0`；`wait_agent` 的默认 `timeout_ms: 10000`。有限等待最大为 86,400,000 ms（24 小时）。
+- `task_wait` 必须显式选择单个 `id` 或非空 `ids`（最多 64 个，不得同时传两者），默认 `timeout_ms: 10000`；`wait_agent` 同样默认 10 秒，但只接受最多 6 个 agent ID。有限等待最大为 86,400,000 ms（24 小时）。
+- `task_output` 默认 `wait_ms: 0`，仍兼容既有 `wait_ms` / `until_done` 等等待参数。`task_wait` 不接受分页参数，读取正文请另用 `task_output`。
 - `until_done: true` 忽略有限等待时长。取消等待不取消任务。
 - `wait_agent` 接受相同的 `mode` / `until_done`，但只允许 agent handle。
-- `{}` 列出注册表中的任务；关闭后不再占用任务槽，仍可按单个 `id` 查询 agent 归档。
+- `task_output({})` 列出注册表中的任务；关闭后不再占用任务槽，仍可按单个 `id` 查询 agent 归档。`task_wait` 只等待 live handle，不读取已关闭的归档。
 
 结果中 `output` 是**前缀预览，不是模型另外生成的语义摘要**。子代理收到“结论先行”的报告约定。`output_truncated`、`output_chars` 表示是否需要读取正文。agent 每轮结束（包括失败/中断）都会导出：
 
@@ -89,6 +92,6 @@ shell 的 `view: "reply"` 返回 bash 保留的输出（通常为尾部最多 20
 
 `tool_calls` 统计 session 中实际记录的模型调用意图，覆盖全部 turn；例如 `bash`、`mcp:web:search`、`mcp:discovery`。直接加载的 MCP 工具保留其声明名称。`tool_results.completed` / `errors` 表示已经记录结果的总数/错误数。调用计数可能包含被权限拒绝、参数错误或中断的调用，**不等于成功的外部请求次数**。需要核对时读取 transcript；计数本身不能证明网站内容真实或结论正确。
 
-每秒心跳刷新 session revision，客户端可以重新读取 state 展示进度。模型的一次 tool call 仍只有最终返回结果，**不是**中间流式 tool result。若模型自身要在等待期间做工作，应启动后继续工作，按需短轮询，而不是调用无限等待。
+每秒心跳刷新 session revision，客户端可以重新读取 state 展示进度。模型的一次 tool call 仍只有最终返回结果，**不是**中间流式 tool result。若模型自身还有独立工作，应启动后继续工作，等确实需要结果时再调用 `task_wait`，而不是反复短轮询或过早无限等待。
 
 保留的 transcript 遵循现有单个工具结果的输出限制；它不会恢复之前已被其他工具丢弃的内容。bash 完整日志另有路径。当前没有归档/日志的自动过期策略，长报告与多 turn 会增加磁盘使用；归档包含指令和工具参数，分享前应检查敏感信息。

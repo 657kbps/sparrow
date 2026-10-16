@@ -388,7 +388,7 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 ### Subagents and background commands
 
 The model can delegate independent work with `spawn_agent({"message":"…"})`. Like
-Codex CLI, spawning returns an `id` immediately; `wait_agent` collects
+Codex CLI, spawning returns an `id` immediately; `task_wait` (or agent-only `wait_agent`) collects
 compact statuses/previews and artifact paths, `send_input` starts a follow-up turn, and `close_agent`
 stops the agent and releases its slot. `send_input` requires an idle agent unless
 `interrupt: true` is supplied. Wait timeouts do **not** cancel the agent.
@@ -405,7 +405,13 @@ slots. Child transcripts live under the parent session store's
 `agents/<parent-session-id>/` directory and never change its resume pointer or
 appear in the normal session picker.
 
-Each `spawn_agent` call can narrow the child's capabilities:
+Before delegating, verify that required files, APIs, and setup exist. Give the
+child a self-contained task explaining **what** to do and **why**, the current
+state and concrete inputs, owned files, expected results, and who runs validation.
+Do not ask it to work against an interface that is still being changed without
+clearly stating that dependency. Children must not revert another worker's changes.
+
+Each `spawn_agent` call should explicitly choose the least privileges needed:
 
 ```json
 {
@@ -442,9 +448,14 @@ For long-running commands, the model can call:
 
 `bash` and `spawn_agent` return a unified `id` after the normal permission checks.
 Only `id` / `ids` are accepted for task selection; there are no legacy ID aliases. Use
-`task_output({"id":"…","wait_ms":10000})` for compact status/results, or
-`task_output({"ids":["…","…"],"mode":"all","until_done":true})` to wait for
-all selected jobs without a deadline. Waiting is cancellable without stopping the
+`task_output({"id":"…"})` for immediate compact status/results,
+`task_wait({"id":"…","timeout_ms":10000})` to wait for one task, or
+`task_wait({"ids":["…","…"],"mode":"all","until_done":true})` to wait for
+all selected jobs without a deadline. `task_wait` requires an explicit nonempty
+selection, defaults to `mode: "any"` and a 10-second timeout, and accepts up to
+64 tasks and a finite timeout up to 24 hours. Prefer one wait call over repeated
+short status polls; continue independent work before waiting when possible.
+Legacy `task_output` waiting parameters remain supported for compatibility. Waiting is cancellable without stopping the
 jobs, and publishes a session-state heartbeat every second; model tool replies are
 not streamed during a wait. `task_output({})` lists retained live handles. Shell
 output is available when execution finishes; `view:"reply"` pages the retained
@@ -488,7 +499,7 @@ the main conversation.
 
 Subagents are driven with `spawn_agent`, `send_input`, `wait_agent` and
 `close_agent`, not from the input line. `wait_agent` is an agent-only
-wrapper for the unified result interface; `cancel_task` closes either kind of handle.
+wrapper for `task_wait`; `cancel_task` closes either kind of handle.
 Main-session queued messages keep running independently while you inspect a child.
 
 Agent results return short previews, phase/counters, actual tool-call counts and
@@ -607,7 +618,7 @@ names/descriptions in `spawn_agent`, and can select one with:
 
 `spawn_agent` is **non-blocking**: the main model may keep working while one or
 more subagents run in parallel. It only waits when it explicitly invokes
-`wait_agent`; there is no implicit wait-for-all barrier.
+`task_wait` or `wait_agent`; there is no implicit wait-for-all barrier.
 
 ### Queued input
 

@@ -107,7 +107,7 @@ fn control_family(tool_name: &str) -> Option<&'static str> {
     };
     if any(&["spawn_agent", "send_input", "wait_agent", "close_agent"]) {
         Some("Subagent")
-    } else if any(&["task_output", "cancel_task"]) {
+    } else if any(&["task_wait", "task_output", "cancel_task"]) {
         Some("Task")
     } else {
         None
@@ -322,6 +322,7 @@ mod tests {
             ),
             ("wait_agent", json!({"ids":["a","b"]}), "Subagent"),
             ("close_agent", json!({"id":"a"}), "Subagent"),
+            ("task_wait", json!({"id":"a"}), "Task"),
             ("task_output", json!({}), "Task"),
             ("cancel_task", json!({"id":"a"}), "Task"),
         ] {

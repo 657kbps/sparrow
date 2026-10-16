@@ -165,7 +165,13 @@ impl Task {
 pub(crate) fn is_tool(name: &str) -> bool {
     matches!(
         name,
-        "spawn_agent" | "send_input" | "wait_agent" | "close_agent" | "task_output" | "cancel_task"
+        "spawn_agent"
+            | "send_input"
+            | "wait_agent"
+            | "close_agent"
+            | "task_wait"
+            | "task_output"
+            | "cancel_task"
     )
 }
 #[derive(Deserialize)]
@@ -210,6 +216,18 @@ struct WaitArgs {
 }
 fn default_wait() -> u64 {
     10_000
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskWaitArgs {
+    id: Option<String>,
+    ids: Option<Vec<String>>,
+    #[serde(default = "default_wait")]
+    timeout_ms: u64,
+    #[serde(default)]
+    mode: WaitMode,
+    #[serde(default)]
+    until_done: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -384,6 +402,21 @@ pub(crate) fn validate(name: &str, args: &Value) -> Result<()> {
                 valid_id(&id)?;
             }
         }
+        "task_wait" => {
+            let args: TaskWaitArgs = serde_json::from_value(args.clone())?;
+            ensure!(
+                args.id.is_none() || args.ids.is_none(),
+                "Use id or ids, not both"
+            );
+            let ids = args.ids.unwrap_or_else(|| args.id.into_iter().collect());
+            ensure!(
+                !ids.is_empty() && ids.len() <= MAX_TASKS && args.timeout_ms <= 86_400_000,
+                "Invalid task wait parameters"
+            );
+            for id in ids {
+                valid_id(&id)?;
+            }
+        }
         "task_output" => {
             let args: OutputArgs = serde_json::from_value(args.clone())?;
             ensure!(
@@ -424,7 +457,7 @@ pub(crate) fn declarations() -> Vec<Value> {
     let specs = [
         (
             "spawn_agent",
-            "Delegate an independent task to a subagent and immediately return a unified id. Uses the configured subagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in subagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Optional tools is a built-in tool allowlist (mcp also permits loaded MCP aliases); writable_paths limits built-in write/edit to the listed files or directory trees; mcp_servers limits MCP discovery and calls to listed server names. Omitted lists inherit; empty lists deny all. These restrictions never grant permissions and persist across send_input. Writable paths are not a sandbox for bash or MCP side effects; exclude those tools for file-only work. Include all necessary context in message. Agents share files; assign disjoint work. At most six agents; nesting is disabled. Use wait_agent only when you need a result; you may continue your own work in parallel without waiting. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait/task_output returns a short preview and artifact paths. Ask for a concise final summary; use task_output view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
+            "Delegate an independent task to a subagent and immediately return a unified id. Uses the configured subagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in subagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Optional tools is a built-in tool allowlist (mcp also permits loaded MCP aliases); writable_paths limits built-in write/edit to the listed files or directory trees; mcp_servers limits MCP discovery and calls to listed server names. Omitted lists inherit; empty lists deny all. These restrictions never grant permissions and persist across send_input. Writable paths are not a sandbox for bash or MCP side effects; exclude those tools for file-only work. Before spawning, verify prerequisites and give an accurate self-contained message explaining what to do, why it is needed, concrete inputs/current state, owned files, expected deliverables and who runs validation. Explicitly choose the least-privileged tools, writable_paths and mcp_servers; do not rely only on prose restrictions. Agents share files; assign disjoint work and never revert another worker's changes. At most six agents; nesting is disabled. Use task_wait (or agent-only wait_agent) when you need a result instead of repeated short status polls; continue independent work in parallel without waiting otherwise. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait/task_output returns a short preview and artifact paths. Ask for a concise final summary; use task_output view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
             json!({"message":{"type":"string"},"agent_type":{"type":"string"},
                 "tools":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
                 "writable_paths":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
@@ -439,7 +472,7 @@ pub(crate) fn declarations() -> Vec<Value> {
         ),
         (
             "wait_agent",
-            "Agent-only wrapper for task_output: ids are unified handles, restricted here to agents. Wait for any (default) or all with mode=all. Returns compact previews, artifact paths, progress and tool-call counts, never full reports. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline, with a status heartbeat each second to session observers. Tool results are delivered only when waiting ends. Cancelling the wait does not cancel work.",
+            "Agent-only wrapper for task_wait: ids are unified handles, restricted here to agents. Wait for any (default) or all with mode=all. Returns compact previews, artifact paths, progress and tool-call counts, never full reports. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline, with a status heartbeat each second to session observers. Tool results are delivered only when waiting ends. Cancelling the wait does not cancel work.",
             json!({"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":6},"timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":false}}),
             vec!["ids"],
         ),
@@ -450,8 +483,14 @@ pub(crate) fn declarations() -> Vec<Value> {
             vec!["id"],
         ),
         (
+            "task_wait",
+            "Passively wait for selected background bash jobs AND/OR subagents in one call. Select id or nonempty ids; mode=any (default) returns when any selected task finishes, mode=all waits for every task. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline. Returns compact status/result previews and artifact paths, not paged reports. A heartbeat updates observers once per second, not intermediate model tool replies. Cancelling this wait leaves tasks running. Prefer this tool over repeated task_output status polling when results are needed; continue independent work without waiting otherwise. Use task_output for immediate status or paged results.",
+            json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":false}}),
+            vec![],
+        ),
+        (
             "task_output",
-            "Unified result/status interface for bash AND agents. {} lists live tasks; id selects one, ids selects several. Summary is compact with progress, tool counts and full artifact paths. mode=any (default) or all controls waiting; wait_ms is bounded to 86400000, until_done=true waits indefinitely with one-second session-observer heartbeats (not intermediate model tool replies). Wait cancellation leaves work running. view=reply or transcript pages one id with zero-based Unicode-character offset and limit (default/max 4096); next_offset=null means end. Closed agents remain readable from the current parent session's archive, including after resume; their live work cannot restart. Shell reply pages contain retained output; full_output_path points to the complete log if bash truncated. Running shell output becomes available on completion.",
+            "Immediate result/status and paged-output interface for bash AND agents. Prefer task_wait when waiting for completion instead of repeated status polling. Legacy wait_ms/until_done waits remain supported. {} lists live tasks; id selects one, ids selects several. Summary is compact with progress, tool counts and full artifact paths. mode=any (default) or all controls waiting; wait_ms is bounded to 86400000, until_done=true waits indefinitely with one-second session-observer heartbeats (not intermediate model tool replies). Wait cancellation leaves work running. view=reply or transcript pages one id with zero-based Unicode-character offset and limit (default/max 4096); next_offset=null means end. Closed agents remain readable from the current parent session's archive, including after resume; their live work cannot restart. Shell reply pages contain retained output; full_output_path points to the complete log if bash truncated. Running shell output becomes available on completion.",
             json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"wait_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":0},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":false},"view":{"type":"string","enum":["summary","reply","transcript"],"default":"summary"},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":4096}}),
             vec![],
         ),
@@ -825,6 +864,19 @@ impl Service {
                         .map(|id| {
                             let task = self.shared.background.get(&id)?;
                             ensure!(matches!(task.kind, Kind::Agent(_)), "Not a subagent ID");
+                            Ok((id, task))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    self.wait_background(tasks, args.timeout_ms, args.mode, args.until_done, cancel)
+                        .await
+                }
+                "task_wait" => {
+                    let args: TaskWaitArgs = serde_json::from_value(args)?;
+                    let ids = args.ids.unwrap_or_else(|| args.id.into_iter().collect());
+                    let tasks = ids
+                        .into_iter()
+                        .map(|id| {
+                            let task = self.shared.background.get(&id)?;
                             Ok((id, task))
                         })
                         .collect::<Result<Vec<_>>>()?;

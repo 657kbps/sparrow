@@ -594,7 +594,10 @@ pub fn tool_command(name: &str, args: &Value) -> String {
             args["id"].as_str().unwrap_or_default(),
             readable(args["message"].as_str().unwrap_or_default())
         ),
-        "wait_agent" => {
+        "wait_agent" | "task_wait" => {
+            if let Some(id) = args["id"].as_str() {
+                return format!("wait::{id}");
+            }
             let ids = args["ids"]
                 .as_array()
                 .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
@@ -1390,6 +1393,14 @@ mod tests {
             "wait::[0e6a1c1e]"
         );
         assert_eq!(title("wait_agent", json!({"ids":[]})), "wait::?");
+        assert_eq!(title("task_wait", json!({"id":"3b1f"})), "wait::3b1f");
+        assert_eq!(
+            title(
+                "task_wait",
+                json!({"ids":["3b1f","a1c9"],"mode":"all","until_done":true})
+            ),
+            "wait::[3b1f, a1c9]"
+        );
         assert_eq!(
             title("close_agent", json!({"id":"0e6a1c1e"})),
             "close::0e6a1c1e"

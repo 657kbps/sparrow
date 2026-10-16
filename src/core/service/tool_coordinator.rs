@@ -636,6 +636,7 @@ mod tests {
             "send_input",
             "wait_agent",
             "close_agent",
+            "task_wait",
             "task_output",
             "cancel_task",
         ] {

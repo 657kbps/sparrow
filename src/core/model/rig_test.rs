@@ -514,3 +514,38 @@ fn fold_only_thinking_records_no_thinking_clock() {
         "thinking that only returns in the final fold cannot be timed, so it records no clock"
     );
 }
+
+#[tokio::test]
+async fn system_prompt_and_projection_include_subagent_delegation_guidelines() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let session = Session::new(home.path(), &selection, "Custom base instructions".into());
+
+    let prompt = system_prompt(&session, 0);
+    assert!(prompt.contains("## Subagent delegation guidelines"));
+    assert!(
+        prompt
+            .contains("least privilege: explicitly specify tools, writable_paths, and mcp_servers")
+    );
+    assert!(prompt.contains("writable_paths restricts only built-in write/edit and does not sandbox shell or MCP side effects"));
+    assert!(prompt.contains("Verify prerequisites before spawning"));
+    assert!(prompt.contains("Child agents do not inherit conversation history"));
+    assert!(prompt.contains("explain WHAT and WHY"));
+    assert!(prompt.contains("who runs validation"));
+    assert!(prompt.contains("Assign disjoint ownership"));
+    assert!(prompt.contains("do not edit the same files concurrently"));
+    assert!(prompt.contains("prefer task_wait instead of tight task_output polling loops"));
+
+    let req = projection(&session, &selection, provider, 8192);
+    let first_input = req.inputs.first().expect("Instructions input present");
+    match first_input {
+        Input::Instructions { text, .. } => {
+            assert!(text.contains("## Subagent delegation guidelines"));
+            assert!(text.contains("least privilege"));
+            assert!(text.contains("Custom base instructions"));
+        }
+        other => panic!("Expected Input::Instructions, got: {other:?}"),
+    }
+}
