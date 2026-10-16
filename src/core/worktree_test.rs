@@ -1526,6 +1526,48 @@ async fn environment_preparation_failure_does_not_commit_switch_and_initial_save
     let _ = server.await;
 }
 
+async fn wait_permission_or_idle(
+    service: &Service,
+    stage: &str,
+) -> Result<Option<crate::protocol::PermissionRequest>, String> {
+    // Subscribe before reading state so a transition between the snapshot and
+    // changed().await is not lost. Permission and idle must use the same snapshot.
+    let mut changes = service.subscribe();
+    let mut last_state = "no snapshot received".to_owned();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let current = state(service).await;
+            last_state = format!(
+                "revision={}, busy={}, error={:?}, permission={:?}, items={}",
+                current.revision,
+                current.busy,
+                current.error,
+                current
+                    .permission_request
+                    .as_ref()
+                    .map(|request| &request.id),
+                current.items.len()
+            );
+            if let Some(error) = current.error {
+                return Err(format!("{stage}: generation failed: {error}"));
+            }
+            if let Some(request) = current.permission_request {
+                return Ok(Some(request));
+            }
+            if !current.busy {
+                return Ok(None);
+            }
+            changes.changed().await.map_err(|e| {
+                format!("{stage}: subscription ended before permission or idle: {e}")
+            })?;
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!("{stage}: timed out waiting for permission or idle; last state: {last_state}")
+    })?
+}
+
 #[tokio::test]
 async fn temporary_permission_grants_are_cleared_on_switch() {
     let (home, repo, service, _, server) = repo_fixture("worktree-permission").await;
@@ -1538,8 +1580,13 @@ async fn temporary_permission_grants_are_cleared_on_switch() {
         .call("agent.prompt", json!({"text":"establish grants"}))
         .await
         .unwrap();
-    loop {
-        let request = wait_permission(&service).await;
+
+    // A write can require several permission surfaces. Wait for either the
+    // next request or completion, never guess completion from a fixed sleep.
+    while let Some(request) = wait_permission_or_idle(&service, "establish session grants")
+        .await
+        .unwrap_or_else(|err| panic!("{err}"))
+    {
         service
             .call(
                 "permission.respond",
@@ -1547,18 +1594,16 @@ async fn temporary_permission_grants_are_cleared_on_switch() {
             )
             .await
             .unwrap();
-        // A write can require several permission surfaces. The completed model reply is fast.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        if !state(&service).await.busy {
-            break;
-        }
     }
     assert!(repo.join("created.txt").exists());
     service
         .call("agent.prompt", json!({"text":"/worktree title task"}))
         .await
         .unwrap();
-    let request = wait_permission(&service).await;
+    let request = wait_permission_or_idle(&service, "write in the new worktree")
+        .await
+        .unwrap_or_else(|err| panic!("{err}"))
+        .expect("The new worktree must request permission instead of reusing session grants");
     let cwd = PathBuf::from(state(&service).await.cwd);
     assert_ne!(cwd, repo);
     assert!(!cwd.join("created.txt").exists());
@@ -1571,6 +1616,33 @@ async fn temporary_permission_grants_are_cleared_on_switch() {
         .unwrap();
     wait_idle(&service).await;
     assert!(!cwd.join("created.txt").exists());
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn permission_or_idle_waits_for_busy_to_idle_transition_without_sleep() {
+    let (_home, service, _, server) = fixture("slow", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"hold until cancelled"}))
+        .await
+        .unwrap();
+    assert!(state(&service).await.busy);
+    let waiting = wait_permission_or_idle(&service, "busy-to-idle without another permission");
+    tokio::pin!(waiting);
+    // Poll before ending the turn: the waiter must actually start while busy.
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    service.cancel_prompt().await.unwrap();
+    assert!(waiting.await.unwrap().is_none());
+    assert!(!state(&service).await.busy);
+    // Already-idle snapshots must also return immediately without awaiting a change.
+    assert!(
+        wait_permission_or_idle(&service, "already idle")
+            .await
+            .unwrap()
+            .is_none()
+    );
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;
