@@ -83,6 +83,8 @@ pub struct App {
     pub scroll_from_bottom: usize,
     pub(super) diagnostics: Vec<LocalMessage>,
     pub(super) help: Option<LocalMessage>,
+    /// Optimistic user message; never part of the authoritative core state.
+    pub(super) pending_message: Option<LocalMessage>,
     connection_error: Option<String>,
     /// A prompt or manual compaction is waiting for its submission acknowledgement.
     pub pending_prompt: bool,
@@ -139,6 +141,7 @@ impl App {
             scroll_from_bottom: 0,
             diagnostics: Vec::new(),
             help: None,
+            pending_message: None,
             connection_error: None,
             pending_prompt: false,
             pending_reload: false,
@@ -334,6 +337,10 @@ impl App {
             Some(Action::Mcp) => self.mcp_pending = false,
             _ => {}
         }
+        if matches!(action, Some(Action::Prompt | Action::QueuedPrompt)) {
+            self.pending_message = None;
+            self.cache.invalidate();
+        }
         if let Screen::Sessions { loading, .. } = &mut self.screen {
             *loading = false;
         }
@@ -360,6 +367,29 @@ impl App {
             Some(Action::Prompt | Action::QueuedPrompt | Action::Compact)
         );
         let new_session = state.session_id != self.state.session_id;
+        // A change notification can contain the accepted user message before the
+        // explicit acknowledgement. Count user turns rather than comparing text:
+        // templates may expand it, and consecutive prompts may be identical.
+        if self.pending_message.is_some()
+            && (new_session
+                || matches!(
+                    action,
+                    Some(Action::Prompt | Action::QueuedPrompt | Action::Session | Action::Rewind)
+                )
+                || state
+                    .items
+                    .iter()
+                    .filter(|item| item.kind == ItemKind::User)
+                    .count()
+                    > self
+                        .state
+                        .items
+                        .iter()
+                        .filter(|item| item.kind == ItemKind::User)
+                        .count())
+        {
+            self.pending_message = None;
+        }
         if new_session {
             self.esc = super::rewind::EscTap::default();
         } else if (self.state.busy && !state.busy)
@@ -849,8 +879,33 @@ impl App {
     }
 
     pub(super) fn send(&mut self, commands: &mpsc::Sender<Command>, command: Command) -> bool {
+        let text = match &command {
+            Command::Prompt(text) | Command::Steer(text) | Command::QueuedPrompt { text, .. } => {
+                Some(text.clone())
+            }
+            _ => None,
+        };
         match commands.try_send(command) {
-            Ok(()) => true,
+            Ok(()) => {
+                if let Some(text) = text {
+                    self.pending_message = Some(LocalMessage {
+                        after: self.state.items.len(),
+                        worktree_preparation: false,
+                        item: ConversationItem {
+                            kind: ItemKind::User,
+                            text,
+                            status: Some("pending".into()),
+                            tool_name: None,
+                            command: None,
+                            output: None,
+                            started_at: None,
+                            finished_at: None,
+                        },
+                    });
+                    self.cache.invalidate();
+                }
+                true
+            }
             Err(error) => {
                 self.record_error(format!("Cannot send command: {error}"));
                 false

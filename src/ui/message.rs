@@ -127,6 +127,11 @@ fn heading(item: &ConversationItem, expanded: bool, width: u16, now: u64) -> Opt
 
 fn item_style(item: &ConversationItem) -> ratatui::style::Style {
     match item.kind {
+        ItemKind::User if item.status.as_deref() == Some("pending") => {
+            let mut style = Theme::user();
+            style.fg = Theme::muted().fg;
+            style
+        }
         ItemKind::User => Theme::user(),
         ItemKind::Thinking => Theme::thinking(),
         ItemKind::ToolCall | ItemKind::ToolResult => Theme::tool(),

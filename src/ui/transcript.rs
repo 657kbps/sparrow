@@ -52,11 +52,11 @@ impl TranscriptCache {
         self.dirty = true;
     }
 
-    pub fn update_with_local_messages(
+    pub fn update_with_local_messages<'a>(
         &mut self,
-        state: &AgentState,
-        diagnostics: &[LocalMessage],
-        help: Option<&LocalMessage>,
+        state: &'a AgentState,
+        diagnostics: &'a [LocalMessage],
+        transient: impl IntoIterator<Item = &'a LocalMessage>,
         area: Rect,
         band_rows: u16,
         scroll: &mut usize,
@@ -64,7 +64,7 @@ impl TranscriptCache {
         self.update_content(
             state,
             diagnostics,
-            help,
+            transient,
             Viewport { area, band_rows },
             scroll,
             super::display::now_ms(),
@@ -83,11 +83,11 @@ impl TranscriptCache {
         );
     }
 
-    fn update_content(
+    fn update_content<'a>(
         &mut self,
-        state: &AgentState,
-        diagnostics: &[LocalMessage],
-        help: Option<&LocalMessage>,
+        state: &'a AgentState,
+        diagnostics: &'a [LocalMessage],
+        transient: impl IntoIterator<Item = &'a LocalMessage>,
         viewport: Viewport,
         scroll: &mut usize,
         now: u64,
@@ -107,7 +107,7 @@ impl TranscriptCache {
         let day_changed = self.day != day;
         let mut first_changed = self.blocks.len();
         if self.dirty || !same || self.width != width || day_changed {
-            let items = display_items(&state.items, diagnostics, help);
+            let items = display_items(&state.items, diagnostics, transient);
             self.expanded.retain(|index| {
                 items.get(*index).is_some_and(|item| {
                     (item.kind == ItemKind::Thinking
@@ -379,9 +379,9 @@ fn resting_limit(height: usize, total: usize) -> usize {
 fn display_items<'a>(
     items: &'a [ConversationItem],
     diagnostics: &'a [LocalMessage],
-    help: Option<&'a LocalMessage>,
+    transient: impl IntoIterator<Item = &'a LocalMessage>,
 ) -> Vec<&'a ConversationItem> {
-    let mut messages: Vec<_> = diagnostics.iter().chain(help).collect();
+    let mut messages: Vec<_> = diagnostics.iter().chain(transient).collect();
     messages.sort_by_key(|message| message.after);
     let mut display = Vec::with_capacity(items.len() + messages.len());
     let mut start = 0;

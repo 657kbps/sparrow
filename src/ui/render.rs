@@ -114,11 +114,10 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             } else {
                 &app.diagnostics
             },
-            if app.viewed_task.is_some() {
-                None
-            } else {
-                app.help.as_ref()
-            },
+            app.help
+                .iter()
+                .chain(app.pending_message.iter())
+                .filter(|_| app.viewed_task.is_none()),
             transcript,
             resting,
             &mut app.scroll_from_bottom,
@@ -208,11 +207,10 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         } else {
             &app.diagnostics
         },
-        if app.viewed_task.is_some() {
-            None
-        } else {
-            app.help.as_ref()
-        },
+        app.help
+            .iter()
+            .chain(app.pending_message.iter())
+            .filter(|_| app.viewed_task.is_none()),
         layout.transcript,
         resting,
         &mut app.scroll_from_bottom,
