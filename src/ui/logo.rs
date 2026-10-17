@@ -10,19 +10,25 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-/// The Sparrow wordmark: `F` is a solid unit, `I` its dim core and ` ` stays empty.
+/// The Sparrow wordmark: `F` is a solid unit, `I` the shadow it casts one unit below and ` `
+/// stays empty.
 ///
-/// The design grid uses one extra column per stroke so that every unit is square on screen:
-/// a unit is two cells wide and one cell tall. Both expansions are exact, so the wordmark can
-/// be drawn at half size, one cell per unit, without losing a single edge.
-const MATRIX: [&str; 7] = [
-    "FFFFFFFF  FFFFFFFF  FFFFFFFF  FFFFFF  FFFFFF  FFFFFFFF  FF  FF  FF",
-    "FFIIII    FFIIIIFF        FF  FFIIII  FFIIII  FFIIIIFF  FF  FF  FF",
-    "FFFFFFFF  FFIIIIFF  FFFFFFFF  FF      FF      FFIIIIFF  FF  FF  FF",
-    "  IIIIFF  FFIIIIFF  FFIIIIFF  FF      FF      FFIIIIFF  FFIIFFIIFF",
-    "FFFFFFFF  FFFFFFFF  FFFFFFFF  FF      FF      FFFFFFFF  FFFF  FFFF",
-    "          FF                                                      ",
-    "          FF                                                      ",
+/// The design grid doubles every column so that each unit is square on screen: a unit is two
+/// cells wide and one cell tall. The doubling is exact and two design rows share one cell, so
+/// the wordmark packs into half block cells without losing a single edge.
+///
+/// The light comes from straight above: every solid unit dims the unit directly below it, so
+/// all stroke undersides are shadowed — inside a letter as much as under the baseline and
+/// under the descender — and a shadow is never more than that single unit tall.
+const MATRIX: [&str; 8] = [
+    "FFFFFFFF    FFFFFFFF    FFFFFFFF    FFFFFF    FFFFFF    FFFFFFFF    FF  FF  FF",
+    "FFIIIIII    FFIIIIFF    IIIIIIFF    FFIIII    FFIIII    FFIIIIFF    FF  FF  FF",
+    "FFFFFFFF    FF    FF    FFFFFFFF    FF        FF        FF    FF    FF  FF  FF",
+    "IIIIIIFF    FF    FF    FFIIIIFF    FF        FF        FF    FF    FF  FF  FF",
+    "FFFFFFFF    FFFFFFFF    FFFFFFFF    FF        FF        FFFFFFFF    FFFFIIFFFF",
+    "IIIIIIII    FFIIIIII    IIIIIIII    II        II        IIIIIIII    IIII  IIII",
+    "            FF                                                                ",
+    "            II                                                                ",
 ];
 
 /// Columns and rows of the drawn wordmark: one half block cell per design unit.
@@ -73,16 +79,17 @@ pub(super) fn draw(frame: &mut Frame, area: Rect) {
 enum Shade {
     #[default]
     Solid,
-    Inner,
+    Shadow,
 }
 
 impl Shade {
-    /// The two shades the interface already uses: the terminal foreground and the deeper of
-    /// its dim steps, the same recipe as the path row. The wordmark adds no color of its own.
+    /// The two shades the interface already uses: the terminal foreground for the letters and
+    /// the deeper of its dim steps for the shadow, the same recipe as the path row. The
+    /// wordmark adds no color of its own.
     fn color(self) -> Color {
         let role = match self {
             Self::Solid => Role::Surface,
-            Self::Inner => Role::Path,
+            Self::Shadow => Role::Path,
         };
         Theme::style(role).fg.unwrap_or(Color::Reset)
     }
@@ -92,7 +99,7 @@ impl Shade {
 fn shade(cell: char) -> Option<Shade> {
     match cell {
         'F' => Some(Shade::Solid),
-        'I' => Some(Shade::Inner),
+        'I' => Some(Shade::Shadow),
         _ => None,
     }
 }

@@ -18,6 +18,14 @@ fn message(kind: &str, text: &str) -> ConversationItem {
     serde_json::from_value(json!({"kind": kind, "text": text})).unwrap()
 }
 
+/// The design unit at `column`x`row`, or a space outside the grid.
+fn unit(column: usize, row: usize) -> char {
+    MATRIX
+        .get(row)
+        .and_then(|line| line.chars().nth(column * 2))
+        .unwrap_or(' ')
+}
+
 /// Drawn glyphs of every row, one half block cell per design unit.
 fn glyphs() -> Vec<String> {
     (0..ROWS)
@@ -33,17 +41,11 @@ fn glyphs() -> Vec<String> {
 
 /// The two design units behind one drawn cell.
 fn units(column: usize, row: usize) -> (char, char) {
-    let design = |row: usize, column: usize| {
-        MATRIX
-            .get(row)
-            .and_then(|row| row.chars().nth(column))
-            .unwrap_or(' ')
-    };
-    (design(row * 2, column * 2), design(row * 2 + 1, column * 2))
+    (unit(column, row * 2), unit(column, row * 2 + 1))
 }
 
 #[test]
-fn every_row_has_the_declared_width_and_only_solid_inner_or_empty_cells() {
+fn every_row_has_the_declared_width_and_only_solid_shadow_or_empty_cells() {
     for (index, row) in MATRIX.iter().enumerate() {
         assert_eq!(
             row.chars().count(),
@@ -72,35 +74,52 @@ fn every_stroke_is_two_cells_wide_so_halving_keeps_every_edge() {
 }
 
 #[test]
-fn shared_rows_of_s_and_a_are_eight_cells_of_solid_blocks() {
-    // The S, and the A next to it, share their top, middle and bottom bars exactly.
-    let matrix: Vec<Vec<char>> = MATRIX.iter().map(|row| row.chars().collect()).collect();
-    for index in [0, 2, 4] {
-        for start in [0, 20] {
-            assert_eq!(matrix[index][start..start + 8], ['F'; 8][..], "row {index}");
+fn every_shadow_unit_is_cast_by_the_solid_unit_above_it() {
+    for row in 1..MATRIX.len() {
+        for column in 0..usize::from(WIDTH) {
+            if unit(column, row) == 'I' {
+                assert_eq!(
+                    unit(column, row - 1),
+                    'F',
+                    "the shadow at {column}x{row} is cast by nothing"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_solid_unit_casts_a_shadow_on_the_unit_below_it() {
+    // A missing shadow is what made the old wordmark look half shaded, so every underside has
+    // to be dimmed: inside a letter, under the baseline and under the descender alike.
+    for row in 0..MATRIX.len() - 1 {
+        for column in 0..usize::from(WIDTH) {
+            if unit(column, row) == 'F' {
+                assert_ne!(
+                    unit(column, row + 1),
+                    ' ',
+                    "the unit at {column}x{row} casts no shadow"
+                );
+            }
         }
     }
 }
 
 #[test]
 fn only_the_p_descender_extends_below_the_wordmark() {
-    let column = |row: &str| {
-        row.chars()
-            .enumerate()
-            .filter(|(_, cell)| *cell != ' ')
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(column(MATRIX[5]), [10, 11]);
-    assert_eq!(column(MATRIX[6]), [10, 11]);
-    // The descender is the only content of the last drawn row.
+    // Below the baseline the descender is the only ink; everywhere else the shadow row is dim.
+    let ink: Vec<usize> = (0..usize::from(WIDTH))
+        .filter(|&column| unit(column, 5) == 'F' || unit(column, 6) == 'F')
+        .collect();
+    assert_eq!(ink, [6], "the descender is the only ink below the baseline");
+    // The descender is the only content of the last drawn row, above its own shadow.
     assert_eq!(glyphs().last().unwrap().trim(), "▀");
 }
 
 #[test]
-fn solid_units_take_the_bright_shade_and_core_units_the_dim_one() {
+fn solid_units_take_the_bright_shade_and_shadow_units_the_dim_one() {
     assert_eq!(shade('F'), Some(Shade::Solid));
-    assert_eq!(shade('I'), Some(Shade::Inner));
+    assert_eq!(shade('I'), Some(Shade::Shadow));
     assert_eq!(shade(' '), None);
 }
 
@@ -135,22 +154,22 @@ fn the_drawn_wordmark_paints_one_theme_color_per_half_cell() {
     let buffer = terminal.backend().buffer();
     let x = HORIZONTAL_PADDING;
     let solid = Theme::text().fg.unwrap();
-    let inner = Theme::style(Role::Path).fg.unwrap();
+    let shadow = Theme::style(Role::Path).fg.unwrap();
     let surface = Theme::text().bg.unwrap();
     for (column, row, symbol, fg, bg) in [
-        // The top bar of the S sits on its upper bowl: one solid block, both halves equal.
+        // The left stem of the S is solid in both halves of the cell.
         (0, 0, '█', solid, surface),
-        // One unit further in, the bowl core is dim behind the same bar.
-        (1, 0, '▀', solid, inner),
-        // The lower bowl of the S leaves its bottom left corner empty.
-        (0, 1, '▀', solid, surface),
-        (1, 1, '▀', solid, inner),
-        // The inner prongs of the W start below the cell top: the lower glyph carries them.
-        (29, 1, '▄', inner, surface),
-        // The descender of the P reaches the last row on its own.
-        (5, ROWS - 1, '▀', solid, surface),
+        // The top bar of the S shades the notch right below it.
+        (1, 0, '▀', solid, shadow),
+        // The shadow reaches into the counters: the top of the O's hole is dim.
+        (29, 0, '▀', solid, shadow),
+        // Every letter is shaded under the baseline as well.
+        (0, 2, '▀', solid, shadow),
+        (7, 2, '▀', solid, shadow),
+        // The descender of the P reaches the last row with its own shadow underneath.
+        (6, 3, '▀', solid, shadow),
         // Cells outside the letters stay blank.
-        (0, ROWS - 1, ' ', surface, surface),
+        (5, 3, ' ', surface, surface),
     ] {
         let row = TOP_PADDING + row as u16;
         let cell = &buffer[(x + column as u16, row)];
@@ -181,7 +200,7 @@ fn the_wordmark_only_paints_the_two_gray_shades_and_the_background() {
     let buffer = terminal.backend().buffer();
     let own = [
         Shade::Solid.color(),
-        Shade::Inner.color(),
+        Shade::Shadow.color(),
         Theme::text().bg.unwrap_or(Color::Reset),
     ];
     for row in TOP_PADDING..TOP_PADDING + ROWS as u16 {
