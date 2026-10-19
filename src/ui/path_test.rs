@@ -117,12 +117,13 @@ fn path_wheel_scrolling_stays_on_the_path_row() {
         .unwrap();
     // Above the path row the wheel still scrolls the message viewport.
     app.handle(mouse(MouseEventKind::ScrollUp, 5, 10), &commands);
-    assert_eq!(app.scroll_from_bottom, 1);
+    let step = super::mouse::wheel_lines() as usize;
+    assert_eq!(app.scroll_from_bottom, step);
     assert_eq!(app.path_scroll, 0);
     // On the path row it moves the path and leaves the messages alone.
     app.handle(mouse(MouseEventKind::ScrollUp, 5, 29), &commands);
     assert_eq!(app.path_scroll, 1);
-    assert_eq!(app.scroll_from_bottom, 1);
+    assert_eq!(app.scroll_from_bottom, step);
 }
 
 #[test]

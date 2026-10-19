@@ -251,6 +251,7 @@ fn mouse_wheel_scrolls_only_the_message_viewport_and_can_return_to_tail() {
     let (tx, _) = mpsc::channel(8);
     let mut app = App::new(state());
     app.message_area = Rect::new(1, 1, 78, 17);
+    let step = super::mouse::wheel_lines() as usize;
     let wheel = |kind, row| {
         Event::Mouse(MouseEvent {
             kind,
@@ -260,9 +261,9 @@ fn mouse_wheel_scrolls_only_the_message_viewport_and_can_return_to_tail() {
         })
     };
     app.handle(wheel(MouseEventKind::ScrollUp, 4), &tx);
-    assert_eq!(app.scroll_from_bottom, 1);
+    assert_eq!(app.scroll_from_bottom, step);
     app.handle(wheel(MouseEventKind::ScrollUp, 20), &tx);
-    assert_eq!(app.scroll_from_bottom, 1);
+    assert_eq!(app.scroll_from_bottom, step);
     app.handle(wheel(MouseEventKind::ScrollDown, 4), &tx);
     assert_eq!(app.scroll_from_bottom, 0);
 }
@@ -280,17 +281,18 @@ fn wheel_event_bursts_are_not_multiplied_and_reversals_are_not_dropped() {
             modifiers: KeyModifiers::NONE,
         })
     };
+    let step = super::mouse::wheel_lines() as usize;
     for _ in 0..6 {
         app.handle(wheel(MouseEventKind::ScrollUp), &tx);
     }
-    assert_eq!(app.scroll_from_bottom, 6);
+    assert_eq!(app.scroll_from_bottom, 6 * step);
     for _ in 0..3 {
         app.handle(wheel(MouseEventKind::ScrollDown), &tx);
     }
-    assert_eq!(app.scroll_from_bottom, 3);
+    assert_eq!(app.scroll_from_bottom, 3 * step);
     app.handle(wheel(MouseEventKind::ScrollUp), &tx);
     app.handle(wheel(MouseEventKind::ScrollDown), &tx);
-    assert_eq!(app.scroll_from_bottom, 3);
+    assert_eq!(app.scroll_from_bottom, 3 * step);
     for _ in 0..20 {
         app.handle(wheel(MouseEventKind::ScrollDown), &tx);
     }

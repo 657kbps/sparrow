@@ -2,6 +2,22 @@ use super::{App, Command, Screen};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use tokio::sync::mpsc;
 
+/// Rows one wheel report moves the message viewport.
+///
+/// A Windows terminal reports a whole wheel notch as a single report: ConPTY turns the
+/// notch into one `MOUSE_WHEELED` record and crossterm keeps no delta, so one line per
+/// notch would take several times as many notches as a terminal that splits a notch into
+/// several reports. Windows Terminal hosting WSL relays the same single report and marks
+/// its sessions with `WT_SESSION`. Other platforms keep the one-line step, where a report
+/// can be a fraction of a notch. Lists and the path row step once per report everywhere.
+pub(super) fn wheel_lines() -> i16 {
+    wheel_step(cfg!(windows), std::env::var_os("WT_SESSION").is_some())
+}
+
+fn wheel_step(windows: bool, windows_terminal: bool) -> i16 {
+    if windows || windows_terminal { 3 } else { 1 }
+}
+
 pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>) {
     if app.worktree_creation().is_some() {
         return;
@@ -71,7 +87,8 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
         _ => {}
     }
     // One physical wheel movement may produce several terminal reports. Like pi's
-    // fullscreen viewport, move one line per report without multiplying or accelerating.
+    // fullscreen viewport, move the step per report without multiplying or accelerating:
+    // one row, except where a whole notch arrives as a single report (see `wheel_lines`).
     let delta: i16 = match mouse.kind {
         MouseEventKind::ScrollUp => 1,
         MouseEventKind::ScrollDown => -1,
@@ -80,16 +97,18 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
     if delta == 0 {
         return;
     }
+    let lines = isize::from(delta) * isize::from(wheel_lines());
     app.selection.clear();
     if over_menu {
         return;
     }
     if app.path_area.contains(position) {
         // Over the path the wheel moves sideways: up reveals the left, down returns to
-        // the leaf, and each report moves one column like the message viewport.
+        // the leaf, and each report moves one column. The row is a label, not text to
+        // page, so the message viewport's step does not apply.
         app.path_scroll = app
             .path_scroll
-            .saturating_add_signed(delta.into())
+            .saturating_add_signed(isize::from(delta))
             .min(app.path_limit);
         return;
     }
@@ -97,13 +116,13 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
         if app.permission.area.contains(position) {
             app.permission.scroll = app.permission.scroll.saturating_add_signed(-delta);
         } else if app.message_area.contains(position) {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(delta.into());
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(lines);
         }
         return;
     }
     match &mut app.screen {
         Screen::Conversation if app.message_area.contains(position) => {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(delta.into());
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(lines);
         }
         Screen::Mcp {
             selected,
@@ -125,5 +144,17 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
                 .min(entries.len().saturating_sub(1))
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_windows_wheel_notch_moves_three_rows_and_other_terminals_one() {
+        assert_eq!(wheel_step(true, false), 3);
+        assert_eq!(wheel_step(false, true), 3);
+        assert_eq!(wheel_step(false, false), 1);
     }
 }

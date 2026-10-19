@@ -178,7 +178,7 @@ fn failed_worktree_creation_restores_the_normal_view_and_error_details() {
 }
 
 #[test]
-fn wheel_bursts_move_the_visible_transcript_by_the_report_count_not_six_times_that_count() {
+fn wheel_bursts_move_the_visible_transcript_by_the_report_step_not_six_times_that_step() {
     use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
     let mut app = app();
     app.state.items = vec![item(
@@ -203,6 +203,7 @@ fn wheel_bursts_move_the_visible_transcript_by_the_report_count_not_six_times_th
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     let before = first_row(&terminal);
+    let step = super::mouse::wheel_lines() as usize;
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     for _ in 0..6 {
         app.handle(
@@ -218,7 +219,7 @@ fn wheel_bursts_move_the_visible_transcript_by_the_report_count_not_six_times_th
             .draw(|frame| render::render(frame, &mut app))
             .unwrap();
     }
-    assert_eq!(first_row(&terminal), before - 6);
+    assert_eq!(first_row(&terminal), before - 6 * step);
     for _ in 0..6 {
         app.handle(
             Event::Mouse(MouseEvent {
