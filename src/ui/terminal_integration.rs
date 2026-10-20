@@ -175,12 +175,20 @@ enum Protocol {
 }
 
 impl Protocol {
-    fn detect(program: &str, term: &str, kitty_window: bool) -> Self {
+    fn detect(program: &str, term: &str, kitty_window: bool, wt_session: bool) -> Self {
         if program == "kitty" || term == "xterm-kitty" || kitty_window {
             Self::Kitty
         } else if program == "ghostty" || term == "xterm-ghostty" {
             Self::Ghostty
-        } else if term.contains("foot") || term.contains("rxvt") {
+        } else if matches!(program, "WezTerm" | "iTerm.app") {
+            // An inherited WT_SESSION must not override the current terminal.
+            Self::Osc9
+        } else if program == "Windows_Terminal"
+            || wt_session
+            || term.contains("foot")
+            || term.contains("rxvt")
+        {
+            // Windows Terminal uses OSC 777, gated by compatibility.allowOSC777.
             Self::Osc777
         } else {
             // iTerm2, WezTerm and other OSC 9 implementations; unsupported terminals ignore it.
@@ -222,8 +230,8 @@ fn limited_body(body: &str, max_bytes: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{}…", body[..end].trim_end()))
 }
 
-/// Send via the TTY, not a local desktop process, so SSH notifications originate
-/// from the user's terminal and clicking can select the originating tab/split.
+/// Send through the TTY so the terminal owns native notification delivery and
+/// click activation, including when Sparrow runs inside WSL, SSH or tmux.
 pub(super) struct Integration {
     protocol: Protocol,
     tmux: bool,
@@ -239,6 +247,7 @@ impl Integration {
                 &std::env::var("TERM_PROGRAM").unwrap_or_default(),
                 &std::env::var("TERM").unwrap_or_default(),
                 std::env::var_os("KITTY_WINDOW_ID").is_some(),
+                std::env::var_os("WT_SESSION").is_some(),
             ),
             tmux: std::env::var_os("TMUX").is_some(),
             title_saved: false,
@@ -339,7 +348,57 @@ mod tests {
             ("WezTerm", "xterm-256color", false, Protocol::Osc9),
             ("", "xterm-256color", false, Protocol::Osc9),
         ] {
-            assert_eq!(Protocol::detect(program, term, kitty_window), expected);
+            assert_eq!(
+                Protocol::detect(program, term, kitty_window, false),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn windows_terminal_uses_osc777_including_wsl_and_tmux() {
+        for (program, term, wt_session) in [
+            ("", "xterm-256color", true),
+            ("tmux", "tmux-256color", true),
+            ("Windows_Terminal", "xterm-256color", false),
+        ] {
+            let protocol = Protocol::detect(program, term, false, wt_session);
+            assert_eq!(protocol, Protocol::Osc777);
+            for tmux in [false, true] {
+                let mut integration = Integration {
+                    protocol,
+                    tmux,
+                    ..Integration::new()
+                };
+                integration.handle_focus(&Event::FocusLost);
+                let mut output = Vec::new();
+                integration
+                    .notify(&mut output, &Notification::new("Complete", ["完成"]))
+                    .unwrap();
+                let sequence = "\x1b]777;notify;Complete;完成\x1b\\";
+                let expected = if tmux {
+                    format!("\x1bPtmux;{}\x1b\\", sequence.replace('\x1b', "\x1b\x1b"))
+                } else {
+                    sequence.to_owned()
+                };
+                assert_eq!(output, expected.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_windows_terminal_session_does_not_override_specific_protocols() {
+        for (program, term, kitty_window, expected) in [
+            ("kitty", "xterm-256color", false, Protocol::Kitty),
+            ("tmux", "tmux-256color", true, Protocol::Kitty),
+            ("ghostty", "xterm-256color", false, Protocol::Ghostty),
+            ("WezTerm", "xterm-256color", false, Protocol::Osc9),
+            ("iTerm.app", "xterm-256color", false, Protocol::Osc9),
+        ] {
+            assert_eq!(
+                Protocol::detect(program, term, kitty_window, true),
+                expected
+            );
         }
     }
 
@@ -495,7 +554,7 @@ mod tests {
 | `modelThinkingLevels`（record，`provider/model` → 名称） | 原本次新增的按模型默认值 |"#;
         let notification = Notification::new("Complete", [reply]);
         assert!(std::str::from_utf8(&notification.body.as_bytes()[..255]).is_err());
-        let protocol = Protocol::detect("ghostty", "xterm-ghostty", false);
+        let protocol = Protocol::detect("ghostty", "xterm-ghostty", false, false);
         let sequence = protocol.notification(&notification);
         let body = osc777_body(&sequence);
         assert!(body.len() <= 255);
@@ -511,7 +570,7 @@ mod tests {
 
     #[test]
     fn ghostty_body_limit_handles_exact_limits_and_multibyte_boundaries() {
-        let protocol = Protocol::detect("ghostty", "xterm-ghostty", false);
+        let protocol = Protocol::detect("ghostty", "xterm-ghostty", false, false);
         for source in [
             String::new(),
             "Done".into(),

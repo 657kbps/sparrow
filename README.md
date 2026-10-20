@@ -358,6 +358,33 @@ sparrow --acp
 
 ACP clients initialize the connection, create or load a session, and send `session/prompt` requests. Sparrow streams `session/update` notifications and asks clients for tool permissions. Multiple sessions are independent; each session accepts one active turn. The old HTTP `/rpc` endpoint, `--rpc`, and `--port` have been removed. See [ACP integration](docs/acp.md) for capabilities, authentication, extensions, and migration details.
 
+### Terminal notifications
+
+Sparrow sends terminal-native notifications for completion, errors, and permission
+requests only while its tab is unfocused.
+
+**Windows Terminal:** Native OSC 777 notifications require
+[Windows Terminal Preview 1.26.2734.0](https://github.com/microsoft/terminal/releases/tag/v1.26.2734.0)
+or a later version with this feature. Enable it in the relevant profile or
+`profiles.defaults` in Windows Terminal's `settings.json`:
+
+```json
+"compatibility.allowOSC777": true
+```
+
+Sparrow detects Windows Terminal through `WT_SESSION` or
+`TERM_PROGRAM=Windows_Terminal` and sends one OSC 777 notification through the
+originating TTY. Windows Terminal owns the native Windows Toast and handles
+clicking it to focus the originating window, tab, and terminal pane. No PowerShell
+process, custom URL protocol, title marker, or Sparrow registry registration is
+needed. Older Windows Terminal builds without OSC 777 support (including 1.24)
+are not supported; there is no BEL or desktop-helper fallback. Windows notification settings and Do Not Disturb may suppress banners.
+
+This same path works locally, in WSL, and over SSH. Over SSH, terminal detection
+variables must be forwarded or set on the remote host. For tmux, enable both
+`allow-passthrough on` and `focus-events on` to pass notifications and focus
+changes through.
+
 ### Exiting the terminal UI
 
 Exiting cancels active work immediately and skips the final session save. Resuming uses the last persisted checkpoint, so in-flight output may be lost. Sparrow allows up to one second for process and connection cleanup, then forcibly terminates any remaining owned process groups (including bash children, Git hooks, and stdio MCP servers). Cancelling generation without exiting and switching sessions retain their normal save behavior.
