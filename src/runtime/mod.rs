@@ -1,5 +1,6 @@
 mod login;
 mod options;
+pub(crate) mod signals;
 mod worker;
 use crate::{
     core::{Operation, Response, Service, config},
@@ -16,18 +17,27 @@ pub(crate) async fn run() -> Result<()> {
     if options.acp {
         return crate::acp::run(config::home()?).await;
     }
+    // Tools run in their own sessions and will not receive the terminal's
+    // SIGHUP. Intercept it (and external termination) before any can start.
+    let mut signals = signals::ShutdownSignals::new()?;
     let service = Service::new(config::home()?, std::env::current_dir()?)?;
-    let initial = match service
-        .execute(Operation::Initialize {
+    let initialized = tokio::select! {
+        biased;
+        _ = signals.recv() => None,
+        result = service.execute(Operation::Initialize {
             resume: options.resume_session(),
-        })
-        .await
-    {
-        Ok(Response::State(state)) => *state,
-        Ok(_) => unreachable!(),
-        Err(error) => {
-            service.close().await?;
-            return Err(error).context("Cannot initialize agent; check ~/.config/sparrow/{config,models,mcp}.json (omit --resume to start a new session)");
+        }) => Some(result),
+    };
+    let initial = match initialized {
+        Some(Ok(Response::State(state))) => *state,
+        Some(Ok(_)) => unreachable!(),
+        result => {
+            worker::shutdown(&service).await;
+            return match result {
+                None => Ok(()),
+                Some(Err(error)) => Err(error).context("Cannot initialize agent; check ~/.config/sparrow/{config,models,mcp}.json (omit --resume to start a new session)"),
+                _ => unreachable!(),
+            };
         }
     };
     let (commands, command_rx) = mpsc::channel(8);
@@ -35,7 +45,13 @@ pub(crate) async fn run() -> Result<()> {
     let (updates_tx, mut updates) = mpsc::channel(1);
     let worker = tokio::spawn(run_worker(service, command_rx, updates_tx));
     let mut app = App::new(initial);
-    let result = ui::run(&mut app, &commands, &mut updates).await;
+    let result = tokio::select! {
+        biased;
+        _ = signals.recv() => Ok(()),
+        result = ui::run(&mut app, &commands, &mut updates) => result,
+    };
+    // Dropping the UI future restores terminal modes even on signals (including
+    // while suspended). Closing its channels wakes the worker's bounded cleanup.
     drop(updates);
     let _ = commands.try_send(Command::Exit);
     drop(commands);

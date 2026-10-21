@@ -7,7 +7,13 @@ mod ui;
 
 use logging::{Level, log};
 use serde_json::json;
-use std::process::ExitCode;
+use std::{io::Write, process::ExitCode};
+
+// The terminal may already be hung up. Diagnostics must never panic and bypass
+// cleanup (or trigger a second panic in the terminal-restoration hook).
+fn diagnostic(message: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
 
 fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -17,7 +23,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("Cannot start Sparrow runtime: {error}");
+            diagnostic(format_args!("Cannot start Sparrow runtime: {error}"));
             return ExitCode::FAILURE;
         }
     };
@@ -36,7 +42,7 @@ async fn run() -> ExitCode {
         return ui::run_clipboard_helper();
     }
     if let Err(error) = logging::initialize() {
-        eprintln!("Cannot initialize Sparrow logging: {error:#}");
+        diagnostic(format_args!("Cannot initialize Sparrow logging: {error:#}"));
         return ExitCode::FAILURE;
     }
     std::panic::set_hook(Box::new(|info| {
@@ -73,13 +79,13 @@ async fn run() -> ExitCode {
                     json!({"error": format!("{error:#}")}),
                 );
                 // Terminal restoration has already finished. This is a user diagnostic, not a log sink.
-                eprintln!("Sparrow: {error:#}");
+                diagnostic(format_args!("Sparrow: {error:#}"));
                 ExitCode::FAILURE
             }
         }
     };
     if let Err(error) = logging::finish() {
-        eprintln!("{error:#}");
+        diagnostic(format_args!("{error:#}"));
         return ExitCode::FAILURE;
     }
     code

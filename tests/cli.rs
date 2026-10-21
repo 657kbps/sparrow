@@ -182,19 +182,78 @@ done
         .unwrap();
     assert!(stderr.is_empty(), "MCP diagnostics leaked: {stderr}");
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn sigterm_exits_with_stdin_pipe_still_open() {
+async fn hangup_interrupts_stalled_initialization_without_a_terminal() {
+    use std::{
+        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        process::Stdio,
+    };
+
     let home = tempfile::tempdir().unwrap();
     configure(home.path());
-    let mut core = Core::start(home.path()).await;
-    core.new_session(home.path()).await;
-    unsafe {
-        libc::kill(core.child.id().unwrap() as i32, libc::SIGTERM);
-    }
-    let status = tokio::time::timeout(Duration::from_secs(5), core.child.wait())
-        .await
-        .unwrap()
+    let path = home.path().join(".config/sparrow/models.json");
+    std::fs::remove_file(&path).unwrap();
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // A FIFO holds the blocking config reader in initialization indefinitely.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrow"))
+        .env("HOME", home.path())
+        .env("SPARROW_LOG_DIR", home.path().join("logs"))
+        .current_dir(home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .unwrap();
-    assert!(status.success());
+    let _writer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(writer) => break writer,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    assert!(
+                        child.try_wait().unwrap().is_none(),
+                        "Sparrow exited before reading config"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("Cannot open config FIFO: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("Initialization did not reach the config reader");
+    assert_eq!(
+        unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGHUP) },
+        0
+    );
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("Hangup did not interrupt initialization")
+        .unwrap();
+    assert!(status.success(), "Sparrow exited with {status}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_signals_exit_with_stdin_pipe_still_open() {
+    for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
+        let home = tempfile::tempdir().unwrap();
+        configure(home.path());
+        let mut core = Core::start(home.path()).await;
+        core.new_session(home.path()).await;
+        unsafe {
+            assert_eq!(libc::kill(core.child.id().unwrap() as i32, signal), 0);
+        }
+        let status = tokio::time::timeout(Duration::from_secs(5), core.child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success(), "Signal {signal}: {status}");
+    }
 }

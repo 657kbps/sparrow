@@ -29,6 +29,10 @@ use serde_json::json;
 mod job_control;
 use job_control::JobControl;
 
+#[path = "terminal_output.rs"]
+mod output;
+use output::Terminal as UiTerminal;
+
 #[path = "terminal_responses.rs"]
 mod responses;
 use responses::{ColorResponses, Input};
@@ -62,7 +66,16 @@ impl TerminalGuard {
             DisableMouseCapture,
             crossterm::cursor::Show
         );
-        ratatui::restore();
+        // A hung-up terminal can reject stderr as well as stdout. Avoid
+        // restore()'s eprintln!: even reporting a cleanup failure could panic
+        // before the worker has cleaned up its children.
+        if let Err(error) = ratatui::try_restore() {
+            log(
+                Level::Warn,
+                "Cannot restore terminal modes",
+                json!({"error": error.to_string()}),
+            );
+        }
         if let Err(error) = self
             .integration
             .restore_title(&mut std::io::stdout().lock())
@@ -90,7 +103,7 @@ impl TerminalGuard {
     async fn suspend(
         &mut self,
         job_control: &JobControl,
-        terminal: &mut ratatui::DefaultTerminal,
+        terminal: &mut UiTerminal<std::io::Stdout>,
         events: &mut Option<EventStream>,
     ) -> Result<()> {
         // Stop the input poller before returning the terminal to the shell.
@@ -112,9 +125,8 @@ impl TerminalGuard {
         self.integration
             .handle_focus(&crossterm::event::Event::FocusGained);
         // Discard diff buffers and pick up any size change while stopped. Do
-        // not call try_init again: it would stack another global panic hook.
-        *terminal =
-            ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
+        // not reinstall the global panic hook on each resume.
+        *terminal = UiTerminal::new(std::io::stdout())?;
         *events = Some(EventStream::new());
         log(Level::Info, "Terminal resumed", json!({}));
         Ok(())
@@ -224,7 +236,16 @@ async fn run_terminal(
     // Register before entering raw mode so an external SIGTSTP cannot bypass cleanup.
     let mut job_control = JobControl::new()?;
     guard.active = true;
-    let mut terminal = ratatui::try_init()?;
+    // Ratatui's init helpers install a hook that prints restoration failures to
+    // stderr. Both streams may be hung up, so keep restoration fallible here.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = ratatui::try_restore();
+        hook(info);
+    }));
+    crossterm::terminal::enable_raw_mode()?;
+    execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
+    let mut terminal = UiTerminal::new(std::io::stdout())?;
     sync_title(&mut guard.integration, &app.state.session_title);
     execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
     // One input owner throughout startup and normal operation. The response
@@ -300,7 +321,7 @@ async fn run_terminal(
         if let Some(text) = app.clipboard.take() {
             app.finish_clipboard_copy(super::clipboard::copy(&text));
         }
-        std::io::stdout().sync_update(|_| draw_frame(&mut terminal, app))??;
+        std::io::stdout().sync_update(|_| draw_frame(&mut terminal.inner, app))??;
         tokio::select! {
             // Apply a ready focus change before a simultaneous core update.
             biased;

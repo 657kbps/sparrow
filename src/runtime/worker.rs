@@ -194,6 +194,11 @@ pub(crate) async fn run_worker(
         }
     }
     login.stop();
+    shutdown(&service).await;
+}
+
+/// Also used when a signal interrupts initialization before the worker exists.
+pub(super) async fn shutdown(service: &Service) {
     service.request_exit();
     // Give cancelled processes/connections a short cleanup window, not an
     // unbounded wait for disk I/O or an owned request such as configuration reload.

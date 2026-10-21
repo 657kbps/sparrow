@@ -717,6 +717,7 @@ enum ExtensionAction {
 }
 
 pub(crate) async fn run(home: PathBuf) -> Result<()> {
+    let mut signals = crate::runtime::signals::ShutdownSignals::new()?;
     let server = Arc::new(Server::new(home));
     let request_server = server.clone();
     let cancel_server = server.clone();
@@ -760,15 +761,7 @@ pub(crate) async fn run(home: PathBuf) -> Result<()> {
             tokio::io::stdout().compat_write(),
             tokio::io::stdin().compat(),
         ));
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let stopped = async {
-        #[cfg(unix)]
-        tokio::select! { _ = terminate.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
-        #[cfg(not(unix))]
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    let result = tokio::select! { result = connection => result.context("ACP connection failed"), _ = stopped => Ok(()) };
+    let result = tokio::select! { result = connection => result.context("ACP connection failed"), _ = signals.recv() => Ok(()) };
     server.shutdown().await;
     result
 }
