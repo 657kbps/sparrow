@@ -31,7 +31,7 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
     let over_menu = super::render::menu_popup(app).contains(position);
     if over_menu && app.queue.expanded {
         app.selection.clear();
-        super::tasks::mouse(app, mouse);
+        super::tasks::mouse(app, mouse, commands);
         return;
     }
     // The popup is a layer above the working band: a click on the covered band row

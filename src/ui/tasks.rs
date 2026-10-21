@@ -18,11 +18,8 @@ use ratatui::{
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-/// Label closing the menu from the tab row's right edge. The bracketed `x` reads
-/// as the affordance a picker has for leaving it.
-const CLOSE_LABEL: &str = "[x] Esc";
-/// What that label shrinks to on a tab row too narrow for the full one.
-const CLOSE_LABEL_SHORT: &str = "[x]";
+/// Clickable label closing the menu from the tab row's right edge.
+const CLOSE_LABEL: &str = "Esc";
 
 /// Most entry rows one tab shows at once; longer lists scroll.
 const MAX_ROWS: usize = 8;
@@ -62,6 +59,7 @@ pub(super) struct Menu {
     scroll: [usize; 3],
     show_inactive: bool,
     tabs: Vec<(Tab, Rect)>,
+    close: Rect,
     list: Rect,
     pub(super) region: Rect,
     /// Row the half-block row that opens the container goes on, when the layout
@@ -206,8 +204,9 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
         KeyCode::Enter if key.modifiers.is_empty() => {
             if app.tasks.tab == Tab::Queued {
                 app.edit_queued();
-            } else if let Some(task) = entries(&app.state, app.tasks.tab, app.tasks.show_inactive)
-                .get(app.tasks.selected[app.tasks.tab.index()])
+            } else if app.tasks.tab == Tab::Subagents
+                && let Some(task) = entries(&app.state, app.tasks.tab, app.tasks.show_inactive)
+                    .get(app.tasks.selected[app.tasks.tab.index()])
             {
                 let id = task.id.clone();
                 app.open_task(id, commands);
@@ -324,6 +323,7 @@ fn section_rows(height: u16) -> (u16, u16, u16, u16) {
 
 pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     app.tasks.tabs.clear();
+    app.tasks.close = Rect::default();
     app.tasks.list = Rect::default();
     if area.is_empty() {
         return;
@@ -365,19 +365,16 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     );
     // Insets need room for a tab label, the gap and the close label between them;
     // a narrower row drops the insets instead of the labels.
-    let inset =
-        if content.width >= HORIZONTAL_PADDING * 2 + CLOSE_LABEL_SHORT.chars().count() as u16 + 2 {
-            HORIZONTAL_PADDING
-        } else {
-            0
-        };
-    // The hint row replaces the summary of the band: the menu is already open,
-    // so the only thing left to say is how to leave it. The close label keeps the
-    // inset the tab labels use on the left, so its text is not glued to the edge.
-    // The close label yields to the tab labels: it shrinks, and finally drops out
-    // so the row still keeps the selected tab's column.
+    let inset = if content.width >= HORIZONTAL_PADDING * 2 + CLOSE_LABEL.chars().count() as u16 + 2
+    {
+        HORIZONTAL_PADDING
+    } else {
+        0
+    };
+    // The close label keeps the tab labels' inset. On extremely narrow rows it
+    // yields to the selected tab rather than drawing a partial, unclickable Esc.
     let label_room = inset + 2; // left inset, one label column, gap before the label
-    let close = [CLOSE_LABEL, CLOSE_LABEL_SHORT, ""]
+    let close = [CLOSE_LABEL, ""]
         .into_iter()
         .find(|label| {
             (label.chars().count() as u16) <= tabs_area.width.saturating_sub(inset + label_room)
@@ -386,10 +383,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let close_width = close.chars().count() as u16;
     let close_x = tabs_area.right().saturating_sub(inset + close_width);
     if close_width > 0 {
-        frame.render_widget(
-            Paragraph::new(close).style(Theme::muted()),
-            Rect::new(close_x, tabs_area.y, close_width, tabs_area.height),
-        );
+        app.tasks.close = Rect::new(close_x, tabs_area.y, close_width, tabs_area.height);
+        frame.render_widget(Paragraph::new(close).style(Theme::muted()), app.tasks.close);
     }
     let labels_area = Rect::new(
         tabs_area.x,
@@ -486,8 +481,10 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     if !hints_area.is_empty() {
         let hint = if app.tasks.tab == Tab::Queued {
             "Enter edit · Alt+Enter steer · Tab / Left / Right switch tabs"
-        } else {
+        } else if app.tasks.tab == Tab::Subagents {
             "Enter open · Ctrl+D stop · Ctrl+A inactive · Tab / Left / Right switch tabs"
+        } else {
+            "Ctrl+D stop · Ctrl+A inactive · Tab / Left / Right switch tabs"
         };
         frame.render_widget(
             Paragraph::new(super::slash::fit_detail(
@@ -506,11 +503,17 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-pub(super) fn mouse(app: &mut App, event: crossterm::event::MouseEvent) {
+pub(super) fn mouse(
+    app: &mut App,
+    event: crossterm::event::MouseEvent,
+    commands: &mpsc::Sender<Command>,
+) {
     use crossterm::event::{MouseButton, MouseEventKind};
     match event.kind {
         MouseEventKind::Up(MouseButton::Left) => {
-            if let Some((tab, _)) = app
+            if app.tasks.close.contains((event.column, event.row).into()) {
+                app.close_menu(commands);
+            } else if let Some((tab, _)) = app
                 .tasks
                 .tabs
                 .iter()
@@ -1247,7 +1250,8 @@ mod tests {
         // inset two blank columns from the edge.
         assert!(row(buffer, area.y).starts_with("  Queued messages"));
         let tabs_row = row(buffer, area.y);
-        assert!(tabs_row.ends_with("[x] Esc  "), "{tabs_row}");
+        assert!(tabs_row.ends_with("Esc  "), "{tabs_row}");
+        assert!(!tabs_row.contains("[x]"), "{tabs_row}");
         assert_eq!(tabs_row.len(), 80);
         for x in 78..80 {
             assert_eq!(buffer[(x, area.y)].bg, Theme::panel().bg.unwrap());
@@ -1301,38 +1305,121 @@ mod tests {
     }
 
     #[test]
-    fn shell_inspection_is_read_only_and_keeps_the_main_input() {
-        let mut app = render_test::app();
-        app.state.background_tasks = vec![task("shell", "bash", "completed")];
-        app.editor.insert_str("main draft");
-        let (tx, mut rx) = mpsc::channel(8);
-        app.open_task("shell".into(), &tx);
-        rx.try_recv().unwrap();
-        let mut shell = app.state.clone();
-        shell.session_id = "shell".into();
-        app.update(Update::TaskView {
-            id: "shell".into(),
-            state: Some(Box::new(shell)),
-        });
-        for key in [
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
-            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
-            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
-        ] {
-            keyboard::handle(&mut app, key, &tx);
+    fn shell_menu_lists_commands_without_opening_a_view_and_can_stop_the_selection() {
+        for status in ["running", "completed"] {
+            let mut app = render_test::app();
+            let mut shell = task("shell", "bash", status);
+            shell.description = "npm run dev -- --host".into();
+            app.state.background_tasks = vec![shell];
+            app.editor.insert_str("main draft");
+            let main_id = app.state.session_id.clone();
+            let (tx, mut rx) = mpsc::channel(8);
+            keyboard::handle(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                &tx,
+            );
+            assert!(app.tasks.tab == Tab::Shell);
+            app.scroll_from_bottom = 7;
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            terminal
+                .draw(|frame| render::render(frame, &mut app))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert!(row(buffer, app.tasks.list.y).contains("npm run dev -- --host"));
+            let hint = row(buffer, app.tasks.list.bottom() + 1);
+            assert!(hint.contains("Ctrl+D stop"), "{hint}");
+            assert!(!hint.contains("Enter"), "{hint}");
+            let scroll = app.scroll_from_bottom;
+            keyboard::handle(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+            );
+            assert!(rx.try_recv().is_err());
+            assert!(app.viewed_task.is_none());
+            assert!(app.task_view.is_none());
+            assert_eq!(app.conversation_state().session_id, main_id);
+            assert_eq!(app.scroll_from_bottom, scroll);
+            assert_eq!(app.editor.expanded_text(), "main draft");
+            assert!(app.queue.expanded);
+            if status == "running" {
+                for key in [
+                    KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+                    KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                ] {
+                    keyboard::handle(&mut app, key, &tx);
+                    assert!(
+                        matches!(rx.try_recv().unwrap(), Command::CancelTask(id) if id == "shell")
+                    );
+                    assert!(rx.try_recv().is_err());
+                }
+            }
         }
-        app.handle(
-            crossterm::event::Event::Paste("not a shell prompt".into()),
-            &tx,
-        );
-        app.finish_clipboard_paste(Ok(super::super::paste::Paste::Text("late paste".into())));
-        // The viewer takes no input: the main composer keeps the draft it had.
-        assert_eq!(app.editor.expanded_text(), "main draft");
-        assert!(!app.clipboard_paste_pending);
-        assert!(rx.try_recv().is_err());
-        app.return_to_main();
-        assert_eq!(app.editor.expanded_text(), "main draft");
+    }
+
+    #[test]
+    fn clicking_esc_closes_every_tab_and_returns_from_subagent_views() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        for tab in [Tab::Queued, Tab::Subagents, Tab::Shell] {
+            for width in [5, 20, 80] {
+                for offset in 0..3 {
+                    let mut app = render_test::app();
+                    app.state.background_tasks = vec![
+                        task("agent", "agent", "running"),
+                        task("shell", "bash", "running"),
+                    ];
+                    app.editor.insert_str("main draft");
+                    app.scroll_from_bottom = 9;
+                    let (tx, mut rx) = mpsc::channel(8);
+                    open_background(&mut app);
+                    app.tasks.tab = tab;
+                    if tab == Tab::Subagents {
+                        app.open_task("agent".into(), &tx);
+                        assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(_))));
+                    }
+                    let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+                    terminal
+                        .draw(|frame| render::render(frame, &mut app))
+                        .unwrap();
+                    let close = app.tasks.close;
+                    assert_eq!(close.width, 3);
+                    let event = |kind| {
+                        Event::Mouse(MouseEvent {
+                            kind,
+                            column: close.x + offset,
+                            row: close.y,
+                            modifiers: KeyModifiers::NONE,
+                        })
+                    };
+                    app.handle(event(MouseEventKind::Down(MouseButton::Left)), &tx);
+                    assert!(app.queue.expanded);
+                    app.handle(event(MouseEventKind::Up(MouseButton::Left)), &tx);
+                    assert!(!app.queue.expanded);
+                    assert!(app.viewed_task.is_none());
+                    assert!(app.task_view.is_none());
+                    assert_eq!(app.editor.expanded_text(), "main draft");
+                    if tab == Tab::Subagents {
+                        assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(None)));
+                    }
+                    assert!(rx.try_recv().is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn esc_hit_target_disappears_when_the_row_cannot_fit_the_label() {
+        let mut app = render_test::app();
+        app.state.background_tasks = vec![task("shell", "bash", "running")];
+        open_background(&mut app);
+        for width in [80, 1] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|frame| render::render(frame, &mut app))
+                .unwrap();
+            assert_eq!(app.tasks.close.is_empty(), width == 1);
+        }
     }
 
     #[test]
@@ -1449,8 +1536,9 @@ mod tests {
             let row: String = (0..width)
                 .map(|x| terminal.backend().buffer()[(x, app.tasks.tabs[0].1.y)].symbol())
                 .collect();
-            // The close label is always reachable, shortened when it has to be.
-            assert!(row.contains("[x]"), "{width}: {row}");
+            // Esc is reachable without a separate [x] affordance, even at width 5.
+            assert!(row.contains("Esc"), "{width}: {row}");
+            assert!(!row.contains("[x]"), "{width}: {row}");
             if width >= 20 {
                 assert_eq!(
                     app.tasks
