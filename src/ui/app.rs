@@ -842,7 +842,6 @@ impl App {
             Event::Paste(_)
                 if self.login.is_some()
                     || (self.queue.expanded && self.queue.editing.is_none()) => {}
-            Event::Mouse(_) if self.login.is_some() => {}
             Event::Mouse(mouse) => super::mouse::handle(self, mouse, commands),
             Event::Paste(text)
                 if self.state.permission_request.is_some() && !self.permission.pending =>

@@ -18,7 +18,25 @@ fn wheel_step(windows: bool, windows_terminal: bool) -> i16 {
     if windows || windows_terminal { 3 } else { 1 }
 }
 
+/// Shared drag-to-copy gesture, including the snapshot kept during a drag.
+fn select(app: &mut App, mouse: MouseEvent) {
+    let position = (mouse.column, mouse.row).into();
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => app.selection.start(position),
+        MouseEventKind::Drag(MouseButton::Left) => app.selection.drag(position),
+        MouseEventKind::Up(MouseButton::Left) => {
+            app.clipboard = app.selection.finish(position);
+        }
+        _ => {}
+    }
+}
+
 pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>) {
+    // Login is modal: reuse text selection without activating covered hit targets.
+    if app.login.is_some() {
+        select(app, mouse);
+        return;
+    }
     if app.worktree_creation().is_some() {
         return;
     }
@@ -64,11 +82,9 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
     }
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) if over_menu => app.selection.clear(),
-        MouseEventKind::Down(MouseButton::Left) => app.selection.start(position),
-        MouseEventKind::Drag(MouseButton::Left) => app.selection.drag(position),
         MouseEventKind::Up(MouseButton::Left) => {
             let dragged = app.selection.is_dragging();
-            app.clipboard = app.selection.finish(position);
+            select(app, mouse);
             if !dragged
                 && !over_menu
                 && app.clipboard.is_none()
@@ -84,7 +100,7 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
                 }
             }
         }
-        _ => {}
+        _ => select(app, mouse),
     }
     // One physical wheel movement may produce several terminal reports. Move
     // the step per report without multiplying or accelerating:

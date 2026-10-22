@@ -1,11 +1,15 @@
-use super::{App, Command, theme::Theme};
+use super::{
+    App, Command, display,
+    message_layout::{Join, MessageLayout, Wraps},
+    theme::Theme,
+};
 use crate::core::auth::{LoginEvent, LoginMethod};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Position},
-    text::Line,
-    widgets::{Block, Paragraph, Wrap},
+    layout::{Constraint, Layout, Rect},
+    text::{Line, Text},
+    widgets::{Block, Paragraph},
 };
 use tokio::sync::mpsc;
 
@@ -19,6 +23,8 @@ pub(super) struct Dialog {
     pub id: uuid::Uuid,
     pub phase: Phase,
     scroll: u16,
+    rows: u16,
+    max_scroll: u16,
 }
 impl Default for Dialog {
     fn default() -> Self {
@@ -26,6 +32,8 @@ impl Default for Dialog {
             id: uuid::Uuid::new_v4(),
             phase: Phase::Provider,
             scroll: 0,
+            rows: 0,
+            max_scroll: 0,
         }
     }
 }
@@ -43,6 +51,7 @@ pub(super) fn update(app: &mut App, event: LoginEvent) {
         return;
     }
     dialog.scroll = 0;
+    dialog.max_scroll = 0;
     dialog.phase = match event {
         LoginEvent::DeviceCode { url, code } => Phase::Device { url, code },
         LoginEvent::Complete => Phase::Finished("ChatGPT login successful".into()),
@@ -69,8 +78,13 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
         return false;
     };
     match key.code {
-        KeyCode::PageUp => dialog.scroll = dialog.scroll.saturating_sub(5),
-        KeyCode::PageDown => dialog.scroll = dialog.scroll.saturating_add(5),
+        KeyCode::PageUp => dialog.scroll = dialog.scroll.saturating_sub(dialog.rows.max(1)),
+        KeyCode::PageDown => {
+            dialog.scroll = dialog
+                .scroll
+                .saturating_add(dialog.rows.max(1))
+                .min(dialog.max_scroll);
+        }
         KeyCode::Enter => match dialog.phase {
             Phase::Provider => {
                 let id = dialog.id;
@@ -101,62 +115,80 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
     }
     false
 }
-pub(super) fn render(frame: &mut Frame, app: &mut App) -> Option<Position> {
-    let dialog = app.login.as_mut()?;
+pub(super) fn render(frame: &mut Frame, app: &mut App) -> (Rect, Wraps) {
+    let dialog = app.login.as_mut().expect("Open login dialog");
     let area = frame.area();
     frame.render_widget(Block::default().style(Theme::text()), area);
-    let parts = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(1),
-        Constraint::Length(2),
-    ])
-    .split(area);
-    frame.render_widget(
-        Paragraph::new("  [ Login — ChatGPT ]").style(Theme::text()),
-        parts[0],
-    );
     let (lines, hint) = match &dialog.phase {
         Phase::Provider => (
-            vec![
-                Line::styled("  ChatGPT subscription — Device code", Theme::selected()),
-                Line::from("  OpenAI API keys are configured separately in models.json."),
-            ],
+            vec![Line::styled(
+                format!(
+                    "  {}  ",
+                    display::list_row("ChatGPT - Device Code", "", area.width.saturating_sub(4))
+                ),
+                Theme::selected(),
+            )],
             "Enter: sign in  Esc: cancel",
         ),
         Phase::Starting => (
-            vec![Line::from("  Waiting for OpenAI authentication...")],
+            vec![Line::styled("  Connecting...", Theme::muted())],
             "Esc: cancel",
         ),
         Phase::Device { url, code } => (
             vec![
-                Line::from("  Open this URL and enter the code:"),
-                Line::from(url.clone()),
-                Line::styled(format!("  {code}"), Theme::selected()),
-                Line::from("  Waiting for authorization (expires in 15 minutes)..."),
+                Line::from("  Open URL and enter code:"),
+                Line::from(format!("  {url}")),
+                Line::styled(format!("  {code}"), Theme::accent()),
+                Line::styled("  Waiting for authorization...", Theme::muted()),
             ],
-            "C: copy code  Alt+U: copy URL  PageUp/Down: scroll  Esc: cancel",
+            "C: copy code  Alt+U: copy URL  PageUp/PageDown: scroll  Esc: cancel",
         ),
         Phase::Finished(message) => (
             vec![Line::from(format!("  {message}"))],
             "Enter / Esc: return",
         ),
     };
-    let paragraph = Paragraph::new(lines)
-        .style(Theme::text())
-        .wrap(Wrap { trim: false });
-    dialog.scroll = dialog.scroll.min(
-        paragraph
-            .line_count(parts[1].width)
-            .saturating_sub(usize::from(parts[1].height)) as u16,
-    );
-    frame.render_widget(paragraph.scroll((dialog.scroll, 0)), parts[1]);
+    let hint = display::hint_lines(hint, area.width);
+    let parts = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(hint.len() as u16),
+    ])
+    .split(area);
+    frame.render_widget(Paragraph::new("  [ Login ]").style(Theme::text()), parts[0]);
+    let layout = MessageLayout::new(Text::from(lines), parts[1].width);
+    dialog.rows = parts[1].height;
+    dialog.max_scroll = layout
+        .lines
+        .len()
+        .saturating_sub(usize::from(dialog.rows))
+        .min(usize::from(u16::MAX)) as u16;
+    dialog.scroll = dialog.scroll.min(dialog.max_scroll);
+    let wraps = layout
+        .joins
+        .iter()
+        .skip(usize::from(dialog.scroll))
+        .take(usize::from(dialog.rows))
+        .enumerate()
+        .filter_map(|(row, &join)| (join != Join::Hard).then_some((parts[1].y + row as u16, join)))
+        .collect();
     frame.render_widget(
-        Paragraph::new(hint)
-            .style(Theme::muted())
-            .wrap(Wrap { trim: false }),
-        parts[2],
+        Paragraph::new(layout.lines)
+            .style(Theme::text())
+            .scroll((dialog.scroll, 0)),
+        parts[1],
     );
-    None
+    frame.render_widget(
+        Paragraph::new(
+            hint.into_iter()
+                .map(|line| Line::styled(line, Theme::muted()))
+                .collect::<Vec<_>>(),
+        )
+        .style(Theme::muted()),
+        parts[3],
+    );
+    (parts[1], wraps)
 }
 
 #[cfg(test)]

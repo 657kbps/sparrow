@@ -138,7 +138,14 @@ async fn authenticate<H: rig_core::http_client::HttpClientExt>(
     } else {
         serde_json::json!({})
     };
-    stage.write_all(&serde_json::to_vec(&previous)?)?;
+    // Explicit login must always start a new device flow, never reuse or refresh
+    // the old session. Keep the real cache untouched until authorization succeeds.
+    let initial = if interactive {
+        serde_json::json!({})
+    } else {
+        previous.clone()
+    };
+    stage.write_all(&serde_json::to_vec(&initial)?)?;
     let authenticator = Authenticator::new(
         AuthSource::OAuth,
         Some(stage.path().into()),

@@ -116,6 +116,138 @@ async fn device_login_uses_rig_and_sparrow_receives_only_ui_prompt() {
 }
 
 #[tokio::test]
+async fn explicit_login_always_starts_device_flow_and_replaces_different_account() {
+    for expired in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("oauth.json");
+        let exp = if expired {
+            0
+        } else {
+            crate::core::session::now() / 1000 + 3600
+        };
+        cache(&path, &jwt(exp), exp);
+        let before_bytes = std::fs::read(&path).unwrap();
+
+        let new_token = jwt_for(crate::core::session::now() / 1000 + 7200, "new-account");
+        let http = SequencedHttpClient::new([
+            MockHttpResponse::success(
+                r#"{"device_auth_id":"device-id","user_code":"CODE-1234","interval":1}"#,
+            ),
+            MockHttpResponse::success(
+                r#"{"authorization_code":"code","code_verifier":"verifier"}"#,
+            ),
+            MockHttpResponse::success(
+                serde_json::json!({"access_token":new_token,"refresh_token":"new-refresh"})
+                    .to_string(),
+            ),
+        ]);
+
+        let (sender, mut receiver) = mpsc::channel(1);
+        let path_clone = path.clone();
+        let before_clone = before_bytes.clone();
+        let handler = DeviceCodeHandler::new(move |prompt| {
+            // Real cache remains byte-for-byte intact when prompt callback is triggered
+            assert_eq!(std::fs::read(&path_clone).unwrap(), before_clone);
+            sender.try_send(prompt).unwrap();
+        });
+
+        let cred = authenticate(&http, &path, handler, true).await.unwrap();
+        assert_eq!(cred.access, new_token);
+        assert_eq!(cred.account_id, "new-account");
+        assert_eq!(receiver.recv().await.unwrap().user_code, "CODE-1234");
+        assert_eq!(http.requests().len(), 3);
+        let doc = document(&path).unwrap();
+        assert_eq!(doc["access_token"], new_token);
+        assert_eq!(doc["refresh_token"], "new-refresh");
+        assert_eq!(doc["account_id"], "new-account");
+    }
+}
+
+#[tokio::test]
+async fn login_failure_after_prompt_leaves_cache_intact_and_cleans_up_staging() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("oauth.json");
+    let exp = crate::core::session::now() / 1000 + 3600;
+    cache(&path, &jwt(exp), exp);
+    let original = std::fs::read(&path).unwrap();
+
+    let http = SequencedHttpClient::new([
+        MockHttpResponse::success(
+            r#"{"device_auth_id":"device-id","user_code":"FAIL-1234","interval":1}"#,
+        ),
+        MockHttpResponse::error_with_headers(
+            axum::http::StatusCode::BAD_REQUEST,
+            "authorization rejected",
+            axum::http::HeaderMap::new(),
+        ),
+    ]);
+
+    let (sender, mut receiver) = mpsc::channel(1);
+    let handler = DeviceCodeHandler::new(move |prompt| {
+        sender.try_send(prompt).unwrap();
+    });
+
+    let result = authenticate(&http, &path, handler, true).await;
+    assert!(result.is_err());
+    assert_eq!(receiver.recv().await.unwrap().user_code, "FAIL-1234");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    let mut entries: Vec<_> = std::fs::read_dir(home.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["oauth.json", "oauth.lock"]);
+}
+
+#[tokio::test]
+async fn cancellation_during_device_polling_leaves_cache_intact() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("oauth.json");
+    let exp = crate::core::session::now() / 1000 + 3600;
+    cache(&path, &jwt(exp), exp);
+    let original = std::fs::read(&path).unwrap();
+
+    let http = SequencedHttpClient::new([
+        MockHttpResponse::success(
+            r#"{"device_auth_id":"device-id","user_code":"DROP-1234","interval":60}"#,
+        ),
+        MockHttpResponse::error_with_headers(
+            axum::http::StatusCode::FORBIDDEN,
+            "authorization pending",
+            axum::http::HeaderMap::new(),
+        ),
+    ]);
+
+    let (sender, mut receiver) = mpsc::channel(1);
+    let handler = DeviceCodeHandler::new(move |prompt| {
+        sender.try_send(prompt).unwrap();
+    });
+
+    {
+        let mut auth_fut = Box::pin(authenticate(&http, &path, handler, true));
+        tokio::select! {
+            prompt = receiver.recv() => {
+                assert_eq!(prompt.unwrap().user_code, "DROP-1234");
+                drop(auth_fut);
+            }
+            res = &mut auth_fut => {
+                panic!("authenticate should not complete before prompt: {:?}", res.is_ok());
+            }
+        }
+    }
+
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    let mut entries: Vec<_> = std::fs::read_dir(home.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["oauth.json", "oauth.lock"]);
+}
+
+#[tokio::test]
 async fn ordinary_generation_never_starts_interactive_login() {
     let home = tempfile::tempdir().unwrap();
     let error = resolve(&reqwest::Client::new(), &path(home.path()))

@@ -30,14 +30,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) {
 }
 
 pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position> {
-    if app.login.is_some() {
-        app.message_area = Rect::default();
-        app.path_area = Rect::default();
-        app.path_text_width = 0;
-        app.menu_region = Rect::default();
-        return super::login::render(frame, app);
-    }
-    if let Some(notice) = app.worktree_creation() {
+    if app.login.is_none()
+        && let Some(notice) = app.worktree_creation()
+    {
         let now = super::display::now_ms();
         let elapsed = now.saturating_sub(notice.started_at.unwrap_or(now));
         let label = format!("{} Creating worktree", thinking::spinner(elapsed));
@@ -63,18 +58,38 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
             *frame.buffer_mut() = frozen.clone();
             app.selection.highlight(frame.buffer_mut());
             draw_notice(frame, app);
-            draw_menu(frame, app);
+            if app.login.is_none() {
+                draw_menu(frame, app);
+            }
             return None;
         }
         app.selection.clear();
     }
 
-    let (cursor, selectable, drawn) = render_content(frame, app);
+    let (cursor, selectable, drawn) = if app.login.is_some() {
+        app.message_area = Rect::default();
+        app.path_area = Rect::default();
+        app.path_text_width = 0;
+        app.menu_region = Rect::default();
+        let (body, wraps) = super::login::render(frame, app);
+        (
+            None,
+            vec![body],
+            Drawn {
+                wraps,
+                ..Drawn::default()
+            },
+        )
+    } else {
+        render_content(frame, app)
+    };
     app.selection
         .capture(frame.buffer_mut(), selectable, drawn.wraps, drawn.blocks);
     app.selection.highlight(frame.buffer_mut());
     draw_notice(frame, app);
-    draw_menu(frame, app);
+    if app.login.is_none() {
+        draw_menu(frame, app);
+    }
     cursor
 }
 
