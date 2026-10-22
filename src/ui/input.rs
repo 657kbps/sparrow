@@ -147,9 +147,8 @@ fn configure_editor(area: &mut TextArea<'_>) {
     area.set_cursor_style(Theme::panel().add_modifier(Modifier::REVERSED));
     area.set_cursor_line_style(Theme::panel());
     area.set_placeholder_style(Theme::muted());
-    // Replace the library's hardcoded light blue so the theme may configure the
-    // selection band. The overlay keeps the inherited foreground transparent:
-    // selected text keeps the editor's own color under the band.
+    // Resolve both selection channels together; reverse terminal defaults when
+    // the palette is unknown instead of guessing a light-blue background.
     area.set_selection_style(Theme::overlay(Role::InputSelection));
     area.set_block(
         Block::default()
@@ -416,10 +415,9 @@ mod tests {
     #[test]
     fn selection_style_binds_the_input_selection_role_and_keeps_selected_text_colors() {
         let selection = Theme::overlay(Role::InputSelection);
-        // The inherited foreground stays transparent while the explicit
-        // background paints the band, matching the widget's old light blue.
-        assert_eq!(selection.fg, None);
-        assert_eq!(selection.bg, Some(Color::Indexed(12)));
+        assert_eq!(selection.fg, Some(Color::Reset));
+        assert_eq!(selection.bg, Some(Color::Reset));
+        assert!(selection.add_modifier.contains(Modifier::REVERSED));
         let mut editor = editor();
         assert_eq!(editor.selection_style(), selection);
 
@@ -431,9 +429,9 @@ mod tests {
         for (offset, ch) in "draft".chars().enumerate() {
             let cell = &buffer[(HORIZONTAL_PADDING + offset as u16, 0)];
             assert_eq!(cell.symbol(), ch.to_string());
-            // Selected text keeps the panel's own foreground under the band.
-            assert_eq!(cell.fg, Theme::panel().fg.unwrap());
+            assert_eq!(cell.fg, selection.fg.unwrap());
             assert_eq!(cell.bg, selection.bg.unwrap());
+            assert!(cell.modifier.contains(Modifier::REVERSED));
         }
         // Outside the selection the editor keeps the panel's own surface.
         assert_eq!(

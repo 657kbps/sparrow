@@ -1,3 +1,7 @@
+use super::{
+    color_math::{contrast, distance},
+    recipes::Mode,
+};
 use ratatui::style::Color;
 
 pub type Rgb = [u8; 3];
@@ -6,6 +10,9 @@ pub type Rgb = [u8; 3];
 pub struct Palette {
     pub foreground: Rgb,
     pub background: Rgb,
+    pub foreground_known: bool,
+    pub background_known: bool,
+    pub ansi_known: bool,
     pub colors: Vec<Rgb>,
     pub truecolor: bool,
     pub limit: usize,
@@ -44,6 +51,9 @@ impl Default for Palette {
         Self {
             foreground: [229; 3],
             background: [0; 3],
+            foreground_known: false,
+            background_known: false,
+            ansi_known: false,
             colors,
             truecolor: false,
             limit: 256,
@@ -52,6 +62,30 @@ impl Default for Palette {
 }
 
 impl Palette {
+    pub fn apply_mode(&mut self, mode: Mode) {
+        if mode == Mode::Auto {
+            return;
+        }
+        if !self.foreground_known {
+            self.foreground = if mode == Mode::Light {
+                [32; 3]
+            } else {
+                [229; 3]
+            };
+            self.foreground_known = true;
+        }
+        if !self.background_known {
+            self.background = if mode == Mode::Light {
+                [255; 3]
+            } else {
+                [0; 3]
+            };
+            self.background_known = true;
+        }
+        // Explicit mode opts into the standard ANSI fallback when unprobed.
+        self.ansi_known = true;
+    }
+
     pub fn environment() -> Self {
         let mut palette = Self::default();
         let color = std::env::var("COLORTERM")
@@ -69,31 +103,47 @@ impl Palette {
         palette
     }
 
-    pub fn output(&self, rgb: Rgb) -> Color {
+    /// Quantization must not undo contrast correction. Prefer neutral entries
+    /// for neutral UI text, but only among candidates that remain readable.
+    pub fn output(&self, rgb: Rgb, against: Option<(Rgb, f64)>) -> Color {
         if self.truecolor {
             return Color::Rgb(rgb[0], rgb[1], rgb[2]);
         }
-        // Keep derived gray UI colors neutral on limited palettes. Weighted
-        // RGB distance alone maps middle gray to ANSI yellow when only eight
-        // colors are available. Do not tint the logo/path as a side effect of
-        // missing SSH capability hints or an unanswered palette query.
+        let readable = |color: Rgb| {
+            against.is_none_or(|(background, minimum)| contrast(color, background) >= minimum)
+        };
         let neutral = is_neutral(rgb);
         let has_neutral = self
             .colors
             .iter()
             .take(self.limit)
-            .any(|color| is_neutral(*color));
-        let nearest = self
-            .colors
+            .enumerate()
+            .any(|(index, color)| {
+                (index >= 16 || self.ansi_known) && is_neutral(*color) && readable(*color)
+            });
+        self.colors
             .iter()
             .take(self.limit)
             .enumerate()
+            .filter(|(index, _)| *index >= 16 || self.ansi_known)
+            .filter(|(_, color)| readable(**color))
             .filter(|(_, color)| !neutral || !has_neutral || is_neutral(**color))
             .min_by(|(_, left), (_, right)| {
                 distance(rgb, **left).total_cmp(&distance(rgb, **right))
             })
-            .map_or(0, |(index, _)| index);
-        Color::Indexed(nearest as u8)
+            .map_or(Color::Reset, |(index, _)| Color::Indexed(index as u8))
+    }
+
+    pub fn rgb(&self, color: Color, foreground: bool) -> Option<Rgb> {
+        match color {
+            Color::Reset if foreground && self.foreground_known => Some(self.foreground),
+            Color::Reset if !foreground && self.background_known => Some(self.background),
+            Color::Rgb(r, g, b) => Some([r, g, b]),
+            Color::Indexed(index) if index >= 16 || self.ansi_known => {
+                Some(self.colors[usize::from(index)])
+            }
+            _ => None,
+        }
     }
 }
 
@@ -103,31 +153,6 @@ fn supports_truecolor(term: &str, colorterm: &str) -> bool {
 
 fn is_neutral(rgb: Rgb) -> bool {
     rgb.iter().max().unwrap() - rgb.iter().min().unwrap() <= 12
-}
-
-fn distance(left: Rgb, right: Rgb) -> f64 {
-    [0.299, 0.587, 0.114]
-        .into_iter()
-        .enumerate()
-        .map(|(index, weight)| (f64::from(left[index]) - f64::from(right[index])).powi(2) * weight)
-        .sum()
-}
-
-pub fn adjust(rgb: Rgb, amount: f64) -> Rgb {
-    if amount == 0.0 {
-        return rgb;
-    }
-    let lum = f64::from(rgb[0]) * 0.299 + f64::from(rgb[1]) * 0.587 + f64::from(rgb[2]) * 0.114;
-    rgb.map(|value| {
-        let value = if amount < 0.0 {
-            f64::from(value) * (1.0 + amount)
-        } else if lum < 10.0 {
-            255.0 * amount
-        } else {
-            f64::from(value) * (lum + (255.0 - lum) * amount) / lum
-        };
-        value.clamp(0.0, 255.0).floor() as u8
-    })
 }
 
 #[cfg(test)]

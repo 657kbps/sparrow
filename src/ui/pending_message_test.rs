@@ -270,7 +270,9 @@ fn pending_message_theme_style_uses_muted_foreground() {
     let mut expected_style = normal_block.style();
     expected_style.fg = Theme::muted().fg;
     assert_eq!(pending_block.style(), expected_style);
-    assert_ne!(pending_block.style().fg, normal_block.style().fg);
+    // No OSC palette is installed in this backend: muted recipes keep the
+    // terminal foreground rather than guessing dark-theme RGB values.
+    assert_eq!(pending_block.style().fg, Some(ratatui::style::Color::Reset));
     assert_eq!(pending_block.height(), normal_block.height());
     assert_eq!(pending_block.body.lines, normal_block.body.lines);
 

@@ -1,4 +1,7 @@
-use super::{App, Command, HORIZONTAL_PADDING, Screen, display, markdown, theme::Theme};
+use super::{
+    App, Command, HORIZONTAL_PADDING, Screen, display, markdown,
+    theme::{Role, Theme},
+};
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
@@ -154,11 +157,14 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let lines = vec![
         Line::styled(
             fit("Delete session?"),
-            Theme::accent().add_modifier(Modifier::BOLD),
+            Theme::on(Role::Accent, Role::Input).add_modifier(Modifier::BOLD),
         ),
         Line::from(""),
         Line::styled(fit(&quoted), Theme::panel()),
-        Line::styled(fit("This cannot be undone."), Theme::warning()),
+        Line::styled(
+            fit("This cannot be undone."),
+            Theme::on(Role::Warning, Role::Input),
+        ),
         Line::from(""),
         option(OPTIONS[0], choice == Choice::Yes),
         option(OPTIONS[1], choice == Choice::No),

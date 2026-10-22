@@ -1,7 +1,7 @@
 use super::{Action, App, Command, Screen, Update, render};
 use crate::protocol::{AgentState, McpServerState, McpStatus};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use ratatui::{Terminal, backend::TestBackend, style::Color};
+use ratatui::{Terminal, backend::TestBackend};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -279,7 +279,8 @@ fn mcp_page_uses_the_session_list_heading_inset_highlight_and_hint() {
         assert_eq!(row.chars().count(), 80);
     }
     // The selected row keeps the picker highlight on its inset columns too.
-    let (bright, dark) = (Color::Indexed(15), Color::Indexed(0));
+    let style = super::theme::Theme::selected();
+    let (bright, dark) = (style.bg.unwrap(), style.fg.unwrap());
     let surface = super::theme::Theme::text().bg.unwrap();
     let buffer = terminal.backend().buffer();
     for x in 0..80 {
@@ -535,7 +536,8 @@ fn mcp_list_keeps_the_selected_server_when_a_status_change_moves_it() {
     let terminal = drawn(&mut app, 80, 12);
     let output = text(&terminal, 80, 12);
     assert_eq!(listed(&output), ["beta", "zeta"]);
-    let (bright, dark) = (Color::Indexed(15), Color::Indexed(0));
+    let style = super::theme::Theme::selected();
+    let (bright, dark) = (style.bg.unwrap(), style.fg.unwrap());
     let buffer = terminal.backend().buffer();
     assert_eq!((buffer[(2, 2)].fg, buffer[(2, 2)].bg), (dark, bright));
 }
@@ -619,7 +621,8 @@ fn mcp_cursor_stays_on_the_open_server_while_it_connects() {
     let terminal = drawn(&mut app, 80, 12);
     let output = text(&terminal, 80, 12);
     assert!(row(&output, "alpha").contains("Connecting..."));
-    let (bright, dark) = (Color::Indexed(15), Color::Indexed(0));
+    let style = super::theme::Theme::selected();
+    let (bright, dark) = (style.bg.unwrap(), style.fg.unwrap());
     let buffer = terminal.backend().buffer();
     assert_eq!((buffer[(2, 2)].fg, buffer[(2, 2)].bg), (dark, bright));
     snapshot.mcp_servers[1].status = McpStatus::Connected;

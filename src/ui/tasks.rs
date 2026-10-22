@@ -776,21 +776,13 @@ mod tests {
 
     #[test]
     fn task_status_colors_preserve_titles_alignment_and_selection_backgrounds() {
+        // Unprobed selections reverse terminal defaults; status colors must
+        // not carry an ANSI foreground into that reversed band.
         let statuses = [
-            ("running", "Running", Color::Indexed(6), Color::Indexed(6)),
-            (
-                "completed",
-                "Completed",
-                Color::Indexed(2),
-                Color::Indexed(2),
-            ),
-            ("failed", "Failed", Color::Indexed(1), Color::Indexed(1)),
-            (
-                "cancelled",
-                "Cancelled",
-                Color::Indexed(3),
-                Color::Indexed(3),
-            ),
+            ("running", "Running", Color::Indexed(6), Color::Reset),
+            ("completed", "Completed", Color::Indexed(2), Color::Reset),
+            ("failed", "Failed", Color::Indexed(1), Color::Reset),
+            ("cancelled", "Cancelled", Color::Indexed(3), Color::Reset),
             ("unknown", "unknown", Color::Reset, Color::Reset),
         ];
         for kind in ["agent", "bash"] {
@@ -877,20 +869,10 @@ mod tests {
     fn narrow_task_rows_keep_truncated_status_text_colored() {
         for kind in ["agent", "bash"] {
             for (status, label, normal, highlighted) in [
-                ("running", "Running", Color::Indexed(6), Color::Indexed(6)),
-                (
-                    "completed",
-                    "Completed",
-                    Color::Indexed(2),
-                    Color::Indexed(2),
-                ),
-                ("failed", "Failed", Color::Indexed(1), Color::Indexed(1)),
-                (
-                    "cancelled",
-                    "Cancelled",
-                    Color::Indexed(3),
-                    Color::Indexed(3),
-                ),
+                ("running", "Running", Color::Indexed(6), Color::Reset),
+                ("completed", "Completed", Color::Indexed(2), Color::Reset),
+                ("failed", "Failed", Color::Indexed(1), Color::Reset),
+                ("cancelled", "Cancelled", Color::Indexed(3), Color::Reset),
             ] {
                 for width in [1, 4, 5, 8, 10] {
                     let mut app = render_test::app();

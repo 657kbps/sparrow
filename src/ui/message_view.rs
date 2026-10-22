@@ -96,7 +96,7 @@ impl MessageView {
             let mut row = self.rect(offset, offset + 1, HORIZONTAL_PADDING, 0);
             row.width = row.width.min(1);
             frame.render_widget(
-                Paragraph::new(symbol).style(Theme::style(Role::ThinkingBorder)),
+                Paragraph::new(symbol).style(Theme::style(Role::ToolName)),
                 row,
             );
         }

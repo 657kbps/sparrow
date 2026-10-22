@@ -1,4 +1,7 @@
-use super::{App, Command, HORIZONTAL_PADDING, input, markdown, theme::Theme};
+use super::{
+    App, Command, HORIZONTAL_PADDING, input, markdown,
+    theme::{Role, Theme},
+};
 use crate::protocol::{PermissionDecision, PermissionRequest, PermissionScope};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -201,7 +204,10 @@ fn details(request: &PermissionRequest) -> Text<'static> {
     }
     lines.push(Line::from(vec![
         Span::raw("rule         : "),
-        Span::styled(markdown::sanitize(&rules), Theme::warning()),
+        Span::styled(
+            markdown::sanitize(&rules),
+            Theme::on(Role::Warning, Role::Input),
+        ),
     ]));
     if request.tool == "bash" {
         let parsed = serde_json::from_str::<serde_json::Value>(&request.input).ok();
@@ -342,7 +348,7 @@ fn command_lines(
             boundaries.dedup();
             for pair in boundaries.windows(2) {
                 let style = if ranges.iter().any(|range| range.contains(&pair[0])) {
-                    span.style.patch(Theme::warning())
+                    span.style.patch(Theme::on(Role::Warning, Role::Input))
                 } else {
                     span.style
                 };
@@ -511,7 +517,7 @@ impl PermissionLayout {
         .split(self.inner);
         frame.render_widget(
             Paragraph::new("Permission Required")
-                .style(Theme::accent().add_modifier(Modifier::BOLD)),
+                .style(Theme::on(Role::Accent, Role::Input).add_modifier(Modifier::BOLD)),
             parts[0],
         );
         app.permission.details_height = parts[1].height;

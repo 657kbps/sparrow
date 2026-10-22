@@ -159,10 +159,9 @@ fn cache_hit_rate_is_next_to_context_and_hidden_before_the_conversation_starts()
                 Theme::style(Role::ContextDetail).fg,
                 "{status}"
             );
-            assert_ne!(
-                Theme::style(Role::ContextDetail).fg,
-                Theme::style(Role::Context).fg
-            );
+            // This backend has no OSC replies; both recipes use the terminal
+            // foreground until the palette needed for relative mixing is known.
+            assert_eq!(Theme::style(Role::ContextDetail).fg, Some(Color::Reset));
         }
     }
     for rate in [f64::NAN, f64::INFINITY, -1.0, 101.0] {
@@ -211,7 +210,7 @@ fn compacted_context_displays_a_question_mark_until_usage_is_reported_again() {
 }
 
 #[test]
-fn status_labels_keep_their_dimmed_recipes_instead_of_the_panel_foreground() {
+fn status_labels_bind_their_recipes_and_keep_terminal_defaults_without_probing() {
     use super::theme::{Role, Theme};
     let mut app = app();
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -225,7 +224,7 @@ fn status_labels_keep_their_dimmed_recipes_instead_of_the_panel_foreground() {
     let context = row.find("0.0%/272K").unwrap() as u16;
     let model = row.find("Core Model").unwrap() as u16;
     let context_style = Theme::style(Role::Context);
-    assert_ne!(context_style.fg, Some(Color::Reset));
+    assert_eq!(context_style.fg, Some(Color::Reset));
     assert_eq!(Some(buffer[(context, 21)].fg), context_style.fg);
     assert_eq!(Some(buffer[(model, 21)].fg), Theme::style(Role::Model).fg);
 }

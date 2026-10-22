@@ -133,7 +133,7 @@ fn item_style(item: &ConversationItem) -> ratatui::style::Style {
             style
         }
         ItemKind::User => Theme::user(),
-        ItemKind::Thinking => Theme::thinking(),
+        ItemKind::Thinking => Theme::style(Role::ToolName),
         ItemKind::ToolCall | ItemKind::ToolResult => Theme::tool(),
         ItemKind::Notice if tool::is_retry(item) => Theme::tool(),
         ItemKind::Notice if compaction::is_compaction(item) => Theme::style(Role::Compaction),

@@ -319,7 +319,7 @@ fn filtering_resets_selection_and_shift_enter_still_inserts_newline() {
 }
 
 #[test]
-fn menu_has_no_hint_footer_and_selection_uses_light_gray_with_dark_text() {
+fn menu_has_no_hint_footer_and_selection_uses_adaptive_highlight() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = app();
     app.editor.insert_str("/");
@@ -338,8 +338,10 @@ fn menu_has_no_hint_footer_and_selection_uses_light_gray_with_dark_text() {
             for x in 0..80 {
                 let cell = &buffer[(x, menu.y + 1 + index)];
                 if index == selected {
-                    assert_eq!(cell.bg, ratatui::style::Color::Indexed(15));
-                    assert_eq!(cell.fg, ratatui::style::Color::Indexed(0));
+                    let style = super::theme::Theme::selected();
+                    assert_eq!(cell.bg, style.bg.unwrap());
+                    assert_eq!(cell.fg, style.fg.unwrap());
+                    assert!(cell.modifier.contains(style.add_modifier));
                 } else {
                     assert_eq!(cell.bg, super::theme::Theme::panel().bg.unwrap());
                 }

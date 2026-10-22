@@ -455,8 +455,10 @@ mod tests {
                 Theme::tool_command().fg,
                 "{expected}"
             );
-            assert_eq!(Theme::tool_name().fg, Some(Color::Indexed(7)));
-            assert_eq!(Theme::tool_command().fg, Some(Color::Indexed(8)));
+            assert_eq!(Theme::tool_name().fg, Some(Color::Reset));
+            // Without a terminal palette, secondary text keeps the default
+            // foreground rather than deriving a gray from dark-mode guesses.
+            assert_eq!(Theme::tool_command().fg, Some(Color::Reset));
             item.command = None;
             assert!(!heading(&item, false, 80, 100).to_string().contains('>'));
         }

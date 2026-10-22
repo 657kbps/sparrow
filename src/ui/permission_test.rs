@@ -262,10 +262,8 @@ fn command_highlighting_sanitizes_controls_and_preserves_multiline_byte_offsets(
 fn selected_options_use_the_slash_menu_highlight_without_a_left_arrow() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = App::new(state(Some("one")));
-    let (bright, dark) = (
-        ratatui::style::Color::Indexed(15),
-        ratatui::style::Color::Indexed(0),
-    );
+    let selected = Theme::selected();
+    let (bright, dark) = (selected.bg.unwrap(), selected.fg.unwrap());
     for label in [
         "(y) Yes",
         "(s) Yes, allow bash",
@@ -276,7 +274,7 @@ fn selected_options_use_the_slash_menu_highlight_without_a_left_arrow() {
         assert!(!text(&buffer).contains('▶'));
         let mut highlighted = 0;
         for y in app.permission.area.y..app.permission.area.bottom() - 1 {
-            if buffer[(0, y)].bg == bright {
+            if buffer[(0, y)].modifier == selected.add_modifier {
                 highlighted += 1;
                 assert!(row(&buffer, y).contains(label));
                 for x in 0..100 {
@@ -453,10 +451,10 @@ fn bottom_overlay_keeps_the_transcript_and_directory_but_covers_the_editor_and_s
     assert_eq!(app.message_area.bottom() + 2, app.permission.area.y);
     assert!(output.contains("..."));
     assert!(cursor.is_none());
-    let bright = ratatui::style::Color::Indexed(15);
+    let selected = Theme::selected();
     for y in app.permission.area.y..app.permission.area.bottom() - 1 {
-        if buffer[(0, y)].bg == bright {
-            // The selected option is a bright slash-menu style band.
+        if buffer[(0, y)].modifier == selected.add_modifier {
+            // The selected option uses the same adaptive band as slash menus.
             assert!(row(&buffer, y).contains("(y) Yes"));
             continue;
         }

@@ -155,6 +155,12 @@ fn expanded_thinking_keeps_markdown_syntax_literal_while_model_replies_render_ma
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     let text = screen(&terminal);
+    let buffer = terminal.backend().buffer();
+    // Thinking headings, content and both kinds of expanded block border share
+    // the tool-name role rather than maintaining separate theme keys.
+    for position in [(2, 0), (4, 0), (2, 1), (2, 2), (2, 8)] {
+        assert_eq!(buffer[position].fg, Theme::tool_name().fg.unwrap());
+    }
     for (index, line) in thought.lines().enumerate() {
         assert!(
             text.lines()
@@ -164,7 +170,7 @@ fn expanded_thinking_keeps_markdown_syntax_literal_while_model_replies_render_ma
         );
         for x in 5..78 {
             let cell = &terminal.backend().buffer()[(x, index as u16 + 2)];
-            assert_eq!(cell.fg, Theme::thinking().fg.unwrap());
+            assert_eq!(cell.fg, Theme::tool_name().fg.unwrap());
             assert!(
                 !cell
                     .modifier

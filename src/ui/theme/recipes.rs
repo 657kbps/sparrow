@@ -8,8 +8,6 @@ pub enum Role {
     Surface,
     User,
     Assistant,
-    Thinking,
-    ThinkingBorder,
     Compaction,
     Tool,
     ToolName,
@@ -110,16 +108,21 @@ impl<'de> Deserialize<'de> for Base {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Recipe {
     pub base: Base,
-    pub lightness: f64,
+    /// Blend toward the opposite terminal channel (or the local background for text).
+    pub mix: f64,
+    pub contrast: f64,
 }
 
 impl<'de> Deserialize<'de> for Recipe {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Derived {
             base: Base,
             #[serde(default)]
-            lightness: f64,
+            mix: f64,
+            #[serde(default)]
+            contrast: f64,
         }
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -136,16 +139,21 @@ impl<'de> Deserialize<'de> for Recipe {
                 let rgb = u32::from_str_radix(digits, 16).map_err(de::Error::custom)?;
                 Ok(Self {
                     base: Base::Rgb([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]),
-                    lightness: 0.0,
+                    mix: 0.0,
+                    contrast: 0.0,
                 })
             }
             Input::Derived(item) => {
-                if !(-1.0..=1.0).contains(&item.lightness) {
-                    return Err(de::Error::custom("lightness must be between -1 and 1"));
+                if !(0.0..=1.0).contains(&item.mix) {
+                    return Err(de::Error::custom("mix must be between 0 and 1"));
+                }
+                if item.contrast != 0.0 && !(1.0..=21.0).contains(&item.contrast) {
+                    return Err(de::Error::custom("contrast must be 0 or between 1 and 21"));
                 }
                 Ok(Self {
                     base: item.base,
-                    lightness: item.lightness,
+                    mix: item.mix,
+                    contrast: item.contrast,
                 })
             }
         }
@@ -158,9 +166,20 @@ struct Channels {
     background: Recipe,
 }
 
+/// Explicit modes supply fallback colors only when OSC replies are unavailable.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
 #[derive(Deserialize)]
 pub struct Recipes {
     algorithm: String,
+    pub mode: Mode,
     colors: HashMap<Role, Channels>,
 }
 
@@ -219,7 +238,7 @@ impl Recipes {
             });
         }
         let recipes: Self = serde_json::from_value(value)?;
-        if recipes.algorithm != "weighted-rgb-lightness-v1" {
+        if recipes.algorithm != "terminal-relative-v1" {
             return Err(de::Error::custom("unsupported theme algorithm"));
         }
         // Surface is the inheritance root. Allowing it to inherit would recurse forever.
@@ -232,6 +251,10 @@ impl Recipes {
             }
         }
         Ok(recipes)
+    }
+
+    pub fn roles(&self) -> impl Iterator<Item = Role> + '_ {
+        self.colors.keys().copied()
     }
 
     pub fn recipe(&self, role: Role, foreground: bool) -> Recipe {
@@ -247,7 +270,6 @@ impl Recipes {
 impl Role {
     pub fn parent(self) -> Self {
         match self {
-            Self::ThinkingBorder | Self::Compaction => Self::Thinking,
             Self::ToolName | Self::ToolCommand => Self::Tool,
             Self::Context
             | Self::ContextDetail

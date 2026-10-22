@@ -112,16 +112,15 @@ fn copied_notice_is_top_right_expires_after_one_second_and_preserves_the_editor(
     assert!(lines.next().unwrap().ends_with(&"▄".repeat(10)));
     assert!(lines.next().unwrap().ends_with("  Copied  "));
     assert!(lines.next().unwrap().ends_with(&"▀".repeat(10)));
-    let (bright, dark) = (
-        ratatui::style::Color::Indexed(15),
-        ratatui::style::Color::Indexed(0),
-    );
+    let selected = super::theme::Theme::selected();
+    let (bright, dark) = (selected.bg.unwrap(), selected.fg.unwrap());
     let surface = super::theme::Theme::text().bg.unwrap();
     let buffer = terminal.backend().buffer();
     for x in 70..80 {
         assert_eq!(buffer[(x, 0)].symbol(), "▄");
         assert_eq!((buffer[(x, 0)].fg, buffer[(x, 0)].bg), (bright, surface));
         assert_eq!((buffer[(x, 1)].fg, buffer[(x, 1)].bg), (dark, bright));
+        assert_eq!(buffer[(x, 1)].modifier, selected.add_modifier);
         assert_eq!(buffer[(x, 2)].symbol(), "▀");
         assert_eq!((buffer[(x, 2)].fg, buffer[(x, 2)].bg), (bright, surface));
     }
@@ -380,9 +379,9 @@ fn copied_toast_erases_a_double_width_symbol_split_by_its_left_edge() {
         .unwrap();
     let after = terminal.backend().buffer().clone();
     let label_row = 1;
-    let bright = ratatui::style::Color::Indexed(15);
+    let selected = super::theme::Theme::selected();
     let left = (0..40)
-        .find(|&x| after[(x, label_row)].bg == bright)
+        .find(|&x| after[(x, label_row)].modifier == selected.add_modifier)
         .unwrap();
     assert_eq!(left, 30);
     let repainted = before
@@ -437,8 +436,10 @@ fn tiny_terminals_keep_the_toast_label_on_the_first_row_without_halves() {
         assert!(!text.contains('▄') && !text.contains('▀'));
         assert!(text.lines().next().unwrap().ends_with("  Copied  "));
         let label = &terminal.backend().buffer()[(39, 0)];
-        assert_eq!(label.bg, ratatui::style::Color::Indexed(15));
-        assert_eq!(label.fg, ratatui::style::Color::Indexed(0));
+        let selected = super::theme::Theme::selected();
+        assert_eq!(label.bg, selected.bg.unwrap());
+        assert_eq!(label.fg, selected.fg.unwrap());
+        assert_eq!(label.modifier, selected.add_modifier);
     }
 }
 

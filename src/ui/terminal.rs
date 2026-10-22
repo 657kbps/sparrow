@@ -206,6 +206,16 @@ fn route_input(
     }
 }
 
+fn refresh_colors(colors: &mut super::theme::ColorProbe) {
+    if let Err(error) = colors.refresh() {
+        log(
+            Level::Warn,
+            "Cannot refresh terminal palette",
+            json!({"error": error.to_string()}),
+        );
+    }
+}
+
 fn notify(integration: &Integration, notification: &Notification) {
     if let Err(error) = integration.notify(&mut std::io::stdout().lock(), notification) {
         // Notification failures must not stop the task or recursively notify errors.
@@ -294,8 +304,12 @@ async fn run_terminal(
                     guard
                         .suspend(&job_control, &mut terminal, &mut events)
                         .await?;
+                    refresh_colors(&mut colors);
                 }
                 continue;
+            }
+            if matches!(event, crossterm::event::Event::FocusGained) {
+                refresh_colors(&mut colors);
             }
             guard.integration.handle_focus(&event);
             if app.handle(event, commands) {
@@ -330,6 +344,7 @@ async fn run_terminal(
                 // an unfinished frame whose tail it may consume in cooked mode.
                 responses.reset();
                 guard.suspend(&job_control, &mut terminal, &mut events).await?;
+                refresh_colors(&mut colors);
             },
             event = events.as_mut().expect("Active terminal event stream").next() => match event {
                 Some(Ok(event)) => {

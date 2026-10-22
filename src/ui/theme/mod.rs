@@ -1,30 +1,85 @@
+mod color_math;
 mod palette;
 mod query;
 mod recipes;
 #[cfg(test)]
 mod tests;
 
-use palette::{Palette, adjust};
-use ratatui::style::{Color, Style};
+use color_math::{mix, readable};
+use palette::Palette;
+use ratatui::style::{Color, Modifier, Style};
 pub(super) use recipes::Role;
-use recipes::{Base, Recipes};
-use std::sync::{LazyLock, RwLock};
+use recipes::{Base, Recipe, Recipes};
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, RwLock},
+};
 
-static PALETTE: LazyLock<RwLock<Palette>> = LazyLock::new(|| RwLock::new(Palette::default()));
-static RECIPES: LazyLock<RwLock<Recipes>> = LazyLock::new(|| RwLock::new(Recipes::default()));
+struct CachedStyle {
+    full: Style,
+    overlay: Style,
+    fragment: Style,
+}
+
+/// Color correction/quantization belongs on palette changes, not every frame.
+#[derive(Default)]
+struct ThemeState {
+    palette: Palette,
+    recipes: Recipes,
+    styles: HashMap<Role, CachedStyle>,
+}
+
+impl ThemeState {
+    fn rebuild(&mut self) {
+        self.styles = self
+            .recipes
+            .roles()
+            .map(|role| {
+                (
+                    role,
+                    CachedStyle {
+                        full: style(role, &self.palette, &self.recipes),
+                        overlay: overlay(role, &self.palette, &self.recipes),
+                        fragment: fragment(role, &self.palette, &self.recipes),
+                    },
+                )
+            })
+            .collect();
+    }
+}
+
+static STATE: LazyLock<RwLock<ThemeState>> = LazyLock::new(|| {
+    let mut state = ThemeState::default();
+    state.rebuild();
+    RwLock::new(state)
+});
 
 pub(super) fn load_user_theme() -> std::io::Result<()> {
-    // Reset first so a failed load never retains a previously loaded theme.
-    *RECIPES.write().expect("theme lock poisoned") = Recipes::default();
-    let home =
-        dirs::home_dir().ok_or_else(|| std::io::Error::other("Cannot determine home directory"))?;
-    let recipes = Recipes::load(&home.join(".config/sparrow/theme.json"))?;
-    *RECIPES.write().expect("theme lock poisoned") = recipes;
-    Ok(())
+    let result = dirs::home_dir()
+        .ok_or_else(|| std::io::Error::other("Cannot determine home directory"))
+        .and_then(|home| Recipes::load(&home.join(".config/sparrow/theme.json")));
+    let mut state = STATE.write().expect("theme lock poisoned");
+    let (recipes, result) = match result {
+        Ok(recipes) => (recipes, Ok(())),
+        Err(error) => (Recipes::default(), Err(error)),
+    };
+    state.recipes = recipes;
+    state.rebuild();
+    result
 }
 
 pub(super) fn initialize() -> std::io::Result<()> {
-    *PALETTE.write().expect("palette lock poisoned") = Palette::environment();
+    let mut state = STATE.write().expect("theme lock poisoned");
+    state.palette = Palette::environment();
+    let mode = state.recipes.mode;
+    state.palette.apply_mode(mode);
+    state.rebuild();
+    drop(state);
+    refresh()
+}
+
+/// Re-query on focus/resume without discarding the last usable palette.
+pub(super) fn refresh() -> std::io::Result<()> {
     #[cfg(unix)]
     query::send(
         &mut std::io::stdout().lock(),
@@ -37,46 +92,118 @@ pub(super) fn initialize() -> std::io::Result<()> {
 pub(super) struct ColorProbe(query::Probe);
 
 impl ColorProbe {
+    pub fn refresh(&mut self) -> std::io::Result<()> {
+        self.0 = query::Probe::default();
+        refresh()
+    }
+
     /// Apply late replies as well as immediate ones. Invalidate rendered text
     /// when this returns true; terminal colors are not keyboard input.
     pub fn apply(&mut self, body: &str) -> bool {
-        self.0
-            .apply(body, &mut PALETTE.write().expect("palette lock poisoned"))
+        let mut state = STATE.write().expect("theme lock poisoned");
+        let changed = self.0.apply(body, &mut state.palette);
+        if changed {
+            state.rebuild();
+        }
+        changed
     }
 }
 
-fn color(role: Role, foreground: bool, palette: &Palette, recipes: &Recipes) -> Color {
-    let item = recipes.recipe(role, foreground);
-    let rgb = match item.base {
-        Base::Inherit => return color(role.parent(), foreground, palette, recipes),
-        // Explicit RGB is a user-selected color, independent of palette guesses.
-        Base::Rgb([r, g, b]) => return Color::Rgb(r, g, b),
-        Base::Foreground if foreground && item.lightness == 0.0 => return Color::Reset,
-        Base::Background if !foreground && (item.lightness == 0.0 || palette.limit <= 16) => {
-            // With only ANSI colors available, an adjusted background cannot
-            // be approximated reliably from guessed/customized palette slots.
-            // Keep the terminal background rather than painting a tinted panel.
-            return Color::Reset;
+fn inherited_recipe(mut role: Role, foreground: bool, recipes: &Recipes) -> Recipe {
+    loop {
+        let recipe = recipes.recipe(role, foreground);
+        if recipe.base != Base::Inherit {
+            return recipe;
         }
-        Base::Ansi(index) if item.lightness == 0.0 && usize::from(index) < palette.limit => {
-            return Color::Indexed(index);
-        }
-        Base::Foreground => palette.foreground,
-        Base::Background => palette.background,
-        Base::Ansi(index) => palette.colors[usize::from(index)],
+        role = role.parent();
+    }
+}
+
+fn base_color(base: Base, foreground: bool, palette: &Palette) -> Color {
+    match base {
+        Base::Rgb([r, g, b]) => Color::Rgb(r, g, b),
+        Base::Foreground if foreground => Color::Reset,
+        Base::Background if !foreground => Color::Reset,
+        Base::Foreground if palette.foreground_known => palette.output(palette.foreground, None),
+        Base::Background if palette.background_known => palette.output(palette.background, None),
+        Base::Ansi(index) if usize::from(index) < palette.limit => Color::Indexed(index),
+        Base::Ansi(index) => palette.output(palette.colors[usize::from(index)], None),
+        _ => Color::Reset,
+    }
+}
+
+fn background(role: Role, palette: &Palette, recipes: &Recipes) -> Color {
+    let recipe = inherited_recipe(role, false, recipes);
+    let base = base_color(recipe.base, false, palette);
+    if recipe.mix == 0.0 || matches!(recipe.base, Base::Rgb(_)) {
+        return base;
+    }
+    // Do not paint panels from guessed terminal colors or coarse ANSI slots.
+    if palette.limit <= 16 || !palette.foreground_known {
+        return Color::Reset;
+    }
+    palette.rgb(base, false).map_or(Color::Reset, |rgb| {
+        palette.output(mix(rgb, palette.foreground, recipe.mix), None)
+    })
+}
+
+fn foreground(role: Role, bg: Color, palette: &Palette, recipes: &Recipes) -> Color {
+    let recipe = inherited_recipe(role, true, recipes);
+    let base = base_color(recipe.base, true, palette);
+    // Explicit hex colors are never silently mixed or contrast-corrected.
+    if matches!(recipe.base, Base::Rgb(_)) {
+        return base;
+    }
+    let (Some(original), Some(bg)) = (palette.rgb(base, true), palette.rgb(bg, false)) else {
+        return base;
     };
-    palette.output(adjust(rgb, item.lightness))
+    let rgb = mix(original, bg, recipe.mix);
+    let rgb = readable(rgb, bg, recipe.contrast);
+    if rgb == original {
+        return base;
+    }
+    palette.output(rgb, Some((bg, recipe.contrast)))
+}
+
+fn selection_fallback(role: Role, palette: &Palette, recipes: &Recipes) -> bool {
+    let selection =
+        matches!(role, Role::Selected | Role::InputSelection) || role.parent() == Role::Selected;
+    let recipe = inherited_recipe(role, false, recipes);
+    selection
+        && !matches!(inherited_recipe(role, true, recipes).base, Base::Rgb(_))
+        && recipe.base == Base::Background
+        && recipe.mix > 0.0
+        && (palette.limit <= 16 || !palette.foreground_known || !palette.background_known)
 }
 
 fn style(role: Role, palette: &Palette, recipes: &Recipes) -> Style {
+    let bg = background(role, palette, recipes);
+    if selection_fallback(role, palette, recipes) {
+        return Style::default()
+            .fg(Color::Reset)
+            .bg(Color::Reset)
+            .add_modifier(Modifier::REVERSED);
+    }
     Style::default()
-        .fg(color(role, true, palette, recipes))
-        .bg(color(role, false, palette, recipes))
+        .fg(foreground(role, bg, palette, recipes))
+        .bg(bg)
+}
+
+#[cfg(test)]
+fn color(role: Role, foreground: bool, palette: &Palette, recipes: &Recipes) -> Color {
+    let style = style(role, palette, recipes);
+    if foreground {
+        style.fg.unwrap()
+    } else {
+        style.bg.unwrap()
+    }
 }
 
 fn overlay(role: Role, palette: &Palette, recipes: &Recipes) -> Style {
     let mut style = style(role, palette, recipes);
-    if matches!(recipes.recipe(role, true).base, Base::Inherit) {
+    if matches!(recipes.recipe(role, true).base, Base::Inherit)
+        && style.fg == self::style(role.parent(), palette, recipes).fg
+    {
         style.fg = None;
     }
     if matches!(recipes.recipe(role, false).base, Base::Inherit) {
@@ -95,20 +222,29 @@ fn fragment(role: Role, palette: &Palette, recipes: &Recipes) -> Style {
     style
 }
 
+fn on(role: Role, region: Role, palette: &Palette, recipes: &Recipes) -> Style {
+    if matches!(recipes.recipe(role, false).base, Base::Inherit) {
+        Style::default().fg(foreground(
+            role,
+            background(region, palette, recipes),
+            palette,
+            recipes,
+        ))
+    } else {
+        fragment(role, palette, recipes)
+    }
+}
+
 pub(super) struct Theme;
 
 impl Theme {
     pub fn style(role: Role) -> Style {
-        let palette = PALETTE.read().expect("palette lock poisoned");
-        let recipes = RECIPES.read().expect("theme lock poisoned");
-        style(role, &palette, &recipes)
+        STATE.read().expect("theme lock poisoned").styles[&role].full
     }
 
     /// Inherited channels must not override the enclosing text region or row.
     pub fn overlay(role: Role) -> Style {
-        let palette = PALETTE.read().expect("palette lock poisoned");
-        let recipes = RECIPES.read().expect("theme lock poisoned");
-        overlay(role, &palette, &recipes)
+        STATE.read().expect("theme lock poisoned").styles[&role].overlay
     }
 
     pub fn text() -> Style {
@@ -123,23 +259,23 @@ impl Theme {
         Self::style(Role::Input)
     }
 
-    /// Highlighted row in pickers: bright background with dark inverted text.
+    /// Highlighted row in pickers; reverse terminal defaults if probing is unavailable.
     pub fn selected() -> Style {
         Self::style(Role::Selected)
     }
 
     fn fragment(role: Role) -> Style {
-        let palette = PALETTE.read().expect("palette lock poisoned");
-        let recipes = RECIPES.read().expect("theme lock poisoned");
-        fragment(role, &palette, &recipes)
+        STATE.read().expect("theme lock poisoned").styles[&role].fragment
+    }
+
+    /// Inline semantic color on a particular region, without repainting its background.
+    pub fn on(role: Role, region: Role) -> Style {
+        let state = STATE.read().expect("theme lock poisoned");
+        on(role, region, &state.palette, &state.recipes)
     }
 
     pub fn muted() -> Style {
         Self::fragment(Role::Context)
-    }
-
-    pub fn accent() -> Style {
-        Self::fragment(Role::Accent)
     }
 
     pub fn warning() -> Style {
@@ -148,10 +284,6 @@ impl Theme {
 
     pub fn error() -> Style {
         Self::style(Role::Notice)
-    }
-
-    pub fn thinking() -> Style {
-        Self::style(Role::Thinking)
     }
 
     pub fn tool() -> Style {

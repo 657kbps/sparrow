@@ -1,1036 +1,560 @@
 use super::*;
+use color_math::{contrast, mix};
+use recipes::Mode;
 use std::io::ErrorKind;
 
-/// Build recipes from a partial JSON override merged over the embedded defaults.
 fn merged(overrides: &str) -> Recipes {
     Recipes::merged(overrides).unwrap_or_else(|error| panic!("theme must parse: {error}"))
 }
 
-/// The overrides must be rejected; return the error for message assertions.
-fn invalid(overrides: &str) -> serde_json::Error {
-    Recipes::merged(overrides)
-        .err()
-        .expect("theme must be rejected")
-}
-
-fn truecolor() -> Palette {
+fn palette(foreground: [u8; 3], background: [u8; 3], truecolor: bool, limit: usize) -> Palette {
     Palette {
-        truecolor: true,
+        foreground,
+        background,
+        foreground_known: true,
+        background_known: true,
+        ansi_known: true,
+        truecolor,
+        limit,
         ..Palette::default()
     }
 }
 
-fn limited() -> Palette {
-    Palette {
-        truecolor: false,
-        limit: 8,
-        ..Palette::default()
+fn roles() -> Vec<Role> {
+    let export: serde_json::Value = serde_json::from_str(include_str!("colors.json")).unwrap();
+    export["colors"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|key| serde_json::from_value(serde_json::json!(key)).unwrap())
+        .collect()
+}
+
+fn assert_readable(role: Role, palette: &Palette, recipes: &Recipes) {
+    let style = style(role, palette, recipes);
+    assert!(!style.add_modifier.contains(Modifier::REVERSED));
+    let fg = palette.rgb(style.fg.unwrap(), true).unwrap();
+    let bg = palette.rgb(style.bg.unwrap(), false).unwrap();
+    let minimum = inherited_recipe(role, true, recipes).contrast;
+    assert!(
+        contrast(fg, bg) >= minimum,
+        "{role:?}: {fg:?} on {bg:?}, ratio {} < {minimum}",
+        contrast(fg, bg)
+    );
+}
+
+#[test]
+fn every_default_role_resolves_and_has_a_valid_parent() {
+    let recipes = Recipes::default();
+    for role in roles() {
+        for foreground in [false, true] {
+            let recipe = recipes.recipe(role, foreground);
+            assert!((0.0..=1.0).contains(&recipe.mix));
+            if let Base::Ansi(index) = recipe.base {
+                assert!(index < 16);
+                assert_ne!(index, 7, "{role:?} should use terminal.foreground");
+            }
+            let _ = recipes.recipe(role.parent(), foreground);
+        }
+        for palette in [Palette::default(), palette([32; 3], [255; 3], true, 256)] {
+            let style = style(role, &palette, &recipes);
+            assert!(style.fg.is_some() && style.bg.is_some());
+            let _ = overlay(role, &palette, &recipes);
+            let _ = fragment(role, &palette, &recipes);
+        }
+    }
+    for removed in ["thinking", "thinkingBorder"] {
+        assert!(serde_json::from_value::<Role>(serde_json::json!(removed)).is_err());
     }
 }
 
 #[test]
-fn embedded_defaults_parse_and_every_role_resolves() {
-    let export: serde_json::Value =
-        serde_json::from_str(include_str!("colors.json")).expect("colors.json must parse");
-    let colors = export["colors"].as_object().expect("colors must be a map");
-    assert!(!colors.is_empty());
+fn neutral_text_uses_terminal_defaults_not_white_slots() {
     let recipes = Recipes::default();
-    let palette = Palette::default();
-    for key in colors.keys() {
-        for channel in ["foreground", "background"] {
-            assert!(
-                colors[key][channel].is_object(),
-                "{key}.{channel} must use a palette recipe"
-            );
-        }
-        let role: Role = serde_json::from_value(serde_json::Value::String(key.clone()))
-            .unwrap_or_else(|error| panic!("{key} is not a role: {error}"));
-        for foreground in [true, false] {
-            let recipe = recipes.recipe(role, foreground);
-            if let Base::Ansi(index) = recipe.base {
-                assert!(index < 16, "{key} must use only the basic 16 ANSI colors");
+    for truecolor in [false, true] {
+        for limit in [8, 16, 256] {
+            let mut palette = palette([32; 3], [255; 3], truecolor, limit);
+            palette.colors[7] = [255; 3];
+            palette.colors[15] = [255; 3];
+            for role in [
+                Role::Tool,
+                Role::ToolName,
+                Role::Compaction,
+                Role::Worked,
+                Role::MarkdownQuote,
+                Role::MarkdownHeadingMeta,
+                Role::MarkdownHtml,
+                Role::MarkdownFootnoteDef,
+                Role::MarkdownImageAlt,
+                Role::Code,
+                Role::Variable,
+                Role::Operator,
+                Role::Punctuation,
+            ] {
+                assert_eq!(
+                    color(role, true, &palette, &recipes),
+                    Color::Reset,
+                    "{role:?}"
+                );
             }
-            assert!(
-                (-1.0..=1.0).contains(&recipe.lightness),
-                "{key} lightness out of bounds"
-            );
-            let style = style(role, &palette, &recipes);
-            assert!(style.fg.is_some(), "{key} foreground must resolve");
-            assert!(style.bg.is_some(), "{key} background must resolve");
-            let _ = overlay(role, &palette, &recipes);
-        }
-        // Inheritance walks parents, so they must resolve as well.
-        for foreground in [true, false] {
-            let _ = recipes.recipe(role.parent(), foreground);
         }
     }
-    // An empty override leaves the embedded defaults intact.
-    let empty = merged("{}");
-    for foreground in [true, false] {
+}
+
+#[test]
+fn panels_and_muted_text_follow_both_terminal_channels() {
+    let recipes = Recipes::default();
+    for (fg, bg) in [
+        ([229; 3], [0; 3]),
+        ([0; 3], [255; 3]),
+        ([35, 45, 60], [250, 240, 220]),
+    ] {
+        let palette = palette(fg, bg, true, 256);
+        for (role, amount) in [
+            (Role::User, 0.05),
+            (Role::Input, 0.1),
+            (Role::Selected, 0.22),
+            (Role::InputSelection, 0.3),
+        ] {
+            let expected = mix(bg, fg, amount);
+            assert_eq!(
+                background(role, &palette, &recipes),
+                Color::Rgb(expected[0], expected[1], expected[2])
+            );
+            assert_ne!(expected, bg);
+        }
+        for role in [
+            Role::Context,
+            Role::ContextDetail,
+            Role::Model,
+            Role::Path,
+            Role::ToolCommand,
+            Role::Comment,
+        ] {
+            assert_readable(role, &palette, &recipes);
+            let rgb = palette
+                .rgb(color(role, true, &palette, &recipes), true)
+                .unwrap();
+            assert_ne!(rgb, fg, "{role:?} should be muted");
+            assert!(color_math::distance(rgb, bg) < color_math::distance(fg, bg));
+        }
+    }
+}
+
+#[test]
+fn all_semantic_colors_meet_contrast_in_light_dark_and_warm_themes() {
+    let recipes = Recipes::default();
+    for (fg, bg) in [
+        ([229; 3], [0; 3]),
+        ([0; 3], [255; 3]),
+        ([40, 35, 30], [250, 240, 220]),
+    ] {
+        for truecolor in [false, true] {
+            let palette = palette(fg, bg, truecolor, 256);
+            for role in roles() {
+                assert_readable(role, &palette, &recipes);
+            }
+            let warning = palette
+                .rgb(color(Role::Warning, true, &palette, &recipes), true)
+                .unwrap();
+            if bg == [255; 3] {
+                assert_ne!(warning, [255, 255, 0]);
+                assert!(warning[0] > warning[2] && warning[1] > warning[2]);
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_status_uses_selected_background_not_terminal_background() {
+    let recipes = Recipes::default();
+    for bg in [[0; 3], [255; 3]] {
+        let fg = if bg == [0; 3] { [255; 3] } else { [0; 3] };
+        for truecolor in [false, true] {
+            let mut palette = palette(fg, bg, truecolor, 256);
+            // Include intentionally poor/customized palette entries.
+            palette.colors[1] = [250, 200, 200];
+            palette.colors[2] = [220, 250, 220];
+            palette.colors[6] = [200, 250, 250];
+            for role in [
+                Role::Selected,
+                Role::InputSelection,
+                Role::TaskRunningSelected,
+                Role::TaskCompletedSelected,
+                Role::TaskFailedSelected,
+                Role::TaskCancelledSelected,
+            ] {
+                assert_readable(role, &palette, &recipes);
+            }
+        }
+    }
+    let recipes = merged(r##"{"colors":{"selected":{"background":"#808080"}}}"##);
+    let palette = palette([229; 3], [0; 3], true, 256);
+    for role in [
+        Role::Selected,
+        Role::TaskRunningSelected,
+        Role::TaskCompletedSelected,
+        Role::TaskFailedSelected,
+    ] {
+        assert_readable(role, &palette, &recipes);
         assert_eq!(
-            empty.recipe(Role::Surface, foreground),
-            recipes.recipe(Role::Surface, foreground)
+            color(role, false, &palette, &recipes),
+            Color::Rgb(128, 128, 128)
         );
     }
 }
 
 #[test]
-fn approved_recipe_uses_nearest_palette_fallback() {
+fn limited_palettes_keep_panels_clear_and_selections_reversed() {
+    let recipes = Recipes::default();
+    for limit in [8, 16] {
+        for bg in [[0; 3], [255; 3]] {
+            let fg = if bg == [0; 3] { [229; 3] } else { [0; 3] };
+            let palette = palette(fg, bg, false, limit);
+            for role in [Role::User, Role::Input] {
+                assert_eq!(background(role, &palette, &recipes), Color::Reset);
+            }
+            for role in [
+                Role::Selected,
+                Role::InputSelection,
+                Role::TaskRunningSelected,
+            ] {
+                assert_eq!(
+                    style(role, &palette, &recipes),
+                    Style::default()
+                        .fg(Color::Reset)
+                        .bg(Color::Reset)
+                        .add_modifier(Modifier::REVERSED)
+                );
+            }
+            for role in [Role::Accent, Role::Warning, Role::Context, Role::Path] {
+                assert_readable(role, &palette, &recipes);
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_palette_does_not_turn_dark_guesses_into_painted_panels() {
     let recipes = Recipes::default();
     let mut palette = Palette {
-        foreground: [255; 3],
-        background: [29, 29, 32],
         truecolor: true,
         ..Palette::default()
     };
-    palette.colors[1] = [192, 28, 40];
-    palette.colors[2] = [46, 194, 126];
-    palette.colors[4] = [30, 120, 228];
-    assert_eq!(
-        color(Role::Input, false, &palette, &recipes),
-        Color::Rgb(51, 51, 56)
-    );
-    assert_eq!(
-        color(Role::User, false, &palette, &recipes),
-        Color::Rgb(40, 40, 44)
-    );
-    assert_eq!(
-        color(Role::Surface, false, &palette, &recipes),
-        Color::Reset
-    );
-    assert_eq!(
-        color(Role::Tool, false, &palette, &recipes),
-        color(Role::Surface, false, &palette, &recipes)
-    );
-    assert_eq!(
-        color(Role::Tool, true, &palette, &recipes),
-        Color::Indexed(7)
-    );
-    assert_eq!(
-        color(Role::ToolName, true, &palette, &recipes),
-        Color::Indexed(7)
-    );
-    assert_eq!(
-        color(Role::ToolCommand, true, &palette, &recipes),
-        Color::Indexed(8)
-    );
-    assert_eq!(
-        color(Role::Thinking, true, &palette, &recipes),
-        Color::Indexed(7)
-    );
-    assert_eq!(
-        color(Role::Compaction, true, &palette, &recipes),
-        Color::Indexed(7)
-    );
-    assert_eq!(
-        color(Role::MarkdownHeading, true, &palette, &recipes),
-        Color::Indexed(12)
-    );
-    assert_eq!(
-        color(Role::MarkdownInlineCode, true, &palette, &recipes),
-        Color::Indexed(2)
-    );
-    for (role, index) in [
-        (Role::Code, 15),
-        (Role::Keyword, 13),
-        (Role::Function, 12),
-        (Role::String, 2),
-        (Role::Number, 11),
-        (Role::Type, 3),
-        (Role::Comment, 8),
-        (Role::Constant, 11),
-        (Role::Variable, 7),
-        (Role::Property, 6),
-        (Role::Operator, 7),
-        (Role::Punctuation, 7),
-        (Role::Escape, 11),
-        (Role::Builtin, 6),
-        (Role::Tag, 12),
-        (Role::Attribute, 3),
-    ] {
-        assert_eq!(color(role, true, &palette, &recipes), Color::Indexed(index));
-        assert_eq!(recipes.recipe(role, true).lightness, 0.0);
-        assert!(matches!(recipes.recipe(role, false).base, Base::Inherit));
-        assert_eq!(recipes.recipe(role, false).lightness, 0.0);
+    for stage in 0..2 {
+        if stage == 1 {
+            palette.background_known = true;
+        }
+        assert_eq!(color(Role::Input, false, &palette, &recipes), Color::Reset);
+        assert_eq!(color(Role::Path, true, &palette, &recipes), Color::Reset);
+        assert!(
+            style(Role::Selected, &palette, &recipes)
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert_eq!(
+            color(Role::Warning, true, &palette, &recipes),
+            Color::Indexed(11)
+        );
     }
-    palette.truecolor = false;
-    assert_eq!(palette.output([51, 51, 56]), Color::Indexed(236));
-    palette.colors[42] = [51, 51, 56];
-    assert_eq!(palette.output([51, 51, 56]), Color::Indexed(42));
-    palette.limit = 16;
+    palette.foreground_known = true;
+    assert!(
+        !style(Role::Selected, &palette, &recipes)
+            .add_modifier
+            .contains(Modifier::REVERSED)
+    );
     assert!(matches!(
-        palette.output([51, 51, 56]),
-        Color::Indexed(0..=15)
+        color(Role::Input, false, &palette, &recipes),
+        Color::Rgb(..)
     ));
 }
 
 #[test]
-fn limited_palette_keeps_gray_text_neutral_and_panels_background_free() {
-    let palette = Palette {
-        limit: 8,
+fn explicit_modes_supply_fallbacks_without_overwriting_probed_channels() {
+    for mode in [Mode::Light, Mode::Dark] {
+        let mut palette = Palette::default();
+        palette.apply_mode(mode);
+        assert!(palette.foreground_known && palette.background_known && palette.ansi_known);
+        let recipes = Recipes::default();
+        for role in [Role::Input, Role::Warning, Role::Selected] {
+            assert_readable(role, &palette, &recipes);
+        }
+        let mut probed = Palette {
+            foreground: [10, 20, 30],
+            foreground_known: true,
+            ..Palette::default()
+        };
+        probed.apply_mode(mode);
+        assert_eq!(probed.foreground, [10, 20, 30]);
+    }
+    let mut palette = Palette::default();
+    palette.apply_mode(Mode::Auto);
+    assert!(!palette.background_known);
+}
+
+#[test]
+fn quantization_preserves_contrast_and_neutrality() {
+    let palette = palette([255; 3], [0; 3], false, 8);
+    assert!(matches!(
+        palette.output([127; 3], Some(([0; 3], 4.5))),
+        Color::Indexed(7)
+    ));
+    let output = palette.output([255, 255, 0], Some(([255; 3], 4.5)));
+    assert!(contrast(palette.rgb(output, true).unwrap(), [255; 3]) >= 4.5);
+    let mut impossible = palette.clone();
+    impossible.colors[..8].fill([255; 3]);
+    assert_eq!(
+        impossible.output([100; 3], Some(([255; 3], 4.5))),
+        Color::Reset
+    );
+    let unknown = Palette {
+        limit: 16,
         ..Palette::default()
     };
-    let recipes = Recipes::default();
-    assert_eq!(palette.output([127; 3]), Color::Indexed(7));
-    assert_eq!(
-        color(Role::Path, true, &palette, &recipes),
-        Color::Indexed(7)
-    );
-    assert_eq!(color(Role::Input, false, &palette, &recipes), Color::Reset);
-    assert_eq!(color(Role::User, false, &palette, &recipes), Color::Reset);
+    assert_eq!(unknown.output([128; 3], None), Color::Reset);
 }
 
 #[test]
-fn lightness_handles_black_and_boundaries() {
-    assert_eq!(palette::adjust([0; 3], 0.1), [25; 3]);
-    assert_eq!(palette::adjust([29, 29, 32], -0.1), [26, 26, 28]);
-    assert_eq!(palette::adjust([255, 0, 0], 1.0), [255, 0, 0]);
-    assert_eq!(palette::adjust([29, 29, 32], 0.0), [29, 29, 32]);
-}
-
-#[test]
-fn partial_overrides_keep_channel_and_role_defaults() {
-    let defaults = Recipes::default();
-    let recipes = merged(r##"{"colors":{"user":{"foreground":"#010203"}}}"##);
-    // The overridden channel replaces its default wholesale.
-    assert_eq!(recipes.recipe(Role::User, true).base, Base::Rgb([1, 2, 3]));
-    assert_eq!(recipes.recipe(Role::User, true).lightness, 0.0);
-    // The sibling channel of the same role keeps its default.
-    assert_eq!(
-        recipes.recipe(Role::User, false),
-        defaults.recipe(Role::User, false)
+fn explicit_hex_colors_are_exact_on_all_palettes_and_never_corrected() {
+    let recipes = merged(
+        r##"{"colors":{"selected":{"foreground":"#AaBbCc","background":"#ffffff"},"warning":{"foreground":"#ffff00"}}}"##,
     );
-    // Unrelated roles keep their defaults.
-    for role in [Role::Surface, Role::Input, Role::Assistant, Role::Accent] {
-        for foreground in [true, false] {
+    for truecolor in [false, true] {
+        for limit in [8, 16, 256] {
+            let palette = palette([0; 3], [255; 3], truecolor, limit);
             assert_eq!(
-                recipes.recipe(role, foreground),
-                defaults.recipe(role, foreground),
-                "{role:?}"
+                style(Role::Selected, &palette, &recipes),
+                Style::default()
+                    .fg(Color::Rgb(170, 187, 204))
+                    .bg(Color::Rgb(255, 255, 255))
+            );
+            assert_eq!(
+                color(Role::Warning, true, &palette, &recipes),
+                Color::Rgb(255, 255, 0)
             );
         }
     }
-}
-
-#[test]
-fn lightness_only_override_keeps_base() {
-    let recipes = merged(r##"{"colors":{"input":{"background":{"lightness":0.5}}}}"##);
-    let background = recipes.recipe(Role::Input, false);
-    assert_eq!(background.base, Base::Background);
-    assert_eq!(background.lightness, 0.5);
-    // A role sharing the same default channel is untouched.
-    assert_eq!(recipes.recipe(Role::User, false).lightness, 0.05);
-    // The base still resolves through the terminal background.
-    assert_eq!(
-        color(Role::Input, false, &truecolor(), &recipes),
-        Color::Rgb(127, 127, 127)
-    );
-    let recipes = merged(r##"{"colors":{"context":{"foreground":{"lightness":-0.1}}}}"##);
-    let foreground = recipes.recipe(Role::Context, true);
-    assert_eq!(foreground.base, Base::Foreground);
-    assert_eq!(foreground.lightness, -0.1);
-    assert_eq!(
-        color(Role::Context, true, &truecolor(), &recipes),
-        Color::Rgb(206, 206, 206)
+    // An explicit foreground is not reversed by the unprobed selection fallback.
+    let recipes = merged(r##"{"colors":{"selected":{"foreground":"#123456"}}}"##);
+    assert!(
+        !style(Role::Selected, &Palette::default(), &recipes)
+            .add_modifier
+            .contains(Modifier::REVERSED)
     );
 }
 
 #[test]
-fn mixed_hex_and_object_recipe_forms() {
+fn recipe_overrides_merge_partially_and_can_disable_correction() {
     let recipes = merged(
-        r##"{
-        "colors": {
-            "selected": {
-                "foreground": "#AaBbCc",
-                "background": { "base": "ansi.3", "lightness": 0.2 }
-            },
-            "code": { "foreground": { "base": "terminal.foreground", "lightness": 0.5 } }
-        }
-    }"##,
+        r##"{"colors":{"input":{"background":{"mix":0.15}},"warning":{"foreground":{"contrast":0}}}}"##,
     );
-    let palette = truecolor();
-    // Mixed-case hex parses to RGB with zero lightness.
+    assert_eq!(recipes.recipe(Role::Input, false).base, Base::Background);
+    assert_eq!(recipes.recipe(Role::Input, false).mix, 0.15);
+    assert_eq!(recipes.recipe(Role::Warning, true).base, Base::Ansi(11));
+    let palette = palette([0; 3], [255; 3], true, 256);
     assert_eq!(
-        recipes.recipe(Role::Selected, true).base,
-        Base::Rgb([170, 187, 204])
+        color(Role::Warning, true, &palette, &recipes),
+        Color::Indexed(11)
     );
-    assert_eq!(recipes.recipe(Role::Selected, true).lightness, 0.0);
-    // Object form keeps the derived base and its lightness.
-    let background = recipes.recipe(Role::Selected, false);
-    assert_eq!(background.base, Base::Ansi(3));
-    assert_eq!(background.lightness, 0.2);
-    assert_eq!(
-        color(Role::Selected, true, &palette, &recipes),
-        Color::Rgb(170, 187, 204)
-    );
-    assert_eq!(
-        color(Role::Selected, false, &palette, &recipes),
-        Color::Rgb(159, 159, 0)
-    );
-    // Object form on the terminal foreground with a lightness adjustment.
-    assert_eq!(
-        color(Role::Code, true, &palette, &recipes),
-        Color::Rgb(242, 242, 242)
-    );
-    for (hex, rgb) in [
-        ("#ffffff", [255, 255, 255]),
-        ("#000000", [0, 0, 0]),
-        ("#aAbBcC", [170, 187, 204]),
-    ] {
-        let recipes = merged(
-            &serde_json::json!({ "colors": { "warning": { "foreground": hex } } }).to_string(),
-        );
-        assert_eq!(recipes.recipe(Role::Warning, true).base, Base::Rgb(rgb));
-    }
+    assert_eq!(recipes.recipe(Role::User, false).mix, 0.05);
 }
 
 #[test]
-fn inheritance_follows_overridden_parent() {
-    let defaults = Recipes::default();
-    let palette = truecolor();
-    // thinkingBorder inherits the thinking foreground.
-    assert_eq!(
-        color(Role::ThinkingBorder, true, &palette, &defaults),
-        color(Role::Thinking, true, &palette, &defaults)
+fn inheritance_preserves_explicit_parent_colors_and_transparent_fragments() {
+    let recipes = merged(
+        r##"{"colors":{"tool":{"foreground":"#445566","background":"#112233"},"toolName":{"foreground":{"base":"inherit"}},"selected":{"foreground":"#123456","background":"#654321"},"taskRunningSelected":{"foreground":{"base":"inherit"}}}}"##,
     );
-    let recipes = merged(r##"{"colors":{"thinking":{"foreground":"#445566"}}}"##);
-    assert_eq!(
-        color(Role::Thinking, true, &palette, &recipes),
-        Color::Rgb(68, 85, 102)
-    );
-    assert_eq!(
-        color(Role::ThinkingBorder, true, &palette, &recipes),
-        Color::Rgb(68, 85, 102)
-    );
-    // compaction and thinkingBorder inherit the thinking background.
-    let recipes = merged(r##"{"colors":{"thinking":{"background":"#445566"}}}"##);
-    assert_eq!(
-        color(Role::Thinking, false, &palette, &recipes),
-        Color::Rgb(68, 85, 102)
-    );
-    assert_eq!(
-        color(Role::Compaction, false, &palette, &recipes),
-        Color::Rgb(68, 85, 102)
-    );
-    assert_eq!(
-        color(Role::ThinkingBorder, false, &palette, &recipes),
-        Color::Rgb(68, 85, 102)
-    );
-    // A two-hop chain: markdownStrong.background -> assistant -> surface.
-    assert_eq!(
-        color(Role::MarkdownStrong, false, &palette, &defaults),
-        color(Role::Surface, false, &palette, &defaults)
-    );
-    let recipes = merged(r##"{"colors":{"surface":{"background":"#101010"}}}"##);
-    assert_eq!(
-        color(Role::MarkdownStrong, false, &palette, &recipes),
-        Color::Rgb(16, 16, 16)
-    );
-    assert_eq!(
-        color(Role::Assistant, false, &palette, &recipes),
-        Color::Rgb(16, 16, 16)
-    );
-}
-
-#[test]
-fn explicit_channels_ignore_the_parent() {
-    let palette = truecolor();
-    // toolName/toolCommand are explicit; overriding tool must not drag them.
-    let recipes = merged(r##"{"colors":{"tool":{"foreground":"#010203"}}}"##);
-    assert_eq!(
-        color(Role::Tool, true, &palette, &recipes),
-        Color::Rgb(1, 2, 3)
-    );
+    let palette = Palette::default();
     assert_eq!(
         color(Role::ToolName, true, &palette, &recipes),
-        Color::Indexed(7)
-    );
-    assert_eq!(
-        color(Role::ToolCommand, true, &palette, &recipes),
-        Color::Indexed(8)
-    );
-    // Overriding a parent's explicit channel does not leak into explicit children.
-    let recipes = merged(r##"{"colors":{"code":{"foreground":"#445566"}}}"##);
-    assert_eq!(
-        color(Role::Code, true, &palette, &recipes),
         Color::Rgb(68, 85, 102)
     );
     assert_eq!(
-        color(Role::Keyword, true, &palette, &recipes),
-        Color::Indexed(13)
-    );
-    // compaction keeps its explicit foreground while thinkingBorder follows.
-    let recipes = merged(r##"{"colors":{"thinking":{"foreground":"#445566"}}}"##);
-    assert_eq!(
-        color(Role::Compaction, true, &palette, &recipes),
-        Color::Indexed(7)
+        color(Role::ToolName, false, &palette, &recipes),
+        Color::Rgb(17, 34, 51)
     );
     assert_eq!(
-        color(Role::ThinkingBorder, true, &palette, &recipes),
-        Color::Rgb(68, 85, 102)
-    );
-}
-
-#[test]
-fn markdown_overlays_respect_explicit_and_inherited_channels() {
-    let palette = truecolor();
-    let recipes = Recipes::default();
-    // Fully inherited roles overlay nothing.
-    assert_eq!(
-        overlay(Role::MarkdownStrong, &palette, &recipes),
-        Style::default()
-    );
-    assert_eq!(
-        overlay(Role::MarkdownEmphasis, &palette, &recipes),
-        Style::default()
-    );
-    assert_eq!(
-        overlay(Role::MarkdownTableBorder, &palette, &recipes),
-        Style::default()
-    );
-    // Explicit foregrounds survive; inherited backgrounds do not.
-    assert_eq!(
-        overlay(Role::MarkdownHeading, &palette, &recipes),
-        Style::default().fg(Color::Indexed(12))
-    );
-    assert_eq!(
-        overlay(Role::MarkdownRule, &palette, &recipes),
-        Style::default().fg(Color::Reset)
-    );
-    // The plain style still resolves inherited channels through the parent.
-    let style = style(Role::MarkdownStrong, &palette, &recipes);
-    assert_eq!(style.fg, Some(Color::Reset));
-    assert_eq!(style.bg, Some(Color::Reset));
-    // Explicit hex foreground with an inherited background.
-    let recipes = merged(r##"{"colors":{"markdownStrong":{"foreground":"#AaBbCc"}}}"##);
-    assert_eq!(
-        overlay(Role::MarkdownStrong, &palette, &recipes),
-        Style::default().fg(Color::Rgb(170, 187, 204))
-    );
-    // Explicit background with an inherited foreground.
-    let recipes = merged(
-        r##"{
-        "colors": {
-            "markdownQuote": {
-                "foreground": { "base": "inherit", "lightness": 0 },
-                "background": "#101010"
-            }
-        }
-    }"##,
-    );
-    assert_eq!(
-        overlay(Role::MarkdownQuote, &palette, &recipes),
-        Style::default().bg(Color::Rgb(16, 16, 16))
-    );
-}
-
-#[test]
-fn explicit_hex_is_rgb_on_any_palette() {
-    let recipes = merged(
-        r##"{"colors":{"selected":{"foreground":"#202020","background":"#e0e0e0"},"warning":{"foreground":"#ffa500"}}}"##,
-    );
-    // Explicit hex is user-selected, so it stays truecolor on limited palettes.
-    for palette in [&limited(), &truecolor()] {
-        assert_eq!(
-            color(Role::Selected, true, palette, &recipes),
-            Color::Rgb(32, 32, 32)
-        );
-        assert_eq!(
-            color(Role::Selected, false, palette, &recipes),
-            Color::Rgb(224, 224, 224)
-        );
-        assert_eq!(
-            color(Role::Warning, true, palette, &recipes),
-            Color::Rgb(255, 165, 0)
-        );
-    }
-    // Palette-derived colors still quantize on limited palettes.
-    assert_eq!(
-        color(Role::Accent, true, &limited(), &recipes),
-        Color::Indexed(4)
-    );
-}
-
-#[test]
-fn builtin_colors_use_basic_ansi_indices_and_downgrade_on_limited_palettes() {
-    let recipes = Recipes::default();
-    let palette = Palette::default();
-    for (role, foreground, index) in [
-        (Role::Selected, true, 0),
-        (Role::Selected, false, 15),
-        (Role::Warning, true, 11),
-    ] {
-        assert_eq!(recipes.recipe(role, foreground).base, Base::Ansi(index));
-        assert_eq!(
-            color(role, foreground, &palette, &recipes),
-            Color::Indexed(index)
-        );
-        assert_eq!(
-            color(role, foreground, &truecolor(), &recipes),
-            Color::Indexed(index)
-        );
-        assert!(matches!(
-            color(role, foreground, &limited(), &recipes),
-            Color::Indexed(0..=7)
-        ));
-    }
-}
-
-#[test]
-fn additional_ui_roles_preserve_default_colors_and_row_backgrounds() {
-    let recipes = Recipes::default();
-    let palette = Palette::default();
-    for (role, index) in [
-        (Role::TaskSummary, 6),
-        (Role::Worked, 7),
-        (Role::TaskRunning, 6),
-        (Role::TaskCompleted, 2),
-        (Role::TaskFailed, 1),
-        (Role::TaskCancelled, 3),
-        (Role::MarkdownHeadingMeta, 7),
-        (Role::MarkdownMetadata, 8),
-        (Role::MarkdownHtml, 7),
-        (Role::MarkdownMathInline, 6),
-        (Role::MarkdownMathDisplay, 6),
-        (Role::MarkdownFootnoteRef, 6),
-        (Role::MarkdownFootnoteDef, 7),
-        (Role::MarkdownDefinitionTerm, 12),
-        (Role::MarkdownImageAlt, 7),
-        (Role::MarkdownAlertNote, 6),
-        (Role::MarkdownAlertTip, 2),
-        (Role::MarkdownAlertImportant, 12),
-        (Role::MarkdownAlertWarning, 3),
-        (Role::MarkdownAlertCaution, 1),
-    ] {
-        assert_eq!(
-            overlay(role, &palette, &recipes),
-            Style::default().fg(Color::Indexed(index)),
-            "{role:?}"
-        );
-    }
-    for (role, index) in [
-        (Role::TaskRunningSelected, 6),
-        (Role::TaskCompletedSelected, 2),
-        (Role::TaskFailedSelected, 1),
-        (Role::TaskCancelledSelected, 3),
-    ] {
-        assert_eq!(role.parent(), Role::Selected);
-        assert_eq!(recipes.recipe(role, true).base, Base::Ansi(index));
-        assert_eq!(recipes.recipe(role, true).lightness, 0.0);
-        for palette in [&palette, &limited(), &truecolor()] {
-            assert_eq!(
-                overlay(role, palette, &recipes),
-                Style::default().fg(Color::Indexed(index)),
-                "{role:?}"
-            );
-        }
-    }
-    assert_eq!(Role::InputSelection.parent(), Role::Input);
-    assert_eq!(
-        overlay(Role::InputSelection, &palette, &recipes),
-        Style::default().bg(Color::Indexed(12))
-    );
-    for role in [Role::MarkdownDefinitionDescription, Role::MarkdownTableCell] {
-        assert_eq!(role.parent(), Role::Assistant);
-        assert_eq!(overlay(role, &palette, &recipes), Style::default());
-    }
-}
-
-#[test]
-fn additional_ui_roles_accept_explicit_channel_overrides() {
-    let defaults = Recipes::default();
-    let palette = Palette::default();
-    for key in [
-        "taskSummary",
-        "worked",
-        "inputSelection",
-        "taskRunning",
-        "taskCompleted",
-        "taskFailed",
-        "taskCancelled",
-        "taskRunningSelected",
-        "taskCompletedSelected",
-        "taskFailedSelected",
-        "taskCancelledSelected",
-        "markdownHeadingMeta",
-        "markdownMetadata",
-        "markdownHtml",
-        "markdownMathInline",
-        "markdownMathDisplay",
-        "markdownFootnoteRef",
-        "markdownFootnoteDef",
-        "markdownDefinitionTerm",
-        "markdownDefinitionDescription",
-        "markdownAlertNote",
-        "markdownAlertTip",
-        "markdownAlertImportant",
-        "markdownAlertWarning",
-        "markdownAlertCaution",
-        "markdownTableCell",
-        "markdownImageAlt",
-    ] {
-        let role: Role = serde_json::from_value(serde_json::json!(key)).unwrap();
-        let mut overrides = serde_json::json!({"colors": {}});
-        overrides["colors"][key] = serde_json::json!({
-            "foreground": "#123456",
-            "background": "#654321",
-        });
-        let recipes = merged(&overrides.to_string());
-        assert_eq!(
-            overlay(role, &palette, &recipes),
-            Style::default()
-                .fg(Color::Rgb(18, 52, 86))
-                .bg(Color::Rgb(101, 67, 33)),
-            "{key}"
-        );
-        for foreground in [true, false] {
-            assert_eq!(
-                recipes.recipe(Role::Surface, foreground),
-                defaults.recipe(Role::Surface, foreground)
-            );
-        }
-    }
-}
-
-#[test]
-fn extended_syntax_roles_accept_channel_overrides_and_code_inheritance() {
-    for key in [
-        "constant",
-        "variable",
-        "property",
-        "operator",
-        "punctuation",
-        "escape",
-        "builtin",
-        "tag",
-        "attribute",
-    ] {
-        let role: Role = serde_json::from_value(serde_json::json!(key)).unwrap();
-        assert_eq!(role.parent(), Role::Code, "{key}");
-        let mut overrides = serde_json::json!({"colors": {}});
-        overrides["colors"][key] = serde_json::json!({
-            "foreground": "#123456",
-            "background": "#654321",
-        });
-        let recipes = merged(&overrides.to_string());
-        for palette in [&limited(), &truecolor()] {
-            assert_eq!(
-                fragment(role, palette, &recipes),
-                Style::default()
-                    .fg(Color::Rgb(18, 52, 86))
-                    .bg(Color::Rgb(101, 67, 33)),
-                "{key}"
-            );
-        }
-        overrides["colors"]["code"] = serde_json::json!({"foreground": "#abcdef"});
-        overrides["colors"][key] = serde_json::json!({
-            "foreground": {"base": "inherit"},
-            "background": {"base": "inherit"},
-        });
-        let recipes = merged(&overrides.to_string());
-        assert_eq!(
-            fragment(role, &truecolor(), &recipes),
-            Style::default().fg(Color::Rgb(171, 205, 239)),
-            "{key}"
-        );
-    }
-}
-
-#[test]
-fn selected_task_recipes_accept_partial_overrides() {
-    let recipes =
-        merged(r##"{"colors":{"taskRunningSelected":{"foreground":{"base":"ansi.4"}}}}"##);
-    assert_eq!(
-        overlay(Role::TaskRunningSelected, &Palette::default(), &recipes),
-        Style::default().fg(Color::Indexed(4))
-    );
-    assert_eq!(
-        recipes.recipe(Role::TaskCompletedSelected, true),
-        Recipes::default().recipe(Role::TaskCompletedSelected, true)
-    );
-    let recipes =
-        merged(r##"{"colors":{"taskRunningSelected":{"foreground":{"lightness":-0.2}}}}"##);
-    assert_eq!(
-        recipes.recipe(Role::TaskRunningSelected, true).base,
-        Base::Ansi(6)
-    );
-    assert_eq!(
-        recipes.recipe(Role::TaskRunningSelected, true).lightness,
-        -0.2
-    );
-    assert_eq!(
-        overlay(Role::TaskRunningSelected, &truecolor(), &recipes),
-        Style::default().fg(Color::Rgb(0, 102, 102))
-    );
-}
-
-#[test]
-fn selected_task_and_input_selection_inheritance_stays_transparent() {
-    let palette = Palette::default();
-    let recipes = merged(
-        r##"{"colors":{"input":{"foreground":"#123456","background":"#654321"},"selected":{"foreground":"#ffffff","background":"#000000"},"taskRunningSelected":{"foreground":{"base":"inherit"}},"inputSelection":{"background":{"base":"inherit"}}}}"##,
-    );
-    assert_eq!(
-        style(Role::TaskRunningSelected, &palette, &recipes),
-        style(Role::Selected, &palette, &recipes)
+        fragment(Role::ToolName, &palette, &recipes),
+        Style::default().fg(Color::Rgb(68, 85, 102))
     );
     assert_eq!(
         overlay(Role::TaskRunningSelected, &palette, &recipes),
         Style::default()
     );
     assert_eq!(
-        style(Role::InputSelection, &palette, &recipes),
-        style(Role::Input, &palette, &recipes)
+        style(Role::TaskRunningSelected, &palette, &recipes),
+        style(Role::Selected, &palette, &recipes)
     );
+    for role in [
+        Role::MarkdownStrong,
+        Role::MarkdownEmphasis,
+        Role::MarkdownTableCell,
+    ] {
+        assert_eq!(overlay(role, &palette, &recipes), Style::default());
+    }
+    let recipes =
+        merged(r##"{"colors":{"keyword":{"foreground":"#123456","background":"#654321"}}}"##);
     assert_eq!(
-        overlay(Role::InputSelection, &palette, &recipes),
+        fragment(Role::Keyword, &palette, &recipes),
         Style::default()
+            .fg(Color::Rgb(18, 52, 86))
+            .bg(Color::Rgb(101, 67, 33))
     );
 }
 
 #[test]
-fn selected_accent_warning_defaults_and_overrides() {
-    let palette = truecolor();
-    let defaults = Recipes::default();
-    assert_eq!(
-        style(Role::Selected, &palette, &defaults),
-        Style::default()
-            .fg(Color::Indexed(0))
-            .bg(Color::Indexed(15))
+fn inherited_foreground_is_corrected_against_child_background() {
+    let recipes = merged(
+        r##"{"colors":{"assistant":{"foreground":{"base":"ansi.11","contrast":4.5}},"markdownStrong":{"background":"#ffffff"}}}"##,
     );
+    let palette = palette([229; 3], [0; 3], true, 256);
     assert_eq!(
-        color(Role::Accent, true, &palette, &defaults),
-        Color::Indexed(4)
-    );
-    assert_eq!(
-        color(Role::Warning, true, &palette, &defaults),
+        color(Role::Assistant, true, &palette, &recipes),
         Color::Indexed(11)
     );
-    // Accent and warning inherit their backgrounds, so overlays drop them.
+    assert_readable(Role::MarkdownStrong, &palette, &recipes);
     assert_eq!(
-        overlay(Role::Accent, &palette, &defaults),
-        Style::default().fg(Color::Indexed(4))
+        overlay(Role::MarkdownStrong, &palette, &recipes).fg,
+        style(Role::MarkdownStrong, &palette, &recipes).fg
     );
-    assert_eq!(
-        overlay(Role::Warning, &palette, &defaults),
-        Style::default().fg(Color::Indexed(11))
-    );
-    // Overrides: hex, derived and partial channel replacement.
-    let recipes = merged(
-        r##"{
-        "colors": {
-            "accent": { "foreground": "#112233" },
-            "warning": { "foreground": { "base": "ansi.3", "lightness": 0.2 } },
-            "selected": { "foreground": "#ffffff" }
-        }
-    }"##,
-    );
-    assert_eq!(
-        color(Role::Accent, true, &palette, &recipes),
-        Color::Rgb(17, 34, 51)
-    );
-    assert_eq!(
-        color(Role::Warning, true, &palette, &recipes),
-        Color::Rgb(159, 159, 0)
-    );
-    assert_eq!(
-        color(Role::Selected, true, &palette, &recipes),
-        Color::Rgb(255, 255, 255)
-    );
-    // The sibling channel keeps its default ANSI index.
-    assert_eq!(
-        color(Role::Selected, false, &palette, &recipes),
-        Color::Indexed(15)
+    assert_ne!(
+        color(Role::MarkdownStrong, true, &palette, &recipes),
+        Color::Indexed(11)
     );
 }
 
 #[test]
-fn non_object_theme_documents_are_rejected_without_panicking() {
+fn inline_semantic_colors_use_the_enclosing_panel_background() {
+    let recipes = merged(r##"{"colors":{"input":{"background":"#ffffff"}}}"##);
+    let palette = palette([229; 3], [0; 3], true, 256);
+    let warning = on(Role::Warning, Role::Input, &palette, &recipes);
+    assert_eq!(warning.bg, None);
+    let fg = palette.rgb(warning.fg.unwrap(), true).unwrap();
+    assert!(contrast(fg, [255; 3]) >= 4.5);
+    assert_ne!(warning.fg, style(Role::Warning, &palette, &recipes).fg);
+}
+
+#[test]
+fn unknown_roles_and_root_fields_are_ignored_but_invalid_recipes_are_not() {
+    assert!(Recipes::merged(r##"{"palette":{},"colors":{"futureRole":null}}"##).is_ok());
     for overrides in [
-        r##"["weighted-rgb-lightness-v1", {}]"##,
-        r##"["weighted-rgb-lightness-v1", {"surface":{"foreground":"#ffffff","background":"#000000"}}]"##,
         "[]",
         "null",
-        "true",
         "42",
-        r##""theme""##,
-    ] {
-        let error = invalid(overrides);
-        assert!(
-            error
-                .to_string()
-                .contains("theme overrides must be an object"),
-            "{overrides}: {error}"
-        );
-    }
-}
-
-#[test]
-fn unknown_roles_and_fields_are_ignored() {
-    // Unknown color roles are ignored without affecting valid roles.
-    let recipes = merged(
-        r##"{"colors":{"nope":{"foreground":"#000000","background":"#000000"},"futureRole":null,"anotherRole":[1,2],"user":{"foreground":"#123456"}}}"##,
-    );
-    assert_eq!(
-        recipes.recipe(Role::User, true).base,
-        Base::Rgb([18, 52, 86])
-    );
-    // Unknown root struct fields are ignored.
-    assert!(Recipes::merged(r##"{"palette":{},"$schema":"theme.json"}"##).is_ok());
-    // Unknown fields inside channel containers and recipe objects are ignored.
-    let recipes = merged(
-        r##"{"colors":{"user":{"hint":{"base":"inherit","lightness":0},"foreground":{"base":"inherit","lightness":0,"extra":1}}}}"##,
-    );
-    assert_eq!(recipes.recipe(Role::User, true).base, Base::Inherit);
-    // Malformed JSON is still rejected.
-    assert!(Recipes::merged("{not json").is_err());
-}
-
-#[test]
-fn invalid_bases_and_hex_colors_are_rejected() {
-    for base in [
-        "ansi.256",
-        "ansi.300",
-        "ansi.-1",
-        "ansi.1.5",
-        "ansi.x",
-        "ansi.",
-        "terminal.fg",
-    ] {
-        let overrides =
-            serde_json::json!({ "colors": { "user": { "foreground": { "base": base, "lightness": 0 } } } })
-                .to_string();
-        assert!(
-            Recipes::merged(&overrides).is_err(),
-            "{base} must be rejected"
-        );
-    }
-    for hex in ["#bad", "#12345", "#1234567", "#GGGGGG", "123456", ""] {
-        let overrides =
-            serde_json::json!({ "colors": { "user": { "foreground": hex } } }).to_string();
-        assert!(
-            Recipes::merged(&overrides).is_err(),
-            "{hex:?} must be rejected"
-        );
-    }
-    // Highest valid index and full-range hex remain accepted.
-    let recipes =
-        merged(r##"{"colors":{"user":{"foreground":{"base":"ansi.255","lightness":0}}}}"##);
-    assert_eq!(recipes.recipe(Role::User, true).base, Base::Ansi(255));
-    let recipes = merged(r##"{"colors":{"user":{"foreground":"#fFfFfF"}}}"##);
-    assert_eq!(
-        recipes.recipe(Role::User, true).base,
-        Base::Rgb([255, 255, 255])
-    );
-}
-
-#[test]
-fn lightness_bounds_and_nulls_are_rejected() {
-    for lightness in [-1.5, 1.5, 100.0] {
-        let overrides =
-            serde_json::json!({ "colors": { "user": { "foreground": { "base": "inherit", "lightness": lightness } } } })
-                .to_string();
-        let error = Recipes::merged(&overrides).err().expect("out of bounds");
-        assert!(
-            error.to_string().contains("lightness must be between"),
-            "{error}"
-        );
-    }
-    // The bounds themselves are inclusive.
-    for lightness in [-1.0, 1.0] {
-        let overrides =
-            serde_json::json!({ "colors": { "user": { "foreground": { "base": "inherit", "lightness": lightness } } } })
-                .to_string();
-        assert!(Recipes::merged(&overrides).is_ok(), "{lightness} in bounds");
-    }
-    for overrides in [
+        r##"{"algorithm":"weighted-rgb-lightness-v1"}"##,
+        r##"{"mode":"nope"}"##,
+        r##"{"colors":{"input":{"background":{"lightness":0.1}}}}"##,
+        r##"{"colors":{"surface":{"foreground":{"base":"inherit"}}}}"##,
+        r##"{"colors":{"surface":{"background":{"base":"inherit"}}}}"##,
         r##"{"colors":null}"##,
-        r##"{"algorithm":null}"##,
-        r##"{"colors":{"user":null}}"##,
         r##"{"colors":{"user":{"foreground":null}}}"##,
-        r##"{"colors":{"user":{"foreground":{"base":null,"lightness":0}}}}"##,
     ] {
-        assert!(Recipes::merged(overrides).is_err(), "{overrides} must fail");
+        assert!(Recipes::merged(overrides).is_err(), "{overrides}");
     }
-}
-
-#[test]
-fn unsupported_algorithm_and_surface_inheritance_are_rejected() {
-    for algorithm in ["srgb-gamma-v2", ""] {
-        let overrides = serde_json::json!({ "algorithm": algorithm }).to_string();
-        let error = Recipes::merged(&overrides)
-            .err()
-            .expect("unknown algorithm");
-        assert!(
-            error.to_string().contains("unsupported theme algorithm"),
-            "{error}"
-        );
+    for base in ["ansi.256", "ansi.-1", "ansi.x", "ansi.", "terminal.fg"] {
+        let value = serde_json::json!({"colors":{"user":{"foreground":{"base":base}}}});
+        assert!(Recipes::merged(&value.to_string()).is_err(), "{base}");
     }
-    for overrides in [
-        r##"{"colors":{"surface":{"foreground":{"base":"inherit","lightness":0}}}}"##,
-        r##"{"colors":{"surface":{"background":{"base":"inherit","lightness":0}}}}"##,
+    for hex in ["#bad", "#1234567", "#GGGGGG", "123456", ""] {
+        let value = serde_json::json!({"colors":{"user":{"foreground":hex}}});
+        assert!(Recipes::merged(&value.to_string()).is_err(), "{hex}");
+    }
+    for (field, values) in [
+        ("mix", vec![-0.1, 1.1]),
+        ("contrast", vec![-1.0, 0.5, 21.1]),
     ] {
-        let error = Recipes::merged(overrides)
-            .err()
-            .expect("surface must not inherit");
-        assert!(
-            error.to_string().contains("surface colors cannot inherit"),
-            "{error}"
-        );
+        for value in values {
+            let mut overrides = serde_json::json!({"colors":{"user":{"foreground":{}}}});
+            overrides["colors"]["user"]["foreground"][field] = serde_json::json!(value);
+            assert!(
+                Recipes::merged(&overrides.to_string()).is_err(),
+                "{overrides}"
+            );
+        }
     }
-    // An explicit surface and the pinned algorithm are accepted.
     assert!(
         Recipes::merged(
-            r##"{"algorithm":"weighted-rgb-lightness-v1","colors":{"surface":{"foreground":{"base":"terminal.foreground","lightness":0}}}}"##
+            r##"{"colors":{"user":{"foreground":{"base":"ansi.255","mix":1,"contrast":21}}}}"##
         )
         .is_ok()
     );
 }
 
 #[test]
-fn inline_fragments_keep_inherited_backgrounds_transparent() {
-    let palette = Palette::default();
-    let defaults = Recipes::default();
-    for (role, index) in [(Role::Keyword, 13), (Role::ToolName, 7)] {
+fn cached_styles_rebuild_after_late_palette_and_theme_changes() {
+    let mut state = ThemeState::default();
+    state.rebuild();
+    assert_eq!(state.styles[&Role::Context].fragment.fg, Some(Color::Reset));
+    assert!(
+        state.styles[&Role::Selected]
+            .full
+            .add_modifier
+            .contains(Modifier::REVERSED)
+    );
+    let mut probe = query::Probe::default();
+    assert!(probe.apply("10;#000000", &mut state.palette));
+    assert!(probe.apply("11;#ffffff", &mut state.palette));
+    state.rebuild();
+    assert!(
+        !state.styles[&Role::Selected]
+            .full
+            .add_modifier
+            .contains(Modifier::REVERSED)
+    );
+    assert_ne!(state.styles[&Role::Context].fragment.fg, Some(Color::Reset));
+    state.recipes = merged(r##"{"colors":{"toolName":{"foreground":"#123456"}}}"##);
+    state.rebuild();
+    assert_eq!(
+        state.styles[&Role::ToolName].full.fg,
+        Some(Color::Rgb(18, 52, 86))
+    );
+    for role in roles() {
         assert_eq!(
-            fragment(role, &palette, &defaults),
-            Style::default().fg(Color::Indexed(index))
+            state.styles[&role].full,
+            style(role, &state.palette, &state.recipes)
+        );
+        assert_eq!(
+            state.styles[&role].overlay,
+            overlay(role, &state.palette, &state.recipes)
+        );
+        assert_eq!(
+            state.styles[&role].fragment,
+            fragment(role, &state.palette, &state.recipes)
         );
     }
-    let recipes = merged(
-        r##"{"colors":{"keyword":{"background":"#001122"},"toolName":{"background":"#334455"}}}"##,
-    );
-    assert_eq!(
-        fragment(Role::Keyword, &palette, &recipes),
-        Style::default()
-            .fg(Color::Indexed(13))
-            .bg(Color::Rgb(0, 17, 34))
-    );
-    assert_eq!(
-        fragment(Role::ToolName, &palette, &recipes),
-        Style::default()
-            .fg(Color::Indexed(7))
-            .bg(Color::Rgb(51, 68, 85))
-    );
 }
 
 #[test]
-fn base_only_overrides_keep_sibling_defaults() {
-    let recipes = merged(r##"{"colors":{"selected":{"foreground":{"base":"ansi.1"}}}}"##);
-    assert_eq!(recipes.recipe(Role::Selected, true).base, Base::Ansi(1));
-    assert_eq!(recipes.recipe(Role::Selected, true).lightness, 0.0);
-    assert_eq!(
-        recipes.recipe(Role::Selected, false),
-        Recipes::default().recipe(Role::Selected, false)
-    );
-}
-
-#[test]
-fn scalars_replace_default_recipes() {
-    // Partial recipe objects retain the default ANSI base.
-    let recipes = merged(r##"{"colors":{"selected":{"foreground":{"lightness":0.1}}}}"##);
-    assert_eq!(recipes.recipe(Role::Selected, true).base, Base::Ansi(0));
-    assert_eq!(recipes.recipe(Role::Selected, true).lightness, 0.1);
-    // Replacement keeps the sibling channel at its default.
-    let recipes = merged(r##"{"colors":{"selected":{"foreground":"#111111"}}}"##);
-    assert_eq!(
-        recipes.recipe(Role::Selected, true).base,
-        Base::Rgb([17, 17, 17])
-    );
-    assert_eq!(
-        recipes.recipe(Role::Selected, false),
-        Recipes::default().recipe(Role::Selected, false)
-    );
-}
-
-fn assert_embedded_defaults(recipes: &Recipes) {
-    let export: serde_json::Value =
-        serde_json::from_str(include_str!("colors.json")).expect("colors.json must parse");
-    let defaults = Recipes::default();
-    for key in export["colors"].as_object().unwrap().keys() {
-        let role: Role = serde_json::from_value(serde_json::Value::String(key.clone())).unwrap();
-        for foreground in [true, false] {
-            assert_eq!(
-                recipes.recipe(role, foreground),
-                defaults.recipe(role, foreground),
-                "{key}"
-            );
-        }
-    }
-}
-
-#[test]
-fn load_missing_file_uses_embedded_defaults() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let missing = directory.path().join("theme.json");
-    assert!(!missing.exists());
-    let recipes = Recipes::load(&missing).expect("a missing theme is not an error");
-    assert_embedded_defaults(&recipes);
-}
-
-#[test]
-fn load_reads_overrides_from_disk() {
-    let directory = tempfile::tempdir().expect("tempdir");
+fn load_theme_defaults_overrides_and_error_context() {
+    let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("theme.json");
+    let defaults = Recipes::load(&path).unwrap();
+    for role in roles() {
+        assert_eq!(
+            defaults.recipe(role, true),
+            Recipes::default().recipe(role, true)
+        );
+    }
     std::fs::write(
         &path,
-        r##"{"colors":{"accent":{"foreground":"#00ff00"},"user":{"background":{"lightness":0.5}}}}"##,
+        r##"{"mode":"light","colors":{"accent":{"foreground":"#00ff00"}}}"##,
     )
-    .expect("write");
-    let recipes = Recipes::load(&path).expect("theme loads");
+    .unwrap();
+    let recipes = Recipes::load(&path).unwrap();
+    assert!(recipes.mode == Mode::Light);
     assert_eq!(
         recipes.recipe(Role::Accent, true).base,
         Base::Rgb([0, 255, 0])
     );
-    let background = recipes.recipe(Role::User, false);
-    assert_eq!(background.base, Base::Background);
-    assert_eq!(background.lightness, 0.5);
-    // Untouched roles keep the embedded defaults.
-    let defaults = Recipes::default();
-    assert_eq!(
-        recipes.recipe(Role::Warning, true),
-        defaults.recipe(Role::Warning, true)
-    );
-    assert_eq!(
-        recipes.recipe(Role::User, true),
-        defaults.recipe(Role::User, true)
-    );
-}
-
-#[test]
-fn load_invalid_file_reports_path_context() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let path = directory.path().join("theme.json");
-    std::fs::write(&path, r##"{"colors":{"user":{"foreground":"#bad"}}}"##).expect("write");
-    let error = Recipes::load(&path).err().expect("invalid theme must fail");
-    assert_eq!(error.kind(), ErrorKind::InvalidData);
-    let message = error.to_string();
-    assert!(
-        message.contains(&path.display().to_string()),
-        "{message} lacks path context"
-    );
-    std::fs::write(&path, r##"["weighted-rgb-lightness-v1", {}]"##).expect("write");
-    let error = Recipes::load(&path)
-        .err()
-        .expect("array-shaped theme must fail without panicking");
-    assert_eq!(error.kind(), ErrorKind::InvalidData);
-    assert!(error.to_string().contains(&path.display().to_string()));
-    std::fs::write(&path, "{not json").expect("write");
-    let error = Recipes::load(&path).err().expect("invalid json must fail");
-    assert_eq!(error.kind(), ErrorKind::InvalidData);
-    let message = error.to_string();
-    assert!(
-        message.contains(&path.display().to_string()),
-        "{message} lacks path context"
-    );
-    // Unreadable paths keep their context as well.
-    let error = Recipes::load(directory.path())
-        .err()
-        .expect("a directory must fail");
-    assert_ne!(error.kind(), ErrorKind::NotFound);
-    assert!(
-        error
-            .to_string()
-            .contains(&directory.path().display().to_string())
-    );
+    for bad in [
+        "{not json",
+        "[]",
+        r##"{"colors":{"user":{"foreground":"#bad"}}}"##,
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        let error = Recipes::load(&path).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+    assert!(Recipes::load(directory.path()).is_err());
 }

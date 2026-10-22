@@ -125,7 +125,7 @@ impl StyleSheet for TerminalStyles {
     }
 
     fn heading_meta(&self) -> Style {
-        Theme::overlay(Role::MarkdownHeadingMeta).add_modifier(Modifier::DIM)
+        Theme::overlay(Role::MarkdownHeadingMeta)
     }
 
     fn metadata_block(&self) -> Style {
@@ -133,7 +133,7 @@ impl StyleSheet for TerminalStyles {
     }
 
     fn html(&self) -> Style {
-        Theme::overlay(Role::MarkdownHtml).add_modifier(Modifier::DIM)
+        Theme::overlay(Role::MarkdownHtml)
     }
 
     fn math_inline(&self) -> Style {
@@ -145,11 +145,11 @@ impl StyleSheet for TerminalStyles {
     }
 
     fn footnote_ref(&self) -> Style {
-        Theme::overlay(Role::MarkdownFootnoteRef).add_modifier(Modifier::DIM | Modifier::ITALIC)
+        Theme::overlay(Role::MarkdownFootnoteRef).add_modifier(Modifier::ITALIC)
     }
 
     fn footnote_def(&self) -> Style {
-        Theme::overlay(Role::MarkdownFootnoteDef).add_modifier(Modifier::DIM)
+        Theme::overlay(Role::MarkdownFootnoteDef)
     }
 
     fn definition_term(&self) -> Style {
@@ -175,7 +175,7 @@ impl StyleSheet for TerminalStyles {
     }
 
     fn image_alt(&self) -> Style {
-        Theme::overlay(Role::MarkdownImageAlt).add_modifier(Modifier::DIM | Modifier::ITALIC)
+        Theme::overlay(Role::MarkdownImageAlt).add_modifier(Modifier::ITALIC)
     }
 }
 
@@ -615,18 +615,18 @@ mod tests {
     }
 
     #[test]
-    fn code_block_tokens_use_the_confirmed_ansi_palette() {
+    fn code_block_tokens_use_terminal_foreground_and_the_confirmed_ansi_palette() {
         let output = render(
             "```rust\n// sample comment\nstruct Widget {}\nfn build() -> Widget {\n    let answer = 42;\n    let label = \"hello\";\n    Widget {}\n}\n```",
             80,
         );
-        for (token, index) in [
-            ("struct", 13),
-            ("build", 12),
-            ("hello", 2),
-            ("42", 11),
-            ("sample comment", 8),
-            ("answer", 15),
+        for (token, role) in [
+            ("struct", Role::Keyword),
+            ("build", Role::Function),
+            ("hello", Role::String),
+            ("42", Role::Number),
+            ("sample comment", Role::Comment),
+            ("answer", Role::Code),
         ] {
             let span = output
                 .lines
@@ -634,30 +634,30 @@ mod tests {
                 .flat_map(|line| &line.spans)
                 .find(|span| span.content.contains(token))
                 .unwrap();
-            assert_eq!(span.style.fg, Some(Color::Indexed(index)), "{token}");
+            assert_eq!(span.style.fg, Theme::style(role).fg, "{token}");
             assert_eq!(span.style.bg, None, "{token}");
         }
         // Check every semantic token ID independently of language grammar scopes.
-        for (token, index) in [
-            (0, 15),
-            (1, 13),
-            (2, 2),
-            (3, 12),
-            (4, 11),
-            (5, 3),
-            (6, 8),
-            (7, 11),
-            (8, 7),
-            (9, 6),
-            (10, 7),
-            (11, 7),
-            (12, 11),
-            (13, 6),
-            (14, 12),
-            (15, 3),
+        for (token, color) in [
+            (0, Color::Reset),
+            (1, Color::Indexed(13)),
+            (2, Color::Indexed(2)),
+            (3, Color::Indexed(12)),
+            (4, Color::Indexed(11)),
+            (5, Color::Indexed(3)),
+            (6, Color::Reset),
+            (7, Color::Indexed(11)),
+            (8, Color::Reset),
+            (9, Color::Indexed(6)),
+            (10, Color::Reset),
+            (11, Color::Reset),
+            (12, Color::Indexed(11)),
+            (13, Color::Indexed(6)),
+            (14, Color::Indexed(12)),
+            (15, Color::Indexed(3)),
         ] {
             let style = terminal_style(Style::default().fg(Color::Rgb(0, 0, token)));
-            assert_eq!(style.fg, Some(Color::Indexed(index)), "token ID {token}");
+            assert_eq!(style.fg, Some(color), "token ID {token}");
             assert_eq!(style.bg, None, "token ID {token}");
         }
     }
@@ -706,7 +706,11 @@ mod tests {
             let color = highlighter.style_for_stack(&stack).foreground;
             assert_eq!((color.r, color.g, color.b), (0, 0, token), "{scopes:?}");
             let style = terminal_style(Style::default().fg(Color::Rgb(0, 0, token)));
-            assert!(matches!(style.fg, Some(Color::Indexed(0..=15))));
+            if matches!(token, 6 | 8 | 10 | 11) {
+                assert_eq!(style.fg, Some(Color::Reset));
+            } else {
+                assert!(matches!(style.fg, Some(Color::Indexed(0..=15))));
+            }
             assert_eq!(style.bg, None);
         }
     }
@@ -784,14 +788,18 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(fences.len(), 2, "{source}");
             for fence in fences {
-                assert_eq!(fence.style.fg, Some(Color::Indexed(8)), "{source}");
+                assert_eq!(
+                    fence.style.fg,
+                    Theme::style(Role::MarkdownCodeFence).fg,
+                    "{source}"
+                );
             }
             let body = output
                 .lines
                 .iter()
                 .find(|line| line.to_string().starts_with(body_prefix))
                 .unwrap();
-            assert_eq!(body.style.fg, Some(Color::Indexed(15)), "{source}");
+            assert_eq!(body.style.fg, Theme::style(Role::Code).fg, "{source}");
         }
     }
 
@@ -1225,7 +1233,7 @@ mod tests {
             .iter()
             .find(|line| line.to_string().contains("引用"))
             .unwrap();
-        assert_eq!(quote.style.fg, Some(Color::Indexed(7)));
+        assert_eq!(quote.style.fg, Some(Color::Reset));
         assert!(quote.style.add_modifier.contains(Modifier::ITALIC));
         let spans = output
             .lines
@@ -1291,7 +1299,7 @@ mod tests {
                 let text = line.to_string();
                 !text.is_empty() && !text.starts_with("```")
             }) {
-                assert_eq!(line.style.fg, Some(Color::Indexed(15)), "{source}");
+                assert_eq!(line.style.fg, Theme::style(Role::Code).fg, "{source}");
             }
         }
     }
@@ -1368,14 +1376,14 @@ mod tests {
             (
                 styles.heading_meta(),
                 Role::MarkdownHeadingMeta,
-                Modifier::DIM,
+                Modifier::empty(),
             ),
             (
                 styles.metadata_block(),
                 Role::MarkdownMetadata,
                 Modifier::empty(),
             ),
-            (styles.html(), Role::MarkdownHtml, Modifier::DIM),
+            (styles.html(), Role::MarkdownHtml, Modifier::empty()),
             (
                 styles.math_inline(),
                 Role::MarkdownMathInline,
@@ -1389,12 +1397,12 @@ mod tests {
             (
                 styles.footnote_ref(),
                 Role::MarkdownFootnoteRef,
-                Modifier::DIM | Modifier::ITALIC,
+                Modifier::ITALIC,
             ),
             (
                 styles.footnote_def(),
                 Role::MarkdownFootnoteDef,
-                Modifier::DIM,
+                Modifier::empty(),
             ),
             (
                 styles.definition_term(),
@@ -1436,11 +1444,7 @@ mod tests {
                 Role::MarkdownTableCell,
                 Modifier::empty(),
             ),
-            (
-                styles.image_alt(),
-                Role::MarkdownImageAlt,
-                Modifier::DIM | Modifier::ITALIC,
-            ),
+            (styles.image_alt(), Role::MarkdownImageAlt, Modifier::ITALIC),
         ] {
             assert_eq!(
                 actual,
@@ -1451,7 +1455,7 @@ mod tests {
     }
 
     #[test]
-    fn overlaid_styles_keep_the_library_default_modifiers() {
+    fn overlaid_styles_keep_library_modifiers_except_uncontrolled_dim() {
         use tui_markdown::DefaultStyleSheet;
         let styles = TerminalStyles;
         let defaults = DefaultStyleSheet;
@@ -1488,7 +1492,7 @@ mod tests {
             (styles.table_cell(), defaults.table_cell()),
             (styles.image_alt(), defaults.image_alt()),
         ] {
-            assert_eq!(actual.add_modifier, default.add_modifier);
+            assert_eq!(actual.add_modifier, default.add_modifier - Modifier::DIM);
             assert_eq!(actual.sub_modifier, default.sub_modifier);
         }
     }
@@ -1551,7 +1555,7 @@ mod tests {
             .iter()
             .find(|line| line.to_string().contains("title: Demo"))
             .expect("metadata body");
-        assert_eq!(metadata.style.fg, Some(Color::Indexed(8)));
+        assert_eq!(metadata.style.fg, Theme::style(Role::MarkdownMetadata).fg);
 
         let output = render("Text <b>hi</b>", 80);
         let tag = output
@@ -1560,8 +1564,8 @@ mod tests {
             .flat_map(|line| &line.spans)
             .find(|span| span.content == "<b>")
             .expect("inline html");
-        assert_eq!(tag.style.add_modifier, Modifier::DIM);
-        assert_eq!(tag.style.fg, Some(Color::Indexed(7)));
+        assert_eq!(tag.style.add_modifier, Modifier::empty());
+        assert_eq!(tag.style.fg, Some(Color::Reset));
     }
 
     #[test]
@@ -1576,19 +1580,15 @@ mod tests {
             .iter()
             .find(|span| span.content == "[one]")
             .expect("footnote reference");
-        assert!(
-            reference
-                .style
-                .add_modifier
-                .contains(Modifier::DIM | Modifier::ITALIC)
-        );
+        assert!(reference.style.add_modifier.contains(Modifier::ITALIC));
+        assert!(!reference.style.add_modifier.contains(Modifier::DIM));
         assert_eq!(reference.style.fg, Some(Color::Indexed(6)));
         let definition = spans
             .iter()
             .find(|span| span.content == "[one]: ")
             .expect("footnote definition");
-        assert!(definition.style.add_modifier.contains(Modifier::DIM));
-        assert_eq!(definition.style.fg, Some(Color::Indexed(7)));
+        assert!(!definition.style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(definition.style.fg, Some(Color::Reset));
 
         let output = render("Term\n: Description", 80);
         let spans = output
@@ -1621,12 +1621,10 @@ mod tests {
                 .find(|span| span.content == content)
                 .expect("image fallback");
             assert!(
-                alt.style
-                    .add_modifier
-                    .contains(Modifier::DIM | Modifier::ITALIC),
+                alt.style.add_modifier.contains(Modifier::ITALIC),
                 "{content}"
             );
-            assert_eq!(alt.style.fg, Some(Color::Indexed(7)), "{content}");
+            assert_eq!(alt.style.fg, Some(Color::Reset), "{content}");
         }
 
         let output = render("# Title {#anchor}", 80);
@@ -1636,9 +1634,9 @@ mod tests {
             .flat_map(|line| &line.spans)
             .find(|span| span.content.contains("{#anchor}"))
             .expect("heading metadata");
-        assert!(meta.style.add_modifier.contains(Modifier::DIM));
+        assert!(!meta.style.add_modifier.contains(Modifier::DIM));
         assert!(!meta.style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(meta.style.fg, Some(Color::Indexed(7)));
+        assert_eq!(meta.style.fg, Some(Color::Reset));
 
         let output = render("| head |\n| --- |\n| body |", 80);
         let cell = output

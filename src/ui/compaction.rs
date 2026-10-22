@@ -79,7 +79,7 @@ mod tests {
             assert!(line.width() <= usize::from(width));
             let style = Theme::style(Role::Compaction);
             assert_eq!(line.style, style);
-            assert_eq!(style.fg, Theme::tool_name().fg);
+            assert_eq!(style.fg, Some(ratatui::style::Color::Reset));
             for span in &line.spans {
                 if span.style.fg.is_some() {
                     assert_eq!(span.style.fg, style.fg);

@@ -105,7 +105,7 @@ fn completed_tool_titles_share_colors_padding_and_capitalization_in_every_state(
             for y in [1, 2, 3] {
                 assert_eq!(
                     terminal.backend().buffer()[(2, y)].fg,
-                    Theme::style(Role::ThinkingBorder).fg.unwrap()
+                    Theme::style(Role::ToolName).fg.unwrap()
                 );
                 for x in [3, 4] {
                     assert_eq!(terminal.backend().buffer()[(x, y)].symbol(), " ");

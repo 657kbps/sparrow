@@ -332,10 +332,7 @@ fn compaction_dividers_are_centered_with_normal_spacing_and_tool_name_colors() {
         let right = content.chars().rev().take_while(|&c| c == '―').count();
         assert_eq!(left, right, "{line}");
         for x in 2..78 {
-            assert_eq!(
-                terminal.backend().buffer()[(x, y as u16)].fg,
-                Color::Indexed(7)
-            );
+            assert_eq!(terminal.backend().buffer()[(x, y as u16)].fg, Color::Reset);
         }
     }
     assert!(rows[1].1.contains("Compacting context"));
@@ -791,16 +788,16 @@ fn selected_session_row_uses_the_picker_highlight_without_bold_text() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    // Same inversion as the slash menu highlight: bright background, dark text,
-    // but never bold.
-    let (bright, dark) = (Color::Indexed(15), Color::Indexed(0));
+    // Same adaptive selection as the slash menu, but never bold.
+    let selected_style = super::theme::Theme::selected();
+    let (bright, dark) = (selected_style.bg.unwrap(), selected_style.fg.unwrap());
     let surface = super::theme::Theme::text().bg.unwrap();
     let buffer = terminal.backend().buffer();
     for x in 0..80 {
         // Rows 0-1 hold the heading, row 2 the first entry, row 3 the selection.
         assert_eq!(buffer[(x, 2)].bg, surface);
         assert_eq!((buffer[(x, 3)].fg, buffer[(x, 3)].bg), (dark, bright));
-        assert_eq!(buffer[(x, 3)].modifier, Modifier::empty());
+        assert_eq!(buffer[(x, 3)].modifier, selected_style.add_modifier);
     }
     // Rows are inset two blank columns on both sides.
     for y in 2..=3 {
@@ -964,7 +961,7 @@ fn tool_headers_show_static_tilde_and_hide_unfinished_output() {
 }
 
 #[test]
-fn worked_duration_follows_the_final_reply_in_ansi_seven_and_uses_thought_formatting() {
+fn worked_duration_follows_the_final_reply_in_terminal_foreground_and_uses_thought_formatting() {
     for (elapsed, label) in [(5_000, "5.0s"), (141_000, "2m21s"), (3_660_000, "1h1m")] {
         let mut app = app();
         let finished = super::display::now_ms();
@@ -996,7 +993,7 @@ fn worked_duration_follows_the_final_reply_in_ansi_seven_and_uses_thought_format
             })
             .unwrap();
         for x in 2..2 + worked.len() as u16 {
-            assert_eq!(buffer[(x, y)].fg, Color::Indexed(7));
+            assert_eq!(buffer[(x, y)].fg, Color::Reset);
         }
     }
 }

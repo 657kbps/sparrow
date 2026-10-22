@@ -1,5 +1,4 @@
 use super::palette::{Palette, Rgb};
-use std::collections::HashSet;
 use std::io::{self, Write};
 
 const ANSI_COLORS: usize = 16;
@@ -37,7 +36,7 @@ fn rgb(value: &str) -> Option<Rgb> {
 
 fn request(tmux: bool) -> String {
     let mut query = String::from("\x1b]10;?\x07\x1b]11;?\x07");
-    // Like pi-agent 1.x, query only the user-customizable ANSI colors. Do not
+    // Query only the user-customizable ANSI colors. Do not
     // flood the PTY with 256 queries (especially over SSH). The remaining
     // color cube and grayscale entries retain their standard fallback values.
     for index in 0..ANSI_COLORS {
@@ -60,7 +59,6 @@ pub(super) fn send(writer: &mut impl Write, tmux: bool) -> io::Result<()> {
 /// competing raw reader or startup deadline that can strand an OSC tail.
 #[derive(Default)]
 pub(super) struct Probe {
-    received: HashSet<String>,
     ansi: [Option<Rgb>; ANSI_COLORS],
 }
 
@@ -83,27 +81,35 @@ impl Probe {
         let Some(color) = rgb(value) else {
             return false;
         };
-        if !self.received.insert(key.clone()) {
-            return false;
-        }
         match key.as_str() {
-            "10" => palette.foreground = color,
-            "11" => palette.background = color,
+            "10" => {
+                let changed = !palette.foreground_known || palette.foreground != color;
+                palette.foreground = color;
+                palette.foreground_known = true;
+                changed
+            }
+            "11" => {
+                let changed = !palette.background_known || palette.background != color;
+                palette.background = color;
+                palette.background_known = true;
+                changed
+            }
             _ => {
                 let index = parts[1].parse::<usize>().expect("validated palette index");
                 self.ansi[index] = Some(color);
                 // Do not use a half-real, half-guessed ANSI palette for color
-                // matching. pi also commits the ANSI palette only when complete.
+                // matching. Commit the ANSI palette only when complete.
                 if !self.ansi.iter().all(Option::is_some) {
                     return false;
                 }
-                for (entry, color) in palette.colors.iter_mut().zip(self.ansi) {
-                    *entry = color.expect("complete ANSI palette");
-                }
-                palette.limit = palette.limit.max(ANSI_COLORS);
+                let colors = self.ansi.map(|color| color.expect("complete ANSI palette"));
+                let changed = !palette.ansi_known || palette.colors[..ANSI_COLORS] != colors;
+                palette.colors[..ANSI_COLORS].copy_from_slice(&colors);
+                palette.ansi_known = true;
+                self.ansi = [None; ANSI_COLORS];
+                changed
             }
         }
-        true
     }
 }
 
@@ -131,7 +137,10 @@ mod tests {
         let mut probe = Probe::default();
         assert!(probe.apply("11;rgb:1d1d/1d1d/2020", &mut palette));
         assert_eq!(palette.background, [29, 29, 32]);
-        assert!(!probe.apply("11;#ffffff", &mut palette));
+        assert!(!probe.apply("11;#1d1d20", &mut palette));
+        assert!(palette.background_known);
+        assert!(!palette.foreground_known);
+        assert!(!palette.ansi_known);
         for index in 0..15 {
             assert!(!probe.apply(&format!("4;{index};#2ec27e"), &mut palette));
         }
@@ -139,6 +148,32 @@ mod tests {
         assert!(probe.apply("4;15;#2ec27e", &mut palette));
         assert_eq!(&palette.colors[..16], &[[46, 194, 126]; 16]);
         assert_eq!(&palette.colors[16..], &original[16..]);
+    }
+
+    #[test]
+    fn changed_replies_refresh_colors_and_each_ansi_batch_is_atomic() {
+        let mut palette = Palette::default();
+        let mut probe = Probe::default();
+        assert!(probe.apply("10;#eeeeee", &mut palette));
+        assert!(probe.apply("11;#111111", &mut palette));
+        assert!(!probe.apply("11;#111111", &mut palette));
+        assert!(probe.apply("11;#ffffff", &mut palette));
+        assert!(probe.apply("10;#000000", &mut palette));
+        assert_eq!(palette.foreground, [0; 3]);
+        assert_eq!(palette.background, [255; 3]);
+        for (batch, expected) in [("#111111", true), ("#111111", false), ("#eeeeee", true)] {
+            let before = palette.colors.clone();
+            for index in 0..15 {
+                assert!(!probe.apply(&format!("4;{index};{batch}"), &mut palette));
+                assert_eq!(palette.colors, before);
+            }
+            assert_eq!(
+                probe.apply(&format!("4;15;{batch}"), &mut palette),
+                expected
+            );
+        }
+        assert!(palette.ansi_known);
+        assert_eq!(palette.colors[..16], [[238; 3]; 16]);
     }
 
     #[test]

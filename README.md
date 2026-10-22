@@ -43,7 +43,8 @@ On first run Sparrow generates default configuration files under `~/.config/spar
 
 Unknown fields in these files, including nested settings, are silently ignored.
 Known fields still undergo type and value validation, and loading does not rewrite existing files.
-The same unknown-field tolerance applies to `mcp.json` and `theme.json`.
+The same unknown-field tolerance applies to `mcp.json`. In `theme.json`, unknown
+roles and root fields are ignored, but color recipe fields are validated.
 
 Example:
 
@@ -85,25 +86,52 @@ recursively and partially over the built-in defaults in
 {
   "colors": {
     "compaction": { "foreground": "#ffffff", "background": "#000000" },
-    "input": { "background": { "lightness": 0.15 } }
+    "input": { "background": { "mix": 0.15 } }
   }
 }
 ```
 
-The built-in theme uses terminal color recipes and the basic 16 ANSI colors
-(`ansi.0`–`ansi.15`), including selected task status text. Each channel can be
-overridden with a `#RRGGBB` string (rendered as explicit RGB), or a recipe object
-with `base` and `lightness`:
+The built-in theme adapts to the terminal's foreground/background and ANSI
+palette rather than assuming a dark background. Tool names/markers, thinking
+headings/content, and expanded thinking/tool borders share `toolName`. This
+role, tool output (`tool`), and unclassified code text (`code`) use
+`terminal.foreground`, matching ordinary message text. Secondary text, including
+title paths/commands (`toolCommand`) and code comments, blends toward its local
+background; panels blend the terminal background toward the foreground.
+
+Each channel accepts an exact `#RRGGBB` string, or a recipe object:
 
 - `base` — `terminal.foreground`, `terminal.background`, `inherit`, or
   `ansi.0`–`ansi.255`.
-- `lightness` — adjustment from `-1` to `1`, inclusive.
+- `mix` — blend amount from `0` to `1` (default `0`). Text blends toward its
+  resolved region background; backgrounds blend toward the terminal foreground.
+  Mixing interpolates sRGB channels, so a small amount remains visible on both
+  black and white backgrounds.
+- `contrast` — minimum foreground contrast ratio, `1`–`21`; `0` disables
+  correction (default `0`). Built-in secondary/semantic text uses `4.5`.
+  Correction adjusts Oklab lightness, retaining chromatic axes where the sRGB
+  gamut allows. Limited palettes choose readable candidates before matching
+  color distance. This is a readability target, not an accessibility guarantee.
 
-Recipe objects also merge partially with the defaults: setting only `lightness`
-keeps the default `base` (as in the `input` background above). Colors derived
-from `terminal.*` or `ansi.*` follow the terminal palette and its fallbacks.
-Besides the text roles, `selected`, `accent`, and `warning` are configurable
-roles. The remaining UI and extended Markdown colors are configurable too:
+Recipe objects merge partially: setting only `mix` keeps the default `base`.
+Explicit hex colors bypass mixing, correction and palette quantization. Inherited
+foreground recipes are resolved against the child's background. Inline styles
+keep inherited backgrounds transparent.
+
+The root `mode` is `auto` by default: until terminal color replies arrive,
+Sparrow keeps default foreground/backgrounds, leaves ANSI semantic colors to the
+terminal, and uses reverse video for selection. `"mode": "light"` or
+`"mode": "dark"` opts into fallback terminal colors and the standard ANSI palette
+when probing is unavailable; actual replies supersede them. On 8/16-color
+terminals, panels keep the default background and selections use reverse video.
+If no palette candidate meets a requested contrast ratio, text falls back to the
+terminal foreground. Terminal colors are re-queried on focus gain and resume;
+changed replies invalidate cached transcript styles. This does not reload the
+user's theme file.
+
+The algorithm identifier is `terminal-relative-v1`. The old `lightness` recipes
+are not supported. Besides `selected`, `accent`, and `warning`, the remaining UI
+and extended Markdown colors are configurable too:
 
 | Elements | Color roles |
 | --- | --- |
@@ -128,8 +156,8 @@ alerts share heading blue; metadata and supporting annotations use gray.
 Tip, warning and caution alerts retain green, yellow and red respectively.
 
 Code highlighting distinguishes numeric literals and other constants from plain
-text (bright yellow), properties and built-ins (cyan), and neutral variables,
-operators and punctuation (light gray). Each category is independently
+text (bright yellow), properties and built-ins (cyan), and variables,
+operators and punctuation (terminal foreground). Each category is independently
 configurable, including backgrounds. Syntax roles inherit from `code` when
 `base` is `inherit`; inherited backgrounds stay transparent. Classification
 depends on the language grammar's scopes, so unclassified tokens use `code`.

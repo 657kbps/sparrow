@@ -370,7 +370,7 @@ pub(super) fn menu_popup(app: &App) -> Rect {
 /// Blank columns added on each side of the toast label.
 const NOTICE_PADDING: usize = 2;
 
-/// The toast is a bright band with dark text at the top right, like a selected menu row.
+/// The toast uses the adaptive selection band at the top right, like a selected menu row.
 ///
 /// The label keeps the middle row; the rows above and below stay blank but for half blocks
 /// painted in the toast background, so the band reads as two rows tall around the text.

@@ -86,13 +86,17 @@ fn delete_key_opens_a_centered_confirmation_for_the_selected_session() {
     // The selected option owns a full-width highlight band like the
     // permission dialog; the unselected one keeps the panel background.
     let (bright, panel) = (
-        ratatui::style::Color::Indexed(15),
+        super::theme::Theme::selected().bg.unwrap(),
         super::theme::Theme::panel().bg.unwrap(),
     );
     let buffer = terminal.backend().buffer();
     let (yes_row, no_row) = (area.y + 6, area.y + 7);
     assert_eq!(buffer[(area.x, yes_row)].bg, bright);
     assert_eq!(buffer[(area.x + area.width - 1, yes_row)].bg, bright);
+    assert_eq!(
+        buffer[(area.x, yes_row)].modifier,
+        super::theme::Theme::selected().add_modifier
+    );
     assert_eq!(buffer[(area.x, no_row)].bg, panel);
 
     // The dialog is modal: list keys do not move the selection behind it.
