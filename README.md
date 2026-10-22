@@ -241,14 +241,14 @@ and Ctrl+P cycling focused. No model catalog needs to be edited:
 }
 ```
 
-Patterns follow pi's common model-scope rules: case-insensitive `provider/modelId`
+Model-scope patterns support case-insensitive `provider/modelId`
 or bare model IDs, partial IDs/names (one preferred alias or latest dated model),
 and `*`, `?`, `[]` globs. `**` can span slashes in model IDs. A suffix such as
 `:high` sets the thinking level when that model is selected. Patterns retain
 configuration order, and the first match wins for duplicates. Use a glob such as
 `openai-codex/gpt-5.*` to select multiple matching models.
 
-An omitted/empty array means all available models. Like pi, unmatched patterns
+An omitted/empty array means all available models. Unmatched patterns
 produce log warnings; if no pattern matches, cycling remains unrestricted.
 Invalid glob syntax rejects configuration loading/reloading. Cycling still checks
 provider credentials. New sessions keep the configured default if it is in scope,
@@ -313,25 +313,26 @@ unsupported-capability response permits `auto` to fall back; authentication,
 network, malformed and incomplete responses do not. Native checkpoints are bound
 to the model, endpoint and account; switch back or rewind before the checkpoint
 when changing sources. Adapter/protocol tests use mocks; live account/model
-availability has not been verified. See [implementation and limitations](docs/codex-compaction-implementation.md).
+availability has not been verified. See [model integration](docs/rig-migration.md) and
+[session storage](docs/session-storage.md) for implementation details and limitations.
 
 ### Prompt cache hit rate
 
 After cache activity, the input status shows the latest usable assistant request's
-cache hit rate next to its context usage, for example `0.0%/272K · 92.1%`. This
-follows pi's footer calculation: cached input tokens divided by **all input tokens**,
+cache hit rate next to its context usage, for example `0.0%/272K · 92.1%`. The rate
+is cached input tokens divided by **all input tokens**,
 not output tokens or a session average. Sparrow's input total already includes
 cached tokens, so they are not added twice. Before the conversation starts or
 before cache activity, the extra label is hidden. After cache activity, both a
 measured miss and a missing cache counter with a known positive input total display
-`0.0%`, matching pi. While a newer request has no usable usage (missing usage,
+`0.0%`. While a newer request has no usable usage (missing usage,
 missing input count, or zero input total), the last known rate stays visible; a
 newer valid measurement replaces it. Resumed sessions restore the rate from saved
 usage.
 
 For `openai-codex-responses`, Sparrow pins the outbound `session-id` and
-`x-client-request-id` headers to its session UUID, matching pi's Codex SSE requests
-and the body's `prompt_cache_key`. Rig's distinct `session_id` header is retained
+`x-client-request-id` headers to its session UUID and the body's
+`prompt_cache_key`. Rig's distinct `session_id` header is retained
 with that same stable value instead of its random per-request value. The key
 survives session resume; a new conversation gets a new key. Consistent identity
 headers do not guarantee a hit: cache availability and prefix eligibility still
@@ -625,8 +626,7 @@ but preserve their own thinking/inheritance behavior, as described below.
 
 ### Custom subagent profiles
 
-Create Markdown files in `~/.config/sparrow/agents/`, using YAML frontmatter in
-the style of [pi-subagents](https://github.com/tintinweb/pi-subagents):
+Create Markdown files in `~/.config/sparrow/agents/` with YAML frontmatter:
 
 ```markdown
 ---
@@ -660,7 +660,7 @@ names are rejected. The Markdown body is the agent prompt. `prompt_mode: append`
 (the default) adds it to the inherited workspace instructions; `replace` uses
 the body instead of those instructions, without changing the permission policy.
 Supported frontmatter fields are `name`, `display_name`, `description`, `model`,
-`thinking`, and `prompt_mode`. Other pi-specific settings, including tool or
+`thinking`, and `prompt_mode`. Unsupported settings, including tool or
 permission overrides, are rejected rather than silently ignored.
 
 Profiles load on initialization and `/reload`. A malformed profile aborts the
@@ -744,7 +744,7 @@ Read `scripts/extract.sh` relative to this skill directory.
 Sparrow scans `~/.config/sparrow/skills/` and `~/.agents/skills/`, plus
 `.sparrow/skills/` in the working directory and `.agents/skills/` there and in
 its ancestors up to the git root. Directories holding `SKILL.md` are discovered
-recursively. Like pi-agent, most frontmatter violations only produce warnings;
+recursively. Most frontmatter violations only produce warnings;
 skills without a description are skipped and name collisions keep the first
 skill found.
 
@@ -914,7 +914,7 @@ Three policies: `allow` (auto-approve), `ask` (prompt for confirmation), `deny` 
 
 Reading `~/.config/sparrow/skills/` is allowed by default: it is Sparrow's own instruction root, so it never crosses the `external_directory` boundary and never prompts. Symbolic links only inherit this allowance when their resolved target remains inside that root. A rule naming the directory explicitly can still restrict it, and writes there follow the normal rules.
 
-The rule engine and the shell-command analysis pipeline follow [pi-permission-system](https://github.com/gotgenes/pi-packages/tree/main/packages/pi-permission-system):
+The rule engine and shell-command analysis pipeline use these rules:
 the last matching rule decides, the most restrictive rule wins across surfaces (`deny` > `ask` > `allow`), every command in a shell chain is evaluated on its own, and anything the analyzer cannot prove — an unparseable command, or an indirection wrapper such as `sudo` or `bash -c` — fails closed to `ask` rather than running ungated.
 
 ## Project Structure

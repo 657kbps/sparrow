@@ -167,7 +167,7 @@ pub struct SessionRecord<M, C> {
     pub summary: String,
     #[serde(default)]
     pub first_kept: usize,
-    /// File lists carried cumulatively across compactions (pi's `CompactionDetails`).
+    /// File lists carried cumulatively across compactions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_details: Option<super::compaction::CompactionDetails>,
     /// The last checkpoint is the sole authority; earlier versions support rewind.
@@ -347,7 +347,7 @@ impl Session {
             .or_else(|| boundary.is_none().then_some(0))
     }
     pub fn cache_hit_rate(&self) -> Option<f64> {
-        // Like pi's footer, only show a rate once the session has seen cache
+        // Only show a rate once the session has seen cache
         // activity. The rate belongs to the latest assistant request with
         // usable usage data, not a session average. Keep the last known rate
         // visible while a newer request has not reported usable usage yet.
@@ -1436,7 +1436,7 @@ mod tests {
         assert_eq!(
             session.cache_hit_rate(),
             None,
-            "pi hides the footer rate before cache activity"
+            "the footer rate stays hidden before cache activity"
         );
         session
             .messages
@@ -1478,7 +1478,7 @@ mod tests {
         assert_eq!(
             session.cache_hit_rate(),
             Some(0.0),
-            "pi defaults a missing cache counter to zero when input is known"
+            "a missing cache counter defaults to zero when input is known"
         );
         session
             .messages

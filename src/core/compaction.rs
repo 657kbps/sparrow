@@ -1,7 +1,7 @@
 //! Codex-style policy and durable replacement history, independent of IO.
 //! Behavior baseline: openai/codex 31434401fa3cd111866acdc1bba2a73b561f53d5.
 //! Retention/truncation adapted for Sparrow; copyright 2025 OpenAI, Apache-2.0.
-//! See assets/licenses/codex-LICENSE and docs/codex-compaction-implementation.md.
+//! See assets/licenses/codex-LICENSE and docs/rig-migration.md.
 
 use super::{
     config::{CompactionConfig, CompactionMode, Model, Provider, Selection},
@@ -17,7 +17,7 @@ pub const SUMMARY_SUFFIX: &str = "\n</summary>";
 pub const LOCAL_USER_TOKENS: u64 = 20_000;
 pub const REMOTE_USER_TOKENS: u64 = 64_000;
 
-/// Read-only compatibility with pi-era session file lists.
+/// Read-only file lists retained in session metadata.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionDetails {

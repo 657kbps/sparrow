@@ -1,10 +1,8 @@
 //! Turning a tool call into the ordered gate decisions the service runs.
 //!
-//! Mirrors pi-permission-system's `src/handlers/gates/tool-call-gate-pipeline.ts`
-//! and the input normalizers of `src/access-intent/`: the cross-cutting `path`
-//! gate, the
-//! `external_directory` boundary gate, the two bash gates, and the per-tool
-//! surface gate, in that order.
+//! Tool inputs project onto cross-cutting `path` and `external_directory`
+//! gates, bash command/path gates, and per-tool surface gates. Denials are
+//! ordered first before the service asks for any approvals.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};

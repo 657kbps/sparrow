@@ -1,9 +1,7 @@
 //! Path values and their policy representations.
 //!
-//! Mirrors pi-permission-system's `src/access-intent/access-path.ts` and
-//! `src/access-intent/path-normalization.ts`: a path carries a lexical form (for
-//! display and session patterns), the set of
-//! aliases rules are matched against (lexical ∪ cwd-relative ∪ as-typed ∪
+//! A path carries a lexical form (for display and session patterns), the set
+//! of aliases rules are matched against (lexical ∪ cwd-relative ∪ as-typed ∪
 //! canonical), and a canonical boundary form used for containment decisions.
 
 use std::path::{Component, Path, PathBuf};

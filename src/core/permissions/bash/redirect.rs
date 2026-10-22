@@ -1,7 +1,4 @@
 //! Reading a redirect node: its operator, its target, and what it proves.
-//!
-//! Mirrors pi-permission-system's `src/access-intent/bash/redirect-analysis.ts`
-//! and the parse-health questions that module asks.
 
 use tree_sitter::Node;
 

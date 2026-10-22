@@ -3,8 +3,8 @@
 //! transport boundary, before shortcuts or the editor see them. One EventStream
 //! remains the sole input owner; probing must never read /dev/tty separately.
 //!
-//! As in pi-agent 1.x's StdinBuffer, only recognized color-reply headers are
-//! protected indefinitely from timeout. A real Alt+] or Escape still recovers.
+//! Only recognized color-reply headers are protected indefinitely from timeout.
+//! A real Alt+] or Escape still recovers.
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::time::{Duration, Instant};
 

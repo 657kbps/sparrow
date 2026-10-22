@@ -1,5 +1,5 @@
-//! Agent Skills (https://agentskills.io/specification) discovered and loaded
-//! the way pi-agent does it: only names, descriptions and locations reach the
+//! Agent Skills (https://agentskills.io/specification) discovered on disk.
+//! Only names, descriptions and locations reach the
 //! system prompt, and the full instructions load on demand through
 //! `/skill:<name>` or a plain `read` of the listed `SKILL.md`.
 //!
@@ -12,7 +12,7 @@
 //!   repository)
 //!
 //! A skill is a directory holding `SKILL.md`; standalone Markdown files declare
-//! themselves through skill frontmatter. Validation is lenient like pi's:
+//! themselves through skill frontmatter. Validation is lenient:
 //! cosmetic violations warn but still load, while missing descriptions and
 //! malformed `SKILL.md` files are skipped with a warning. Name collisions keep
 //! the first discovered skill and warn.
@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Prefix of the explicit activation command, as in pi's `/skill:name`.
+/// Prefix of the explicit `/skill:name` activation command.
 pub const COMMAND: &str = "/skill:";
 
 /// The user-level skill root beside the configuration. The permission system
@@ -138,7 +138,7 @@ impl Discovery {
     }
 
     /// `/skill:<name> [request]` loads a skill's instructions and appends the
-    /// trailing request as a user message (`User: <args>`, as in pi). Returns
+    /// trailing request as a user message (`User: <args>`). Returns
     /// `None` when the text is not a skill command. A command naming no
     /// installed skill never fails the turn: the model is told which skill is
     /// missing and which ones exist, so it can carry on with the request.
@@ -188,8 +188,7 @@ fn escape(text: &str) -> String {
 }
 
 /// Scans every skill location in discovery order. User skills load before
-/// project skills, and the first skill of a name wins a collision, matching
-/// pi's "keep the first discovered skill" rule.
+/// project skills, and the first skill of a name wins a collision.
 pub async fn load(home: &Path, cwd: &Path) -> Discovery {
     let mut discovery = Discovery::default();
     let mut budget = MAX_DIRECTORIES;
@@ -484,8 +483,8 @@ fn parse(text: &str) -> (Parsed, Vec<String>) {
     (parsed, warnings)
 }
 
-/// Why a skill name breaks the Agent Skills rules, if it does. pi warns about
-/// these but loads the skill anyway.
+/// Why a skill name breaks the Agent Skills rules, if it does. Name violations
+/// produce warnings without preventing the skill from loading.
 fn name_problem(name: &str) -> Option<&'static str> {
     if name.is_empty() || name.chars().count() > 64 {
         return Some("must be 1-64 characters");

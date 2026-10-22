@@ -1,7 +1,6 @@
 //! Wrapper interpretation for a bash command unit: what kind of wrapper it is,
 //! what it actually runs, and whether its floor still has a reason to hold.
 //!
-//! Mirrors pi-permission-system's `src/access-intent/bash/wrapper-analysis.ts`.
 //! `cd` is deliberately not a wrapper: it is a shell builtin whose target is
 //! folded into the effective working directory by the path projection.
 

@@ -1,9 +1,7 @@
 //! What a command word or redirect operator proves about a path's direction.
 //!
-//! Mirrors pi-permission-system's `src/access-intent/bash/command-effects.ts`,
-//! `src/access-intent/bash/sed-invocation.ts`, and
-//! `src/access-intent/bash/awk-invocation.ts`: a frozen roster of structurally
-//! read-only commands, the option guards that withdraw a guarded word's claim,
+//! A fixed roster of structurally read-only commands, the option guards
+//! that withdraw a guarded word's claim,
 //! and the redirect operator table.
 
 use super::text::Word;

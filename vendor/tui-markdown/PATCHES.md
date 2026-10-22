@@ -21,9 +21,8 @@ sparrow 传入的是启动时构建一次、进程内共享的语法集，所以
 - `src/renderer/table.rs`：`TableBuilder::render` 在表体每行之后插入一条与表头相同的分隔线
   （`SEPARATOR`，原 `HEADER_SEPARATOR`），最后一行以底边框结束，不重复画线；同一逻辑行的
   折行内容保持在同一行块内。
-- 参考 pi-agent（pi-tui）的 `renderTable`：它同样在除最后一行外的每条表体行后插入
-  `separatorLine`。sparrow 沿用本地 `StyleSheet::table_border` 给分隔线着色，与表头分隔线
-  和边框一致。
+- 表体逻辑行之间使用统一分隔线。sparrow 沿用本地 `StyleSheet::table_border` 给分隔线
+  着色，与表头分隔线和边框一致。
 
 ## 重新同步上游
 

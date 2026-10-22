@@ -1,9 +1,6 @@
 //! Flat-config normalization: turn the `permission` document into a flat
 //! `Ruleset`, expanding the bare `path` / `external_directory` sugar keys into
 //! their directional members.
-//!
-//! Mirrors pi-permission-system's `src/policy/normalize.ts` and
-//! `src/policy/synthesize.ts`.
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;

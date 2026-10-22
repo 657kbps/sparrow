@@ -86,8 +86,8 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
         }
         _ => {}
     }
-    // One physical wheel movement may produce several terminal reports. Like pi's
-    // fullscreen viewport, move the step per report without multiplying or accelerating:
+    // One physical wheel movement may produce several terminal reports. Move
+    // the step per report without multiplying or accelerating:
     // one row, except where a whole notch arrives as a single report (see `wheel_lines`).
     let delta: i16 = match mouse.kind {
         MouseEventKind::ScrollUp => 1,

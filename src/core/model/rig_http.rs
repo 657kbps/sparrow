@@ -40,8 +40,8 @@ impl TimedClient {
         }
     }
 
-    /// Pin Codex conversation identity to the body's prompt-cache key. Match
-    /// pi's stable `session-id` and `x-client-request-id` headers, while retaining
+    /// Pin Codex conversation identity to the body's prompt-cache key using
+    /// stable `session-id` and `x-client-request-id` headers, while retaining
     /// Rig's `session_id` spelling with the same value. The backend may use more
     /// than the body key for cache routing. Only Codex clients enable this;
     /// requests without Rig's session header are left alone.
@@ -51,7 +51,7 @@ impl TimedClient {
     }
 }
 
-/// Replace Rig's rotating identity and add pi's stable Codex headers. HTTP
+/// Replace Rig's rotating identity and add stable Codex headers. HTTP
 /// header names `session_id` and `session-id` are distinct, not aliases.
 fn pin_session<T>(request: &mut Request<T>, session: Option<&HeaderValue>) {
     if let Some(session) = session

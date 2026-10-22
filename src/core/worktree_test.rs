@@ -276,7 +276,7 @@ async fn successful_switch_preserves_dirty_original_and_uses_new_tools_and_histo
     wait_idle(&service).await;
     assert_eq!(super::state(&service).await.error, None);
     let summary_request = mock.requests.lock().await.last().unwrap().clone();
-    // pi summarizes the serialized messages only; the switched workspace lives in
+    // Summarize the serialized messages only; the switched workspace lives in
     // the system prompt, which the next model request carries (asserted above).
     assert!(summary_request.get("tools").is_none());
     assert!(!summary_request.to_string().contains("/worktree   "));

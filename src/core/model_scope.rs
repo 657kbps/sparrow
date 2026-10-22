@@ -1,4 +1,4 @@
-//! Pi-style model patterns for startup defaults and Ctrl+P cycling.
+//! Model-scope patterns for startup defaults and Ctrl+P cycling.
 //! The full catalog is retained: scopes do not remove auxiliary or resumed models.
 use super::config::{Config, Model, Models, Selection};
 use crate::logging::{Level, log};
@@ -166,7 +166,7 @@ pub(super) fn resolve(models: &Models, config: &Config) -> Result<Vec<Selection>
             }
         }
     }
-    // Like pi, omitted/empty patterns and scopes with no matches leave cycling
+    // Omitted/empty patterns and scopes with no matches leave cycling
     // unrestricted. No-match warnings distinguish a typo from an empty setting.
     Ok(selected)
 }

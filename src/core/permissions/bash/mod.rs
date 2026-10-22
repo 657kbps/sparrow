@@ -1,7 +1,5 @@
 //! The bash analysis pipeline: one parse, three slices, one verdict fold.
 //!
-//! Mirrors pi-permission-system's `src/access-intent/bash/program.ts` and
-//! `src/handlers/gates/bash-command.ts`.
 //! Parsing is the expensive step, so a `BashProgram` performs it once and
 //! eagerly resolves the command units, the external paths, and the path-rule
 //! candidates so the gates cannot disagree about what the command says.

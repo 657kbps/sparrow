@@ -1,7 +1,6 @@
 //! Command-unit enumeration: the bash command-pattern surface's view of a
 //! parsed program.
 //!
-//! Mirrors pi-permission-system's `src/access-intent/bash/command-enumeration.ts`.
 //! Every `command` node is emitted whole, nested executions are emitted *in
 //! addition* to their enclosing command (never-weaker), and a unit the parser
 //! could not resolve is marked so its decision can be floored to `ask`.

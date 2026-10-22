@@ -434,7 +434,7 @@ async fn authentication_timeout_and_cancellation_leave_locked_cache_unchanged() 
 }
 
 /// Codex identity headers must match the body's `prompt_cache_key`, including
-/// pi's `session-id` and `x-client-request-id` as well as Rig's `session_id`.
+/// `session-id` and `x-client-request-id` as well as Rig's `session_id`.
 #[tokio::test]
 async fn chatgpt_requests_pin_one_prompt_cache_scope_per_conversation() {
     let home = tempfile::tempdir().unwrap();

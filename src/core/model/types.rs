@@ -83,9 +83,8 @@ pub struct Usage {
     pub reasoning_tokens: Option<u64>,
 }
 impl Usage {
-    /// Input totals in Sparrow already include cached tokens (unlike pi's
-    /// separate input/cacheRead buckets). Return a percentage, not a fraction.
-    /// Like pi, missing cache counters default to zero when input is known;
+    /// Input totals already include cached tokens. Return a percentage, not a
+    /// fraction. Missing cache counters default to zero when input is known;
     /// missing/zero input still has no measurable rate. Keep raw Options intact.
     pub fn cache_hit_rate(&self) -> Option<f64> {
         let input = self.input_tokens?;

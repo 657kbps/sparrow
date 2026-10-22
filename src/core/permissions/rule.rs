@@ -1,8 +1,7 @@
 //! Pure permission evaluation: rules, rulesets, and most-restrictive resolution.
 //!
-//! Mirrors pi-permission-system's `src/policy/rule.ts` and
-//! `src/policy/restrictiveness.ts`: every config entry, session approval, and
-//! synthesized default normalizes into one flat `Rule` list, and `evaluate`
+//! Every config entry, session approval, and synthesized default normalizes
+//! into one flat `Rule` list, and `evaluate`
 //! scans that list from the end so the last matching rule wins.
 
 use std::path::Path;
@@ -300,8 +299,7 @@ pub fn expand_home(pattern: &str, home: &Path) -> String {
 /// Wildcard match: `*` matches any run of characters, `?` exactly one.
 ///
 /// A pattern ending in `" *"` also matches the bare prefix, so `git *` matches
-/// `git` as well as `git status` - the same trailing-argument rule
-/// pi-permission-system applies.
+/// `git` as well as `git status`.
 pub fn pattern_matches(pattern: &str, value: &str, home: &Path) -> bool {
     let expanded = expand_home(pattern, home);
     let pattern: Vec<char> = expanded.chars().collect();

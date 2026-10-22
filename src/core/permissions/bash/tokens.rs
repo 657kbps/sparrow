@@ -1,7 +1,6 @@
 //! Path-token collection from a parsed bash program.
 //!
-//! Mirrors pi-permission-system's `src/access-intent/bash/token-collection.ts`:
-//! which argument positions name filesystem paths, what direction each position
+//! Which argument positions name filesystem paths, what direction each position
 //! proves, and which leading positionals of a pattern-first command are patterns
 //! rather than paths.
 

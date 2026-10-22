@@ -1,5 +1,5 @@
-//! User-owned subagent profiles: Markdown prompts with YAML frontmatter, as in
-//! pi-subagents. Unknown fields fail explicitly; unsupported tool/security
+//! User-owned subagent profiles: Markdown prompts with YAML frontmatter.
+//! Unknown fields fail explicitly; unsupported tool/security
 //! settings must not silently turn into an unrestricted agent.
 use super::config::{Config, Models, Selection};
 use anyhow::{Context, Result, ensure};

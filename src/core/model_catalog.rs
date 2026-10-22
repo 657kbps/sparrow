@@ -45,7 +45,7 @@ fn normalize(value: &Value) -> Result<Model> {
             model[key] = value.clone();
         }
     }
-    // Pi's map overrides standard levels. null disables a level; "none" maps
+    // The catalog map overrides standard levels. null disables a level; "none" maps
     // to Sparrow's protocol-neutral "off". Extended levels need explicit opt-in.
     let mut mapping = json!({});
     if value["reasoning"] == true {

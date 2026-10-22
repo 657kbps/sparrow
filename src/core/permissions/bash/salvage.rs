@@ -1,7 +1,6 @@
 //! Partial-parse recovery: re-parse the innermost regions the primary parse
 //! could not resolve, so a command the grammar dropped is still gated.
 //!
-//! Mirrors pi-permission-system's `src/access-intent/bash/unresolved-salvage.ts`.
 //! Salvaging is purely additive: a caller enumerates the recovered roots *in
 //! addition to* the primary one, so the result can only ever be more
 //! restrictive.

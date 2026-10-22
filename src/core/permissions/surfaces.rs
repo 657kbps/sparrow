@@ -1,8 +1,6 @@
 //! The surface vocabulary: path-bearing tools, the directional capability
 //! axis, and the family/member relation that lets a bare `path` or
 //! `external_directory` query fold over its two directions.
-//!
-//! Mirrors pi-permission-system's `src/access-intent/path-surfaces.ts`.
 
 /// File tools that only read - never write - the filesystem.
 pub const READ_ONLY_PATH_BEARING_TOOLS: [&str; 1] = ["read"];
@@ -10,7 +8,7 @@ pub const READ_ONLY_PATH_BEARING_TOOLS: [&str; 1] = ["read"];
 /// The two surface families that carry the read/write capability axis.
 const DIRECTIONAL_FAMILIES: [&str; 2] = ["path", "external_directory"];
 
-/// The capability suffixes, in pi-permission-system's normative order.
+/// The capability suffixes, in read/write order.
 pub const CAPABILITY_SUFFIXES: [&str; 2] = ["_read", "_write"];
 
 /// A filesystem effect an access can have.

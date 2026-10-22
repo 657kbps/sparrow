@@ -31,7 +31,7 @@ async fn automatic_compaction_and_output_budget_use_measured_input_after_resume(
         let selection = models.default_selection(&config).unwrap();
         let provider = &models.providers["test"];
         let mut saved = Session::new(home.path(), &selection, String::new());
-        // pi needs a cut point before the oversized prompt: a kept suffix that
+        // A cut point is needed before the oversized prompt: a kept suffix that
         // starts at the first message cannot be summarized.
         saved.messages.push(Message::user("start".into()));
         saved.messages.push(Message {

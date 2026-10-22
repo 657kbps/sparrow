@@ -1,6 +1,5 @@
 //! The nested execution contexts a shell program really runs.
 //!
-//! Mirrors pi-permission-system's `src/access-intent/bash/nested-execution.ts`.
 //! One vocabulary is shared by the command surface and the path surface so the
 //! two cannot disagree about what counts as a nested execution.
 

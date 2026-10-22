@@ -1,7 +1,6 @@
 //! Reading argument nodes as the shell expands them.
 //!
-//! Mirrors pi-permission-system's `src/access-intent/bash/node-text.ts`: the
-//! node-type vocabulary, the string the program receives after quote removal,
+//! The node-type vocabulary, the string the program receives after quote removal,
 //! and whether that string is knowable at all.
 
 use tree_sitter::Node;
@@ -21,7 +20,7 @@ pub const COMMAND_PREFIX_TYPES: [&str; 2] = ["command_name", "variable_assignmen
 #[derive(Clone, Debug)]
 pub struct Shell {
     /// Where a bare `$HOME` points. A program that rebinds `HOME` is not
-    /// modelled; pi-permission-system declines those tokens instead.
+    /// modelled; such tokens cannot establish a resolved path.
     pub home: String,
     pub pwd: String,
 }
@@ -121,9 +120,8 @@ pub fn text_of(node: Node<'_>, source: &str, shell: &Shell) -> String {
 /// The name a plain `$NAME` / `${NAME}` reference names, or `None` when the
 /// node is not a plain reference or the name is one no proof can resolve.
 ///
-/// The resolvable set is closed at `HOME` and `PWD`;
-/// pi-permission-system closes it at the same two names, so `${NAME:-x}` and
-/// every other expansion stays computed.
+/// Only plain `HOME` and `PWD` references are resolvable; `${NAME:-x}` and
+/// every other expansion stay computed.
 fn referenced_name(node: Node<'_>, source: &str) -> Option<String> {
     if node.kind() == "expansion" && node.named_child_count() != 1 {
         return None;

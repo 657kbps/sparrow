@@ -1,9 +1,6 @@
 //! The effective working directory projection: which filesystem paths a bash
 //! program references, and in which direction.
 //!
-//! Mirrors pi-permission-system's `src/access-intent/bash/bash-path-resolver.ts`
-//! plus the token classifiers of `src/access-intent/bash/token-classification.ts`.
-//!
 //! The effective directory is stateful: it starts at the working directory, each
 //! current-shell
 //! `cd <literal>` folds into it for following commands, and a `cd` inside a
@@ -673,7 +670,7 @@ mod tests {
 
     #[test]
     fn chained_cds_fold_in_order() {
-        // From pi-permission-system: `cd nested/deep && cd .. && cat ../../etc/passwd`
+        // Track each directory change in `cd nested/deep && cd .. && cat ../../etc/passwd`.
         // runs the read from `cwd/nested`, not from `cwd` and not from
         // `cwd/nested/deep`.
         let root = tempfile::tempdir().unwrap();

@@ -1068,8 +1068,7 @@ async fn prompt_and_wait(service: &Service, text: &str) {
     wait_idle(service).await;
     assert_eq!(state(service).await.error, None);
 }
-/// pi's own tests lower the recent-token budget so a small conversation still
-/// has something to summarize (a split turn keeps its assistant reply).
+/// Configure a small recent-token budget for the short-compaction fixtures.
 async fn allow_short_compaction(service: &Service, home: &std::path::Path) {
     let file = home.join(".config/sparrow/config.json");
     let mut config: Value = serde_json::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
@@ -1388,8 +1387,7 @@ async fn manual_compaction_ignores_automatic_settings_and_preserves_saved_histor
     let file = home.path().join(".config/sparrow/config.json");
     let mut config: Value = serde_json::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
     config["compaction"]["enabled"] = json!(false);
-    // pi's manual compaction still needs a cut point; a small kept suffix keeps
-    // the whole conversation otherwise.
+    // Use a small recent-token budget in this manual-compaction fixture.
     config["compaction"]["keepRecentTokens"] = json!(1);
     tokio::fs::write(&file, serde_json::to_vec(&config).unwrap())
         .await
