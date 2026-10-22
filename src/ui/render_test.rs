@@ -521,6 +521,55 @@ fn newline_after_wrapped_input_preserves_all_rows() {
 }
 
 #[test]
+fn wrap_point_caret_gets_its_own_row_instead_of_disappearing() {
+    let mut app = app();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    terminal.backend_mut().assert_cursor_position((2, 19));
+
+    // The editor keeps its horizontal padding: 80 columns leave 76 for text.
+    app.editor.insert_str("X".repeat(75));
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    terminal.backend_mut().assert_cursor_position((77, 19));
+
+    // A row filled exactly leaves the caret no cell of its own. The panel grows
+    // one row and the caret is drawn on it, where the next glyph will wrap:
+    // losing it instead moves the input method's candidate window to the parked
+    // cursor in the terminal corner.
+    app.editor.insert_str("X");
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    terminal.backend_mut().assert_cursor_position((2, 19));
+    assert_eq!(terminal.backend().buffer()[(77, 18)].symbol(), "X");
+    let caret = &terminal.backend().buffer()[(2, 19)];
+    assert_eq!(caret.symbol(), " ");
+    assert!(caret.modifier.contains(Modifier::REVERSED));
+
+    // The next glyph wraps into that row, and the caret follows it.
+    app.editor.insert_str("X");
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    terminal.backend_mut().assert_cursor_position((3, 19));
+
+    // A line filling the row keeps its caret after the last glyph on the next row.
+    app.editor = crate::ui::input::draft();
+    app.editor.insert_str("X".repeat(76));
+    app.editor.insert_newline();
+    app.editor.insert_str("second");
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(terminal.backend().buffer()[(77, 18)].symbol(), "X");
+    terminal.backend_mut().assert_cursor_position((8, 19));
+}
+
+#[test]
 fn hardware_cursor_handles_empty_input_wide_glyph_wrapping_and_resize() {
     use ratatui_textarea::CursorMove;
     let mut app = app();

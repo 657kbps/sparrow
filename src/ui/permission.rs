@@ -539,7 +539,7 @@ impl PermissionLayout {
                 Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(parts[2]);
             frame.render_widget(Paragraph::new("Reason").style(Theme::muted()), rows[0]);
             frame.render_widget(reason, rows[1]);
-            input::cursor_position(frame, rows[1])
+            input::cursor_position(reason, rows[1])
         } else {
             let selected = CHOICES
                 .iter()

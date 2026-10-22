@@ -93,7 +93,11 @@ impl InputLayout {
             let editor = app.editor.area_mut();
             configure_editor(editor);
             draw_editor(frame, editor, self.editor, self.content_rows);
-            cursor_position(frame, self.editor)
+            let cursor = cursor_position(editor, self.editor);
+            if let Some(position) = cursor {
+                draw_caret(frame, position);
+            }
+            cursor
         };
         draw_edge(frame, self.edge, "▀");
         draw_status(frame, app, self.status);
@@ -144,7 +148,7 @@ pub(super) fn editor() -> TextArea<'static> {
 
 fn configure_editor(area: &mut TextArea<'_>) {
     area.set_style(Theme::panel());
-    area.set_cursor_style(Theme::panel().add_modifier(Modifier::REVERSED));
+    area.set_cursor_style(caret_style());
     area.set_cursor_line_style(Theme::panel());
     area.set_placeholder_style(Theme::muted());
     // Resolve both selection channels together; reverse terminal defaults when
@@ -158,28 +162,84 @@ fn configure_editor(area: &mut TextArea<'_>) {
 }
 
 pub(super) fn editor_rows(editor: &TextArea<'_>, width: u16) -> usize {
-    let width = usize::from(width.saturating_sub(HORIZONTAL_PADDING * 2).max(1));
-    // Match TextArea's Glyph wrapping, not Paragraph's word wrapping, which can discard
-    // spaces. Count each grapheme intact and expand tabs from the start of its visual row.
-    editor
-        .lines()
-        .iter()
-        .map(|text| {
-            let mut rows = 1;
-            let mut column = 0;
-            let mut has_grapheme = false;
-            for grapheme in text.graphemes(true) {
-                let mut next = editor_column(grapheme, column, editor.tab_length());
-                if has_grapheme && next > width {
-                    rows += 1;
-                    next = editor_column(grapheme, 0, editor.tab_length());
-                }
-                column = next;
-                has_grapheme = true;
+    let text = text_area_of(width);
+    let wrapped = wrapped_rows(editor, text);
+    // A caret at the wrap point has no cell of its own in the row it follows.
+    // Show it at the start of the next row, reserving that row before the next
+    // glyph wraps into it, so the panel never grows twice for one line.
+    if wrapped.caret_col >= text {
+        wrapped.rows.max(wrapped.caret_row + 2)
+    } else {
+        wrapped.rows
+    }
+}
+
+/// Columns the editor wraps text at, from the width of the panel row it fills.
+fn text_area_of(width: u16) -> usize {
+    usize::from(width.saturating_sub(HORIZONTAL_PADDING * 2).max(1))
+}
+
+/// Wrapped rows of the whole text, and the caret's row and column within them.
+struct Wrapped {
+    rows: usize,
+    caret_row: usize,
+    caret_col: usize,
+}
+
+/// Count rows like `TextArea`'s Glyph wrapping, not Paragraph's word wrapping, which can
+/// discard spaces. Each grapheme is measured intact and tabs expand from the start of their
+/// visual row. The caret is tracked in the same walk, so the layout and the caret agree
+/// even before the widget has rendered the text at a new width.
+fn wrapped_rows(editor: &TextArea<'_>, width: usize) -> Wrapped {
+    let cursor = editor.cursor();
+    let (cursor_line, cursor_chars) = (cursor.0, cursor.1);
+    let mut wrapped = Wrapped {
+        rows: 0,
+        caret_row: 0,
+        caret_col: 0,
+    };
+    for (index, text) in editor.lines().iter().enumerate() {
+        let mut rows = 0;
+        let mut column = 0;
+        let mut has_grapheme = false;
+        let mut chars = 0;
+        let mut caret = None;
+        for grapheme in text.graphemes(true) {
+            if index == cursor_line && caret.is_none() && chars >= cursor_chars {
+                caret = Some((rows, column));
             }
-            rows
-        })
-        .sum()
+            let mut next = editor_column(grapheme, column, editor.tab_length());
+            if has_grapheme && next > width {
+                rows += 1;
+                next = editor_column(grapheme, 0, editor.tab_length());
+            }
+            column = next;
+            has_grapheme = true;
+            chars += grapheme.chars().count();
+        }
+        if index == cursor_line && caret.is_none() {
+            caret = Some((rows, column));
+        }
+        if let Some((row, col)) = caret {
+            wrapped.caret_row = wrapped.rows + row;
+            wrapped.caret_col = col;
+        }
+        wrapped.rows += rows + 1;
+    }
+    wrapped
+}
+
+/// The caret cell, filled in when the editor left it empty.
+fn draw_caret(frame: &mut Frame, position: Position) {
+    let cell = &mut frame.buffer_mut()[position];
+    // A cell holding text is already marked by the editor's own cursor style.
+    if cell.symbol() == " " {
+        cell.set_style(caret_style());
+    }
+}
+
+fn caret_style() -> ratatui::style::Style {
+    Theme::panel().add_modifier(Modifier::REVERSED)
 }
 
 fn editor_column(text: &str, start: usize, tab_length: u8) -> usize {
@@ -210,7 +270,7 @@ pub(super) fn editor_height(terminal_height: u16, rows: usize) -> u16 {
 /// viewport pulled back when the top row sits past the last content row.
 fn draw_editor(frame: &mut Frame, editor: &mut TextArea<'_>, area: Rect, rows: usize) {
     frame.render_widget(&*editor, area);
-    let Some(mut overshoot) = scroll_overshoot(frame, editor, area, rows) else {
+    let Some(mut overshoot) = scroll_overshoot(editor, area, rows) else {
         return;
     };
     // Shifting the text up leaves the cells the first pass wrote below the new line ends, so
@@ -237,18 +297,13 @@ fn clear_area(frame: &mut Frame, area: Rect) {
 ///
 /// The result is capped at how far the viewport can move up while keeping the cursor on the row
 /// where it was drawn.
-fn scroll_overshoot(
-    frame: &mut Frame,
-    editor: &TextArea<'_>,
-    area: Rect,
-    rows: usize,
-) -> Option<usize> {
-    let cursor = cursor_position(frame, area)?;
-    let drawn = usize::from(cursor.y.saturating_sub(area.y));
-    let top = editor.screen_cursor().row.saturating_sub(drawn);
-    let last_top = rows.saturating_sub(usize::from(area.height));
-    let limit = usize::from(area.height.saturating_sub(1)).saturating_sub(drawn);
-    Some(top.saturating_sub(last_top).min(limit)).filter(|overshoot| *overshoot > 0)
+fn scroll_overshoot(editor: &TextArea<'_>, area: Rect, rows: usize) -> Option<usize> {
+    let text = text_area(editor, area)?;
+    let (top, _) = editor.scroll_offset();
+    let drawn = editor.screen_cursor().row.saturating_sub(usize::from(top));
+    let last_top = rows.saturating_sub(usize::from(text.height));
+    let limit = usize::from(text.height.saturating_sub(1)).saturating_sub(drawn);
+    Some(usize::from(top).saturating_sub(last_top).min(limit)).filter(|overshoot| *overshoot > 0)
 }
 
 /// Half-block row blending one panel edge into the surface beyond it. `▀` fills
@@ -349,18 +404,44 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-pub(super) fn cursor_position(frame: &mut Frame, area: Rect) -> Option<Position> {
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            if frame.buffer_mut()[(x, y)]
-                .modifier
-                .contains(Modifier::REVERSED)
-            {
-                return Some(Position::new(x, y));
-            }
-        }
+/// Cells the editor draws text into, inside its block borders and padding.
+fn text_area(editor: &TextArea<'_>, area: Rect) -> Option<Rect> {
+    let inner = editor.block().map_or(area, |block| block.inner(area));
+    (!inner.is_empty()).then_some(inner)
+}
+
+/// Screen cell of the editor's cursor.
+///
+/// The cell cannot be found by scanning the drawn buffer: `TextArea` keeps the
+/// caret one column past a row that a glyph exactly fills, and the paragraph
+/// clips that column. Reading the widget's own scroll offset and cursor keeps
+/// the hardware cursor, and the input method's candidate window placed at it,
+/// on the input line instead of losing it.
+pub(super) fn cursor_position(editor: &TextArea<'_>, area: Rect) -> Option<Position> {
+    let text = text_area(editor, area)?;
+    let (top_row, top_col) = editor.scroll_offset();
+    let cursor = editor.screen_cursor();
+    let row = cursor.row.saturating_sub(usize::from(top_row));
+    if row >= usize::from(text.height) {
+        return None;
     }
-    None
+    let col = cursor.col.saturating_sub(usize::from(top_col));
+    let row = u16::try_from(row).unwrap_or(u16::MAX);
+    if col >= usize::from(text.width) {
+        // The caret sits one column past a row that a glyph exactly fills, so
+        // it belongs at the start of the row below. A viewport showing no row
+        // below leaves only the last column of its own row.
+        return Some(if row + 1 < text.height {
+            Position::new(text.x, text.y + row + 1)
+        } else {
+            Position::new(text.right() - 1, text.y + row)
+        });
+    }
+    Some(Position::new(
+        text.x
+            .saturating_add(u16::try_from(col).unwrap_or(u16::MAX)),
+        text.y.saturating_add(row),
+    ))
 }
 
 fn token_count(tokens: u64) -> String {
@@ -402,9 +483,18 @@ mod tests {
                     let area = Rect::new(0, 0, width, 24);
                     let mut buffer = Buffer::empty(area);
                     (&editor).render(area, &mut buffer);
+                    let wrapped = wrapped_rows(&editor, text_area_of(width));
+                    assert_eq!(
+                        wrapped.rows,
+                        editor.screen_cursor().row + 1,
+                        "text={text:?}, width={width}, tab_length={tab_length}",
+                    );
+                    // A caret with no cell of its own at the wrap point reserves
+                    // the row it moves to.
+                    let reserved = usize::from(wrapped.caret_col >= text_area_of(width));
                     assert_eq!(
                         editor_rows(&editor, width),
-                        editor.screen_cursor().row + 1,
+                        wrapped.rows + reserved,
                         "text={text:?}, width={width}, tab_length={tab_length}",
                     );
                 }
