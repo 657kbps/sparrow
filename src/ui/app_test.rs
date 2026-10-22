@@ -354,7 +354,7 @@ fn submits_once_preserves_failed_drafts_and_clears_acknowledged_input() {
     app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     app.update(Update::State(state()));
     assert!(app.pending_prompt);
-    assert_eq!(app.editor.lines().join("\n"), "hello\nworld");
+    assert_eq!(app.editor.lines().join("\n"), "");
     app.update(Update::Applied(Action::Prompt, state()));
     assert_eq!(app.editor.lines().join("\n"), "");
 }
@@ -526,7 +526,8 @@ fn long_pastes_collapse_in_the_editor_and_expand_when_submitted() {
     assert_eq!(app.editor.lines().join("\n"), "[paste #1 +12 lines]");
     app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(prompt) if prompt == text));
-    // A rejected prompt keeps its marker and expands again on the next submission.
+    assert_eq!(app.editor.lines().join("\n"), "");
+    // A rejected prompt restores its marker and expands again on the next submission.
     app.update(Update::Error(
         Some(Action::Prompt),
         "network unavailable".into(),

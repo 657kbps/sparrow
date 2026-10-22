@@ -181,7 +181,7 @@ async fn enter_completes_and_submits_the_completed_message() {
     let mut app = app_in(&dir);
     app.editor.insert_str("fix @readme");
     press(&mut app, &tx, KeyCode::Enter);
-    assert_eq!(app.editor.lines(), &["fix @readme.md "]);
+    assert_eq!(app.editor.lines(), &[""]);
     assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(text) if text == "fix @readme.md "));
     assert!(app.pending_prompt);
 }

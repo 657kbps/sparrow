@@ -28,7 +28,7 @@ fn user_item(text: &str) -> ConversationItem {
 }
 
 #[test]
-fn prompt_submission_shows_optimistic_pending_message_and_preserves_editor_until_applied() {
+fn prompt_submission_shows_optimistic_pending_message_and_clears_editor_immediately() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();
     app.editor.insert_str("Hello optimistic world");
@@ -48,19 +48,18 @@ fn prompt_submission_shows_optimistic_pending_message_and_preserves_editor_until
 
     // Authoritative state items remain unchanged
     assert!(app.state.items.is_empty());
-    // Editor is preserved while awaiting confirmation
-    assert_eq!(app.editor.lines(), &["Hello optimistic world"]);
+    // The draft is held off-screen while awaiting confirmation.
+    assert_eq!(app.editor.lines(), &[""]);
 
-    // Rendered screen shows optimistic message in transcript and in editor
+    // Only the optimistic transcript message is visible.
     let screen = rendered_screen(&mut app);
     let matches = screen
         .lines()
         .filter(|line| line.contains("Hello optimistic world"))
         .count();
-    // One in transcript, one in editor
-    assert_eq!(matches, 2);
+    assert_eq!(matches, 1);
 
-    // Confirmation Update::Applied(Action::Prompt, state) clears pending and editor
+    // Confirmation clears pending without bringing the submitted draft back.
     let mut confirmed_state = app.state.clone();
     confirmed_state
         .items
@@ -91,6 +90,17 @@ fn alt_enter_steer_displays_pending_message() {
     let pending = app.pending_message.as_ref().unwrap();
     assert_eq!(pending.item.text, "Steering instruction");
     assert_eq!(pending.item.status.as_deref(), Some("pending"));
+    assert_eq!(app.editor.lines(), &[""]);
+    assert_eq!(
+        rendered_screen(&mut app)
+            .matches("Steering instruction")
+            .count(),
+        1
+    );
+
+    app.update(Update::Error(Some(Action::Prompt), "Steer failed".into()));
+    assert!(app.pending_message.is_none());
+    assert_eq!(app.editor.lines(), &["Steering instruction"]);
 }
 
 #[test]
@@ -125,7 +135,8 @@ fn state_update_with_appended_user_clears_pending_even_before_applied_ack() {
     );
     let screen = rendered_screen(&mut app);
     assert_eq!(screen.matches("Expanded template content").count(), 1);
-    assert_eq!(screen.matches("Template prompt: /review").count(), 1);
+    assert_eq!(screen.matches("Template prompt: /review").count(), 0);
+    assert_eq!(app.editor.lines(), &[""]);
 }
 
 #[test]
@@ -155,14 +166,14 @@ fn identical_consecutive_user_prompts_clear_pending_by_count() {
 }
 
 #[test]
-fn failed_prompt_removes_pending_and_preserves_editor() {
+fn failed_prompt_removes_pending_and_restores_editor() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = app();
     app.editor.insert_str("Draft to fail");
 
     press_key(&mut app, &tx, KeyCode::Enter, KeyModifiers::NONE);
     assert!(app.pending_message.is_some());
-    assert_eq!(app.editor.lines(), &["Draft to fail"]);
+    assert_eq!(app.editor.lines(), &[""]);
 
     // Core reports operation failure
     app.update(Update::Error(
@@ -174,12 +185,29 @@ fn failed_prompt_removes_pending_and_preserves_editor() {
     assert_eq!(
         app.editor.lines(),
         &["Draft to fail"],
-        "Editor draft must be preserved on error"
+        "Editor draft must be restored on error"
     );
     assert_eq!(
         rendered_screen(&mut app).matches("Draft to fail").count(),
         1
     );
+}
+
+#[test]
+fn failed_prompt_restores_draft_even_after_state_removes_pending_message() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = app();
+    app.editor.insert_str("Original template prompt");
+    press_key(&mut app, &tx, KeyCode::Enter, KeyModifiers::NONE);
+
+    let mut state = app.state.clone();
+    state.items.push(user_item("Expanded template prompt"));
+    app.update(Update::State(state));
+    assert!(app.pending_message.is_none());
+    assert_eq!(app.editor.lines(), &[""]);
+
+    app.update(Update::Error(Some(Action::Prompt), "Send failed".into()));
+    assert_eq!(app.editor.lines(), &["Original template prompt"]);
 }
 
 #[test]
@@ -196,7 +224,9 @@ fn queued_prompt_displays_pending_and_restores_queue_on_failure() {
 
     // When draining or sending queued prompt:
     app.state.busy = false;
+    app.editor.insert_str("Unsubmitted draft");
     app.drain_queue(&tx);
+    assert_eq!(app.editor.lines(), &["Unsubmitted draft"]);
 
     assert!(matches!(
         rx.try_recv(),
@@ -215,6 +245,7 @@ fn queued_prompt_displays_pending_and_restores_queue_on_failure() {
     assert!(app.pending_message.is_none());
     assert_eq!(app.queue.messages.len(), 1);
     assert_eq!(app.queue.messages[0].expanded_text(), "Queued task message");
+    assert_eq!(app.editor.lines(), &["Unsubmitted draft"]);
 }
 
 #[test]

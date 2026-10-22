@@ -85,6 +85,8 @@ pub struct App {
     pub(super) help: Option<LocalMessage>,
     /// Optimistic user message; never part of the authoritative core state.
     pub(super) pending_message: Option<LocalMessage>,
+    /// Submitted editor draft, kept off-screen until acknowledgement or failure.
+    pending_draft: Option<Draft>,
     connection_error: Option<String>,
     /// A prompt or manual compaction is waiting for its submission acknowledgement.
     pub pending_prompt: bool,
@@ -142,6 +144,7 @@ impl App {
             diagnostics: Vec::new(),
             help: None,
             pending_message: None,
+            pending_draft: None,
             connection_error: None,
             pending_prompt: false,
             pending_reload: false,
@@ -227,6 +230,7 @@ impl App {
         match action {
             Action::Prompt | Action::Compact => {
                 self.pending_prompt = false;
+                self.pending_draft = None;
                 self.editor = editor();
                 self.input_history.reset();
             }
@@ -241,6 +245,7 @@ impl App {
                 self.show_notice("Configuration reloaded", std::time::Instant::now());
             }
             Action::Rewind => {
+                self.pending_draft = None;
                 // The chosen message already refilled the input box.
                 self.rewind = None;
                 self.input_history.reset();
@@ -252,6 +257,7 @@ impl App {
                     self.return_to_main();
                 }
                 self.pending_reset = false;
+                self.pending_draft = None;
                 self.confirm = None;
                 self.queue = super::message_queue::MessageQueue::default();
                 self.editor = editor();
@@ -321,6 +327,9 @@ impl App {
         match action {
             Some(Action::Prompt | Action::Compact) => {
                 self.pending_prompt = false;
+                if let Some(draft) = self.pending_draft.take() {
+                    self.editor = draft;
+                }
                 // A rejected submission must not hand the queue to the next message.
                 self.queue.pause();
             }
@@ -391,6 +400,7 @@ impl App {
             self.pending_message = None;
         }
         if new_session {
+            self.pending_draft = None;
             self.esc = super::rewind::EscTap::default();
         } else if (self.state.busy && !state.busy)
             || matches!(action, Some(Action::Session | Action::Rewind))
@@ -905,6 +915,7 @@ impl App {
     }
 
     pub(super) fn send(&mut self, commands: &mpsc::Sender<Command>, command: Command) -> bool {
+        let submits_editor = matches!(&command, Command::Prompt(_) | Command::Steer(_));
         let text = match &command {
             Command::Prompt(text) | Command::Steer(text) | Command::QueuedPrompt { text, .. } => {
                 Some(text.clone())
@@ -913,6 +924,11 @@ impl App {
         };
         match commands.try_send(command) {
             Ok(()) => {
+                if submits_editor {
+                    self.pending_draft = Some(std::mem::replace(&mut self.editor, editor()));
+                    self.slash = super::slash::Menu::default();
+                    self.mention = super::mention::Menu::default();
+                }
                 if let Some(text) = text {
                     self.pending_message = Some(LocalMessage {
                         after: self.state.items.len(),
