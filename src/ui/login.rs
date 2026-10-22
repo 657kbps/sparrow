@@ -1,7 +1,7 @@
 use super::{
     App, Command, display,
     message_layout::{Join, MessageLayout, Wraps},
-    theme::Theme,
+    theme::{Role, Theme},
 };
 use crate::core::auth::{LoginEvent, LoginMethod};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -138,7 +138,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) -> (Rect, Wraps) {
             vec![
                 Line::from("  Open URL and enter code:"),
                 Line::from(format!("  {url}")),
-                Line::styled(format!("  {code}"), Theme::accent()),
+                Line::styled(format!("  {code}"), Theme::on(Role::Accent, Role::Surface)),
                 Line::styled("  Waiting for authorization...", Theme::muted()),
             ],
             "C: copy code  Alt+U: copy URL  PageUp/PageDown: scroll  Esc: cancel",

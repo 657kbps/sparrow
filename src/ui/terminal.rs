@@ -42,6 +42,10 @@ use responses::{ColorResponses, Input};
 mod palette_tests;
 
 #[cfg(all(test, unix))]
+#[path = "terminal_title_test.rs"]
+mod title_tests;
+
+#[cfg(all(test, unix))]
 #[path = "terminal_job_control_test.rs"]
 mod job_control_tests;
 

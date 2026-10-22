@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     io::{self, Write},
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -13,6 +14,10 @@ const MAX_BODY_BYTES: usize = 1024;
 // Ghostty 1.3.1 copies only 255 raw bytes, potentially splitting a UTF-8 character.
 const MAX_GHOSTTY_BODY_BYTES: usize = 255;
 const MAX_INPUT_BYTES: usize = 16 * 1024;
+// OSC has no acknowledgement. A successful write only reaches the TTY, not
+// necessarily the host terminal (for example, through WSL/ConPTY). Periodically
+// reassert the title so a missed update or another writer cannot leave it stale.
+const TITLE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Notification {
@@ -237,6 +242,7 @@ pub(super) struct Integration {
     tmux: bool,
     title_saved: bool,
     current_title: Option<String>,
+    last_title_write: Option<Instant>,
     focused: bool,
 }
 
@@ -252,6 +258,7 @@ impl Integration {
             tmux: std::env::var_os("TMUX").is_some(),
             title_saved: false,
             current_title: None,
+            last_title_write: None,
             // Until the terminal reports otherwise, avoid foreground/startup notifications.
             focused: true,
         }
@@ -259,20 +266,40 @@ impl Integration {
 
     pub fn handle_focus(&mut self, event: &Event) {
         match event {
-            Event::FocusGained => self.focused = true,
+            Event::FocusGained => {
+                if !self.focused {
+                    // A host can restore or replace its title while unfocused.
+                    self.last_title_write = None;
+                }
+                self.focused = true;
+            }
             Event::FocusLost => self.focused = false,
             _ => {}
         }
     }
 
     pub fn set_title(&mut self, output: &mut impl Write, session_title: &str) -> io::Result<()> {
+        self.set_title_at(output, session_title, Instant::now())
+    }
+
+    fn set_title_at(
+        &mut self,
+        output: &mut impl Write,
+        session_title: &str,
+        now: Instant,
+    ) -> io::Result<()> {
         let session_title = preview([session_title], false);
         let title = if session_title.is_empty() {
             "Sparrow".into()
         } else {
             format!("Sparrow - {session_title}")
         };
-        if self.current_title.as_ref() == Some(&title) {
+        let unchanged = self.current_title.as_ref() == Some(&title);
+        if unchanged
+            && self
+                .last_title_write
+                .is_some_and(|last| now.duration_since(last) < TITLE_REFRESH_INTERVAL)
+        {
             return Ok(());
         }
         // Save the original only once, not on each session switch or title update.
@@ -285,7 +312,13 @@ impl Integration {
             .write_ansi(&mut sequence)
             .map_err(io::Error::other)?;
         write_sequence(output, &sequence, self.tmux)?;
+        crate::logging::log(
+            crate::logging::Level::Debug,
+            "Terminal title written",
+            serde_json::json!({"titleBytes": title.len(), "refresh": unchanged}),
+        );
         self.current_title = Some(title);
+        self.last_title_write = Some(now);
         Ok(())
     }
 
@@ -293,6 +326,7 @@ impl Integration {
         if self.title_saved {
             self.title_saved = false;
             self.current_title = None;
+            self.last_title_write = None;
             write_sequence(output, "\x1b[23;0t", self.tmux)?;
         }
         Ok(())
@@ -668,6 +702,7 @@ mod tests {
             tmux: false,
             title_saved: false,
             current_title: None,
+            last_title_write: None,
             focused: true,
         };
         let mut output = Vec::new();
@@ -779,6 +814,114 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_titles_are_reasserted_at_a_bounded_rate_without_growing_the_title_stack() {
+        let mut integration = Integration {
+            tmux: false,
+            ..Integration::new()
+        };
+        let now = Instant::now();
+        let mut output = Vec::new();
+        integration
+            .set_title_at(&mut output, "resumed", now)
+            .unwrap();
+        output.clear();
+        integration
+            .set_title_at(&mut output, "resumed", now + TITLE_REFRESH_INTERVAL / 2)
+            .unwrap();
+        assert!(output.is_empty());
+        integration
+            .set_title_at(&mut output, "resumed", now + TITLE_REFRESH_INTERVAL)
+            .unwrap();
+        assert_eq!(output, b"\x1b]0;Sparrow - resumed\x07");
+        output.clear();
+
+        // Changes must be immediate, not delayed by the periodic refresh.
+        let changed = now + TITLE_REFRESH_INTERVAL + Duration::from_millis(1);
+        integration
+            .set_title_at(&mut output, "New session", changed)
+            .unwrap();
+        assert_eq!(output, b"\x1b]0;Sparrow - New session\x07");
+        output.clear();
+        integration
+            .set_title_at(
+                &mut output,
+                "New session",
+                changed + TITLE_REFRESH_INTERVAL / 2,
+            )
+            .unwrap();
+        assert!(output.is_empty());
+        integration.restore_title(&mut output).unwrap();
+        assert_eq!(output, b"\x1b[23;0t");
+        assert_eq!(integration.last_title_write, None);
+    }
+
+    #[test]
+    fn regaining_focus_reasserts_the_title_immediately_through_tmux() {
+        let mut integration = Integration {
+            tmux: true,
+            ..Integration::new()
+        };
+        let now = Instant::now();
+        let mut output = Vec::new();
+        integration
+            .set_title_at(&mut output, "current", now)
+            .unwrap();
+        output.clear();
+        // Redundant focus reports must not defeat ordinary deduplication.
+        integration.handle_focus(&Event::FocusGained);
+        integration
+            .set_title_at(&mut output, "current", now)
+            .unwrap();
+        assert!(output.is_empty());
+        integration.handle_focus(&Event::FocusLost);
+        integration.handle_focus(&Event::FocusGained);
+        integration
+            .set_title_at(&mut output, "current", now)
+            .unwrap();
+        assert_eq!(output, b"\x1bPtmux;\x1b\x1b]0;Sparrow - current\x07\x1b\\");
+        output.clear();
+        integration
+            .set_title_at(&mut output, "current", now)
+            .unwrap();
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn failed_periodic_title_flush_does_not_delay_the_retry() {
+        struct FailedFlush;
+        impl Write for FailedFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("unavailable"))
+            }
+        }
+        let mut integration = Integration {
+            tmux: false,
+            ..Integration::new()
+        };
+        let now = Instant::now();
+        let retry = now + TITLE_REFRESH_INTERVAL;
+        let mut output = Vec::new();
+        integration
+            .set_title_at(&mut output, "current", now)
+            .unwrap();
+        output.clear();
+        assert!(
+            integration
+                .set_title_at(&mut FailedFlush, "current", retry)
+                .is_err()
+        );
+        assert_eq!(integration.last_title_write, Some(now));
+        integration
+            .set_title_at(&mut output, "current", retry)
+            .unwrap();
+        assert_eq!(output, b"\x1b]0;Sparrow - current\x07");
+        assert_eq!(integration.last_title_write, Some(retry));
+    }
+
+    #[test]
     fn failed_title_update_can_be_retried_without_saving_the_title_again() {
         struct FailedWriter;
         impl Write for FailedWriter {
@@ -821,6 +964,7 @@ mod tests {
                 tmux: false,
                 title_saved: false,
                 current_title: None,
+                last_title_write: None,
                 focused: true,
             };
             let notification = Notification::error("Connection lost");

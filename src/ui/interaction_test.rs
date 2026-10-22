@@ -617,11 +617,11 @@ fn selecting_part_of_a_message_copies_those_lines_as_they_were_written() {
         &commands,
     );
     app.handle(
-        mouse(MouseEventKind::Drag(MouseButton::Left), 2, to),
+        mouse(MouseEventKind::Drag(MouseButton::Left), 39, to),
         &commands,
     );
     app.handle(
-        mouse(MouseEventKind::Up(MouseButton::Left), 2, to),
+        mouse(MouseEventKind::Up(MouseButton::Left), 39, to),
         &commands,
     );
     assert_eq!(
@@ -659,9 +659,8 @@ fn selecting_a_table_the_width_wrapped_copies_the_rows_it_was_written_as() {
             .position(|line| line.contains(what))
             .unwrap_or_else(|| panic!("{what:?} is on screen")) as u16
     };
-    // The drag starts on the rule the table drew under its header and runs to the text
-    // below the table: the rule stands for the line of the text it was drawn from.
-    let (from, to) = (find("├"), find("After the table"));
+    // Include every wrapped row of the paragraph below the table.
+    let (from, to) = (find("├"), wrapped_rows(source) - 1);
     app.handle(
         mouse(MouseEventKind::Down(MouseButton::Left), 2, from),
         &commands,
@@ -694,18 +693,19 @@ fn a_selection_that_opens_inside_a_row_keeps_that_row_as_shown() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    // The drag opens inside the heading, so that row is all the copy can take from the
-    // rows: the paragraph below it comes back as the text it was written in.
+    // The heading is only partially selected; the paragraph below it is selected
+    // completely and therefore keeps its original Markdown.
+    let last_row = wrapped_rows(source) - 1;
     app.handle(
         mouse(MouseEventKind::Down(MouseButton::Left), 6, 0),
         &commands,
     );
     app.handle(
-        mouse(MouseEventKind::Drag(MouseButton::Left), 39, 3),
+        mouse(MouseEventKind::Drag(MouseButton::Left), 39, last_row),
         &commands,
     );
     app.handle(
-        mouse(MouseEventKind::Up(MouseButton::Left), 39, 3),
+        mouse(MouseEventKind::Up(MouseButton::Left), 39, last_row),
         &commands,
     );
     assert_eq!(
@@ -886,4 +886,96 @@ fn the_message_padding_neither_selects_nor_joins_the_copied_text() {
         &commands,
     );
     assert_eq!(app.clipboard.take().as_deref(), Some("select me"));
+}
+
+/// Locate this fixture's CJK text across wraps, dropping row padding but preserving
+/// internal spaces. Record terminal cells, not UTF-8 offsets or wide-glyph filler cells.
+fn find_cjk_selection(
+    buffer: &ratatui::buffer::Buffer,
+    area: ratatui::layout::Rect,
+    target: &str,
+) -> (ratatui::layout::Position, ratatui::layout::Position) {
+    let mut text = String::new();
+    let mut positions = Vec::new();
+    for y in area.y..area.bottom() {
+        let mut row = Vec::new();
+        let mut x = area.x;
+        while x < area.right() {
+            let symbol = buffer[(x, y)].symbol();
+            let width = unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
+            row.push((x, width, symbol));
+            x += width;
+        }
+        let Some(first) = row
+            .iter()
+            .position(|(_, _, symbol)| !symbol.trim().is_empty())
+        else {
+            continue;
+        };
+        let last = row
+            .iter()
+            .rposition(|(_, _, symbol)| !symbol.trim().is_empty())
+            .unwrap();
+        for &(x, width, symbol) in &row[first..=last] {
+            for character in symbol.chars() {
+                text.push(character);
+                positions.push(((x, y).into(), (x + width - 1, y).into()));
+            }
+        }
+    }
+    let offset = text.find(target).expect("selected text must be visible");
+    let first = text[..offset].chars().count();
+    let last = first + target.chars().count() - 1;
+    (positions[first].0, positions[last].1)
+}
+
+#[test]
+fn partial_selection_of_cjk_markdown_copies_only_visible_text_forward_and_reverse() {
+    let source = "**WSL 下标题不更新的问题尚未修复**；现有标题测试通过，只能确认代码层面的标题输出逻辑，不能替代 Windows Terminal 中的实际验证。";
+    for target in [
+        "WSL 下标题不更新的问题尚未修复",
+        "标题不更新的问题尚未修复；现有标题测试通过，只能确认代码层面",
+    ] {
+        // Exercise one-row selections, selections spanning wraps, and a paragraph
+        // that fits entirely on one row. Both drag directions must behave alike.
+        for width in [24, 40, 80, 240] {
+            for reverse in [false, true] {
+                let mut app = app();
+                let (commands, _) = mpsc::channel(8);
+                app.state.items = vec![
+                    serde_json::from_value(json!({"kind":"assistant","text":source})).unwrap(),
+                ];
+                let mut terminal = Terminal::new(TestBackend::new(width, 32)).unwrap();
+                terminal
+                    .draw(|frame| render::render(frame, &mut app))
+                    .unwrap();
+                let (start, end) =
+                    find_cjk_selection(terminal.backend().buffer(), app.message_area, target);
+                if width == 24 {
+                    assert!(
+                        end.y > start.y,
+                        "the narrow fixture must wrap the selection"
+                    );
+                }
+                let (from, to) = if reverse { (end, start) } else { (start, end) };
+                app.handle(
+                    mouse(MouseEventKind::Down(MouseButton::Left), from.x, from.y),
+                    &commands,
+                );
+                app.handle(
+                    mouse(MouseEventKind::Drag(MouseButton::Left), to.x, to.y),
+                    &commands,
+                );
+                app.handle(
+                    mouse(MouseEventKind::Up(MouseButton::Left), to.x, to.y),
+                    &commands,
+                );
+                assert_eq!(
+                    app.clipboard.take().as_deref(),
+                    Some(target),
+                    "width {width}, reverse {reverse}"
+                );
+            }
+        }
+    }
 }

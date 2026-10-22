@@ -95,6 +95,12 @@ fn device_login_keeps_actions_visible_and_content_aligned() {
     assert!(lines[2].starts_with("  Open URL and enter code:"));
     assert!(lines[3].starts_with("  https://auth.openai.com/codex/device"));
     assert!(lines[4].starts_with("  ABCD-EFGH"));
+    let code_style = Theme::text().patch(Theme::on(Role::Accent, Role::Surface));
+    let buffer = terminal.backend().buffer();
+    for x in 2..11 {
+        assert_eq!(buffer[(x, 4)].fg, code_style.fg.unwrap());
+        assert_eq!(buffer[(x, 4)].bg, code_style.bg.unwrap());
+    }
     assert!(output.contains("Waiting for authorization..."));
     assert!(!output.contains("15 minutes"));
     let hint = display::hint_lines(

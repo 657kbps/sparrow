@@ -86,11 +86,9 @@ impl Snapshot {
     /// What the copy does with the row at `y`: the line of the text it opens, the row the
     /// renderer drew, an empty line of the text, or the row as the frame drew it.
     ///
-    /// The lines of a block are copied as they were written when the selection takes them
-    /// whole. The drag a user makes over a message runs down it, so the row it stops on
-    /// says nothing about where the message ends; the row it *starts* on does: a selection
-    /// that opens inside a line asks for the part of it the rows show. A selection that
-    /// never leaves one row is the same, from the other side.
+    /// Restore a line's Markdown only when both selection endpoints enclose all of its
+    /// rendered text, including every wrapped row. Otherwise copy the selected cells:
+    /// starting at a paragraph's left edge does not mean the whole paragraph is wanted.
     fn taken(&self, y: u16, start: Position, end: Position) -> Taken<'_> {
         let Some(block) = self.blocks.iter().find(|block| block.block.contains(&y)) else {
             return Taken::Shown;
@@ -119,15 +117,23 @@ impl Snapshot {
         if y == start.y && self.content(y).is_some_and(|(first, _)| start.x > first) {
             return false;
         }
-        // A selection that never leaves one row is taken as a whole: a sideways drag inside
-        // it asks for the part of the row it covers, not for the line behind it.
-        if start.y == end.y && rows == 1 && self.content(y).is_some_and(|(_, last)| end.x < last) {
+        let Some(last_row) = rows
+            .checked_sub(1)
+            .and_then(|offset| u16::try_from(offset).ok())
+            .and_then(|offset| y.checked_add(offset))
+        else {
+            return false;
+        };
+        // Do not expand a partial last row, or a selection ending before the remaining
+        // wraps (including text clipped below the viewport), to the source paragraph.
+        if last_row > end.y
+            || (last_row == end.y && self.content(last_row).is_some_and(|(_, last)| end.x < last))
+        {
             return false;
         }
         // A row the user cannot reach is not part of the selection: a line with a row under
         // a popup keeps the rows it shows.
-        let rows = u16::try_from(rows).unwrap_or(u16::MAX);
-        (y..=y.saturating_add(rows - 1).min(end.y)).all(|row| self.reachable(row))
+        (y..=last_row).all(|row| self.reachable(row))
     }
 }
 
@@ -546,6 +552,60 @@ mod tests {
     }
 
     #[test]
+    fn partial_wrapped_lines_copy_only_selected_cells_in_both_directions() {
+        let source = "**selected** and the rest of the paragraph";
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 40, 2));
+        buffer.set_string(0, 0, "selected", ratatui::style::Style::default());
+        buffer.set_string(
+            0,
+            1,
+            "and the rest of the paragraph",
+            ratatui::style::Style::default(),
+        );
+        let sources = block(
+            source,
+            &layout(
+                &["selected", "and the rest of the paragraph"],
+                &[Join::Hard, Join::Space],
+            ),
+            (0, 2),
+        );
+        for (end, expected) in [
+            ((7, 0), "selected"),
+            ((6, 1), "selected and the"),
+            ((39, 1), source),
+        ] {
+            for (from, to) in [((0, 0), end), (end, (0, 0))] {
+                assert_eq!(
+                    select_blocks(&buffer, vec![(1, Join::Space)], sources.clone(), from, to)
+                        .as_deref(),
+                    Some(expected),
+                    "selection {from:?} -> {to:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrapped_line_clipped_by_the_viewport_does_not_copy_hidden_text() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 10, 2));
+        buffer.set_string(0, 0, "first", ratatui::style::Style::default());
+        buffer.set_string(0, 1, "second", ratatui::style::Style::default());
+        let sources = block(
+            "**first second hidden**",
+            &layout(
+                &["first", "second", "hidden"],
+                &[Join::Hard, Join::Space, Join::Space],
+            ),
+            (0, 2),
+        );
+        assert_eq!(
+            select_blocks(&buffer, vec![(1, Join::Space)], sources, (0, 0), (9, 1)).as_deref(),
+            Some("first second")
+        );
+    }
+
+    #[test]
     fn a_wrapped_row_of_a_list_item_is_part_of_its_line() {
         let mut buffer = Buffer::empty(ratatui::layout::Rect::new(0, 0, 12, 2));
         // A list item too long for the width: the layout indents the row it wraps into,
@@ -557,7 +617,15 @@ mod tests {
             &layout(&["- item text", "  that goes"], &[Join::Hard, Join::Space]),
             (0, 2),
         );
-        let text = select_blocks(&buffer, vec![(1, Join::Space)], sources, (0, 0), (0, 1));
+        let text = select_blocks(
+            &buffer,
+            vec![(1, Join::Space)],
+            sources.clone(),
+            (0, 0),
+            (0, 1),
+        );
+        assert_eq!(text.unwrap(), "- item text");
+        let text = select_blocks(&buffer, vec![(1, Join::Space)], sources, (0, 0), (11, 1));
         assert_eq!(text.unwrap(), "- **item** text that goes");
     }
 
@@ -584,7 +652,9 @@ mod tests {
         let mut buffer = Buffer::empty(ratatui::layout::Rect::new(0, 0, 10, 3));
         buffer.set_string(0, 2, "Title", ratatui::style::Style::default());
         let sources = block("# Title", &body(&["Title"]), (2, 3));
-        let text = select_blocks(&buffer, Vec::new(), sources, (0, 0), (0, 2));
+        let text = select_blocks(&buffer, Vec::new(), sources.clone(), (0, 0), (0, 2));
+        assert_eq!(text.unwrap(), "T");
+        let text = select_blocks(&buffer, Vec::new(), sources, (0, 0), (9, 2));
         assert_eq!(text.unwrap(), "# Title");
     }
 

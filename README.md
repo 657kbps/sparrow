@@ -387,6 +387,19 @@ sparrow --acp
 
 ACP clients initialize the connection, create or load a session, and send `session/prompt` requests. Sparrow streams `session/update` notifications and asks clients for tool permissions. Multiple sessions are independent; each session accepts one active turn. The old HTTP `/rpc` endpoint, `--rpc`, and `--port` have been removed. See [ACP integration](docs/acp.md) for capabilities, authentication, extensions, and migration details.
 
+### Terminal title
+
+The terminal title follows the active session: `Sparrow - New session` after
+`/new`, then the first user message or the generated session title. Changes are
+sent immediately. Sparrow also reasserts the title when focus returns and every
+two seconds, so a missed or overwritten update does not leave a stale title.
+These refreshes do not push additional entries onto the terminal's title stack.
+
+Windows Terminal can override application titles with a manually renamed tab or
+`"suppressApplicationTitle": true`. Clear the custom tab name and disable that
+setting in the WSL profile if you want session titles to appear. Title updates do
+not require the OSC 777 notification setting below.
+
 ### Terminal notifications
 
 Sparrow sends terminal-native notifications for completion, errors, and permission
@@ -440,6 +453,11 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 | `PageUp` / `PageDown`     | Scroll messages                   |
 | `Alt+↓` / `Alt+↑`        | Jump to bottom / previous message |
 | `Ctrl+D`                  | Exit                              |
+
+Mouse drags copy the selected text, rejoining lines split by terminal wrapping.
+Original Markdown is preserved only for logical lines selected completely,
+including every wrapped row and the final text column. Partial selections copy
+only the visible selected text, without expanding to the rest of a paragraph.
 
 ### Subagents and background commands
 
