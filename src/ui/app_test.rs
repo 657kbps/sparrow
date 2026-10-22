@@ -541,6 +541,29 @@ fn long_pastes_collapse_in_the_editor_and_expand_when_submitted() {
 }
 
 #[test]
+fn terminal_pastes_keep_windows_terminal_carriage_return_line_breaks() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    // Windows Terminal rewrites every pasted line break as a bare carriage
+    // return, whether the clipboard held \n, \r\n, or \r.
+    app.handle(Event::Paste("first\rsecond\rthird".into()), &tx);
+    assert_eq!(app.editor.lines(), &["first", "second", "third"]);
+    let text = (0..12)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\r");
+    app.handle(Event::Paste(text.clone()), &tx);
+    // The marker counts the pasted lines and keeps the hidden text intact.
+    assert_eq!(
+        app.editor.lines().join("\n"),
+        "first\nsecond\nthird[paste #1 +12 lines]"
+    );
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let expected = format!("first\nsecond\nthird{}", text.replace('\r', "\n"));
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(prompt) if prompt == expected));
+}
+
+#[test]
 fn clipboard_text_paste_collapses_and_copying_expands_the_marker() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = App::new(state());

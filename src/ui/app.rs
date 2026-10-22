@@ -806,7 +806,7 @@ impl App {
     pub(super) fn insert_paste(&mut self, text: &str) {
         self.input_history.reset();
         self.pastes
-            .insert(&mut self.editor, &text.replace('\r', ""));
+            .insert(&mut self.editor, &super::paste::normalize_newlines(text));
     }
 
     pub(super) fn finish_clipboard_paste(&mut self, result: anyhow::Result<super::paste::Paste>) {
@@ -847,7 +847,7 @@ impl App {
                 if self.state.permission_request.is_some() && !self.permission.pending =>
             {
                 if let Some(reason) = &mut self.permission.reason {
-                    reason.insert_str(text.replace('\r', ""));
+                    reason.insert_str(super::paste::normalize_newlines(&text));
                     self.permission.reason_error = false;
                 }
             }

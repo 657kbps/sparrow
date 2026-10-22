@@ -19,6 +19,16 @@ pub(crate) const CLIPBOARD_HELPER_ARG: &str = "--internal-read-clipboard";
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HELPER_RESPONSE_PREFIX: &str = "sparrow-clipboard:";
 
+/// Normalize pasted line breaks to `\n`.
+///
+/// Terminals rewrite line breaks instead of forwarding the clipboard bytes:
+/// Windows Terminal replaces every `\n`, `\r\n`, and `\r` with a bare `\r`
+/// before sending a paste, while others keep `\r\n` or `\n`. Treating only
+/// `\r\n` as a break, or stripping `\r` outright, would join pasted lines.
+pub(super) fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) enum Paste {
     Text(String),
@@ -262,6 +272,21 @@ mod tests {
         match result.unwrap() {
             Paste::Text(text) => text,
             Paste::UnsupportedImage => panic!("unexpected unsupported format"),
+        }
+    }
+
+    #[test]
+    fn pasted_line_endings_normalize_to_newlines_from_every_terminal() {
+        for (input, expected) in [
+            ("one\ntwo", "one\ntwo"),
+            ("one\r\ntwo", "one\ntwo"),
+            // Windows Terminal sends a bare carriage return for every break.
+            ("one\rtwo", "one\ntwo"),
+            ("one\r\ntwo\rthree\nfour", "one\ntwo\nthree\nfour"),
+            ("no breaks", "no breaks"),
+            ("", ""),
+        ] {
+            assert_eq!(normalize_newlines(input), expected, "{input:?}");
         }
     }
 
