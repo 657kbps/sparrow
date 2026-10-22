@@ -23,7 +23,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 
 ### Requirements
 
-- Rust ≥ 1.95 (2024 edition)
+- Rust ≥ 1.99 (2024 edition)
 - Linux / macOS terminal
 
 ### Build

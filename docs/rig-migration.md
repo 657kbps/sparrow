@@ -4,7 +4,7 @@
 
 ## 架构与职责
 
-依赖固定为 Rig Core、Agent、HTTP/Reqwest 0.44.0，最低 Rust 版本为 1.95。
+依赖固定为 Rig Core、Agent、HTTP/Reqwest 0.44.0，最低 Rust 版本为 1.99。
 模型 HTTP 客户端使用现有 reqwest 0.13 的连接池和 Rustls。MCP 仍使用 rmcp。
 
 ```text
