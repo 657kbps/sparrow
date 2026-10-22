@@ -83,6 +83,53 @@ fn menu_shows_at_most_ten_messages_and_scrolls_the_selection_into_view() {
 }
 
 #[test]
+fn rewinding_drops_errors_anchored_after_the_selected_message() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.items = history()[..2].to_vec();
+    app.record_error("error before the second turn".into());
+    app.state.items = history();
+    app.record_error("error between the second and third turns".into());
+    assert_eq!(app.diagnostics.len(), 2);
+    assert!(
+        super::render_test::rendered_screen(&mut app)
+            .contains("error between the second and third turns")
+    );
+
+    assert!(super::rewind::open(&mut app));
+    draw_menu(&mut app, 30);
+    press(&mut app, &tx, KeyCode::Up);
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Rewind { index: 1 }
+    ));
+    assert_eq!(app.editor.lines(), &["second"]);
+
+    // The core truncates the conversation to the messages before the rewind
+    // target and hands its text back to the editor.
+    let mut rewound = app.state.clone();
+    rewound.items.truncate(2);
+    rewound.restored_input = Some("second".into());
+    // A change notification can carry the truncated conversation before the
+    // rewind acknowledgement: the shorter turn count alone must drop the error.
+    app.update(Update::State(rewound.clone()));
+    assert_eq!(app.diagnostics.len(), 1);
+    app.update(Update::Applied(Action::Rewind, rewound));
+
+    let screen = super::render_test::rendered_screen(&mut app);
+    assert_eq!(
+        app.diagnostics.len(),
+        1,
+        "the error after the rewound message described a removed turn"
+    );
+    assert_eq!(app.diagnostics[0].item.text, "error before the second turn");
+    assert!(screen.contains("error before the second turn"));
+    assert!(!screen.contains("error between the second and third turns"));
+    assert_eq!(app.editor.lines(), &["second"]);
+}
+
+#[test]
 fn paging_flips_whole_pages_and_keeps_the_selection_on_its_screen_row() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();

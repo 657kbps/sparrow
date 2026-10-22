@@ -550,6 +550,33 @@ impl App {
                 self.selection.clear();
                 self.scroll_from_bottom = 0;
             }
+            if action == Some(Action::Rewind)
+                || state
+                    .items
+                    .iter()
+                    .filter(|item| item.kind == ItemKind::User)
+                    .count()
+                    < self
+                        .state
+                        .items
+                        .iter()
+                        .filter(|item| item.kind == ItemKind::User)
+                        .count()
+            {
+                // Rewinding truncates the conversation: local errors anchored
+                // behind the new end described the turns that were removed. An
+                // anchor at the boundary stays, as the core keeps its own notices
+                // at the cut until the selected message returns.
+                let kept = state.items.len();
+                self.diagnostics.retain(|message| message.after <= kept);
+                if self
+                    .help
+                    .as_ref()
+                    .is_some_and(|message| message.after > kept)
+                {
+                    self.help = None;
+                }
+            }
             // A streamed/temporary item can disappear in a later snapshot.
             // Keep existing diagnostics in order, before any future items.
             for message in self.diagnostics.iter_mut().chain(self.help.iter_mut()) {
