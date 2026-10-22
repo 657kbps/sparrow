@@ -839,6 +839,28 @@ Servers remain lazy: the model discovers, lists, and calls server-provided tools
 
 After editing, adding, or removing servers in either `mcp.json`, run `/reload` while the agent is idle. Invalid reloads preserve the previous configuration. Runtime enable/disable actions in `/mcp` take effect in the next model request, including follow-up requests in a tool loop; they do not rewrite a request already in flight or persist the switch to `mcp.json`. Restoring a session or switching workspaces refreshes the directory from configuration. There is no automatic file watching or remote tool-change notification handling.
 
+## File tools
+
+`write` creates or overwrites UTF-8 files and creates missing parent directories.
+`edit` validates all replacements against the original text before changing the
+file: matches must be unique and replacement ranges must not overlap. Matching
+accepts LF and CRLF spellings. Text outside replacement ranges is preserved byte
+for byte, including BOMs, mixed line endings and a missing final newline. New
+lines in replacement text follow the matched block's first line ending, or the
+surrounding line when the match has no newline.
+
+Both tools write a complete temporary file beside the resolved target, sync it,
+and atomically replace the target. A staging failure or cancellation observed
+before the commit leaves an existing file unchanged. Symbolic links are followed rather
+than replaced, including dangling links when `write` creates their target.
+Existing file permissions are preserved; new Unix files use normal creation
+permissions (`0666 & !umask`). Read-only files and non-regular targets are rejected.
+Atomic replacement creates a new inode: other hard links keep the old contents,
+and inode-specific metadata beyond file permissions is not preserved. Use an
+explicit shell command if in-place inode updates are required. These tools are
+not a filesystem sandbox and do not serialize external writers. A directory-sync
+error after replacement is reported, but cannot roll back the committed file.
+
 ## Permission System
 
 The `permission` field in `config.json` controls tool-call permissions with fine-grained, glob-based rules:

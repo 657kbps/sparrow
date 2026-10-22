@@ -113,8 +113,8 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
 pub fn declarations() -> Value {
     let mut declarations = json!([
         {"type":"function","function":{"name":"read","description":"Read text (first 2000 lines/50 KiB) or an image. Use offset (1-based) and limit to continue large files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"write","description":"Create or overwrite a UTF-8 file. Creates parent directories.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file. Use a single edits array for multiple changes.","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically. Use a single edits array for multiple changes.","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"bash","description":"Run bash in the project directory. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 2000 lines/50 KiB; full truncated output saved on disk. Cancellation terminates the process group. Set background=true to return a unified id immediately; use task_wait with id to wait for completion, task_output for immediate status or paged results, and cancel_task to stop it. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.","parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","default":false},"timeout":{"type":"number","exclusiveMinimum":0,"default":60}},"required":["command"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"mcp","description":"MCP gateway: {} status; {server} lists tools; {connect} connects; {search,server?} searches; {describe,server?} shows schema; {tool,server?,args} calls. Search, list and describe load selected schemas as directly callable model tools. Qualified gateway names are server:tool; search results also include modelName aliases. Do not automatically retry failed calls.","parameters":{"type":"object","properties":{"server":{"type":"string"},"connect":{"type":"string"},"search":{"type":"string"},"describe":{"type":"string"},"tool":{"type":"string"},"args":{"type":"object"},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}}}
     ]);
@@ -378,18 +378,11 @@ async fn write(
     cancel: &CancellationToken,
 ) -> Result<ToolOutput> {
     let path = resolve(&args.path, cwd, home);
-    // Cancellation is only observed between steps: dropping an in-flight write
-    // could leave a half-written file that nothing can undo.
-    ensure!(!cancel.is_cancelled(), "Write cancelled");
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    ensure!(!cancel.is_cancelled(), "Write cancelled");
-    tokio::fs::write(&path, args.content.as_bytes()).await?;
+    let bytes = args.content.len();
+    replace_file(path, args.content, cancel.clone()).await?;
     Ok(ToolOutput::text(format!(
         "Wrote {} bytes to {}",
-        args.content.len(),
-        args.path
+        bytes, args.path
     )))
 }
 async fn edit(
@@ -406,26 +399,26 @@ async fn edit(
     );
     let original = tokio::fs::read_to_string(&path).await?;
     ensure!(!cancel.is_cancelled(), "Edit cancelled");
-    let crlf = original.contains("\r\n");
-    let bom = original.starts_with('\u{feff}');
-    let original = original
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n");
+    // Match either LF or CRLF spellings, but keep original byte offsets for the
+    // actual replacement. Unmatched text (including BOMs) is never normalized.
+    let normalized = original.replace("\r\n", "\n");
     let mut replacements = Vec::with_capacity(args.edits.len());
     for replacement in &args.edits {
         let old = replacement.old_text.replace("\r\n", "\n");
-        let new = replacement.new_text.replace("\r\n", "\n");
-        let start = original
+        let start = normalized
             .find(&old)
             .context("Could not find exact oldText")?;
         // Search from the next character, not the end of the first match:
         // overlapping occurrences (such as 'aa' in 'aaa') are ambiguous too.
         let next = start + old.chars().next().context("oldText is empty")?.len_utf8();
         ensure!(
-            !original[next..].contains(&old),
+            !normalized[next..].contains(&old),
             "oldText matches more than once; provide more context"
         );
-        replacements.push((start, start + old.len(), new));
+        let end = original_offset(&original, start + old.len());
+        let start = original_offset(&original, start);
+        let new = replacement_text(&original, start, end, &replacement.new_text);
+        replacements.push((start, end, new));
     }
     replacements.sort_by_key(|(start, _, _)| *start);
     ensure!(
@@ -450,9 +443,6 @@ async fn edit(
         })
         .collect();
     let mut output = String::with_capacity(original.len());
-    if bom {
-        output.push('\u{feff}');
-    }
     let mut cursor = 0;
     for (start, end, new) in &replacements {
         output.push_str(&original[cursor..*start]);
@@ -460,12 +450,7 @@ async fn edit(
         cursor = *end;
     }
     output.push_str(&original[cursor..]);
-    if crlf {
-        output = output.replace('\n', "\r\n");
-    }
-    ensure!(!cancel.is_cancelled(), "Edit cancelled");
-    // All validation is complete before mutating the file. Preserve its permissions and symlink.
-    tokio::fs::write(&path, output).await?;
+    replace_file(path, output, cancel.clone()).await?;
     Ok(ToolOutput {
         text: format!(
             "Successfully replaced {} block(s) in {}",
@@ -476,6 +461,96 @@ async fn edit(
         ..ToolOutput::default()
     })
 }
+/// Translate an LF-normalized byte boundary back to the original text. A
+/// boundary at a normalized newline points to the start of the original CRLF.
+fn original_offset(original: &str, normalized: usize) -> usize {
+    let mut offset = normalized;
+    for (position, _) in original.match_indices("\r\n") {
+        if position >= offset {
+            break;
+        }
+        offset += 1;
+    }
+    offset
+}
+
+fn replacement_text(original: &str, start: usize, end: usize, text: &str) -> String {
+    // Follow the matched block's first newline, then the surrounding line, not
+    // an unrelated CRLF elsewhere in a mixed-ending file.
+    let crlf = |text: &str| text.find('\n').map(|at| text[..at].ends_with('\r'));
+    let use_crlf = crlf(&original[start..end])
+        .or_else(|| crlf(&original[end..]))
+        .or_else(|| {
+            original[..start]
+                .rfind('\n')
+                .map(|at| original[..at].ends_with('\r'))
+        })
+        .unwrap_or(false);
+    let text = text.replace("\r\n", "\n");
+    if use_crlf {
+        text.replace('\n', "\r\n")
+    } else {
+        text
+    }
+}
+
+async fn replace_file(path: PathBuf, content: String, cancel: CancellationToken) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        commit_file(&path, &cancel, |file| {
+            file.write_all(content.as_bytes())?;
+            Ok(())
+        })
+    })
+    .await
+    .context("File writer failed")?
+}
+
+/// Stage a complete file beside its resolved target, then replace it atomically.
+/// Symlinks keep pointing at the target; hard-link aliases keep the old inode.
+/// The caller holds the canonical-path lock until this blocking worker finishes.
+fn commit_file(
+    path: &Path,
+    cancel: &CancellationToken,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
+    ensure!(!cancel.is_cancelled(), "File write cancelled");
+    let target = super::permissions::canonical(path)?;
+    let parent = target.parent().context("Missing file parent")?;
+    std::fs::create_dir_all(parent)?;
+    let permissions = match std::fs::metadata(&target) {
+        Ok(metadata) => {
+            ensure!(metadata.is_file(), "Write only supports regular files");
+            ensure!(!metadata.permissions().readonly(), "File is read-only");
+            // Renaming only requires directory permission. Check file write
+            // permission too, without truncating or modifying the old inode.
+            std::fs::OpenOptions::new().write(true).open(&target)?;
+            Some(metadata.permissions())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".sparrow-write-");
+    #[cfg(unix)]
+    if permissions.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        // Match ordinary file creation (0666 & !umask), not tempfile's 0600.
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut stage = builder.tempfile_in(parent)?;
+    write(stage.as_file_mut())?;
+    if let Some(permissions) = permissions {
+        stage.as_file().set_permissions(permissions)?;
+    }
+    stage.as_file().sync_all()?;
+    ensure!(!cancel.is_cancelled(), "File write cancelled before commit");
+    stage.persist(&target).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 struct OutputBuffer {
     tail: VecDeque<u8>,
     bytes: usize,
@@ -608,6 +683,10 @@ pub fn truncate(mut text: String) -> String {
     }
     text
 }
+#[cfg(test)]
+#[path = "file_tools_test.rs"]
+mod file_tests;
+
 #[cfg(test)]
 #[path = "tools_regression_test.rs"]
 mod regression_tests;
