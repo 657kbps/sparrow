@@ -1,6 +1,7 @@
 //! Model-scope patterns for startup defaults and Ctrl+P cycling.
 //! The full catalog is retained: scopes do not remove auxiliary or resumed models.
-use super::config::{Config, Model, Models, Selection};
+//! Patterns select identities only; thinking levels come from the shared config defaults.
+use super::config::{Config, Model, Models, Selection, model_identity};
 use crate::logging::{Level, log};
 use anyhow::{Context, Result, ensure};
 use globset::GlobBuilder;
@@ -9,12 +10,26 @@ use serde_json::json;
 use std::{collections::HashSet, sync::OnceLock};
 
 type Candidate<'a> = (&'a str, &'a Model);
-const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
 fn exact<'a>(pattern: &str, candidates: &[Candidate<'a>]) -> Option<Candidate<'a>> {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return None;
     }
+    let (provider, id) = model_identity(pattern).ok()?;
+    if let Some(provider) = provider {
+        let matches: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|(name, model)| {
+                name.eq_ignore_ascii_case(provider) && model.id.eq_ignore_ascii_case(id)
+            })
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0]);
+        }
+    }
+    // Retain legacy raw qualified IDs, including slash-containing providers.
     let matches: Vec<_> = candidates
         .iter()
         .copied()
@@ -25,23 +40,11 @@ fn exact<'a>(pattern: &str, candidates: &[Candidate<'a>]) -> Option<Candidate<'a
     if matches.len() == 1 {
         return Some(matches[0]);
     }
-    if let Some((provider, id)) = pattern.split_once('/') {
-        let matches: Vec<_> = candidates
-            .iter()
-            .copied()
-            .filter(|(name, model)| {
-                name.eq_ignore_ascii_case(provider.trim())
-                    && model.id.eq_ignore_ascii_case(id.trim())
-            })
-            .collect();
-        if matches.len() == 1 {
-            return Some(matches[0]);
-        }
-    }
+    let bare = if provider.is_none() { id } else { pattern };
     let matches: Vec<_> = candidates
         .iter()
         .copied()
-        .filter(|(_, model)| model.id.eq_ignore_ascii_case(pattern))
+        .filter(|(_, model)| model.id.eq_ignore_ascii_case(bare))
         .collect();
     (matches.len() == 1).then(|| matches[0])
 }
@@ -52,7 +55,8 @@ fn partial<'a>(pattern: &str, candidates: &[Candidate<'a>]) -> Option<Candidate<
     if let Some(model) = exact(pattern, candidates) {
         return Some(model);
     }
-    let pattern = pattern.to_lowercase();
+    let (provider, id) = model_identity(pattern).ok()?;
+    let pattern = if provider.is_none() { id } else { pattern }.to_lowercase();
     let mut matches: Vec<_> = candidates
         .iter()
         .copied()
@@ -71,34 +75,7 @@ fn partial<'a>(pattern: &str, candidates: &[Candidate<'a>]) -> Option<Candidate<
     });
     matches.first().copied()
 }
-fn plain<'a>(
-    pattern: &str,
-    candidates: &[Candidate<'a>],
-    index: usize,
-) -> Option<(Candidate<'a>, Option<String>)> {
-    let mut reference = pattern;
-    let mut thinking = None;
-    let mut invalid = false;
-    loop {
-        if let Some(model) = partial(reference, candidates) {
-            if invalid {
-                log(
-                    Level::Warn,
-                    "Invalid thinking suffix in enabledModels; using model default",
-                    json!({"patternIndex":index}),
-                );
-            }
-            return Some((model, if invalid { None } else { thinking }));
-        }
-        let (prefix, suffix) = reference.rsplit_once(':')?;
-        if LEVELS.contains(&suffix) {
-            thinking = Some(suffix.into());
-        } else {
-            invalid = true;
-        }
-        reference = prefix;
-    }
-}
+
 pub(super) fn resolve(models: &Models, config: &Config) -> Result<Vec<Selection>> {
     ensure!(
         config.enabled_models.len() <= 1024
@@ -122,36 +99,30 @@ pub(super) fn resolve(models: &Models, config: &Config) -> Result<Vec<Selection>
     let mut seen = HashSet::new();
     for (index, pattern) in config.enabled_models.iter().enumerate() {
         let mut matches = Vec::new();
-        if pattern.contains(['*', '?', '[']) {
-            let (pattern, thinking) = pattern
-                .rsplit_once(':')
-                .filter(|(_, suffix)| LEVELS.contains(suffix))
-                .map_or((pattern.as_str(), None), |(pattern, suffix)| {
-                    (pattern, Some(suffix.to_string()))
-                });
-            if let Some(model) = exact(pattern, &candidates) {
-                matches.push((model, thinking));
-            } else {
-                let glob = GlobBuilder::new(pattern)
-                    .case_insensitive(true)
-                    .literal_separator(true)
-                    .backslash_escape(true)
-                    .build()
-                    .with_context(|| format!("Invalid enabledModels glob at index {index}"))?
-                    .compile_matcher();
-                matches.extend(
-                    candidates
-                        .iter()
-                        .copied()
-                        .filter(|(provider, model)| {
-                            glob.is_match(format!("{provider}/{}", model.id))
-                                || glob.is_match(&model.id)
-                        })
-                        .map(|model| (model, thinking.clone())),
-                );
+        if !pattern.trim().is_empty() {
+            let (provider, id) = model_identity(pattern)
+                .with_context(|| format!("Invalid enabledModels reference at index {index}"))?;
+            if pattern.contains(['*', '?', '[']) {
+                if let Some(model) = exact(pattern, &candidates) {
+                    matches.push(model);
+                } else {
+                    let normalized = provider
+                        .map_or_else(|| id.to_owned(), |provider| format!("{provider}/{id}"));
+                    let glob = GlobBuilder::new(&normalized)
+                        .case_insensitive(true)
+                        .literal_separator(true)
+                        .backslash_escape(true)
+                        .build()
+                        .with_context(|| format!("Invalid enabledModels glob at index {index}"))?
+                        .compile_matcher();
+                    matches.extend(candidates.iter().copied().filter(|(provider, model)| {
+                        glob.is_match(format!("{provider}/{}", model.id))
+                            || glob.is_match(&model.id)
+                    }));
+                }
+            } else if let Some(model) = partial(pattern, &candidates) {
+                matches.push(model);
             }
-        } else if let Some(model) = plain(pattern, &candidates, index) {
-            matches.push(model);
         }
         if matches.is_empty() {
             log(
@@ -160,9 +131,9 @@ pub(super) fn resolve(models: &Models, config: &Config) -> Result<Vec<Selection>
                 json!({"patternIndex":index}),
             );
         }
-        for ((provider, model), thinking) in matches {
+        for (provider, model) in matches {
             if seen.insert((provider, model.id.as_str())) {
-                selected.push(models.select(config, provider, &model.id, thinking.as_deref())?);
+                selected.push(models.select(config, provider, &model.id, None)?);
             }
         }
     }

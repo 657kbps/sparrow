@@ -6,6 +6,8 @@ fn models() -> Models {
             {"id":"gpt-5","name":"GPT Five","reasoning":true,"contextWindow":100000,"maxTokens":4096},
             {"id":"gpt-5-fast","name":"Fast model","reasoning":true,"contextWindow":100000,"maxTokens":4096},
             {"id":"tag:exact","name":"Tagged model","reasoning":true,"contextWindow":100000,"maxTokens":4096},
+            {"id":"tag:high","name":"Literal effort suffix","reasoning":true,"contextWindow":100000,"maxTokens":4096},
+            {"id":"namespace/high","name":"Literal slash suffix","reasoning":true,"contextWindow":100000,"maxTokens":4096},
             {"id":"literal[ab]","name":"Brackets","reasoning":false,"contextWindow":100000,"maxTokens":4096},
             {"id":"dated-20250101","name":"Dated model","reasoning":false,"contextWindow":100000,"maxTokens":4096},
             {"id":"dated-20260101","name":"Dated model","reasoning":false,"contextWindow":100000,"maxTokens":4096},
@@ -22,6 +24,15 @@ fn cfg(patterns: &[&str]) -> Config {
         ..Config::default()
     }
 }
+fn cfg_with_levels(patterns: &[&str], levels: &[(&str, &str)]) -> Config {
+    Config {
+        default_thinking_levels: levels
+            .iter()
+            .map(|(id, level)| (id.to_string(), level.to_string()))
+            .collect(),
+        ..cfg(patterns)
+    }
+}
 fn references(selections: &[Selection]) -> Vec<String> {
     selections
         .iter()
@@ -34,49 +45,84 @@ fn references(selections: &[Selection]) -> Vec<String> {
         .collect()
 }
 #[test]
-fn ordered_patterns_globs_case_insensitive_matching_and_first_override_win() {
+fn ordered_patterns_and_globs_use_configured_thinking_levels() {
     let models = models();
-    let scope = resolve(
-        &models,
-        &cfg(&["B/GPT-5:high", "a/gpt-?:low", "gpt-*:medium"]),
-    )
-    .unwrap();
+    let config = cfg_with_levels(
+        &["B/GPT-5", "a/gpt-?", "gpt-*"],
+        &[
+            ("b/gpt-5", "high"),
+            ("a/gpt-5", "low"),
+            ("a/gpt-5-fast", "medium"),
+        ],
+    );
     assert_eq!(
-        references(&scope),
+        references(&resolve(&models, &config).unwrap()),
         ["b/gpt-5:high", "a/gpt-5:low", "a/gpt-5-fast:medium"]
     );
+    let config = cfg_with_levels(&["a/gpt-[45]"], &[("a/gpt-5", "xhigh")]);
     assert_eq!(
-        references(&resolve(&models, &cfg(&["a/gpt-[45]:xhigh"])).unwrap()),
+        references(&resolve(&models, &config).unwrap()),
         ["a/gpt-5:xhigh"]
     );
-    assert_eq!(
-        references(&resolve(&models, &cfg(&["literal[ab]"])).unwrap()),
-        ["a/literal[ab]:off"]
-    );
-    assert_eq!(
-        references(&resolve(&models, &cfg(&["b/*"])).unwrap()),
-        ["b/gpt-5:off"]
-    );
-    assert_eq!(
-        references(&resolve(&models, &cfg(&["b/**"])).unwrap()),
-        ["b/gpt-5:off", "b/namespace/item:off"]
-    );
-}
-#[test]
-fn exact_ids_with_colons_win_and_thinking_suffixes_follow_pi() {
-    let models = models();
     for (pattern, expected) in [
-        ("a/tag:exact", "a/tag:exact:off"),
-        ("a/tag:exact:high", "a/tag:exact:high"),
-        ("a/gpt-5:invalid:high", "a/gpt-5:off"),
-        ("a/gpt-5:low:high", "a/gpt-5:low"),
-        ("a/gpt-5:invalid", "a/gpt-5:off"),
+        ("literal[ab]", vec!["a/literal[ab]:off"]),
+        ("b/*", vec!["b/gpt-5:off"]),
+        ("b/**", vec!["b/gpt-5:off", "b/namespace/item:off"]),
     ] {
         assert_eq!(
             references(&resolve(&models, &cfg(&[pattern])).unwrap()),
-            [expected]
+            expected
         );
     }
+}
+#[test]
+fn colons_are_literal_model_identity_characters_not_thinking_suffixes() {
+    let models = models();
+    for pattern in [
+        "a/tag:high",
+        "a/<tag:high>",
+        "<tag:high>",
+        "a/tag:*",
+        "a/<tag:h*>",
+    ] {
+        let config = cfg_with_levels(
+            &[pattern],
+            &[("a/tag:high", "low"), ("a/tag:exact", "medium")],
+        );
+        let selected = resolve(&models, &config).unwrap();
+        let tagged = selected
+            .iter()
+            .find(|selection| selection.model.id == "tag:high")
+            .unwrap();
+        assert_eq!(tagged.thinking, "low", "{pattern}");
+    }
+    assert_eq!(
+        references(&resolve(&models, &cfg(&["a/tag:exact"])).unwrap()),
+        ["a/tag:exact:off"]
+    );
+    for pattern in [
+        "a/tag:exact:high",
+        "a/gpt-5:high",
+        "a/gpt-*:high",
+        "gpt-5:low:high",
+    ] {
+        assert!(
+            resolve(&models, &cfg(&[pattern])).unwrap().is_empty(),
+            "{pattern}"
+        );
+    }
+    for pattern in ["a/namespace/high", "a/<namespace/high>"] {
+        let config = cfg_with_levels(&[pattern], &[("a/<namespace/high>", "low")]);
+        assert_eq!(
+            references(&resolve(&models, &config).unwrap()),
+            ["a/namespace/high:low"]
+        );
+    }
+    let config = cfg_with_levels(&["a/gpt-5:high", "a/gpt-5"], &[("a/gpt-5", "low")]);
+    assert_eq!(
+        references(&resolve(&models, &config).unwrap()),
+        ["a/gpt-5:low"]
+    );
 }
 #[test]
 fn partial_names_prefer_aliases_then_latest_dated_version_and_no_matches_are_nonfatal() {
@@ -113,7 +159,10 @@ fn partial_names_prefer_aliases_then_latest_dated_version_and_no_matches_are_non
 #[test]
 fn startup_uses_scope_order_and_saved_default_but_reload_keeps_live_selection() {
     let models = models();
-    let mut config = cfg(&["a/gpt-5-fast:high", "b/gpt-5:medium"]);
+    let mut config = cfg_with_levels(
+        &["a/gpt-5-fast", "b/gpt-5"],
+        &[("a/gpt-5-fast", "high"), ("b/gpt-5", "medium")],
+    );
     assert_eq!(
         models.default_selection(&config).unwrap().model.id,
         "gpt-5-fast"
@@ -148,7 +197,10 @@ async fn service_cycles_only_scoped_models_in_order_and_reload_keeps_live_select
     let home = tempfile::tempdir().unwrap();
     super::super::config::load(home.path()).await.unwrap();
     let directory = home.path().join(".config/sparrow");
-    let mut config = cfg(&["b/gpt-5:high", "a/gpt-5-fast:medium"]);
+    let mut config = cfg_with_levels(
+        &["b/gpt-5", "a/gpt-5-fast"],
+        &[("b/gpt-5", "high"), ("a/gpt-5-fast", "medium")],
+    );
     tokio::fs::write(
         directory.join("config.json"),
         serde_json::to_vec(&config).unwrap(),
@@ -170,7 +222,10 @@ async fn service_cycles_only_scoped_models_in_order_and_reload_keeps_live_select
     assert_eq!(service.state().await.unwrap().thinking_level, "medium");
     service.call("model.cycle", json!({})).await.unwrap();
     assert_eq!(service.state().await.unwrap().model_name, "Other GPT Five");
-    config.enabled_models = vec!["a/gpt-5:low".into()];
+    config.enabled_models = vec!["a/gpt-5".into()];
+    config
+        .default_thinking_levels
+        .insert("a/gpt-5".into(), "low".into());
     tokio::fs::write(
         directory.join("config.json"),
         serde_json::to_vec(&config).unwrap(),
@@ -289,7 +344,7 @@ async fn scoped_startup_and_reload_do_not_rewrite_user_files_and_reject_invalid_
     let home = tempfile::tempdir().unwrap();
     super::super::config::load(home.path()).await.unwrap();
     let path = home.path().join(".config/sparrow/config.json");
-    let bytes = br#"{"enabledModels":["openai-codex/gpt-5.3-codex-spark:high"]}"#;
+    let bytes = br#"{"enabledModels":["openai-codex/gpt-5.3-codex-spark"],"defaultThinkingLevels":{"openai-codex/gpt-5.3-codex-spark":"high"}}"#;
     tokio::fs::write(&path, bytes).await.unwrap();
     for (config, models) in [
         super::super::config::load(home.path()).await.unwrap(),
@@ -309,5 +364,113 @@ async fn scoped_startup_and_reload_do_not_rewrite_user_files_and_reject_invalid_
         .await
         .unwrap();
         assert!(super::super::config::reload(home.path()).await.is_err());
+    }
+}
+
+fn models_with_custom_providers() -> Models {
+    let mut models = models();
+    let mut model = models.providers["a"].models[0].clone();
+    model.id = "org/model".into();
+    model.name = "Org Model".into();
+    let mut provider = models.providers["b"].clone();
+    provider.models = vec![model];
+    for name in ["magpie", "provider/name", "provider%2Fname"] {
+        models.providers.insert(name.into(), provider.clone());
+    }
+    models
+}
+#[test]
+fn bracketed_identities_and_globs_use_shared_thinking_defaults() {
+    let models = models_with_custom_providers();
+    let levels = [
+        ("magpie/<org/model>", "high"),
+        ("<provider/name>/<org/model>", "low"),
+        ("<provider%2Fname>/<org/model>", "max"),
+    ];
+    for (pattern, expected) in [
+        ("magpie/<org/model>", "magpie/org/model:high"),
+        ("<magpie>/<org/model>", "magpie/org/model:high"),
+        ("MAGPIE/<ORG/MODEL>", "magpie/org/model:high"),
+        ("magpie/org/model", "magpie/org/model:high"),
+        ("magpie/<org/*>", "magpie/org/model:high"),
+        ("magpie/<**>", "magpie/org/model:high"),
+        ("<provider/name>/<org/model>", "provider/name/org/model:low"),
+        ("<PROVIDER/NAME>/<ORG/**>", "provider/name/org/model:low"),
+        ("<provider/*>/<org/model>", "provider/name/org/model:low"),
+        ("provider/name/org/model", "provider/name/org/model:low"),
+        (
+            "<provider%2Fname>/<org/model>",
+            "provider%2Fname/org/model:max",
+        ),
+    ] {
+        let config = cfg_with_levels(&[pattern], &levels);
+        assert_eq!(
+            references(&resolve(&models, &config).unwrap()),
+            [expected],
+            "{pattern}"
+        );
+    }
+    for pattern in ["magpie/<*>", "magpie/<org%2Fmodel>"] {
+        assert!(
+            resolve(&models, &cfg(&[pattern])).unwrap().is_empty(),
+            "{pattern}"
+        );
+    }
+    assert_eq!(
+        references(&resolve(&models, &cfg(&["<namespace/item>"])).unwrap()),
+        ["b/namespace/item:off"]
+    );
+    let config = cfg_with_levels(
+        &[
+            "magpie/<org/model>",
+            "<provider/name>/<org/**>",
+            "magpie/org/model",
+        ],
+        &levels,
+    );
+    assert_eq!(
+        references(&resolve(&models, &config).unwrap()),
+        ["magpie/org/model:high", "provider/name/org/model:low"]
+    );
+}
+#[test]
+fn bracketed_scope_identities_reject_thinking_suffixes_and_malformed_components() {
+    let models = models_with_custom_providers();
+    for pattern in [
+        "magpie/<org/model>/high",
+        "magpie/<org/model>:high",
+        "magpie/<org/*>/high",
+        "magpie/<org/*>:high",
+        "<provider/name>/<org/model>/high",
+        "<provider/name>/<org/model>:high",
+        "magpie/<broken",
+        "<broken",
+        "broken>",
+        "<provider/name>/<org/model",
+        "magpie/<org/model>extra",
+        "<provider>extra/<org/model>",
+        "<>",
+        "magpie/<>",
+        "<>/<org/model>",
+        "<<model>>",
+        "<magpie>>/<model>",
+        "<broken*",
+        "<[broken*>",
+    ] {
+        assert!(
+            resolve(&models, &cfg(&[pattern])).is_err(),
+            "accepted {pattern}"
+        );
+    }
+    for pattern in [
+        "<unknown-model>",
+        "magpie/<unknown-model>",
+        "<provider/name>/<unknown-model>",
+        "<broken*>",
+    ] {
+        assert!(
+            resolve(&models, &cfg(&[pattern])).unwrap().is_empty(),
+            "{pattern}"
+        );
     }
 }

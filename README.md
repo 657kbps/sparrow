@@ -42,24 +42,35 @@ On first run Sparrow generates default configuration files under `~/.config/spar
 - **`models.json`** — Model providers, API endpoints, keys, and model definitions.
 
 Model references in `defaultModel`, `defaultSubagentModel`, and `auxiliaryModel` use
-`provider/model/thinkingLevel` (the suffix can be omitted). Wrap a model ID containing
-slashes in angle brackets, for example `custom-provider/<deepseek/deepseek-flash>/high`.
-Provider names containing slashes are wrapped the same way, for example
-`<custom/provider>/<namespace/model>/high`. Literal `%` sequences are not decoded
-in these configuration references; ACP model option values retain their existing
-percent-encoding rules.
-The old `defaultProvider`, `defaultThinkingLevel`, and `subagentModel` fields are no
-longer used.
+strict `provider/model[/thinkingLevel]` (bare model IDs are not accepted; the thinking
+suffix can be omitted). Wrap provider names or model IDs containing slashes in angle brackets,
+for example `custom-provider/<deepseek/deepseek-flash>/high`, `<custom/provider>/model/low`,
+or `<custom/provider>/<namespace/model>/high`. Literal `%` sequences are not decoded in these
+configuration references; ACP model option values retain their existing percent-encoding rules.
+The old `defaultProvider`, `defaultThinkingLevel`, and `subagentModel` fields are no longer used.
+
+Model identities in `defaultThinkingLevels` mapping keys, agent profile `model`
+fields, and `enabledModels` share the same component parser and bracketed syntax:
+`<provider/name>/<org/model>` or `magpie/<org/model>`. Profiles and `enabledModels`
+also accept bare `<org/model>` where unambiguous. Legacy unbracketed namespaced
+model IDs remain supported in identity contexts.
 
 Thinking settings use built-in values: `off`, `minimal`, `low`, `medium`, `high`,
-`xhigh`, or `max`. This includes `defaultThinkingLevels`, for example:
+`xhigh`, or `max`. In `defaultThinkingLevels`, keys accept bracketed model identities
+the same as other references, while the thinking level remains the mapping value.
+Keys must include a provider and must not include a thinking suffix; malformed
+references reject loading/reloading rather than silently ignoring the override.
+For example:
 
 ```json
 {
   "defaultModel": "deepseek/deepseek-flash/high",
   "defaultSubagentModel": "custom-provider/<deepseek/deepseek-flash>/low",
-  "auxiliaryModel": null,
-  "defaultThinkingLevels": { "deepseek/deepseek-flash": "max" }
+  "auxiliaryModel": "<custom/provider>/<namespace/model>/low",
+  "defaultThinkingLevels": {
+    "deepseek/deepseek-flash": "max",
+    "<custom/provider>/<namespace/model>": "high"
+  }
 }
 ```
 
@@ -264,17 +275,36 @@ and Ctrl+P cycling focused. No model catalog needs to be edited:
 {
   "enabledModels": [
     "openai-codex/gpt-5.5",
-    "openai-codex/gpt-5.3-codex-spark:high"
-  ]
+    "openai-codex/gpt-5.3-codex-spark",
+    "magpie/<antigravity/gemini>",
+    "<provider/name>/<org/**>"
+  ],
+  "defaultThinkingLevels": {
+    "openai-codex/gpt-5.3-codex-spark": "high",
+    "magpie/<antigravity/gemini>": "high"
+  }
 }
 ```
 
-Model-scope patterns support case-insensitive `provider/modelId`
-or bare model IDs, partial IDs/names (one preferred alias or latest dated model),
-and `*`, `?`, `[]` globs. `**` can span slashes in model IDs. A suffix such as
-`:high` sets the thinking level when that model is selected. Patterns retain
-configuration order, and the first match wins for duplicates. Use a glob such as
-`openai-codex/gpt-5.*` to select multiple matching models.
+Model-scope patterns support unified bracketed identities and globs:
+
+- Provider/model identities such as `magpie/<org/model>`,
+  `<provider/name>/<org/model>`, or bare `<org/model>`.
+- Bracketed globs such as `<provider/name>/<org/**>` alongside standard `*`, `?`,
+  `[]`, and `**`. Brackets do not change glob semantics: `**`, not `*`, spans slashes.
+- Existing raw patterns: case-insensitive `provider/modelId`, bare model IDs, and
+  partial IDs/names (one preferred alias or latest dated model).
+
+`enabledModels` only filters model identities; it does not set thinking levels.
+Use `defaultThinkingLevels` for each model's default effort, with the usual
+`defaultModel` thinking fallback when no per-model value is configured. No
+`:high` or `/high` thinking suffix is interpreted here. Colons in model IDs are
+literal, so a pattern such as `provider/model:high` matches that ID, not `model`
+with a thinking override. Bracketed identities followed by a suffix are invalid.
+
+Patterns retain configuration order, and duplicates are included only once.
+Use `openai-codex/gpt-5.*` or `<provider/name>/<org/**>` to select multiple models.
+Literal `%` sequences are not decoded.
 
 An omitted/empty array means all available models. Unmatched patterns
 produce log warnings; if no pattern matches, cycling remains unrestricted.
@@ -652,7 +682,8 @@ for newly spawned subagents:
 It uses the same syntax as `defaultModel` and the same resolution/normalization rules
 as `auxiliaryModel`: `provider/model` or `provider/model/thinkingLevel`. Model IDs containing
 slashes are supported via `provider/<namespace/model>[/thinkingLevel]`; provider names
-containing slashes use `<provider/name>/model[/thinkingLevel]`. The thinking
+containing slashes use `<provider/name>/model[/thinkingLevel]`, and both components may be
+bracketed together (`<provider/name>/<namespace/model>[/thinkingLevel]`). The thinking
 suffix is a canonical effort key (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
 `max`), not a user display label. For example, if a model maps canonical `low` to the
 display label `"Minimal Thinking"`, write `/low`, not `/Minimal Thinking`. Bare model
@@ -696,12 +727,16 @@ parent's model when that setting is unset or disabled. Custom profiles ignore th
 `thinking` inherits the parent's level when supported, otherwise uses the target
 model's configured default. When specified in frontmatter, `thinking` must be a canonical
 effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), not a display label.
-These rules also apply to a custom profile named `general`. Profile `model` syntax accepts
-an exact `provider/model-id` (use `provider/<namespace/model>` for slash-containing IDs
-and `<provider/name>/model` for slash-containing provider names), or a bare model
-ID only when it is unambiguous. Explicit provider references never fall back to another
-provider. Unsupported thinking levels and unknown/ambiguous models are errors, not silent
-fallbacks. `thinking_level` and `thinkingLevel` are accepted aliases for `thinking`.
+These rules also apply to a custom profile named `general`. Profile `model` uses the
+shared model identity parser: it accepts an exact `provider/model-id`, bracketed
+identities such as `provider/<namespace/model>`, `<provider/name>/<org/model>`, or
+`<provider/name>/model`, legacy raw namespaced IDs, or bare model IDs (including bracketed
+bare IDs like `<org/model>`) when unambiguous across configured providers. Because `model`
+specifies model identity, it does not take a thinking suffix; the separate `thinking`
+frontmatter field remains required to configure reasoning effort. Explicit provider
+references never fall back to another provider. Unsupported thinking levels and
+unknown/ambiguous models are errors, not silent fallbacks. `thinking_level` and
+`thinkingLevel` are accepted aliases for `thinking`.
 
 `name` defaults to the filename and is the dispatch identity; `display_name`
 changes only the UI label. Names are matched case-insensitively, and duplicate

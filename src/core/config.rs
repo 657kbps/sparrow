@@ -15,8 +15,9 @@ pub struct Config {
     pub auxiliary_model: Option<String>,
     /// Optional provider/model[/thinkingLevel] for default subagents; None inherits the session.
     pub default_subagent_model: Option<String>,
-    /// Per-model canonical effort values, keyed by provider/model.
+    /// Per-model canonical effort values, keyed by provider/model (with < > escaping).
     pub default_thinking_levels: BTreeMap<String, String>,
+    /// Model identity patterns only; thinking levels come from default_thinking_levels.
     pub enabled_models: Vec<String>,
     pub agent: AgentConfig,
     pub images: ImagesConfig,
@@ -46,6 +47,25 @@ impl Config {
     fn default_reference(&self) -> Result<(&str, &str, &str)> {
         model_reference(Some(&self.default_model), "defaultModel")?
             .context("defaultModel must not be empty")
+    }
+
+    fn model_thinking_level(&self, provider: &str, model: &str) -> Option<&str> {
+        // Prefer unambiguous canonical keys, retaining legacy unbracketed keys.
+        self.default_thinking_levels
+            .get(&format_model_reference(provider, model, None))
+            .or_else(|| {
+                self.default_thinking_levels
+                    .get(&format!("{provider}/{model}"))
+            })
+            .or_else(|| {
+                self.default_thinking_levels
+                    .iter()
+                    .find_map(|(reference, level)| {
+                        let (name, id) = model_identity(reference).ok()?;
+                        (name == Some(provider) && id == model).then_some(level)
+                    })
+            })
+            .map(String::as_str)
     }
 }
 
@@ -275,17 +295,8 @@ impl Models {
             .clone();
         let levels = model.levels();
         let default_thinking = config.default_reference()?.2;
-        let requested = thinking
-            .or_else(|| {
-                config
-                    .default_thinking_levels
-                    .get(&format!("{provider}/{}", model.id))
-                    .map(String::as_str)
-            })
-            .unwrap_or(default_thinking);
-        let configured = config
-            .default_thinking_levels
-            .get(&format!("{provider}/{}", model.id));
+        let configured = config.model_thinking_level(provider, &model.id);
+        let requested = thinking.or(configured).unwrap_or(default_thinking);
         let thinking = levels
             .iter()
             .find(|v| v.as_str() == requested)
@@ -523,15 +534,56 @@ fn optional_thinking_level(model: &Model, effort: &str) -> Option<String> {
         .find(|level| model.effort(level) == effort)
 }
 
-/// Split the provider boundary without splitting slashes inside a bracketed provider.
-/// The remainder is left intact for profiles that also accept raw namespaced model IDs.
-pub(crate) fn split_model_provider(reference: &str) -> Option<(&str, &str)> {
-    if let Some(reference) = reference.strip_prefix('<') {
-        let (provider, suffix) = reference.split_once('>')?;
-        Some((provider, suffix.strip_prefix('/')?))
+/// Read one reference component, preserving separators inside angle brackets.
+/// All textual model-reference entry points share this boundary/validation logic.
+fn model_component(reference: &str) -> Result<(&str, &str)> {
+    let (component, suffix) = if let Some(rest) = reference.strip_prefix('<') {
+        rest.split_once('>')
+            .context("Unclosed model reference component")?
     } else {
-        reference.split_once('/')
-    }
+        reference.find('/').map_or((reference, ""), |index| {
+            (&reference[..index], &reference[index..])
+        })
+    };
+    validate_model_component(component)?;
+    ensure!(
+        suffix.is_empty() || suffix.starts_with('/'),
+        "Invalid model reference separator"
+    );
+    Ok((component, suffix))
+}
+
+fn validate_model_component(component: &str) -> Result<()> {
+    ensure!(
+        !component.is_empty()
+            && component == component.trim()
+            && !component
+                .chars()
+                .any(|c| c.is_control() || c == '<' || c == '>'),
+        "Invalid model reference component"
+    );
+    Ok(())
+}
+
+/// Parse an identity (no thinking suffix). Legacy unbracketed namespaced model
+/// IDs remain supported here; bare model IDs are resolved by the caller.
+pub(crate) fn model_identity(reference: &str) -> Result<(Option<&str>, &str)> {
+    let (first, suffix) = model_component(reference.trim())?;
+    let Some(rest) = suffix.strip_prefix('/') else {
+        return Ok((None, first));
+    };
+    let model = if rest.starts_with('<') {
+        let (model, suffix) = model_component(rest)?;
+        ensure!(
+            suffix.is_empty(),
+            "Model identity must not include a thinking suffix"
+        );
+        model
+    } else {
+        validate_model_component(rest)?;
+        rest
+    };
+    Ok((Some(first), model))
 }
 
 pub(crate) fn model_reference<'a>(
@@ -546,25 +598,13 @@ pub(crate) fn model_reference<'a>(
             "{field} must be provider/model[/thinkingLevel]; enclose providers or model IDs containing / in < >"
         )
     };
-    let (provider, rest) = split_model_provider(reference).ok_or_else(invalid)?;
-    let (model, thinking) = if let Some(rest) = rest.strip_prefix('<') {
-        let (model, suffix) = rest.split_once('>').ok_or_else(invalid)?;
-        let thinking = if suffix.is_empty() {
-            "off"
-        } else {
-            suffix.strip_prefix('/').ok_or_else(invalid)?
-        };
-        (model, thinking)
-    } else {
-        rest.split_once('/').unwrap_or((rest, "off"))
-    };
+    let (provider, suffix) = model_component(reference).with_context(invalid)?;
+    let rest = suffix.strip_prefix('/').ok_or_else(invalid)?;
+    let (model, suffix) = model_component(rest).with_context(invalid)?;
+    let thinking = suffix.strip_prefix('/').unwrap_or("off");
+    validate_model_component(thinking).with_context(invalid)?;
     ensure!(
-        [provider, model, thinking]
-            .iter()
-            .all(|part| !part.is_empty()
-                && *part == part.trim()
-                && !part.chars().any(|c| c.is_control() || c == '<' || c == '>'))
-            && !thinking.contains('/'),
+        !thinking.contains('/'),
         "{field} has an invalid model reference"
     );
     Ok(Some((provider, model, thinking)))
@@ -670,6 +710,14 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
             .all(|level| THINKING_LEVELS.contains(&level.as_str())),
         "defaultThinkingLevels must use built-in thinking levels"
     );
+    for reference in config.default_thinking_levels.keys() {
+        let (provider, _) =
+            model_identity(reference).context("Invalid defaultThinkingLevels model reference")?;
+        ensure!(
+            provider.is_some(),
+            "defaultThinkingLevels keys must include a provider"
+        );
+    }
     crate::core::permissions::validate(&config.permission)?;
     if let Some(search) = &config.search {
         search.validate()?;
@@ -1742,6 +1790,169 @@ mod tests {
             model_reference(Some("<openai>/plain"), "defaultModel").unwrap(),
             Some(("openai", "plain", "off"))
         );
+    }
+
+    #[test]
+    fn model_identities_share_bracket_parsing_and_keep_legacy_namespaced_ids() {
+        for (reference, provider, model) in [
+            ("plain", None, "plain"),
+            ("<org/model>", None, "org/model"),
+            ("provider/plain", Some("provider"), "plain"),
+            ("provider/org/model", Some("provider"), "org/model"),
+            ("provider/<org/model>", Some("provider"), "org/model"),
+            (
+                "<provider/name>/<org/model>",
+                Some("provider/name"),
+                "org/model",
+            ),
+            (
+                "<provider%2Fname>/<org/model>",
+                Some("provider%2Fname"),
+                "org/model",
+            ),
+            ("<provider>/<plain>", Some("provider"), "plain"),
+        ] {
+            assert_eq!(
+                model_identity(reference).unwrap(),
+                (provider, model),
+                "{reference}"
+            );
+        }
+        for reference in [
+            "",
+            "<>",
+            "<provider/name",
+            "provider/<org/model",
+            "provider/<org/model>/high",
+            "provider/<id>junk",
+            "provider/",
+            "provider/id>",
+        ] {
+            assert!(model_identity(reference).is_err(), "accepted {reference}");
+        }
+    }
+
+    #[test]
+    fn thinking_overrides_resolve_bracketed_and_legacy_model_identities() {
+        for reference in ["p/org/model", "p/<org/model>", "<p>/<org/model>"] {
+            let config = Config {
+                default_thinking_levels: BTreeMap::from([(reference.into(), "max".into())]),
+                ..Config::default()
+            };
+            assert_eq!(config.model_thinking_level("p", "org/model"), Some("max"));
+        }
+        let config = Config {
+            default_thinking_levels: BTreeMap::from([
+                ("<provider/name>/<org/model>".into(), "high".into()),
+                ("<provider%2Fname>/<org/model>".into(), "low".into()),
+                ("provider/name/org/model".into(), "max".into()),
+            ]),
+            ..Config::default()
+        };
+        assert_eq!(
+            config.model_thinking_level("provider/name", "org/model"),
+            Some("high")
+        );
+        assert_eq!(
+            config.model_thinking_level("provider%2Fname", "org/model"),
+            Some("low")
+        );
+        assert_eq!(
+            config.model_thinking_level("provider", "name/org/model"),
+            Some("max")
+        );
+    }
+
+    #[tokio::test]
+    async fn bracketed_model_identities_load_reload_without_rewriting_documents() {
+        let home = tempfile::tempdir().unwrap();
+        load(home.path()).await.unwrap();
+        let directory = home.path().join(".config/sparrow");
+        let models_bytes = serde_json::to_vec(&json!({"providers":{
+            "magpie": {"api":"openai-completions", "baseUrl":"http://localhost/v1", "models":[
+                {"id":"antigravity/gemini", "name":"Gemini", "reasoning":true, "contextWindow":100000, "maxTokens":4096},
+                {"id":"deepseek/flash", "name":"DeepSeek", "reasoning":true, "contextWindow":100000, "maxTokens":4096}
+            ]},
+            "provider/name": {"api":"openai-completions", "baseUrl":"http://localhost/v1", "models":[
+                {"id":"org/model", "name":"Model", "reasoning":true, "contextWindow":100000, "maxTokens":4096}
+            ]}
+        }})).unwrap();
+        tokio::fs::write(directory.join("models.json"), &models_bytes)
+            .await
+            .unwrap();
+        let bytes = serde_json::to_vec(&json!({
+            "defaultModel":"magpie/<antigravity/gemini>/high",
+            "defaultSubagentModel":"magpie/<antigravity/gemini>/high",
+            "auxiliaryModel":"<provider/name>/<org/model>/low",
+            "enabledModels":["magpie/<antigravity/gemini>", "magpie/<deepseek/flash>", "<provider/name>/<org/model>"],
+            "defaultThinkingLevels":{
+                "magpie/<deepseek/flash>":"max",
+                "<provider/name>/<org/model>":"low"
+            }
+        })).unwrap();
+        tokio::fs::write(directory.join("config.json"), &bytes)
+            .await
+            .unwrap();
+        for (config, models) in [
+            load(home.path()).await.unwrap(),
+            reload(home.path()).await.unwrap(),
+        ] {
+            let default = models.default_selection(&config).unwrap();
+            assert_eq!(
+                (
+                    default.provider.as_str(),
+                    default.model.id.as_str(),
+                    default.thinking.as_str()
+                ),
+                ("magpie", "antigravity/gemini", "high")
+            );
+            let scoped = models.scoped_selections(&config).unwrap();
+            assert_eq!(scoped.len(), 3);
+            assert_eq!(scoped[1].thinking, "max");
+            assert_eq!(scoped[2].thinking, "low");
+            assert_eq!(
+                models
+                    .subagent_selection(&config)
+                    .unwrap()
+                    .unwrap()
+                    .thinking,
+                "high"
+            );
+            assert_eq!(
+                models
+                    .auxiliary_selection(&config)
+                    .unwrap()
+                    .unwrap()
+                    .thinking,
+                "low"
+            );
+        }
+        assert_eq!(
+            tokio::fs::read(directory.join("config.json"))
+                .await
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(
+            tokio::fs::read(directory.join("models.json"))
+                .await
+                .unwrap(),
+            models_bytes
+        );
+        for reference in [
+            "magpie/<deepseek/flash",
+            "magpie/<deepseek/flash>/high",
+            "<missing/model>",
+            "bare",
+        ] {
+            let invalid =
+                serde_json::to_vec(&json!({"defaultThinkingLevels":{reference:"high"}})).unwrap();
+            tokio::fs::write(directory.join("config.json"), &invalid)
+                .await
+                .unwrap();
+            assert!(load(home.path()).await.is_err(), "accepted {reference}");
+            assert!(reload(home.path()).await.is_err(), "accepted {reference}");
+        }
     }
 
     #[tokio::test]

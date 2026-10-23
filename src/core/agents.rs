@@ -97,31 +97,23 @@ fn select(
     let (provider, model) = if let Some(reference) = reference {
         // A qualified reference takes precedence over coincidentally equal bare
         // IDs in another provider. Profiles keep thinking in its own field.
-        if let Some((provider, id)) = super::config::split_model_provider(reference)
+        let (provider, id) = super::config::model_identity(reference)
+            .with_context(|| format!("Invalid agent {name} model"))?;
+        if let Some(provider) = provider
             && models.providers.contains_key(provider)
         {
-            let id = if id.starts_with('<') {
-                let (_, id, _) = super::config::model_reference(Some(reference), "Agent model")?
-                    .context("Agent model must not be empty")?;
-                ensure!(
-                    reference.ends_with('>'),
-                    "Agent {name} uses a separate thinking field, not a model suffix"
-                );
-                id
-            } else {
-                id
-            };
             let model = models
                 .find(provider, id)
                 .with_context(|| format!("Agent {name} model is not configured: {reference}"))?;
             (provider, model.id.as_str())
         } else {
+            let bare = if provider.is_none() { id } else { reference };
             let matches: Vec<_> = models
                 .providers
                 .iter()
                 .flat_map(|(provider, value)| {
                     value.models.iter().filter_map(move |model| {
-                        (reference == model.id).then_some((provider.as_str(), model.id.as_str()))
+                        (bare == model.id).then_some((provider.as_str(), model.id.as_str()))
                     })
                 })
                 .collect();
@@ -522,7 +514,13 @@ mod tests {
             prompt: String::new(),
             replace_prompt: false,
         };
-        for reference in [None, Some("<provider/name>/<org/model>")] {
+        for reference in [
+            None,
+            Some("<provider/name>/<org/model>"),
+            Some("<provider/name>/org/model"),
+            Some("<org/model>"),
+            Some("org/model"),
+        ] {
             agent.model = reference.map(String::from);
             let selection = agent.selection(&config, &models, &parent).unwrap();
             assert_eq!(selection.provider, "provider/name");
