@@ -27,7 +27,7 @@
       "background": { "base": "inherit" }
     },
     "toolCommand": {
-      "foreground": { "base": "terminal.foreground", "mix": 0.35, "contrast": 4.5 },
+      "foreground": { "base": "terminal.foreground", "mix": 0.45, "contrast": 4.5 },
       "background": { "base": "inherit" }
     },
     "input": {
