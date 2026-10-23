@@ -41,6 +41,11 @@ fn system_prompt(session: &Session, at: usize) -> String {
          owned files, expected outputs, acceptance criteria, and who runs validation. Child agents do not inherit conversation history.\n\
          - Assign disjoint ownership: do not edit the same files concurrently or revert another worker's changes \
          (including git checkout/reset of shared files). If blocked or the actual state differs from the task description, report it rather than changing others' work.\n\
+         - Delegate only when work is independently actionable and parallelism is likely to improve speed or quality; avoid trivial or tightly coupled tasks. \
+         Prefer parallel read-only exploration, review, and test triage; be cautious with concurrent implementation because coordination and merge costs can outweigh the gains.\n\
+         - When coordinating multiple agents, define each deliverable and explicitly choose whether to wait for all results, wait for any result, or continue independent work. \
+         The parent owns synthesis, integration, conflict resolution, and final validation.\n\
+         - Ask agents for concise, evidence-backed reports with file or symbol references, findings, blockers, and validation performed; avoid forwarding raw logs when a summary will do.\n\
          - Continue independent work before waiting; when results are needed, prefer wait_agent instead of tight view_agent polling loops and wait_background instead of tight view_background polling loops.",
     );
     let catalog = session.mcp_catalog_at(at);

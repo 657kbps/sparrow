@@ -1576,6 +1576,14 @@ async fn custom_profiles_select_models_thinking_and_prompts_without_changing_par
             .unwrap();
         assert!(spawn.description.contains("audit: Review code"));
         assert!(
+            spawn
+                .description
+                .contains("Delegate only when work is independently actionable")
+        );
+        assert!(spawn.description.contains(
+            "the parent owns synthesis, integration, conflict resolution and final validation"
+        ));
+        assert!(
             spawn.parameters["properties"]["agent_type"]["enum"]
                 .as_array()
                 .unwrap()

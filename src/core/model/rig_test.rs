@@ -565,6 +565,12 @@ async fn system_prompt_and_projection_include_subagent_delegation_guidelines() {
     assert!(prompt.contains("who runs validation"));
     assert!(prompt.contains("Assign disjoint ownership"));
     assert!(prompt.contains("do not edit the same files concurrently"));
+    assert!(prompt.contains("Delegate only when work is independently actionable"));
+    assert!(prompt.contains("Prefer parallel read-only exploration, review, and test triage"));
+    assert!(prompt.contains(
+        "The parent owns synthesis, integration, conflict resolution, and final validation"
+    ));
+    assert!(prompt.contains("concise, evidence-backed reports"));
     assert!(prompt.contains("prefer wait_agent instead of tight view_agent polling loops"));
     assert!(prompt.contains("wait_background instead of tight view_background polling loops"));
 
