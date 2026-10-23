@@ -27,7 +27,7 @@ const MAX_ROWS: usize = 8;
 /// below the list, the hint row, and the half-block row that blends it downward.
 const CHROME_ROWS: usize = 5;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Tab {
     #[default]
     Queued,
@@ -70,7 +70,12 @@ fn entries(state: &AgentState, tab: Tab, inactive: bool) -> Vec<&BackgroundTask>
     state
         .background_tasks
         .iter()
-        .filter(|task| task.kind == tab.kind() && (inactive || task.status == "running"))
+        .filter(|task| {
+            task.kind == tab.kind()
+                && (inactive
+                    || task.status == "running"
+                    || (tab == Tab::Subagents && task.status == "closed"))
+        })
         .collect()
 }
 impl Menu {
@@ -217,7 +222,9 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
                 && let Some(task) = entries(&app.state, app.tasks.tab, app.tasks.show_inactive)
                     .get(app.tasks.selected[app.tasks.tab.index()])
             {
-                app.send(commands, Command::CancelTask(task.id.clone()));
+                if task.status != "closed" {
+                    app.send(commands, Command::CancelTask(task.id.clone()));
+                }
             } else if ctrl {
                 return false;
             }
@@ -299,6 +306,8 @@ fn task_status(status: &str, selected: bool) -> (&str, Style) {
         ("failed", true) => ("Failed", Role::TaskFailedSelected),
         ("cancelled", false) => ("Cancelled", Role::TaskCancelled),
         ("cancelled", true) => ("Cancelled", Role::TaskCancelledSelected),
+        ("closed", false) => ("Closed", Role::TaskCancelled),
+        ("closed", true) => ("Closed", Role::TaskCancelledSelected),
         (other, _) => return (other, Style::default()),
     };
     (label, Theme::overlay(role))
@@ -849,6 +858,8 @@ mod tests {
             ("failed", true, Role::TaskFailedSelected),
             ("cancelled", false, Role::TaskCancelled),
             ("cancelled", true, Role::TaskCancelledSelected),
+            ("closed", false, Role::TaskCancelled),
+            ("closed", true, Role::TaskCancelledSelected),
         ] {
             let (label, style) = task_status(status, selected);
             assert!(!label.is_empty(), "{status}");
@@ -857,7 +868,7 @@ mod tests {
         // The selected roles inherit their background, which the overlay keeps
         // transparent so the row's selection band shows through untouched.
         for selected in [true, false] {
-            for status in ["running", "completed", "failed", "cancelled"] {
+            for status in ["running", "completed", "failed", "cancelled", "closed"] {
                 assert_eq!(task_status(status, selected).1.bg, None, "{status}");
             }
         }
@@ -1590,5 +1601,166 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn closed_subagents_remain_visible_alongside_running_under_active_filter() {
+        let mut app = render_test::app();
+        app.state.background_tasks = vec![
+            task("run-agent", "agent", "running"),
+            task("closed-agent", "agent", "closed"),
+            task("done-agent", "agent", "completed"),
+            task("failed-agent", "agent", "failed"),
+            task("cancelled-agent", "agent", "cancelled"),
+            task("run-bash", "bash", "running"),
+            task("closed-bash", "bash", "closed"),
+        ];
+
+        // Default active-only filter: show_inactive is false.
+        // Closed subagent remains visible alongside running agent,
+        // while completed/failed/cancelled agents are hidden.
+        let active_agents = entries(&app.state, Tab::Subagents, false);
+        let ids: Vec<&str> = active_agents.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["run-agent", "closed-agent"]);
+
+        // Shell tab preserves existing active-only behavior (only "running" is visible).
+        let active_shell = entries(&app.state, Tab::Shell, false);
+        let shell_ids: Vec<&str> = active_shell.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(shell_ids, vec!["run-bash"]);
+
+        // When inactive is toggled on, all subagents are visible.
+        let all_agents = entries(&app.state, Tab::Subagents, true);
+        assert_eq!(all_agents.len(), 5);
+    }
+
+    #[test]
+    fn closed_subagent_renders_with_capitalized_label_and_cancelled_role() {
+        let (label_unselected, style_unselected) = task_status("closed", false);
+        assert_eq!(label_unselected, "Closed");
+        assert_eq!(style_unselected, Theme::overlay(Role::TaskCancelled));
+
+        let (label_selected, style_selected) = task_status("closed", true);
+        assert_eq!(label_selected, "Closed");
+        assert_eq!(style_selected, Theme::overlay(Role::TaskCancelledSelected));
+
+        let mut app = render_test::app();
+        app.state.background_tasks = vec![
+            task("running-agent", "agent", "running"),
+            task("closed-agent", "agent", "closed"),
+        ];
+        open_background(&mut app);
+        assert_eq!(app.tasks.tab, Tab::Subagents);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let list = app.tasks.list;
+        let closed_row = row(buffer, list.y + 1);
+        assert!(closed_row.contains("General: closed-agent"));
+        assert!(closed_row.ends_with("Closed  "), "{closed_row}");
+    }
+
+    #[test]
+    fn selection_and_view_are_preserved_across_running_to_closed_update() {
+        let mut app = render_test::app();
+        app.state.background_tasks = vec![
+            task("agent-1", "agent", "running"),
+            task("agent-2", "agent", "running"),
+        ];
+        let (tx, mut rx) = mpsc::channel(8);
+        open_background(&mut app);
+        assert_eq!(app.tasks.tab, Tab::Subagents);
+
+        // Select the second subagent (agent-2)
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &tx,
+        );
+        let subagent_index = Tab::Subagents.index();
+        assert_eq!(app.tasks.selected[subagent_index], 1);
+
+        // Open/inspect the task view for agent-2
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+        );
+        assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(id)) if id == "agent-2"));
+        assert_eq!(app.viewed_task.as_deref(), Some("agent-2"));
+
+        // Simulate core updating agent-2 from running to closed
+        let mut next = app.state.clone();
+        next.background_tasks[1].status = "closed".into();
+        app.update(Update::State(next));
+
+        // The view and selection must both be preserved!
+        assert_eq!(app.viewed_task.as_deref(), Some("agent-2"));
+        assert_eq!(app.tasks.selected[subagent_index], 1);
+
+        // The task remains visible in the active menu entries
+        let subagent_entries = entries(&app.state, Tab::Subagents, app.tasks.show_inactive);
+        assert_eq!(subagent_entries.len(), 2);
+        assert_eq!(subagent_entries[1].id, "agent-2");
+        assert_eq!(subagent_entries[1].status, "closed");
+    }
+
+    #[test]
+    fn closed_subagent_enter_inspects_and_ctrl_d_or_delete_does_not_repeat_cancel() {
+        let mut app = render_test::app();
+        app.state.background_tasks = vec![
+            task("closed-agent", "agent", "closed"),
+            task("running-agent", "agent", "running"),
+        ];
+        let (tx, mut rx) = mpsc::channel(8);
+        open_background(&mut app);
+        assert_eq!(app.tasks.tab, Tab::Subagents);
+        // Default active-only filter is kept because running-agent exists
+        assert!(!app.tasks.show_inactive);
+        assert_eq!(app.tasks.selected[Tab::Subagents.index()], 0);
+
+        // Enter on closed agent opens/inspects transcript
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(id)) if id == "closed-agent")
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Ctrl+D on closed agent must NOT send CancelTask
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Delete key on closed agent must NOT send CancelTask
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+            &tx,
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Move to running-agent and verify Ctrl+D / Delete still cancels running agents
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &tx,
+        );
+        assert_eq!(app.tasks.selected[Tab::Subagents.index()], 1);
+
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(matches!(rx.try_recv().unwrap(), Command::CancelTask(id) if id == "running-agent"));
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -88,12 +88,26 @@ async fn child_permissions_outlive_turns_and_shell_tasks_can_be_cancelled_by_cli
         std::fs::read_to_string(home.path().join("child-effect.txt")).unwrap(),
         "approved child"
     );
-    core.extension(&id, json!({"type":"cancel_task","id":agent_id}))
+    // Reject wrong-kind cancellation without side effects.
+    let reject_stop = core
+        .request(
+            "_sparrow/session",
+            json!({"sessionId":id,"action":{"type":"stop_background","id":agent_id}}),
+        )
         .await;
-    assert_eq!(
-        core.extension(&id, json!({"type":"state"})).await["backgroundTasks"],
-        json!([])
-    );
+    let response = core.response(reject_stop).await;
+    assert!(response.get("error").is_some(), "{response}");
+    let state = core.extension(&id, json!({"type":"state"})).await;
+    assert_eq!(state["backgroundTasks"][0]["id"], agent_id);
+    assert_eq!(state["backgroundTasks"][0]["status"], "completed");
+
+    core.extension(&id, json!({"type":"close_agent","id":agent_id}))
+        .await;
+    let closed = core.extension(&id, json!({"type":"state"})).await;
+    assert_eq!(closed["backgroundTasks"].as_array().unwrap().len(), 1);
+    assert_eq!(closed["backgroundTasks"][0]["id"], agent_id);
+    assert_eq!(closed["backgroundTasks"][0]["kind"], "agent");
+    assert_eq!(closed["backgroundTasks"][0]["status"], "closed");
 
     core.call(
         "session/prompt",
@@ -101,13 +115,37 @@ async fn child_permissions_outlive_turns_and_shell_tasks_can_be_cancelled_by_cli
     )
     .await;
     let state = core.extension(&id, json!({"type":"state"})).await;
-    let task_id = state["backgroundTasks"][0]["id"].as_str().unwrap();
-    assert_eq!(state["backgroundTasks"][0]["kind"], "bash");
-    core.extension(&id, json!({"type":"cancel_task","id":task_id}))
+    let tasks = state["backgroundTasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    let shell = tasks.iter().find(|task| task["kind"] == "bash").unwrap();
+    let task_id = shell["id"].as_str().unwrap();
+
+    // Reject wrong-kind cancellation without side effects.
+    let reject_close = core
+        .request(
+            "_sparrow/session",
+            json!({"sessionId":id,"action":{"type":"close_agent","id":task_id}}),
+        )
+        .await;
+    let response = core.response(reject_close).await;
+    assert!(response.get("error").is_some(), "{response}");
+    let check_state = core.extension(&id, json!({"type":"state"})).await;
+    assert_eq!(check_state["backgroundTasks"].as_array().unwrap().len(), 2);
+    assert!(
+        check_state["backgroundTasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == task_id
+                && task["kind"] == "bash"
+                && task["status"] == "running")
+    );
+
+    core.extension(&id, json!({"type":"stop_background","id":task_id}))
         .await;
     assert_eq!(
         core.extension(&id, json!({"type":"state"})).await["backgroundTasks"],
-        json!([])
+        closed["backgroundTasks"]
     );
     core.stop().await;
     server.abort();

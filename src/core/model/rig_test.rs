@@ -565,7 +565,8 @@ async fn system_prompt_and_projection_include_subagent_delegation_guidelines() {
     assert!(prompt.contains("who runs validation"));
     assert!(prompt.contains("Assign disjoint ownership"));
     assert!(prompt.contains("do not edit the same files concurrently"));
-    assert!(prompt.contains("prefer task_wait instead of tight task_output polling loops"));
+    assert!(prompt.contains("prefer wait_agent instead of tight view_agent polling loops"));
+    assert!(prompt.contains("wait_background instead of tight view_background polling loops"));
 
     let req = projection(&session, &selection, provider, 8192);
     let first_input = req.inputs.first().expect("Instructions input present");

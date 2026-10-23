@@ -519,11 +519,23 @@ only the visible selected text, without expanding to the rest of a paragraph.
 
 ### Subagents and background commands
 
-The model can delegate independent work with `spawn_agent({"message":"…"})`. Like
-Codex CLI, spawning returns an `id` immediately; `task_wait` (or agent-only `wait_agent`) collects
-compact statuses/previews and artifact paths, `send_input` starts a follow-up turn, and `close_agent`
-stops the agent and releases its slot. `send_input` requires an idle agent unless
-`interrupt: true` is supplied. Wait timeouts do **not** cancel the agent.
+Sparrow separates long-running work into two distinct tool groups:
+**subagents** (`spawn_agent`, `prompt_agent`, `wait_agent`, `view_agent`, `close_agent`)
+and **background commands** (`bash` with `background: true`, `wait_background`,
+`view_background`, `stop_background`). There are no generic task tools externally, and no
+tool aliases. An internal shared registry manages process lifecycles and provides the
+shared UI state `backgroundTasks` to preserve the TUI, but this is strictly an internal
+implementation detail, not a unified external tool concept. IDs are **never interchangeable**
+between subagents and background commands: passing a subagent ID to a background command tool
+or a background command ID to a subagent tool is an error. Both groups use standard UUID
+strings (not prefixed) in their `id` / `ids` parameter fields.
+
+The model can delegate independent work with `spawn_agent({"message":"…"})`. Spawning
+returns an `id` immediately; `wait_agent` collects compact statuses/previews and artifact
+paths, `view_agent` reads instant statuses, summary lists, or pages reply/transcript,
+`prompt_agent` starts a follow-up turn, and `close_agent` stops the agent and releases its
+slot. `prompt_agent` requires an idle agent unless `interrupt: true` is supplied. Wait
+timeouts do **not** cancel the agent.
 
 Agents use `defaultSubagentModel` when configured, otherwise inherit the spawning
 session's current model/thinking selection; custom profiles keep their own
@@ -532,8 +544,9 @@ directory, MCP tools and permission policy/session grants. They
 have separate conversations and do **not** inherit the parent's chat history:
 include necessary context in the delegated message. They share workspace files,
 so assign disjoint changes. Nested agents and child `/worktree` switches are
-blocked. Up to six agents can be retained at once; close finished agents to reuse
-slots. Child transcripts live under the parent session store's
+blocked. Up to six active agents can run at once; close finished agents to release
+slots (closed agents retain their history in the live task list without occupying an
+active slot). Child transcripts live under the parent session store's
 `agents/<parent-session-id>/` directory and never change its resume pointer or
 appear in the normal session picker.
 
@@ -566,7 +579,7 @@ Each `spawn_agent` call should explicitly choose the least privileges needed:
   this set, including tools subsequently discovered by other agents.
 
 Omitting a list inherits access; `[]` denies everything in that dimension.
-Restrictions persist across `send_input` turns, do not change the parent's
+Restrictions persist across `prompt_agent` turns, do not change the parent's
 capabilities, and cannot override ordinary permission denials or be widened by
 session approvals. **This is not an OS sandbox:** `writable_paths` does not
 constrain indirect writes by Bash or MCP. For file-only tasks, leave those tools
@@ -578,23 +591,56 @@ For long-running commands, the model can call:
 {"command":"cargo test --locked","background":true,"timeout":600}
 ```
 
-`bash` and `spawn_agent` return a unified `id` after the normal permission checks.
-Only `id` / `ids` are accepted for task selection; there are no legacy ID aliases. Use
-`task_output({"id":"…"})` for immediate compact status/results,
-`task_wait({"id":"…","timeout_ms":10000})` to wait for one task, or
-`task_wait({"ids":["…","…"],"mode":"all","until_done":true})` to wait for
-all selected jobs without a deadline. `task_wait` requires an explicit nonempty
-selection, defaults to `mode: "any"` and a 10-second timeout, and accepts up to
-64 tasks and a finite timeout up to 24 hours. Prefer one wait call over repeated
-short status polls; continue independent work before waiting when possible.
-Legacy `task_output` waiting parameters remain supported for compatibility. Waiting is cancellable without stopping the
-jobs, and publishes a session-state heartbeat every second; model tool replies are
-not streamed during a wait. `task_output({})` lists retained live handles. Shell
-output is available when execution finishes; `view:"reply"` pages the retained
-output, and `full_output_path` names the private complete log when bash truncated.
-`cancel_task({"id":"…"})` terminates the process group, waits for cleanup and
-releases the task. The session retains at most 64 background tasks including
-agents and completed commands.
+This returns an `id` immediately after normal permission checks.
+
+#### Waiting and viewing work
+
+Both tool groups provide distinct waiting and instant-view tools:
+
+- **Subagents**:
+  - `wait_agent`: waits for subagents. Accepts `ids` (an array of up to 6 subagent IDs;
+    `ids` is required and must be non-empty). Defaults to `timeout_ms: 10000` (up to 24 hours)
+    and `mode: "any"` (`"any"` or `"all"`). Set `until_done: true` to wait without a deadline.
+    Returns an `agents` array and a `timed_out` boolean. Waiting on a closed agent returns
+    immediately with terminal status `closed`. Wait timeouts do **not** cancel the agent.
+  - `view_agent`: **instant reads only** (does not accept `wait_ms`, `until_done`, `mode`, etc.).
+    Called with `{}` (or optional `id` / `ids`, defaulting to `view: "summary"`), it returns a
+    summary list in the `agents` array of subagents in the live session (including running,
+    completed, failed, interrupted, and closed subagents). Summary lists return at most 64 entries,
+    with top-level `offset` (zero-based entry index), `total_count` (full selection size), and
+    `next_offset` (entry offset for the next page, null when done); call with the same selection
+    plus `offset=next_offset` to continue. `limit` only controls content pages, not summary count.
+    Listings are live, and offsets are not stable across additions or removals. Closed agents
+    remain retained without consuming active slots. When querying a single `id`, `view: "reply"` or
+    `view: "transcript"` with `offset` and `limit` pages the UTF-8 Markdown reply or complete session
+    transcript (using zero-based Unicode-character offset/limit; limit defaults to and maxes at
+    4096 Unicode characters; follow `page.next_offset`).
+  - `close_agent`: `{"id":"…"}` stops the subagent, waits for child cleanup, releases its active
+    slot, and retains a lightweight `ClosedAgent` snapshot in the live registry with status
+    `closed` (displayed as `Closed` in UI/list). Closed agents consume no active slots and
+    are read-only via `view_agent`. `prompt_agent` cannot restart a closed agent.
+- **Background commands**:
+  - `wait_background`: waits for background shell commands. Accepts `id` (single UUID string)
+    or `ids` (array of up to 64 UUIDs; do not supply both). Defaults to `timeout_ms: 10000`
+    (up to 24 hours) and `mode: "any"` (`"any"` or `"all"`). Set `until_done: true` to wait
+    without a deadline. Returns a `backgrounds` array and a `timed_out` boolean. Wait timeouts
+    do **not** cancel the command.
+  - `view_background`: **instant reads only** (does not accept `wait_ms`, `until_done`, `mode`, etc.).
+    Called with `{}` (or optional `id` / `ids`, defaulting to `view: "summary"`), it returns a
+    summary list in the `backgrounds` array of background commands in the live session (at most 64
+    entries per response, with top-level entry `offset`, `total_count`, and `next_offset`, following
+    the same summary pagination rules as `view_agent`). When querying a single `id`,
+    `view: "output"` with `offset` and `limit` pages the retained bash output (typically up to 2000
+    lines/50 KiB; zero-based Unicode-character offset/limit; follow `page.next_offset`).
+    If bash truncated output, `full_output_path` points to the complete private log.
+  - `stop_background`: `{"id":"…"}` terminates the process group, waits for cleanup, and
+    removes the shell task from the registry.
+
+Prefer waiting once with `wait_agent` or `wait_background` over repeated short status polls;
+continue independent work before waiting when possible. Waiting is cancellable without stopping
+the underlying work, and publishes a session-state heartbeat every second; model tool replies are
+not streamed during a wait. The session limits active background commands to at most 64 and
+active subagents to 6 (closed agents release their slots and do not count toward these limits).
 
 In the TUI, activity is summarized at the right above the input, for example
 `[+] 1 queued message | 2 background tasks` or `[+] 1 background task`. Only
@@ -611,14 +657,18 @@ the tabs on the left and the close label `[x] Esc` on the right, inset from that
 edge; the selected tab is only a text color, without a highlight band, and the
 hint row spells out `Tab / Left / Right switch tabs`. Tab/Shift+Tab or
 Left/Right switches tabs, Up/Down selects, Ctrl+A toggles inactive
-tasks, and Delete or Ctrl+D cancels/closes the selected background task. Esc
+tasks, and Delete or Ctrl+D cancels a shell task (removing it) or closes
+an active/completed subagent. Ctrl+D cannot cancel an already-closed agent again.
+In the Subagents tab, closed subagents remain visible even when filtering active
+tasks, and their status `closed` is displayed as `Closed`. Esc
 closes the popup. `/tasks` opens the same picker, landing on the tab that has
 something to show. Status text is cyan for Running, green for Completed, red for
-Failed, and yellow/amber for Cancelled. Selected rows use darker shades of the
-same colors against the selection background.
+Failed, and yellow/amber for Cancelled and Closed. Selected rows
+use darker shades of the same colors against the selection background.
 
-Enter on a subagent switches the transcript to that agent's live conversation,
-without changing or cancelling the main session. The picker stays open, and
+Enter on a subagent switches the transcript to that agent's conversation
+(both live and closed subagent transcripts remain inspectable), without
+changing or cancelling the main session. The picker stays open, and
 keeps every key while it is up: inspecting a child is read-only, so no input
 reaches the child. It also leaves the input line without focus — the caret is
 hidden and parked in the corner, so terminal input methods do not compose
@@ -629,9 +679,9 @@ conversation/output. While a viewer is shown, the status row under the input
 names the task (for example `Reviewer`) where the model and thinking level sit in
 the main conversation.
 
-Subagents are driven with `spawn_agent`, `send_input`, `wait_agent` and
-`close_agent`, not from the input line. `wait_agent` is an agent-only
-wrapper for `task_wait`; `cancel_task` closes either kind of handle.
+Subagents are driven with `spawn_agent`, `prompt_agent`, `wait_agent`, `view_agent`, and
+`close_agent`, not from the input line. Background shell tasks are driven with `bash(background: true)`,
+`wait_background`, `view_background`, and `stop_background`.
 Main-session queued messages keep running independently while you inspect a child.
 
 Agent results return short previews, phase/counters, actual tool-call counts and
@@ -641,17 +691,19 @@ transcripts (`.json`) are automatically exported into private per-turn files und
 as `<agent-id>-<turn>.md` and `<agent-id>-<turn>.json`. `<cwd-hash>` is the first
 24 hexadecimal characters of SHA-256 of the parent session store's working-directory
 string. The returned artifact paths identify the exact files. The subagent is instructed to lead with a concise summary. Read full content with
-`task_output({"id":"…","view":"reply","offset":0,"limit":4096})`, or use
+`view_agent({"id":"…","view":"reply","offset":0,"limit":4096})`, or use
 `view:"transcript"` for the complete retained conversation and tool arguments/results.
 Offsets count Unicode characters, starting at zero; follow `page.next_offset` until
-it is null. Closed agents remain readable in the current parent session's archive,
+it is null (distinct from summary-list entry pagination). Closed agents remain readable in the current parent session's archive via `view_agent`,
 including after resuming that parent. Older turn exports are not overwritten.
 
-`send_input` continues the **same conversation** with its history, starting a new
+`prompt_agent` continues the **same conversation** with its history, starting a new
 turn even after completion/failure/interruption. Running agents reject input unless
 `interrupt:true`: cancel and await the current turn before appending the correction.
 Already-written files are not rolled back, and detached child shell jobs keep
-running. Closing a handle is permanent and releases its slot; it is not interruption.
+running. Closing a handle is permanent, releases its slot, and retains a read-only
+`ClosedAgent` snapshot in the live registry; `prompt_agent` cannot restart a closed
+agent.
 See [background task semantics and review notes](docs/background-tasks.md).
 
 Child permission requests use the main session's approval queue; delegation
@@ -661,10 +713,11 @@ Background work survives foreground completion and steering. Aborting the
 foreground turn (Esc) interrupts every currently running subagent in the session
 (not only agents created by that turn), preserving idle agents and allowing later
 follow-up. The parent's detached shell jobs keep running. Starting/resuming a session, rewinding, reloading
-configuration, switching worktrees, or exiting stops all of it. Task IDs are
-live-process handles, not resumable jobs: after restart, saved transcript results
-remain readable from the resumed parent's archive, but old live jobs cannot be
-polled or restarted automatically. Results are
+configuration, switching worktrees, or exiting clears the live registry and stops
+running background work. Subagent and background command IDs are live-process handles,
+not resumable jobs: while parent session replacement or exit clears the in-memory registry,
+child transcript results and archives remain readable via `view_agent` from the parent
+session store. Old live jobs cannot be polled or restarted automatically. Results are
 collected explicitly; they are not silently injected into the parent's
 conversation.
 
@@ -757,7 +810,7 @@ names/descriptions in `spawn_agent`, and can select one with:
 
 `spawn_agent` is **non-blocking**: the main model may keep working while one or
 more subagents run in parallel. It only waits when it explicitly invokes
-`task_wait` or `wait_agent`; there is no implicit wait-for-all barrier.
+`wait_agent`; there is no implicit wait-for-all barrier.
 
 ### Queued input
 

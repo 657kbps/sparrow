@@ -66,12 +66,13 @@
       "~/.ssh/*": "deny"
     },
     "spawn_agent": "allow",
-    "send_input": "allow",
+    "prompt_agent": "allow",
     "wait_agent": "allow",
+    "view_agent": "allow",
     "close_agent": "allow",
-    "task_wait": "allow",
-    "task_output": "allow",
-    "cancel_task": "allow",
+    "wait_background": "allow",
+    "view_background": "allow",
+    "stop_background": "allow",
     "mcp": {
       "*": "ask",
       "mcp_status": "allow",

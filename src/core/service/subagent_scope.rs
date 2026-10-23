@@ -30,7 +30,11 @@ impl ToolScope {
                 ensure!(
                     !matches!(
                         name.as_str(),
-                        "spawn_agent" | "send_input" | "wait_agent" | "close_agent"
+                        "spawn_agent"
+                            | "prompt_agent"
+                            | "wait_agent"
+                            | "view_agent"
+                            | "close_agent"
                     ) && inherited
                         .iter()
                         .any(|tool| tool.name == *name && tool.target == Target::Builtin),
@@ -179,7 +183,15 @@ mod tests {
                 .check("write", &json!({"path":"file"}), cwd, cwd)
                 .is_err()
         );
-        for name in ["unknown", "spawn_agent", "web_search"] {
+        for name in [
+            "unknown",
+            "spawn_agent",
+            "prompt_agent",
+            "wait_agent",
+            "view_agent",
+            "close_agent",
+            "web_search",
+        ] {
             assert!(ToolScope::new(Some(vec![name.into()]), None, &tools, cwd, cwd).is_err());
         }
         assert!(

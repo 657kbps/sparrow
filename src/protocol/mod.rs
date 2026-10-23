@@ -46,7 +46,7 @@ pub struct BackgroundTask {
     pub status: String,
     pub description: String,
     pub output: String,
-    /// Observable phase/counters; the same bounded progress object returned by task_output.
+    /// Observable phase/counters; the same bounded progress object returned by view_agent or view_background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<serde_json::Value>,
 }

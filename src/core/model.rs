@@ -41,7 +41,7 @@ fn system_prompt(session: &Session, at: usize) -> String {
          owned files, expected outputs, acceptance criteria, and who runs validation. Child agents do not inherit conversation history.\n\
          - Assign disjoint ownership: do not edit the same files concurrently or revert another worker's changes \
          (including git checkout/reset of shared files). If blocked or the actual state differs from the task description, report it rather than changing others' work.\n\
-         - Continue independent work before waiting; when results are needed, prefer task_wait instead of tight task_output polling loops.",
+         - Continue independent work before waiting; when results are needed, prefer wait_agent instead of tight view_agent polling loops and wait_background instead of tight view_background polling loops.",
     );
     let catalog = session.mcp_catalog_at(at);
     if !catalog.is_empty() {

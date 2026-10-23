@@ -344,8 +344,19 @@ impl Service {
             Operation::Compact => self.start_job(Job::Compact).await?,
             Operation::Cancel => self.abort_prompt().await?,
             Operation::CancelTask(id) => {
-                self.background_tool("cancel_task", json!({"id":id}), &CancellationToken::new())
+                self.stop_activity(&id).await?;
+            }
+            Operation::CloseAgent(id) => {
+                self.background_tool("close_agent", json!({"id":id}), &CancellationToken::new())
                     .await?;
+            }
+            Operation::StopBackground(id) => {
+                self.background_tool(
+                    "stop_background",
+                    json!({"id":id}),
+                    &CancellationToken::new(),
+                )
+                .await?;
             }
             Operation::Rewind { index } => self.rewind(index).await?,
             Operation::NewSession => self.replace(None).await?,
@@ -1067,7 +1078,7 @@ fn sync_model_context(
         declarations.retain(|tool| {
             !matches!(
                 tool.name.as_str(),
-                "spawn_agent" | "send_input" | "wait_agent" | "close_agent"
+                "spawn_agent" | "prompt_agent" | "wait_agent" | "view_agent" | "close_agent"
             )
         });
     }

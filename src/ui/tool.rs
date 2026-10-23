@@ -105,10 +105,16 @@ fn control_family(tool_name: &str) -> Option<&'static str> {
             .iter()
             .any(|name| tool_name.eq_ignore_ascii_case(name))
     };
-    if any(&["spawn_agent", "send_input", "wait_agent", "close_agent"]) {
+    if any(&[
+        "spawn_agent",
+        "prompt_agent",
+        "wait_agent",
+        "view_agent",
+        "close_agent",
+    ]) {
         Some("Subagent")
-    } else if any(&["task_wait", "task_output", "cancel_task"]) {
-        Some("Task")
+    } else if any(&["wait_background", "view_background", "stop_background"]) {
+        Some("Background")
     } else {
         None
     }
@@ -316,15 +322,16 @@ mod tests {
         for (name, args, label) in [
             ("spawn_agent", json!({"message":"Do the thing"}), "Subagent"),
             (
-                "send_input",
+                "prompt_agent",
                 json!({"id":"a","message":"Do the thing"}),
                 "Subagent",
             ),
             ("wait_agent", json!({"ids":["a","b"]}), "Subagent"),
+            ("view_agent", json!({"id":"a"}), "Subagent"),
             ("close_agent", json!({"id":"a"}), "Subagent"),
-            ("task_wait", json!({"id":"a"}), "Task"),
-            ("task_output", json!({}), "Task"),
-            ("cancel_task", json!({"id":"a"}), "Task"),
+            ("wait_background", json!({"id":"a"}), "Background"),
+            ("view_background", json!({}), "Background"),
+            ("stop_background", json!({"id":"a"}), "Background"),
         ] {
             let mut item = item("success");
             item.tool_name = Some(name.into());

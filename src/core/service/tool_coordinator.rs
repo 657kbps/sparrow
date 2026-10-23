@@ -633,12 +633,13 @@ mod tests {
         ));
         for control in [
             "spawn_agent",
-            "send_input",
+            "prompt_agent",
             "wait_agent",
+            "view_agent",
             "close_agent",
-            "task_wait",
-            "task_output",
-            "cancel_task",
+            "wait_background",
+            "view_background",
+            "stop_background",
         ] {
             assert!(tool_calls_conflict(
                 &prepared(control, None),

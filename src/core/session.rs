@@ -584,17 +584,17 @@ pub fn tool_command(name: &str, args: &Value) -> String {
                 .unwrap_or("general"),
             readable(args["message"].as_str().unwrap_or_default())
         ),
-        "send_input" => format!(
+        "prompt_agent" => format!(
             "{}::{} >> {}",
             if args["interrupt"].as_bool().unwrap_or(false) {
                 "interrupt"
             } else {
-                "send"
+                "prompt"
             },
             args["id"].as_str().unwrap_or_default(),
             readable(args["message"].as_str().unwrap_or_default())
         ),
-        "wait_agent" | "task_wait" => {
+        "wait_agent" | "wait_background" => {
             if let Some(id) = args["id"].as_str() {
                 return format!("wait::{id}");
             }
@@ -608,7 +608,7 @@ pub fn tool_command(name: &str, args: &Value) -> String {
             }
         }
         "close_agent" => format!("close::{}", args["id"].as_str().unwrap_or_default()),
-        "task_output" => {
+        "view_agent" | "view_background" => {
             let selected = args["ids"].as_array().map(|ids| {
                 ids.iter()
                     .filter_map(Value::as_str)
@@ -620,12 +620,9 @@ pub fn tool_command(name: &str, args: &Value) -> String {
                 .filter(|id| !id.is_empty())
                 .or(selected.as_deref())
                 .unwrap_or("all");
-            match args["wait_ms"].as_u64().filter(|wait| *wait > 0) {
-                Some(wait) => format!("output::{target} (wait {wait}ms)"),
-                None => format!("output::{target}"),
-            }
+            format!("view::{target}")
         }
-        "cancel_task" => format!("cancel::{}", args["id"].as_str().unwrap_or_default()),
+        "stop_background" => format!("stop::{}", args["id"].as_str().unwrap_or_default()),
         _ => args.to_string(),
     }
 }
@@ -1369,14 +1366,14 @@ mod tests {
         );
         assert_eq!(
             title(
-                "send_input",
+                "prompt_agent",
                 json!({"id":"0e6a1c1e","message":"Also check the picker.","interrupt":false})
             ),
-            "send::0e6a1c1e >> Also check the picker."
+            "prompt::0e6a1c1e >> Also check the picker."
         );
         assert_eq!(
             title(
-                "send_input",
+                "prompt_agent",
                 json!({"id":"0e6a1c1e","message":"Stop now.","interrupt":true})
             ),
             "interrupt::0e6a1c1e >> Stop now."
@@ -1393,10 +1390,10 @@ mod tests {
             "wait::[0e6a1c1e]"
         );
         assert_eq!(title("wait_agent", json!({"ids":[]})), "wait::?");
-        assert_eq!(title("task_wait", json!({"id":"3b1f"})), "wait::3b1f");
+        assert_eq!(title("wait_background", json!({"id":"3b1f"})), "wait::3b1f");
         assert_eq!(
             title(
-                "task_wait",
+                "wait_background",
                 json!({"ids":["3b1f","a1c9"],"mode":"all","until_done":true})
             ),
             "wait::[3b1f, a1c9]"
@@ -1405,13 +1402,18 @@ mod tests {
             title("close_agent", json!({"id":"0e6a1c1e"})),
             "close::0e6a1c1e"
         );
-        assert_eq!(title("task_output", json!({})), "output::all");
+        assert_eq!(title("view_agent", json!({})), "view::all");
         assert_eq!(
-            title("task_output", json!({"id":"3b1f","wait_ms":5000})),
-            "output::3b1f (wait 5000ms)"
+            title("view_agent", json!({"id":"0e6a1c1e"})),
+            "view::0e6a1c1e"
         );
-        assert_eq!(title("task_output", json!({"wait_ms":0})), "output::all");
-        assert_eq!(title("cancel_task", json!({"id":"3b1f"})), "cancel::3b1f");
+        assert_eq!(title("view_background", json!({})), "view::all");
+        assert_eq!(title("view_background", json!({"id":"3b1f"})), "view::3b1f");
+        assert_eq!(
+            title("view_background", json!({"ids":["3b1f","a1c9"]})),
+            "view::3b1f, a1c9"
+        );
+        assert_eq!(title("stop_background", json!({"id":"3b1f"})), "stop::3b1f");
     }
 
     #[tokio::test]

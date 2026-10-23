@@ -627,7 +627,10 @@ impl Server {
                 &result,
             )?)));
         }
-        let _turn = if matches!(request.action, ExtensionAction::CancelTask { .. }) {
+        let _turn = if matches!(
+            request.action,
+            ExtensionAction::CloseAgent { .. } | ExtensionAction::StopBackground { .. }
+        ) {
             None
         } else {
             Some(
@@ -645,7 +648,8 @@ impl Server {
             ExtensionAction::Reload => Operation::Reload,
             ExtensionAction::Compact => Operation::Compact,
             ExtensionAction::Rewind { index } => Operation::Rewind { index },
-            ExtensionAction::CancelTask { id } => Operation::CancelTask(id),
+            ExtensionAction::CloseAgent { id } => Operation::CloseAgent(id),
+            ExtensionAction::StopBackground { id } => Operation::StopBackground(id),
             ExtensionAction::CycleModel => Operation::CycleModel,
             ExtensionAction::CycleThinking => Operation::CycleThinking,
             ExtensionAction::SetMcpEnabled { server, enabled } => {
@@ -710,7 +714,8 @@ enum ExtensionAction {
     Rewind { index: usize },
     CycleModel,
     CycleThinking,
-    CancelTask { id: String },
+    CloseAgent { id: String },
+    StopBackground { id: String },
     Steer { text: String },
     SetMcpEnabled { server: String, enabled: bool },
     DiscoverMcp { server: String },

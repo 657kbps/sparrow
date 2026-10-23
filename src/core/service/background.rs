@@ -35,21 +35,71 @@ struct Task {
     description: String,
     kind: Kind,
 }
+/// Closed agents retain a read-only transcript and summary, not a running service.
+struct ClosedAgent {
+    state: crate::protocol::AgentState,
+    snapshot: Value,
+}
 enum Kind {
     Agent(Service),
+    ClosedAgent(Box<ClosedAgent>),
     Shell {
         cancel: CancellationToken,
         result: watch::Receiver<Option<Arc<ToolOutput>>>,
         job: Mutex<Option<tokio::task::JoinHandle<()>>>,
     },
 }
+/// The registry and TUI are shared internally; public tool IDs are type-checked.
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Agent,
+    Background,
+}
+impl Group {
+    fn accepts(self, kind: &Kind) -> bool {
+        match self {
+            Self::Agent => matches!(kind, Kind::Agent(_) | Kind::ClosedAgent(_)),
+            Self::Background => matches!(kind, Kind::Shell { .. }),
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Self::Agent => "agents",
+            Self::Background => "backgrounds",
+        }
+    }
+}
 impl Tasks {
+    fn get_for(&self, id: &str, group: Group) -> Result<Arc<Task>> {
+        let task = self.get(id)?;
+        ensure!(
+            group.accepts(&task.kind),
+            "ID belongs to {}; use {} tools instead",
+            if group == Group::Agent {
+                "a background command"
+            } else {
+                "a subagent"
+            },
+            if group == Group::Agent {
+                "background"
+            } else {
+                "agent"
+            },
+        );
+        Ok(task)
+    }
     fn insert(&self, id: String, task: Arc<Task>) -> Result<()> {
         let mut tasks = self.0.lock().unwrap();
-        ensure!(
-            tasks.len() < MAX_TASKS,
-            "Background task limit reached; close agents or cancel tasks to release slots"
-        );
+        if matches!(task.kind, Kind::Shell { .. }) {
+            ensure!(
+                tasks
+                    .values()
+                    .filter(|task| matches!(task.kind, Kind::Shell { .. }))
+                    .count()
+                    < MAX_TASKS,
+                "Background command limit reached; stop a background command to release a slot"
+            );
+        }
         if matches!(task.kind, Kind::Agent(_)) {
             ensure!(
                 tasks
@@ -69,7 +119,7 @@ impl Tasks {
             .unwrap()
             .get(id)
             .cloned()
-            .context("Unknown task ID (tasks are scoped to this live session)")
+            .context("Unknown id (ids are scoped to this live session)")
     }
     pub(super) fn cancel_all(&self, exiting: bool) {
         for task in self.0.lock().unwrap().values() {
@@ -102,12 +152,14 @@ impl Task {
                     agent.shared.background.cancel_all(false);
                 }
             }
+            Kind::ClosedAgent(_) => {}
             Kind::Shell { cancel, .. } => cancel.cancel(),
         }
     }
     async fn join(&self) -> Result<()> {
         match &self.kind {
             Kind::Agent(agent) => agent.cancel().await,
+            Kind::ClosedAgent(_) => Ok(()),
             Kind::Shell { job, result, .. } => {
                 // Every caller must wait for process cleanup, even if another
                 // concurrent closer already owns the JoinHandle.
@@ -139,6 +191,7 @@ impl Task {
                 snapshot["error"] = json!(active.error);
                 Ok(snapshot)
             }
+            Kind::ClosedAgent(agent) => Ok(agent.snapshot.clone()),
             Kind::Shell { cancel, result, .. } => {
                 let output = result.borrow().clone();
                 let status = match &output {
@@ -166,12 +219,13 @@ pub(crate) fn is_tool(name: &str) -> bool {
     matches!(
         name,
         "spawn_agent"
-            | "send_input"
+            | "prompt_agent"
             | "wait_agent"
+            | "view_agent"
             | "close_agent"
-            | "task_wait"
-            | "task_output"
-            | "cancel_task"
+            | "wait_background"
+            | "view_background"
+            | "stop_background"
     )
 }
 #[derive(Deserialize)]
@@ -219,7 +273,7 @@ fn default_wait() -> u64 {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TaskWaitArgs {
+struct BackgroundWaitArgs {
     id: Option<String>,
     ids: Option<Vec<String>>,
     #[serde(default = "default_wait")]
@@ -235,12 +289,6 @@ struct OutputArgs {
     id: Option<String>,
     ids: Option<Vec<String>>,
     #[serde(default)]
-    wait_ms: u64,
-    #[serde(default)]
-    mode: WaitMode,
-    #[serde(default)]
-    until_done: bool,
-    #[serde(default)]
     view: OutputView,
     #[serde(default)]
     offset: usize,
@@ -254,6 +302,7 @@ enum OutputView {
     Summary,
     Reply,
     Transcript,
+    Output,
 }
 fn default_page() -> usize {
     4096
@@ -382,12 +431,12 @@ pub(crate) fn validate(name: &str, args: &Value) -> Result<()> {
                 "Invalid agent type"
             );
         }
-        "send_input" => {
+        "prompt_agent" => {
             let args: InputArgs = serde_json::from_value(args.clone())?;
             valid_id(&args.id)?;
             valid_message(&args.message)?;
         }
-        "close_agent" | "cancel_task" => {
+        "close_agent" | "stop_background" => {
             valid_id(&serde_json::from_value::<IdArgs>(args.clone())?.id)?
         }
         "wait_agent" => {
@@ -402,8 +451,8 @@ pub(crate) fn validate(name: &str, args: &Value) -> Result<()> {
                 valid_id(&id)?;
             }
         }
-        "task_wait" => {
-            let args: TaskWaitArgs = serde_json::from_value(args.clone())?;
+        "wait_background" => {
+            let args: BackgroundWaitArgs = serde_json::from_value(args.clone())?;
             ensure!(
                 args.id.is_none() || args.ids.is_none(),
                 "Use id or ids, not both"
@@ -411,13 +460,13 @@ pub(crate) fn validate(name: &str, args: &Value) -> Result<()> {
             let ids = args.ids.unwrap_or_else(|| args.id.into_iter().collect());
             ensure!(
                 !ids.is_empty() && ids.len() <= MAX_TASKS && args.timeout_ms <= 86_400_000,
-                "Invalid task wait parameters"
+                "Invalid background wait parameters"
             );
             for id in ids {
                 valid_id(&id)?;
             }
         }
-        "task_output" => {
+        "view_agent" | "view_background" => {
             let args: OutputArgs = serde_json::from_value(args.clone())?;
             ensure!(
                 args.id.is_none() || args.ids.is_none(),
@@ -430,19 +479,21 @@ pub(crate) fn validate(name: &str, args: &Value) -> Result<()> {
             let ids = args
                 .ids
                 .unwrap_or_else(|| args.id.clone().into_iter().collect());
+            ensure!(ids.len() <= MAX_TASKS, "Invalid selection");
+            ensure!(args.limit > 0 && args.limit <= 4096, "Invalid page size");
             ensure!(
-                ids.len() <= MAX_TASKS
-                    && (!ids.is_empty() || (args.wait_ms == 0 && !args.until_done)),
-                "Invalid task selection"
+                args.view == OutputView::Summary || args.id.is_some(),
+                "Pages require one id"
             );
             ensure!(
-                args.wait_ms <= 86_400_000 && args.limit > 0 && args.limit <= 4096,
-                "Invalid wait or page size"
-            );
-            ensure!(
-                args.view == OutputView::Summary
-                    || (args.id.is_some() && args.wait_ms == 0 && !args.until_done),
-                "Reply/transcript pages require one id and no wait"
+                match name {
+                    "view_agent" => matches!(
+                        args.view,
+                        OutputView::Summary | OutputView::Reply | OutputView::Transcript
+                    ),
+                    _ => matches!(args.view, OutputView::Summary | OutputView::Output),
+                },
+                "Unsupported view for {name}"
             );
             for id in ids {
                 valid_id(&id)?;
@@ -457,7 +508,7 @@ pub(crate) fn declarations() -> Vec<Value> {
     let specs = [
         (
             "spawn_agent",
-            "Delegate an independent task to a subagent and immediately return a unified id. Uses the configured defaultSubagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in defaultSubagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Optional tools is a built-in tool allowlist (mcp also permits loaded MCP aliases); writable_paths limits built-in write/edit to the listed files or directory trees; mcp_servers limits MCP discovery and calls to listed server names. Omitted lists inherit; empty lists deny all. These restrictions never grant permissions and persist across send_input. Writable paths are not a sandbox for bash or MCP side effects; exclude those tools for file-only work. Before spawning, verify prerequisites and give an accurate self-contained message explaining what to do, why it is needed, concrete inputs/current state, owned files, expected deliverables and who runs validation. Explicitly choose the least-privileged tools, writable_paths and mcp_servers; do not rely only on prose restrictions. Agents share files; assign disjoint work and never revert another worker's changes. At most six agents; nesting is disabled. Use task_wait (or agent-only wait_agent) when you need a result instead of repeated short status polls; continue independent work in parallel without waiting otherwise. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait/task_output returns a short preview and artifact paths. Ask for a concise final summary; use task_output view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
+            "Delegate an independent task to a subagent and immediately return a subagent id (not a background-command id). Uses the configured defaultSubagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in defaultSubagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Optional tools is a built-in tool allowlist (mcp also permits loaded MCP aliases); writable_paths limits built-in write/edit to the listed files or directory trees; mcp_servers limits MCP discovery and calls to listed server names. Omitted lists inherit; empty lists deny all. These restrictions never grant permissions and persist across prompt_agent. Writable paths are not a sandbox for bash or MCP side effects; exclude those tools for file-only work. Before spawning, verify prerequisites and give an accurate self-contained message explaining what to do, why it is needed, concrete inputs/current state, owned files, expected deliverables and who runs validation. Explicitly choose the least-privileged tools, writable_paths and mcp_servers; do not rely only on prose restrictions. Agents share files; assign disjoint work and never revert another worker's changes. At most six agents; nesting is disabled. Use wait_agent when you need a result instead of repeated short status polls; continue independent work in parallel without waiting otherwise. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait_agent/view_agent returns a short preview and artifact paths. Ask for a concise final summary; use view_agent view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
             json!({"message":{"type":"string"},"agent_type":{"type":"string"},
                 "tools":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
                 "writable_paths":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
@@ -465,38 +516,44 @@ pub(crate) fn declarations() -> Vec<Value> {
             vec!["message"],
         ),
         (
-            "send_input",
+            "prompt_agent",
             "Continue the SAME subagent conversation with its existing history, including completed/failed/cancelled turns. Starts a new turn, not a new agent. Without interrupt, a running agent rejects input. interrupt=true cancels and awaits the current turn (including foreground tools) before appending your correction; completed work/files are not rolled back and detached shell jobs keep running. Prefer interruption for obsolete work, waiting when you need its result. Returns id and turn immediately.",
             json!({"id":{"type":"string"},"message":{"type":"string"},"interrupt":{"type":"boolean","default":false}}),
             vec!["id", "message"],
         ),
         (
             "wait_agent",
-            "Agent-only wrapper for task_wait: ids are unified handles, restricted here to agents. Wait for any (default) or all with mode=all. Returns compact previews, artifact paths, progress and tool-call counts, never full reports. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline, with a status heartbeat each second to session observers. Tool results are delivered only when waiting ends. Cancelling the wait does not cancel work.",
+            "Wait only for subagent ids from spawn_agent, never background-command ids. Wait for any (default) or all with mode=all. Returns compact previews, artifact paths, progress and tool-call counts, never full reports. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline, with a status heartbeat each second to session observers. Tool results are delivered only when waiting ends. Cancelling the wait does not cancel work.",
             json!({"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":6},"timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":false}}),
             vec!["ids"],
         ),
         (
             "close_agent",
-            "Agent-only counterpart of cancel_task: cancel, await cleanup and release the live slot. Returns artifact paths. The archived conversation remains readable via task_output id with view=reply/transcript; send_input cannot restart a closed agent.",
+            "Close a subagent, await cleanup and release its slot. Background-command ids are rejected. Closed agents remain listed with status closed and a read-only transcript. Returns artifact paths. The archived conversation remains readable via view_agent id with view=reply/transcript; prompt_agent cannot restart a closed agent.",
             json!({"id":{"type":"string"}}),
             vec!["id"],
         ),
         (
-            "task_wait",
-            "Passively wait for selected background bash jobs AND/OR subagents in one call. Select id or nonempty ids; mode=any (default) returns when any selected task finishes, mode=all waits for every task. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline. Returns compact status/result previews and artifact paths, not paged reports. A heartbeat updates observers once per second, not intermediate model tool replies. Cancelling this wait leaves tasks running. Prefer this tool over repeated task_output status polling when results are needed; continue independent work without waiting otherwise. Use task_output for immediate status or paged results.",
+            "view_agent",
+            "Immediately inspect subagents without waiting. {} lists only subagents, including closed agents; id selects one, ids selects several. Summary includes progress, previews and exported artifact paths, with at most 64 entries per response. For summary lists, offset counts entries (default 0); pass the returned top-level next_offset as offset to continue, null means end, and total_count is the full selection size. List offsets are not stable while agents are added. view=reply or transcript pages one subagent with zero-based Unicode-character offset and limit (default/max 4096); next_offset=null means end. Closed agents remain read-only, and archives are readable within the same parent session after resume. Background-command ids are rejected. No wait parameters are accepted; use wait_agent for completion.",
+            json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"view":{"type":"string","enum":["summary","reply","transcript"],"default":"summary"},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":4096}}),
+            vec![],
+        ),
+        (
+            "wait_background",
+            "Wait only for background commands started with bash background=true; subagent ids are rejected. Select id or nonempty ids; mode=any (default) returns when any selected command finishes, mode=all waits for all. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline. Returns compact status/output previews and log paths, not paged output. Cancelling the wait leaves commands running. Publishes a state heartbeat every second, not intermediate model tool results. Continue independent work before waiting; use view_background for immediate status or paged output.",
             json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":false}}),
             vec![],
         ),
         (
-            "task_output",
-            "Immediate result/status and paged-output interface for bash AND agents. Prefer task_wait when waiting for completion instead of repeated status polling. Legacy wait_ms/until_done waits remain supported. {} lists live tasks; id selects one, ids selects several. Summary is compact with progress, tool counts and full artifact paths. mode=any (default) or all controls waiting; wait_ms is bounded to 86400000, until_done=true waits indefinitely with one-second session-observer heartbeats (not intermediate model tool replies). Wait cancellation leaves work running. view=reply or transcript pages one id with zero-based Unicode-character offset and limit (default/max 4096); next_offset=null means end. Closed agents remain readable from the current parent session's archive, including after resume; their live work cannot restart. Shell reply pages contain retained output; full_output_path points to the complete log if bash truncated. Running shell output becomes available on completion.",
-            json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"wait_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":0},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":false},"view":{"type":"string","enum":["summary","reply","transcript"],"default":"summary"},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":4096}}),
+            "view_background",
+            "Immediately inspect background commands without waiting; subagent ids are rejected. {} lists only background commands; id selects one, ids selects several. Summary lists return at most 64 entries, with offset counting entries and top-level next_offset (null at end) and total_count; pass next_offset as offset to continue. List offsets are not stable while commands are added or removed. view=output pages the retained output for one id with zero-based Unicode-character offset and limit (default/max 4096); next_offset=null means end. full_output_path names the complete private log when bash truncated. Output becomes available when execution finishes. No wait parameters are accepted; use wait_background for completion.",
+            json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"view":{"type":"string","enum":["summary","output"],"default":"summary"},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":4096}}),
             vec![],
         ),
         (
-            "cancel_task",
-            "Cancel and remove any unified id (background bash or subagent), await cleanup, release its slot. Terminates the shell process group. Agent artifacts remain readable with task_output; this closes the agent permanently, unlike send_input interrupt=true which only stops its current turn.",
+            "stop_background",
+            "Stop only a background command started with bash background=true, terminate its process group, await cleanup and remove it from the background list. Subagent ids are rejected; use close_agent for subagents.",
             json!({"id":{"type":"string"}}),
             vec!["id"],
         ),
@@ -506,13 +563,30 @@ pub(crate) fn declarations() -> Vec<Value> {
     }})).collect()
 }
 fn output(mut value: Value) -> ToolOutput {
+    // Closed agents have no registry cap. Bound list length before compacting
+    // individual entries so the fallback itself cannot exceed the output budget.
+    for key in ["agents", "backgrounds"] {
+        if let Some(tasks) = value.get_mut(key).and_then(Value::as_array_mut)
+            && tasks.len() > MAX_TASKS
+        {
+            let total = tasks.len();
+            tasks.truncate(MAX_TASKS);
+            let offset = value["offset"].as_u64().unwrap_or(0);
+            value["offset"] = json!(offset);
+            value["total_count"] = json!(offset.saturating_add(total as u64));
+            value["next_offset"] = json!(offset.saturating_add(MAX_TASKS as u64));
+        }
+    }
     // Preserve valid JSON even for pathological tool names or very large catalogs.
     // Full audit details are still available in paged transcripts and artifacts.
     if value.to_string().len() > tools::OUTPUT_LIMIT {
-        if let Some(tasks) = value["tasks"].as_array_mut() {
-            for task in tasks {
+        if let Some(key) = ["agents", "backgrounds"]
+            .into_iter()
+            .find(|key| value[*key].is_array())
+        {
+            for task in value[key].as_array_mut().unwrap() {
                 *task = json!({"id":task["id"],"kind":task["kind"],"status":task["status"],
-                    "details_omitted":true,"hint":"Query one id; use view=transcript for full audit details"});
+                    "details_omitted":true,"hint":"Query one id for details or paged output"});
             }
         } else if value.get("page").is_some() {
             value = json!({"id":value["id"],"view":value["view"],"page":value["page"],"details_omitted":true});
@@ -527,7 +601,20 @@ fn output(mut value: Value) -> ToolOutput {
 }
 
 impl Service {
-    /// Inspect live child conversations without changing the foreground session
+    /// TUI-only routing preserves the shared picker without exposing a generic
+    /// stop tool to models or external clients.
+    pub(super) async fn stop_activity(&self, id: &str) -> Result<ToolOutput> {
+        let task = self.shared.background.get(id)?;
+        let name = if Group::Agent.accepts(&task.kind) {
+            "close_agent"
+        } else {
+            "stop_background"
+        };
+        self.background_tool(name, json!({"id":id}), &CancellationToken::new())
+            .await
+    }
+
+    /// Inspect live or closed child conversations without changing the foreground session
     /// or its job. Shell results use the same transcript renderer in the UI.
     pub(crate) async fn task_state(&self, id: &str) -> Result<crate::protocol::AgentState> {
         let task = self.shared.background.get(id)?;
@@ -537,6 +624,7 @@ impl Service {
                 state.session_title = task.name.clone();
                 Ok(state)
             }
+            Kind::ClosedAgent(agent) => Ok(agent.state.clone()),
             Kind::Shell { result, .. } => {
                 let snapshot = task.snapshot(id).await?;
                 let retained = result
@@ -817,11 +905,15 @@ impl Service {
                     let args: SpawnArgs = serde_json::from_value(args)?;
                     self.spawn_subagent(args).await
                 }
-                "send_input" => {
+                "prompt_agent" => {
                     let args: InputArgs = serde_json::from_value(args)?;
-                    let task = self.shared.background.get(&args.id)?;
+                    let task = self.shared.background.get_for(&args.id, Group::Agent)?;
                     let Kind::Agent(agent) = &task.kind else {
-                        bail!("Not a subagent ID")
+                        bail!(if matches!(task.kind, Kind::ClosedAgent(_)) {
+                            "Subagent is closed"
+                        } else {
+                            "Not a subagent ID"
+                        })
                     };
                     if args.interrupt {
                         agent.cancel().await?;
@@ -832,27 +924,64 @@ impl Service {
                     Ok(output(json!({"id":args.id,"status":"running",
                         "conversation":"continued","turn":snapshot["turn"],"interrupted":args.interrupt})))
                 }
-                "close_agent" | "cancel_task" => {
+                "close_agent" | "stop_background" => {
                     let id = serde_json::from_value::<IdArgs>(args)?.id;
-                    let task = self.shared.background.get(&id)?;
-                    ensure!(
-                        name != "close_agent" || matches!(task.kind, Kind::Agent(_)),
-                        "Not a subagent ID"
-                    );
+                    let group = if name == "close_agent" {
+                        Group::Agent
+                    } else {
+                        Group::Background
+                    };
+                    let task = self.shared.background.get_for(&id, group)?;
+                    if matches!(task.kind, Kind::ClosedAgent(_)) {
+                        return Ok(output(task.snapshot(&id).await?));
+                    }
                     let before = task.snapshot(&id).await?;
                     task.cancel(false);
                     task.join().await?;
                     if let Kind::Agent(agent) = &task.kind {
+                        agent.shared.titles.cancel();
                         agent.stop_background().await?;
+                        agent.shared.titles.join().await?;
                     }
                     let mut snapshot = if before["status"] == "running" {
                         task.snapshot(&id).await?
                     } else {
                         before
                     };
-                    snapshot["last_turn_status"] = snapshot["status"].clone();
-                    snapshot["status"] = json!("closed");
-                    self.shared.background.0.lock().unwrap().remove(&id);
+                    if group == Group::Agent {
+                        snapshot["last_turn_status"] = snapshot["status"].clone();
+                        snapshot["status"] = json!("closed");
+                    }
+                    let retained = if let Kind::Agent(agent) = &task.kind {
+                        let mut state = agent.state().await?;
+                        state.session_title = task.name.clone();
+                        state.busy = false;
+                        Some(Arc::new(Task {
+                            name: task.name.clone(),
+                            description: task.description.clone(),
+                            kind: Kind::ClosedAgent(Box::new(ClosedAgent {
+                                state,
+                                snapshot: snapshot.clone(),
+                            })),
+                        }))
+                    } else {
+                        None
+                    };
+                    {
+                        let mut tasks = self.shared.background.0.lock().unwrap();
+                        // Session replacement may already have removed this task.
+                        // Never leak a closed child into the next parent session.
+                        if tasks
+                            .get(&id)
+                            .is_some_and(|current| Arc::ptr_eq(current, &task))
+                        {
+                            if let Some(retained) = retained {
+                                tasks.insert(id.clone(), retained);
+                            } else {
+                                tasks.remove(&id);
+                            }
+                        }
+                    }
                     self.changed();
                     Ok(output(snapshot))
                 }
@@ -862,44 +991,61 @@ impl Service {
                         .ids
                         .into_iter()
                         .map(|id| {
-                            let task = self.shared.background.get(&id)?;
-                            ensure!(matches!(task.kind, Kind::Agent(_)), "Not a subagent ID");
+                            let task = self.shared.background.get_for(&id, Group::Agent)?;
                             Ok((id, task))
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    self.wait_background(tasks, args.timeout_ms, args.mode, args.until_done, cancel)
-                        .await
+                    self.wait_activity(
+                        tasks,
+                        Group::Agent,
+                        args.timeout_ms,
+                        args.mode,
+                        args.until_done,
+                        cancel,
+                    )
+                    .await
                 }
-                "task_wait" => {
-                    let args: TaskWaitArgs = serde_json::from_value(args)?;
+                "wait_background" => {
+                    let args: BackgroundWaitArgs = serde_json::from_value(args)?;
                     let ids = args.ids.unwrap_or_else(|| args.id.into_iter().collect());
                     let tasks = ids
                         .into_iter()
                         .map(|id| {
-                            let task = self.shared.background.get(&id)?;
+                            let task = self.shared.background.get_for(&id, Group::Background)?;
                             Ok((id, task))
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    self.wait_background(tasks, args.timeout_ms, args.mode, args.until_done, cancel)
-                        .await
+                    self.wait_activity(
+                        tasks,
+                        Group::Background,
+                        args.timeout_ms,
+                        args.mode,
+                        args.until_done,
+                        cancel,
+                    )
+                    .await
                 }
-                "task_output" => {
+                "view_agent" | "view_background" => {
                     let args: OutputArgs = serde_json::from_value(args)?;
+                    let group = if name == "view_agent" {
+                        Group::Agent
+                    } else {
+                        Group::Background
+                    };
                     if args.view != OutputView::Summary
-                        || (args
-                            .id
-                            .as_ref()
-                            .is_some_and(|id| self.shared.background.get(id).is_err())
-                            && args.wait_ms == 0
-                            && !args.until_done)
+                        || (group == Group::Agent
+                            && args
+                                .id
+                                .as_ref()
+                                .is_some_and(|id| self.shared.background.get(id).is_err()))
                     {
-                        return self.background_page(args).await;
+                        return self.activity_page(args, group).await;
                     }
                     let selected = args.ids.or_else(|| args.id.map(|id| vec![id]));
                     let tasks = if let Some(ids) = selected {
                         ids.into_iter()
                             .map(|id| {
-                                let task = self.shared.background.get(&id)?;
+                                let task = self.shared.background.get_for(&id, group)?;
                                 Ok((id, task))
                             })
                             .collect::<Result<Vec<_>>>()?
@@ -910,20 +1056,38 @@ impl Service {
                             .lock()
                             .unwrap()
                             .iter()
+                            .filter(|(_, task)| group.accepts(&task.kind))
                             .map(|(id, task)| (id.clone(), task.clone()))
                             .collect()
                     };
-                    self.wait_background(tasks, args.wait_ms, args.mode, args.until_done, cancel)
-                        .await
+                    let total = tasks.len();
+                    let tasks: Vec<_> = tasks
+                        .into_iter()
+                        .skip(args.offset)
+                        .take(MAX_TASKS)
+                        .collect();
+                    let snapshots = self.activity_snapshots(&tasks).await?;
+                    let next = args.offset.saturating_add(snapshots.len());
+                    Ok(output(json!({(group.key()):snapshots,"offset":args.offset,
+                        "total_count":total,"next_offset":(next < total).then_some(next)})))
                 }
                 _ => bail!("Unknown background tool"),
             }
         })
     }
-    async fn background_page(&self, args: OutputArgs) -> Result<ToolOutput> {
+    async fn activity_page(&self, args: OutputArgs, group: Group) -> Result<ToolOutput> {
         let id = args.id.context("Missing id")?;
-        let task = self.shared.background.get(&id).ok();
-        let (text, mut metadata) = if let Some(task) = task {
+        let task = match self.shared.background.get(&id) {
+            Ok(_) => Some(self.shared.background.get_for(&id, group)?),
+            Err(error) => {
+                ensure!(group == Group::Agent, "{error}");
+                None
+            }
+        };
+        let (text, mut metadata) = if let Some(task) = task
+            .as_ref()
+            .filter(|task| !matches!(task.kind, Kind::ClosedAgent(_)))
+        {
             match &task.kind {
                 Kind::Agent(agent) => {
                     let data = agent.shared.data.lock().await;
@@ -937,8 +1101,8 @@ impl Service {
                 }
                 Kind::Shell { result, .. } => {
                     ensure!(
-                        args.view == OutputView::Reply,
-                        "Shells have no agent transcript; use view=reply"
+                        args.view == OutputView::Output,
+                        "Background commands support view=output only"
                     );
                     let text = result
                         .borrow()
@@ -947,6 +1111,7 @@ impl Service {
                         .unwrap_or_default();
                     (text, json!({"id":id,"kind":"bash","snapshot":true}))
                 }
+                Kind::ClosedAgent(_) => unreachable!("Closed agents read their archive"),
             }
         } else {
             let store = {
@@ -963,24 +1128,54 @@ impl Service {
             } else {
                 reply(&session).to_owned()
             };
-            (text, agent_snapshot(&session, &store, "archived"))
+            let metadata = if let Some(task) = task {
+                task.snapshot(&id).await?
+            } else {
+                agent_snapshot(&session, &store, "archived")
+            };
+            (text, metadata)
         };
         if args.view == OutputView::Summary {
-            return Ok(output(json!({"tasks":[metadata],"timed_out":false})));
+            let snapshots = if args.offset == 0 {
+                vec![metadata]
+            } else {
+                vec![]
+            };
+            return Ok(output(json!({(group.key()):snapshots,"offset":args.offset,
+                "total_count":1,"next_offset":null})));
         }
-        metadata["view"] = json!(if args.view == OutputView::Transcript {
-            "transcript"
-        } else {
-            "reply"
+        metadata["view"] = json!(match args.view {
+            OutputView::Transcript => "transcript",
+            OutputView::Output => "output",
+            _ => "reply",
         });
         metadata["page"] = page(&text, args.offset, args.limit);
         // A page response must not repeat the summary preview.
         metadata.as_object_mut().unwrap().remove("output");
         Ok(output(metadata))
     }
-    async fn wait_background(
+    async fn activity_snapshots(&self, tasks: &[(String, Arc<Task>)]) -> Result<Vec<Value>> {
+        let mut snapshots = Vec::with_capacity(tasks.len());
+        for (id, task) in tasks {
+            snapshots.push(task.snapshot(id).await?);
+        }
+        // Child approvals are queued on the parent, not the child session.
+        // Never hold a child data lock while inspecting the parent.
+        let data = self.shared.data.lock().await;
+        if let Some(pending) = data.as_ref().and_then(|a| a.permissions.pending.as_ref()) {
+            for snapshot in &mut snapshots {
+                if pending.request.agent_id.as_deref() == snapshot["id"].as_str() {
+                    snapshot["progress"]["phase"] = json!("awaiting_permission");
+                    snapshot["progress"]["permission_tool"] = json!(pending.request.tool);
+                }
+            }
+        }
+        Ok(snapshots)
+    }
+    async fn wait_activity(
         &self,
         tasks: Vec<(String, Arc<Task>)>,
+        group: Group,
         wait_ms: u64,
         mode: WaitMode,
         until_done: bool,
@@ -991,25 +1186,9 @@ impl Service {
         loop {
             ensure!(
                 !cancel.is_cancelled(),
-                "Background wait cancelled; tasks are still running"
+                "Wait cancelled; selected work continues"
             );
-            let mut snapshots = Vec::with_capacity(tasks.len());
-            for (id, task) in &tasks {
-                snapshots.push(task.snapshot(id).await?);
-            }
-            // Child permission requests live in the parent's queue, not in the
-            // child's session. Inspect it separately, never while holding a child lock.
-            {
-                let data = self.shared.data.lock().await;
-                if let Some(pending) = data.as_ref().and_then(|a| a.permissions.pending.as_ref()) {
-                    for snapshot in &mut snapshots {
-                        if pending.request.agent_id.as_deref() == snapshot["id"].as_str() {
-                            snapshot["progress"]["phase"] = json!("awaiting_permission");
-                            snapshot["progress"]["permission_tool"] = json!(pending.request.tool);
-                        }
-                    }
-                }
-            }
+            let snapshots = self.activity_snapshots(&tasks).await?;
             let finished = match mode {
                 WaitMode::Any => snapshots.iter().any(|s| s["status"] != "running"),
                 WaitMode::All => snapshots.iter().all(|s| s["status"] != "running"),
@@ -1017,7 +1196,7 @@ impl Service {
             let now = tokio::time::Instant::now();
             if finished || snapshots.is_empty() || (!until_done && now >= deadline) {
                 return Ok(output(
-                    json!({"tasks":snapshots,"timed_out":!finished && !tasks.is_empty()}),
+                    json!({(group.key()):snapshots,"timed_out":!finished && !tasks.is_empty()}),
                 ));
             }
             if now >= heartbeat {
@@ -1026,14 +1205,14 @@ impl Service {
             }
             let poll = now + Duration::from_millis(50);
             tokio::select! {
-                _ = cancel.cancelled() => bail!("Background wait cancelled; tasks are still running"),
+                _ = cancel.cancelled() => bail!("Wait cancelled; selected work continues"),
                 _ = tokio::time::sleep_until(if until_done { poll } else { deadline.min(poll) }) => {},
             }
         }
     }
     /// Interrupt the current turn of every running session-owned subagent.
     /// Idle conversations and the parent's detached shell jobs are unchanged.
-    /// Unlike close/cancel_task, interruption keeps agents available for follow-up.
+    /// Unlike close_agent, interruption keeps agents available for follow-up.
     pub(super) fn stop_agents(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move {
             let mut running = Vec::new();
