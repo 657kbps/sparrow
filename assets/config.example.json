@@ -40,6 +40,8 @@
     },
     "bash": {
       "*": "ask",
+      "command -v *": "allow",
+      "command -V *": "allow",
       "git status": "allow",
       "git diff *": "allow",
       "rm *": "deny",

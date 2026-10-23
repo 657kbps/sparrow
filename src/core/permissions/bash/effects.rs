@@ -78,8 +78,38 @@ const PURE_READER_CORE: [&str; 24] = [
     "gawk",
 ];
 
+/// `command -v` / `-V` query command names; they never execute their operands.
+/// Only literal, recognized option prefixes establish that mode. In particular,
+/// `command -- -v tool` and `command tool -v` are execution, not lookup.
+pub fn is_command_query(head_word: &str, args: &[Word]) -> bool {
+    if head_word != "command" {
+        return false;
+    }
+    let mut query = false;
+    for arg in args {
+        let text = arg.text();
+        if arg.computed || text == "--" || text == "-" || !text.starts_with('-') {
+            return query;
+        }
+        let Some(flags) = text.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
+            return false;
+        };
+        for flag in flags.chars() {
+            match flag {
+                'v' | 'V' => query = true,
+                'p' => {}
+                _ => return false,
+            }
+        }
+    }
+    query
+}
+
 /// The effect a command's head word proves for the path tokens it owns.
 pub fn prove_command_effect(head_word: &str, args: &[Word]) -> TokenEffect {
+    if is_command_query(head_word, args) {
+        return CORE_READ;
+    }
     if !is_bare_core_word(head_word) || !PURE_READER_CORE.contains(&head_word) {
         return UNPROVEN_EFFECT;
     }
@@ -411,6 +441,57 @@ mod tests {
         assert_eq!(prove_command_effect("sed", &[word("s/a/b/")]), CORE_READ);
         assert_eq!(prove_command_effect("awk", &[word("NR>1")]), RETRACTED);
         assert_eq!(prove_command_effect("echo", &[word("hi")]), CORE_READ);
+    }
+
+    #[test]
+    fn command_queries_are_read_only_but_execution_and_unknown_flags_are_not() {
+        for args in [
+            vec![word("-v"), word("cargo")],
+            vec![word("-V"), word("rm")],
+            vec![word("-p"), word("-v"), word("cargo")],
+            vec![word("-pv"), word("cargo")],
+            vec![word("-Vp"), word("--"), word("rm")],
+            vec![word("-v")],
+            vec![
+                word("-v"),
+                Word {
+                    computed: true,
+                    ..word("$tool")
+                },
+            ],
+        ] {
+            assert!(is_command_query("command", &args), "{args:?}");
+            assert_eq!(
+                prove_command_effect("command", &args),
+                CORE_READ,
+                "{args:?}"
+            );
+            assert!(!is_command_query("./command", &args));
+            assert!(!is_command_query("/tmp/command", &args));
+        }
+        for args in [
+            vec![],
+            vec![word("cargo")],
+            vec![word("cargo"), word("-v")],
+            vec![word("--"), word("-v"), word("cargo")],
+            vec![word("-p"), word("rm")],
+            vec![word("-xv"), word("cargo")],
+            vec![
+                Word {
+                    computed: true,
+                    ..word("$flags")
+                },
+                word("-v"),
+                word("cargo"),
+            ],
+        ] {
+            assert!(!is_command_query("command", &args), "{args:?}");
+            assert_eq!(
+                prove_command_effect("command", &args),
+                UNPROVEN_EFFECT,
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

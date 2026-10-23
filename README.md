@@ -996,6 +996,12 @@ The `permission` field in `config.json` controls tool-call permissions with fine
 
 Three policies: `allow` (auto-approve), `ask` (prompt for confirmation), `deny` (silently reject).
 
+`command -v` and `command -V` are command-name lookups, not execution wrappers.
+They are allowed under the default permission fallback; explicit `bash` rules
+can still require approval or deny them. Lookup targets do not inherit the
+queried command's execution rules. Normal path checks, redirects, chained
+commands, and commands inside substitutions remain independently gated.
+
 Reading `~/.config/sparrow/skills/` is allowed by default: it is Sparrow's own instruction root, so it never crosses the `external_directory` boundary and never prompts. Symbolic links only inherit this allowance when their resolved target remains inside that root. A rule naming the directory explicitly can still restrict it, and writes there follow the normal rules.
 
 The rule engine and shell-command analysis pipeline use these rules:

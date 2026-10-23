@@ -13,7 +13,7 @@ use super::redirect::{REDIRECT_NODE_TYPES, parse_unresolved_within};
 use super::text::{Shell, raw};
 use super::wrappers::{
     CommandWord, WrapperKind, classify_wrapper_words, command_words, executed_unit_of,
-    floor_exemption_of,
+    floor_exemption_of, is_command_query_words,
 };
 
 /// One command-pattern unit of a parsed bash program.
@@ -22,6 +22,7 @@ pub struct BashCommand {
     pub text: String,
     pub context: Option<BashContext>,
     pub wrapper_kind: Option<WrapperKind>,
+    pub query_only: bool,
     pub executed_unit: Option<String>,
     pub floor_exemption: Option<Floor>,
     pub parse_unresolved: bool,
@@ -35,6 +36,7 @@ impl BashCommand {
             text,
             context: scope.context,
             wrapper_kind: None,
+            query_only: false,
             executed_unit: None,
             floor_exemption: None,
             parse_unresolved: scope.parse_unresolved,
@@ -230,6 +232,7 @@ fn make_command_unit(node: Node<'_>, scope: &UnitScope, source: &str) -> BashCom
     let (text, words) = read_command_unit(node, scope, source);
     let mut command = BashCommand::bare(text.clone(), scope);
     command.wrapper_kind = classify_wrapper_words(&words);
+    command.query_only = is_command_query_words(&words);
     command.executed_unit = executed_unit_of(&text, &words);
     command.floor_exemption =
         floor_exemption_of(&words, redirected_scope(node, scope).writes_via_redirect);
@@ -433,6 +436,42 @@ mod tests {
         let tree = parse(command);
         let units = collect_commands(tree.root_node(), command, &shell);
         assert_eq!(texts(&units), vec!["aws s3 ls"]);
+    }
+
+    #[test]
+    fn command_lookup_modes_are_not_execution_wrappers() {
+        let shell = shell();
+        for command in [
+            "command -v cargo",
+            "command -V rm",
+            "command -pv cargo",
+            "command -p -v -- cargo",
+            "command '-v' cargo",
+            "'command' -v cargo",
+            "\"command\" -v cargo",
+            "com\"mand\" -v cargo",
+            "command -v \"$tool\"",
+        ] {
+            let tree = parse(command);
+            let units = collect_commands(tree.root_node(), command, &shell);
+            assert!(units[0].query_only, "{command}: {units:?}");
+            assert_eq!(units[0].wrapper_kind, None, "{command}");
+            assert_eq!(units[0].executed_unit, None, "{command}");
+            assert_eq!(units[0].floor_exemption, None, "{command}");
+        }
+        for command in [
+            "command cargo -v",
+            "command -- -v cargo",
+            "command -p cargo",
+            "command \"$flags\" cargo",
+            "$cmd -v cargo",
+            "/tmp/command -v cargo",
+            "\"'command'\" -v cargo",
+        ] {
+            let tree = parse(command);
+            let units = collect_commands(tree.root_node(), command, &shell);
+            assert!(!units[0].query_only, "{command}: {units:?}");
+        }
     }
 
     #[test]

@@ -80,6 +80,10 @@ pub fn is_computed(node: Node<'_>, source: &str) -> bool {
 /// pass to the command after quote removal.
 pub fn text_of(node: Node<'_>, source: &str, shell: &Shell) -> String {
     match node.kind() {
+        "command_name" => node
+            .named_child(0)
+            .map(|child| text_of(child, source, shell))
+            .unwrap_or_else(|| raw(node, source).to_string()),
         "word" | "string_content" | "number" => raw(node, source).to_string(),
         "raw_string" => {
             let text = raw(node, source);

@@ -157,12 +157,14 @@ fn resolve_unit<F>(unit: &BashCommand, command: &str, resolve: &F) -> Check
 where
     F: Fn(&str, &[String]) -> Rule,
 {
-    let base = check_from_rule(
-        "bash",
-        "bash",
-        &resolve(&unit.text, &unit.spellings),
-        Some(unit.text.clone()),
-    );
+    let rule = resolve(&unit.text, &unit.spellings);
+    let default_query = unit.query_only && !rule.layer.is_explicit() && rule.state == State::Ask;
+    let mut base = check_from_rule("bash", "bash", &rule, Some(unit.text.clone()));
+    // Lookup-only builtins need no approval by default. Explicit bash rules and
+    // every path, redirect, nested-command and unresolved-parse gate still apply.
+    if default_query {
+        base.state = State::Allow;
+    }
     let floored = match (unit.wrapper_kind, base.state, unit.floor_exemption) {
         (Some(_), State::Allow, Some(_)) => {
             // The wrapper's floor no longer holds: the unit is decided by the
@@ -417,5 +419,41 @@ mod tests {
             .collect();
         assert!(candidates.contains(&("secret.txt", true)), "{candidates:?}");
         assert!(candidates.contains(&("out.txt", false)), "{candidates:?}");
+    }
+
+    #[test]
+    fn command_builtin_wrapper_floors_and_explicit_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let rules = vec![
+            Rule::new("*", "*", State::Allow).layer(Layer::Default),
+            Rule::new("bash", "*", State::Allow),
+            Rule::new("bash", "command -v *", State::Allow),
+        ];
+
+        // Lookup operands are names, not commands to unwrap or execute.
+        for command in ["command -v cargo", "command -V cargo", "command -v ls"] {
+            let program =
+                BashProgram::parse(command, root.path(), Path::new("/home/test")).unwrap();
+            let check = resolve_command_check(&program, |cmd, spellings| {
+                resolve_with(&rules, cmd, spellings)
+            });
+            assert_eq!(check.state, State::Allow, "{command}");
+            assert_eq!(check.executed_unit, None, "{command}");
+            assert_eq!(check.floor, None, "{command}");
+            assert!(!check.request_only, "{command}");
+        }
+
+        // When the peeled target is in pure-reader core (e.g. ls), the indirection
+        // floor lifts via CoreReader and resolves inner command permissions instead.
+        let program =
+            BashProgram::parse("command ls", root.path(), Path::new("/home/test")).unwrap();
+        let check = resolve_command_check(&program, |cmd, spellings| {
+            resolve_with(&rules, cmd, spellings)
+        });
+        assert_eq!(check.state, State::Allow);
+        assert_eq!(check.rule, "bash: *");
+        assert_eq!(check.floor, Some(Floor::CoreReader));
+        assert_eq!(check.executed_unit.as_deref(), Some("ls"));
+        assert!(!check.request_only);
     }
 }

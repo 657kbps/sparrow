@@ -219,7 +219,7 @@ fn embedded_option_value(text: &str) -> Option<String> {
     Some(value.to_string())
 }
 
-/// The head word of a `command` node, exactly as written.
+/// The head word of a `command` node after shell quote removal.
 pub fn extract_command_word(node: Node<'_>, source: &str, shell: &Shell) -> Option<String> {
     super::text::children(node)
         .into_iter()

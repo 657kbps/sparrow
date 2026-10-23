@@ -6,7 +6,7 @@
 
 use crate::core::permissions::rule::Floor;
 
-use super::effects::prove_command_effect;
+use super::effects::{is_command_query, prove_command_effect};
 use super::text::{Shell, Word, raw};
 
 /// One word of a command unit: its source text and its offset into the unit's
@@ -51,8 +51,18 @@ pub fn wrapper_sentinel(kind: WrapperKind) -> &'static str {
     }
 }
 
+/// Recognize the lookup-only builtin without trusting computed command names.
+pub fn is_command_query_words(words: &[CommandWord]) -> bool {
+    words
+        .first()
+        .is_some_and(|head| !head.computed && is_command_query(&head.value, &plain(&words[1..])))
+}
+
 /// Classify a command unit's words as a floored wrapper.
 pub fn classify_wrapper_words(words: &[CommandWord]) -> Option<WrapperKind> {
+    if is_command_query_words(words) {
+        return None;
+    }
     let command_name = wrapper_name(words)?;
     let args: Vec<&str> = words[1..].iter().map(|word| word.text.as_str()).collect();
     if command_name == "eval" {

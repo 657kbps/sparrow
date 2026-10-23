@@ -781,4 +781,402 @@ mod tests {
             .unwrap();
         assert!(gates.iter().all(|gate| gate.state == State::Allow));
     }
+
+    #[test]
+    fn command_query_default_allows_queries_and_preserves_universal_deny() {
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. Universal ask default allows command -v / -V queries without prompt.
+        let default_ask_policy = policy(json!({"*": "ask"}), root.path());
+        let allowed_queries = [
+            "command -v cargo",
+            "command -V cargo",
+            "command -pv cargo",
+            "command -p -v cargo",
+            "command -v -p cargo",
+            "command -v -- cargo",
+        ];
+        for cmd in allowed_queries {
+            let gates = default_ask_policy
+                .gates("bash", &json!({"command": cmd}))
+                .unwrap();
+            assert!(
+                gates.iter().all(|gate| gate.state == State::Allow),
+                "expected all allow for '{cmd}', got: {gates:?}"
+            );
+        }
+
+        // Non-query command under universal ask still requires ask.
+        let non_query_gates = default_ask_policy
+            .gates("bash", &json!({"command": "cargo --version"}))
+            .unwrap();
+        assert!(
+            non_query_gates.iter().any(|gate| gate.state == State::Ask),
+            "expected ask for non-query command, got: {non_query_gates:?}"
+        );
+
+        // 2. Universal deny default is preserved for command queries.
+        let default_deny_policy = policy(json!({"*": "deny"}), root.path());
+        for cmd in ["command -v cargo", "command -V cargo"] {
+            let gates = default_deny_policy
+                .gates("bash", &json!({"command": cmd}))
+                .unwrap();
+            assert!(
+                gates.iter().any(|gate| gate.state == State::Deny),
+                "expected deny for '{cmd}' under universal deny, got: {gates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_query_rm_allowed_but_chained_nested_and_process_sub_rm_denied() {
+        let root = tempfile::tempdir().unwrap();
+        let p = policy(
+            json!({
+                "*": "allow",
+                "bash": {
+                    "*": "allow",
+                    "command -v *": "allow",
+                    "rm *": "deny"
+                }
+            }),
+            root.path(),
+        );
+
+        // Querying rm is allowed: target is not executed_unit and must not match rm *
+        for cmd in ["command -v rm", "command -V rm", "command -v rm -rf"] {
+            let gates = p.gates("bash", &json!({"command": cmd})).unwrap();
+            assert!(
+                gates.iter().all(|gate| gate.state == State::Allow),
+                "expected allow for query '{cmd}', got: {gates:?}"
+            );
+        }
+
+        // Chained rm, nested $(rm ...), and process substitution <(rm ...) remain denied by rm *
+        let denied_cases = [
+            ("command -v rm && rm -rf x", "chained rm via &&"),
+            ("command -v rm; rm file", "chained rm via semicolon"),
+            ("command -v $(rm -rf x)", "nested command substitution"),
+            ("command -v <(rm -rf x)", "process substitution"),
+        ];
+        for (cmd, desc) in denied_cases {
+            let gates = p.gates("bash", &json!({"command": cmd})).unwrap();
+            assert_eq!(
+                gates[0].state,
+                State::Deny,
+                "expected Deny for {desc} ('{cmd}'), got: {gates:?}"
+            );
+            assert_eq!(
+                gates[0].pattern.as_deref(),
+                Some("rm *"),
+                "expected pattern 'rm *' for {desc}, got: {gates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_query_explicit_ask_deny_and_session_rules_respected() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Explicit config deny
+        let deny_policy = policy(
+            json!({
+                "*": "allow",
+                "bash": {
+                    "*": "allow",
+                    "command -v *": "deny"
+                }
+            }),
+            root.path(),
+        );
+        let gates = deny_policy
+            .gates("bash", &json!({"command": "command -v cargo"}))
+            .unwrap();
+        assert_eq!(gates[0].state, State::Deny);
+        assert_eq!(gates[0].pattern.as_deref(), Some("command -v *"));
+
+        // Explicit config ask (even under universal allow)
+        let ask_policy = policy(
+            json!({
+                "*": "allow",
+                "bash": {
+                    "*": "allow",
+                    "command -v *": "ask"
+                }
+            }),
+            root.path(),
+        );
+        let gates = ask_policy
+            .gates("bash", &json!({"command": "command -v cargo"}))
+            .unwrap();
+        assert_eq!(gates[0].state, State::Ask);
+        assert_eq!(gates[0].pattern.as_deref(), Some("command -v *"));
+
+        // Specific command patterns take precedence
+        let specific_policy = policy(
+            json!({
+                "*": "ask",
+                "bash": {
+                    "command -v forbidden": "deny",
+                    "command -v prompt_me": "ask"
+                }
+            }),
+            root.path(),
+        );
+        let table = [
+            (
+                "command -v forbidden",
+                State::Deny,
+                Some("command -v forbidden"),
+            ),
+            (
+                "command -v prompt_me",
+                State::Ask,
+                Some("command -v prompt_me"),
+            ),
+            ("command -v unmentioned", State::Allow, None),
+        ];
+        for (cmd, expected_state, expected_pattern) in table {
+            let gates = specific_policy
+                .gates("bash", &json!({"command": cmd}))
+                .unwrap();
+            assert_eq!(
+                gates[0].state, expected_state,
+                "unexpected state for '{cmd}': {gates:?}"
+            );
+            if let Some(pattern) = expected_pattern {
+                assert_eq!(gates[0].pattern.as_deref(), Some(pattern));
+            }
+        }
+
+        // Session approval overrides explicit config denial
+        let session_policy =
+            deny_policy.with_session(vec![Rule::session("bash", "command -v cargo")]);
+        let gates = session_policy
+            .gates("bash", &json!({"command": "command -v cargo"}))
+            .unwrap();
+        assert!(gates.iter().all(|gate| gate.state == State::Allow));
+
+        let unapproved_gates = session_policy
+            .gates("bash", &json!({"command": "command -v other"}))
+            .unwrap();
+        assert_eq!(unapproved_gates[0].state, State::Deny);
+    }
+
+    #[test]
+    fn command_query_output_redirection_to_denied_path_still_denied() {
+        let root = tempfile::tempdir().unwrap();
+        let p = policy(
+            json!({
+                "*": "allow",
+                "path_write": {
+                    "protected.txt": "deny",
+                    "*.secret": "deny"
+                }
+            }),
+            root.path(),
+        );
+
+        // Output redirect writes to denied path -> blocked by path_write gate
+        let blocked = [
+            "command -v cargo > protected.txt",
+            "command -v cargo > out.secret",
+            "command -V cargo >> protected.txt",
+        ];
+        for cmd in blocked {
+            let gates = p.gates("bash", &json!({"command": cmd})).unwrap();
+            assert_eq!(
+                gates[0].state,
+                State::Deny,
+                "expected Deny for '{cmd}', got: {gates:?}"
+            );
+            assert_eq!(
+                gates[0].surface, "path_write",
+                "expected path_write gate for '{cmd}', got: {gates:?}"
+            );
+        }
+
+        // Output redirect to allowed path -> allowed
+        let allowed_gates = p
+            .gates(
+                "bash",
+                &json!({"command": "command -v cargo > allowed.txt"}),
+            )
+            .unwrap();
+        assert!(
+            allowed_gates.iter().all(|gate| gate.state == State::Allow),
+            "expected allow for redirect to allowed.txt, got: {allowed_gates:?}"
+        );
+    }
+
+    #[test]
+    fn command_query_external_operand_read_only_and_redirect_write_blocked() {
+        let cwd = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_bin = outside.path().join("external_bin");
+        let outside_out = outside.path().join("out.txt");
+        std::fs::write(&outside_bin, "").unwrap();
+
+        let p = policy(
+            json!({
+                "*": "allow",
+                "external_directory_read": "allow",
+                "external_directory_write": "deny"
+            }),
+            cwd.path(),
+        );
+
+        // 1. External operand query is read-only: allowed when read is allowed, even if write is denied
+        let read_queries = [
+            format!("command -v {}", outside_bin.display()),
+            format!("command -V {}", outside_bin.display()),
+        ];
+        for cmd in &read_queries {
+            let gates = p.gates("bash", &json!({"command": cmd})).unwrap();
+            assert!(
+                gates.iter().all(|gate| gate.state == State::Allow),
+                "expected allow for read-only external query '{cmd}', got: {gates:?}"
+            );
+        }
+
+        // 2. Output redirection to external file proves write -> blocked by external_directory_write
+        let write_redirects = [
+            format!("command -v cargo > {}", outside_out.display()),
+            format!(
+                "command -v {} > {}",
+                outside_bin.display(),
+                outside_out.display()
+            ),
+        ];
+        for cmd in &write_redirects {
+            let gates = p.gates("bash", &json!({"command": cmd})).unwrap();
+            assert_eq!(
+                gates[0].state,
+                State::Deny,
+                "expected Deny for external write redirect '{cmd}', got: {gates:?}"
+            );
+            assert_eq!(
+                gates[0].surface, "external_directory_write",
+                "expected external_directory_write gate for '{cmd}', got: {gates:?}"
+            );
+        }
+
+        // 3. Conversely, if external_directory_read is denied, external operand query is blocked
+        let strict_read_policy = policy(
+            json!({
+                "*": "allow",
+                "external_directory_read": "deny",
+                "external_directory_write": "allow"
+            }),
+            cwd.path(),
+        );
+        let gates = strict_read_policy
+            .gates(
+                "bash",
+                &json!({"command": format!("command -v {}", outside_bin.display())}),
+            )
+            .unwrap();
+        assert_eq!(gates[0].state, State::Deny);
+        assert_eq!(gates[0].surface, "external_directory_read");
+    }
+
+    #[test]
+    fn ordinary_command_rm_and_command_terminator_remain_wrappers_not_query() {
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. Under universal default ask: queries are allowed, but wrappers stay Ask
+        let default_policy = policy(json!({"*": "ask"}), root.path());
+        let query_gates = default_policy
+            .gates("bash", &json!({"command": "command -v cargo"}))
+            .unwrap();
+        assert!(query_gates.iter().all(|gate| gate.state == State::Allow));
+
+        for cmd in ["command rm file", "command -- -v file", "command tool -v"] {
+            let gates = default_policy
+                .gates("bash", &json!({"command": cmd}))
+                .unwrap();
+            assert_eq!(
+                gates[0].state,
+                State::Ask,
+                "expected Ask for non-query wrapper '{cmd}', got: {gates:?}"
+            );
+        }
+
+        // 2. Under explicit bash allow: wrappers without pure-reader floor exemption
+        // floor to synthetic Ask (<indirection-bash-wrapper>)
+        let allow_policy = policy(json!({"*": "allow", "bash": "allow"}), root.path());
+        let query_gates = allow_policy
+            .gates("bash", &json!({"command": "command -v cargo"}))
+            .unwrap();
+        assert!(query_gates.iter().all(|gate| gate.state == State::Allow));
+
+        let wrapper_cases = [
+            ("command rm file", Some("rm file")),
+            ("command -- rm file", Some("rm file")),
+            ("command -- -v file", None),
+        ];
+        for (cmd, expected_executed) in wrapper_cases {
+            let gates = allow_policy
+                .gates("bash", &json!({"command": cmd}))
+                .unwrap();
+            assert_eq!(
+                gates[0].state,
+                State::Ask,
+                "expected floored Ask for '{cmd}', got: {gates:?}"
+            );
+            assert_eq!(
+                gates[0].rule, "bash: <indirection-bash-wrapper>",
+                "expected indirection wrapper sentinel for '{cmd}', got: {gates:?}"
+            );
+            assert_eq!(
+                gates[0].executed_unit.as_deref(),
+                expected_executed,
+                "expected executed_unit '{expected_executed:?}' for '{cmd}', got: {gates:?}"
+            );
+        }
+
+        // 3. Assets template permissions: explicit command -v * / -V * allow, rm * deny
+        let template_policy = policy(
+            json!({
+                "*": "ask",
+                "bash": {
+                    "*": "ask",
+                    "command -v *": "allow",
+                    "command -V *": "allow",
+                    "git status": "allow",
+                    "rm *": "deny"
+                }
+            }),
+            root.path(),
+        );
+        for cmd in [
+            "command -v cargo",
+            "command -V cargo",
+            "command -v rm",
+            "command -V rm",
+        ] {
+            let gates = template_policy
+                .gates("bash", &json!({"command": cmd}))
+                .unwrap();
+            assert!(
+                gates.iter().all(|gate| gate.state == State::Allow),
+                "expected allow for query '{cmd}', got: {gates:?}"
+            );
+        }
+        let rm_gates = template_policy
+            .gates("bash", &json!({"command": "rm file"}))
+            .unwrap();
+        assert_eq!(rm_gates[0].state, State::Deny);
+        assert_eq!(rm_gates[0].pattern.as_deref(), Some("rm *"));
+
+        let command_rm_gates = template_policy
+            .gates("bash", &json!({"command": "command rm file"}))
+            .unwrap();
+        assert_eq!(command_rm_gates[0].state, State::Ask);
+
+        let command_terminator_gates = template_policy
+            .gates("bash", &json!({"command": "command -- -v rm"}))
+            .unwrap();
+        assert_eq!(command_terminator_gates[0].state, State::Ask);
+    }
 }
