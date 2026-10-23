@@ -1024,7 +1024,7 @@ fn tool_headers_show_static_tilde_and_hide_unfinished_output() {
 }
 
 #[test]
-fn worked_duration_follows_the_final_reply_in_terminal_foreground_and_uses_thought_formatting() {
+fn worked_duration_follows_the_final_reply_in_worked_color_and_uses_thought_formatting() {
     for (elapsed, label) in [(5_000, "5.0s"), (141_000, "2m21s"), (3_660_000, "1h1m")] {
         let mut app = app();
         let finished = super::display::now_ms();
@@ -1055,8 +1055,10 @@ fn worked_duration_follows_the_final_reply_in_terminal_foreground_and_uses_thoug
                     .contains(&worked)
             })
             .unwrap();
+        let style = super::theme::Theme::style(super::theme::Role::Worked);
         for x in 2..2 + worked.len() as u16 {
-            assert_eq!(buffer[(x, y)].fg, Color::Reset);
+            assert_eq!(buffer[(x, y)].fg, style.fg.unwrap());
+            assert_eq!(buffer[(x, y)].bg, style.bg.unwrap());
         }
     }
 }

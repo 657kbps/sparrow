@@ -19,11 +19,11 @@
       "background": { "base": "inherit" }
     },
     "tool": {
-      "foreground": { "base": "terminal.foreground" },
+      "foreground": { "base": "terminal.foreground", "mix": 0.18, "contrast": 4.5 },
       "background": { "base": "inherit" }
     },
     "toolName": {
-      "foreground": { "base": "terminal.foreground" },
+      "foreground": { "base": "terminal.foreground", "mix": 0.18, "contrast": 4.5 },
       "background": { "base": "inherit" }
     },
     "toolCommand": {
@@ -71,7 +71,7 @@
       "background": { "base": "inherit" }
     },
     "worked": {
-      "foreground": { "base": "terminal.foreground" },
+      "foreground": { "base": "terminal.foreground", "mix": 0.45, "contrast": 4.5 },
       "background": { "base": "inherit" }
     },
     "inputSelection": {

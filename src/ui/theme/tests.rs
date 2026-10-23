@@ -77,10 +77,7 @@ fn neutral_text_uses_terminal_defaults_not_white_slots() {
             palette.colors[7] = [255; 3];
             palette.colors[15] = [255; 3];
             for role in [
-                Role::Tool,
-                Role::ToolName,
                 Role::Compaction,
-                Role::Worked,
                 Role::MarkdownQuote,
                 Role::MarkdownHeadingMeta,
                 Role::MarkdownHtml,
@@ -99,6 +96,42 @@ fn neutral_text_uses_terminal_defaults_not_white_slots() {
             }
         }
     }
+}
+
+#[test]
+fn tool_text_is_between_body_and_command_colors() {
+    let recipes = Recipes::default();
+    for role in [Role::Tool, Role::ToolName] {
+        let foreground = recipes.recipe(role, true);
+        assert_eq!(foreground.base, Base::Foreground);
+        assert_eq!(foreground.mix, 0.18);
+        assert_eq!(foreground.contrast, 4.5);
+        for (fg, bg) in [([229; 3], [0; 3]), ([0; 3], [255; 3])] {
+            let palette = palette(fg, bg, true, 256);
+            let rgb = palette
+                .rgb(color(role, true, &palette, &recipes), true)
+                .unwrap();
+            let command = palette
+                .rgb(color(Role::ToolCommand, true, &palette, &recipes), true)
+                .unwrap();
+            assert!(color_math::distance(rgb, bg) < color_math::distance(fg, bg));
+            assert!(color_math::distance(rgb, bg) > color_math::distance(command, bg));
+            assert_readable(role, &palette, &recipes);
+        }
+    }
+}
+
+#[test]
+fn worked_uses_muted_terminal_foreground_and_inherits_background() {
+    let recipes = Recipes::default();
+    let foreground = recipes.recipe(Role::Worked, true);
+    assert!(matches!(foreground.base, Base::Foreground));
+    assert_eq!(foreground.mix, 0.45);
+    assert_eq!(foreground.contrast, 4.5);
+    assert!(matches!(
+        recipes.recipe(Role::Worked, false).base,
+        Base::Inherit
+    ));
 }
 
 #[test]
@@ -126,6 +159,9 @@ fn panels_and_muted_text_follow_both_terminal_channels() {
         for role in [
             Role::Context,
             Role::ContextDetail,
+            Role::Worked,
+            Role::Tool,
+            Role::ToolName,
             Role::Model,
             Role::Path,
             Role::ToolCommand,
