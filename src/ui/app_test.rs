@@ -15,6 +15,7 @@ fn state() -> AgentState {
         items: vec![],
         model_name: "Model".into(),
         thinking_level: "off".into(),
+        thinking_label: "off".into(),
         context_window: 272_000,
         context_tokens: Some(0),
         cache_hit_rate: None,

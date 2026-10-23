@@ -38,8 +38,36 @@ The binary is located at `target/release/sparrow`.
 
 On first run Sparrow generates default configuration files under `~/.config/sparrow/`. You can also create them manually using the examples in `assets/`:
 
-- **`config.json`** — Default model, thinking level, timeouts, permission rules, and other global settings.
+- **`config.json`** — Default model (`provider/model[/thinkingLevel]`), timeouts, permission rules, and other global settings.
 - **`models.json`** — Model providers, API endpoints, keys, and model definitions.
+
+Model references in `defaultModel`, `defaultSubagentModel`, and `auxiliaryModel` use
+`provider/model/thinkingLevel` (the suffix can be omitted). Wrap a model ID containing
+slashes in angle brackets, for example `custom-provider/<deepseek/deepseek-flash>/high`.
+Provider names containing slashes are wrapped the same way, for example
+`<custom/provider>/<namespace/model>/high`. Literal `%` sequences are not decoded
+in these configuration references; ACP model option values retain their existing
+percent-encoding rules.
+The old `defaultProvider`, `defaultThinkingLevel`, and `subagentModel` fields are no
+longer used.
+
+Thinking settings use built-in values: `off`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, or `max`. This includes `defaultThinkingLevels`, for example:
+
+```json
+{
+  "defaultModel": "deepseek/deepseek-flash/high",
+  "defaultSubagentModel": "custom-provider/<deepseek/deepseek-flash>/low",
+  "auxiliaryModel": null,
+  "defaultThinkingLevels": { "deepseek/deepseek-flash": "max" }
+}
+```
+
+In a model definition in `models.json`, `thinkingLevelMap` maps those built-in keys
+to display labels, e.g. `{"off": "Thinking off", "high": "Thinking on"}`. A nonempty
+map lists the supported levels; `null` disables a key. Display labels appear in the
+UI and ACP option names, but configuration values, profile `thinking`, stored
+selections, ACP option values, and provider requests always use the built-in values.
 
 Unknown fields in these files, including nested settings, are silently ignored.
 Known fields still undergo type and value validation, and loading does not rewrite existing files.
@@ -467,7 +495,7 @@ compact statuses/previews and artifact paths, `send_input` starts a follow-up tu
 stops the agent and releases its slot. `send_input` requires an idle agent unless
 `interrupt: true` is supplied. Wait timeouts do **not** cancel the agent.
 
-Agents use `subagentModel` when configured, otherwise inherit the spawning
+Agents use `defaultSubagentModel` when configured, otherwise inherit the spawning
 session's current model/thinking selection; custom profiles keep their own
 model/thinking rules (see below). They inherit instructions, skills, working
 directory, MCP tools and permission policy/session grants. They
@@ -612,21 +640,23 @@ conversation.
 
 ### Default subagent model and thinking level
 
-Set `subagentModel` in `~/.config/sparrow/config.json` to choose the default model
+Set `defaultSubagentModel` in `~/.config/sparrow/config.json` to choose the default model
 for newly spawned subagents:
 
 ```json
 {
-  "subagentModel": "openai-codex/gpt-5.5/high"
+  "defaultSubagentModel": "openai-codex/gpt-5.5/high"
 }
 ```
 
-It uses the same syntax and resolution/normalization rules as `auxiliaryModel`:
-`provider/model` or `provider/model/thinkingLevel`. The thinking suffix in both
-`subagentModel` and `auxiliaryModel` is a **value** from `thinkingLevelMap`, not a
-label/key. For example, with `{"Thinking off": "off", "Thinking on": "high"}`,
-write `/high`, not `/Thinking on`. If there is no map, use the model's supported
-standard effort values. Bare model IDs are not accepted.
+It uses the same syntax as `defaultModel` and the same resolution/normalization rules
+as `auxiliaryModel`: `provider/model` or `provider/model/thinkingLevel`. Model IDs containing
+slashes are supported via `provider/<namespace/model>[/thinkingLevel]`; provider names
+containing slashes use `<provider/name>/model[/thinkingLevel]`. The thinking
+suffix is a canonical effort key (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+`max`), not a user display label. For example, if a model maps canonical `low` to the
+display label `"Minimal Thinking"`, write `/low`, not `/Minimal Thinking`. Bare model
+IDs are not accepted.
 For default/general agents, omitting the thinking suffix selects **`off`**, independent
 of the parent's thinking level and per-model defaults. Omitted, `null`, empty or
 whitespace-only settings instead inherit the **current session's model/thinking
@@ -639,7 +669,7 @@ configuration loading/reloading error. Apply changes with `/reload`.
 The suffix (or its omitted-suffix `off` default) applies **only to default/general
 agents**: no `agent_type`, or `agent_type: "general"` without a matching custom
 profile. It does not change the main session or custom profiles' thinking rules.
-A custom profile's explicit `model` wins; profiles without one use `subagentModel`
+A custom profile's explicit `model` wins; profiles without one use `defaultSubagentModel`
 but preserve their own thinking/inheritance behavior, as described below.
 
 ### Custom subagent profiles
@@ -660,17 +690,18 @@ Report findings with file paths and concrete suggestions.
 ```
 
 Use a `model` present in your configured model catalog; an explicit profile model
-wins over `subagentModel`. Omit `model` to use `subagentModel`, or inherit the
+wins over `defaultSubagentModel`. Omit `model` to use `defaultSubagentModel`, or inherit the
 parent's model when that setting is unset or disabled. Custom profiles ignore the
-`subagentModel` thinking suffix and its omitted-suffix `off` default: omitted
+`defaultSubagentModel` thinking suffix and its omitted-suffix `off` default: omitted
 `thinking` inherits the parent's level when supported, otherwise uses the target
-model's configured default. These rules also apply to a custom profile named
-`general`. Profile `model` syntax is unchanged: it accepts an exact
-`provider/model-id` (including namespaced model IDs), or a bare model ID only
-when it is unambiguous. Explicit provider references never fall back to another
-provider. Unsupported
-thinking levels and unknown/ambiguous models are errors, not silent fallbacks.
-`thinking_level` and `thinkingLevel` are accepted aliases for `thinking`.
+model's configured default. When specified in frontmatter, `thinking` must be a canonical
+effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), not a display label.
+These rules also apply to a custom profile named `general`. Profile `model` syntax accepts
+an exact `provider/model-id` (use `provider/<namespace/model>` for slash-containing IDs
+and `<provider/name>/model` for slash-containing provider names), or a bare model
+ID only when it is unambiguous. Explicit provider references never fall back to another
+provider. Unsupported thinking levels and unknown/ambiguous models are errors, not silent
+fallbacks. `thinking_level` and `thinkingLevel` are accepted aliases for `thinking`.
 
 `name` defaults to the filename and is the dispatch identity; `display_name`
 changes only the UI label. Names are matched case-insensitively, and duplicate

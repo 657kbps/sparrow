@@ -91,7 +91,7 @@ async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_rem
                 "contextWindow":100000,"maxTokens":4096}]
         }}})).unwrap()).await.unwrap();
         tokio::fs::write(home.path().join(".config/sparrow/config.json"), serde_json::to_vec(&json!({
-            "defaultProvider":"test","defaultModel":"responses","permission":{"*":"allow","mcp":{"*":"allow","mcp_call":"ask"}}
+            "defaultModel":"test/responses/off","permission":{"*":"allow","mcp":{"*":"allow","mcp_call":"ask"}}
         })).unwrap()).await.unwrap();
         let service = Service::new(home.path().into(), home.path().into()).unwrap();
         initialize(&service).await;

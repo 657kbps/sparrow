@@ -14,7 +14,7 @@ fn configure(home: &Path, base: &str) -> Value {
     std::fs::write(
         directory.join("config.json"),
         serde_json::to_vec(&json!({
-            "defaultProvider":"a","defaultModel":"plain","enabledModels":["a/*","b/**","locked/*"],
+            "defaultModel":"a/plain","enabledModels":["a/*","b/**","locked/*"],
             "compaction":{"enabled":false}
         }))
         .unwrap(),
@@ -53,6 +53,14 @@ fn values(option: &Value) -> Vec<&str> {
         .map(|value| value["value"].as_str().unwrap())
         .collect()
 }
+fn names(option: &Value) -> Vec<&str> {
+    option["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value["name"].as_str().unwrap())
+        .collect()
+}
 fn latest_update<'a>(core: &'a Core, id: &str) -> &'a Value {
     &core
         .events
@@ -80,18 +88,18 @@ async fn custom_thinking_labels_follow_the_selected_model_in_responses_and_updat
     std::fs::write(
         directory.join("config.json"),
         serde_json::to_vec(&json!({
-            "defaultProvider":"xiaomi","defaultModel":"mimo-v2.6-pro",
+            "defaultModel":"xiaomi/mimo-v2.6-pro",
             "enabledModels":["xiaomi/*","cpa/*","deepseek/*"]
         }))
         .unwrap(),
     )
     .unwrap();
     let mut gemini = model("gemini-3.8-flash-high", true);
-    gemini["thinkingLevelMap"] = json!({"High":"high"});
+    gemini["thinkingLevelMap"] = json!({"high":"High"});
     let mut mimo = model("mimo-v2.6-pro", true);
-    mimo["thinkingLevelMap"] = json!({"Thinking off":"off","Thinking on":"high"});
+    mimo["thinkingLevelMap"] = json!({"off":"Thinking off","high":"Thinking on"});
     let mut deepseek = model("deepseek-flash", true);
-    deepseek["thinkingLevelMap"] = json!({"High":"high","Max":"max"});
+    deepseek["thinkingLevelMap"] = json!({"high":"High","max":"Max"});
     save_models(
         home.path(),
         &json!({"providers":{
@@ -105,26 +113,45 @@ async fn custom_thinking_labels_follow_the_selected_model_in_responses_and_updat
         .call("session/new", json!({"cwd":home.path(),"mcpServers":[]}))
         .await;
     let id = created["sessionId"].as_str().unwrap();
+    assert_eq!(values(option(&created, "thought_level")), ["off", "high"]);
     assert_eq!(
-        values(option(&created, "thought_level")),
+        names(option(&created, "thought_level")),
         ["Thinking off", "Thinking on"]
     );
-    for (model, expected) in [
-        ("cpa/gemini-3.8-flash-high", vec!["High"]),
-        ("deepseek/deepseek-flash", vec!["High", "Max"]),
-        ("xiaomi/mimo-v2.6-pro", vec!["Thinking off", "Thinking on"]),
+    for (model, expected_values, expected_names) in [
+        ("cpa/gemini-3.8-flash-high", vec!["high"], vec!["High"]),
+        (
+            "deepseek/deepseek-flash",
+            vec!["high", "max"],
+            vec!["High", "Max"],
+        ),
+        (
+            "xiaomi/mimo-v2.6-pro",
+            vec!["off", "high"],
+            vec!["Thinking off", "Thinking on"],
+        ),
     ] {
         let selected = set(&mut core, id, "model", model).await;
         assert_eq!(option(&selected, "model")["currentValue"], model);
         assert_eq!(
             values(option(&selected, "thought_level")),
-            expected,
-            "{model}"
+            expected_values,
+            "{model} values"
+        );
+        assert_eq!(
+            names(option(&selected, "thought_level")),
+            expected_names,
+            "{model} names"
         );
         assert_eq!(
             values(option(latest_update(&core, id), "thought_level")),
-            expected,
-            "{model} update"
+            expected_values,
+            "{model} update values"
+        );
+        assert_eq!(
+            names(option(latest_update(&core, id), "thought_level")),
+            expected_names,
+            "{model} update names"
         );
     }
     core.stop().await;

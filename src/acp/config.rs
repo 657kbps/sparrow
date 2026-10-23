@@ -35,7 +35,14 @@ fn options(settings: SessionSettings) -> Vec<SessionConfigOption> {
             settings
                 .thinking_levels
                 .into_iter()
-                .map(|level| SessionConfigSelectOption::new(level.clone(), level))
+                .map(|level| {
+                    let name = settings
+                        .thinking_labels
+                        .get(&level)
+                        .cloned()
+                        .unwrap_or_else(|| level.clone());
+                    SessionConfigSelectOption::new(level, name)
+                })
                 .collect::<Vec<_>>(),
         )
         .category(SessionConfigOptionCategory::ThoughtLevel),

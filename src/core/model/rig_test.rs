@@ -56,6 +56,35 @@ async fn summaries_preserve_the_selected_thinking_level() {
 }
 
 #[tokio::test]
+async fn thinking_display_labels_never_change_foreground_or_summary_effort() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let mut selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    selection.model.reasoning = true;
+    selection.model.thinking_level_map = [
+        ("low".into(), Some("Quick".into())),
+        ("high".into(), Some("Deep thinking".into())),
+    ]
+    .into();
+    for (effort, label) in [("low", "Quick"), ("high", "Deep thinking")] {
+        selection.thinking = effort.into();
+        assert_eq!(selection.model.thinking_label(effort), label);
+        let session = crate::core::session::Session::new(home.path(), &selection, String::new());
+        assert_eq!(
+            request(&session, &selection, provider).reasoning.as_deref(),
+            Some(effort)
+        );
+        assert_eq!(
+            summarization_request(&selection, provider, "summarize", "transcript".into(), 8192)
+                .reasoning
+                .as_deref(),
+            Some(effort)
+        );
+    }
+}
+
+#[tokio::test]
 async fn input_recovery_removes_call_result_groups_and_never_the_current_task() {
     let home = tempfile::tempdir().unwrap();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();

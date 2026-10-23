@@ -622,7 +622,7 @@ async fn fixture_with_permission_timeout(
     tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
         .await
         .unwrap();
-    tokio::fs::write(home.path().join(".config/sparrow/config.json"),serde_json::to_vec(&json!({"defaultProvider":"test","defaultModel":"model","permission":permission,"permissionTimeoutMs":timeout_ms,"compaction":{"reserveTokens":1024,"keepRecentTokens":512,"summaryMaxTokens":819}})).unwrap()).await.unwrap();
+    tokio::fs::write(home.path().join(".config/sparrow/config.json"),serde_json::to_vec(&json!({"defaultModel":"test/model/off","permission":permission,"permissionTimeoutMs":timeout_ms,"compaction":{"reserveTokens":1024,"keepRecentTokens":512,"summaryMaxTokens":819}})).unwrap()).await.unwrap();
     tokio::fs::write(home.path().join(".config/sparrow/models.json"),serde_json::to_vec(&json!({"providers":{"test":{"api":"openai-completions","baseUrl":url,"models":[{"id":"model","name":"Mock","reasoning":true,"contextWindow":if matches!(mode, "compaction" | "compaction-slow-next") { 12000 } else { 100000 },"maxTokens":4096}]}}})).unwrap()).await.unwrap();
     let service = Service::new(home.path().into(), home.path().into()).unwrap();
     initialize(&service).await;

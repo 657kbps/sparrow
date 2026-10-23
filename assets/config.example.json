@@ -1,11 +1,9 @@
 {
-  "defaultProvider": "deepseek",
-  "defaultModel": "deepseek-flash",
-  "defaultThinkingLevel": "off",
+  "defaultModel": "deepseek/deepseek-flash/off",
   "auxiliaryModel": null,
-  "subagentModel": null,
+  "defaultSubagentModel": null,
   "enabledModels": [],
-  "modelThinkingLevels": {
+  "defaultThinkingLevels": {
     "deepseek/deepseek-flash": "max"
   },
   "agent": {

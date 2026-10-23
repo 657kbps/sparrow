@@ -13,6 +13,7 @@ pub(super) fn app() -> App {
         serde_json::from_value::<AgentState>(json!({
             "sessionId":"test", "cwd":"/core/project",
             "revision":0,"busy":false,"items":[],"modelName":"Core Model","thinkingLevel":"high",
+            "thinkingLabel":"high",
             "contextWindow":272000,"contextTokens":27200,"error":null
         }))
         .unwrap(),
@@ -45,6 +46,19 @@ pub(crate) fn rendered_screen(app: &mut App) -> String {
         })
         .unwrap();
     screen(&terminal)
+}
+
+#[test]
+fn model_status_uses_display_labels_without_changing_canonical_thinking() {
+    let mut app = app();
+    app.state.thinking_label = "Thinking on".into();
+    assert!(rendered_screen(&mut app).contains("Core Model · Thinking on"));
+    assert_eq!(app.state.thinking_level, "high");
+    app.state.thinking_level = "off".into();
+    app.state.thinking_label = "Thinking off".into();
+    assert!(rendered_screen(&mut app).contains("Core Model · Thinking off"));
+    app.state.thinking_label = "off".into();
+    assert!(!rendered_screen(&mut app).contains("Core Model ·"));
 }
 
 #[test]

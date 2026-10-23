@@ -39,7 +39,7 @@ async fn child_permissions_outlive_turns_and_shell_tasks_can_be_cancelled_by_cli
     let config = home.path().join(".config/sparrow");
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("config.json"), serde_json::to_vec(&json!({
-        "defaultProvider":"test","defaultModel":"test","permission":{"*":"allow","write":"ask"},"compaction":{"enabled":false}
+        "defaultModel":"test/test/off","permission":{"*":"allow","write":"ask"},"compaction":{"enabled":false}
     })).unwrap()).unwrap();
     std::fs::write(config.join("models.json"), serde_json::to_vec(&json!({"providers":{"test":{
         "api":"openai-completions","baseUrl":format!("http://{address}"),"models":[{"id":"test","name":"test","reasoning":false,"contextWindow":100000,"maxTokens":10000}]

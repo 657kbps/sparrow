@@ -229,6 +229,11 @@ impl Service {
             },
             model_name: active.selection.model.name.clone(),
             thinking_level: active.selection.thinking.clone(),
+            thinking_label: active
+                .selection
+                .model
+                .thinking_label(&active.selection.thinking)
+                .into(),
             context_window: active.selection.model.context_window,
             context_tokens: active.session.tokens(),
             cache_hit_rate: active.session.cache_hit_rate(),

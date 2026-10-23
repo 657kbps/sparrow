@@ -45,28 +45,29 @@ fn normalize(value: &Value) -> Result<Model> {
             model[key] = value.clone();
         }
     }
-    // The catalog map overrides standard levels. null disables a level; "none" maps
-    // to Sparrow's protocol-neutral "off". Extended levels need explicit opt-in.
+    // The catalog map overrides canonical levels with user display labels or disables
+    // them with null. Reasoning models default to standard canonical levels.
     let mut mapping = json!({});
     if value["reasoning"] == true {
-        mapping =
-            json!({"off":"off","minimal":"minimal","low":"low","medium":"medium","high":"high"});
+        mapping = json!({
+            "off": "off",
+            "minimal": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+        });
     }
     if let Some(overrides) = value.get("thinkingLevelMap") {
         let overrides = overrides
             .as_object()
             .context("Invalid catalog thinkingLevelMap")?;
-        for (level, effort) in overrides {
+        for (level, label) in overrides {
             ensure!(
                 ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
                     .contains(&level.as_str()),
                 "Unknown catalog thinking level"
             );
-            mapping[level] = if effort == "none" {
-                json!("off")
-            } else {
-                effort.clone()
-            };
+            mapping[level] = label.clone();
         }
     }
     model["thinkingLevelMap"] = mapping;

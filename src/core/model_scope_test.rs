@@ -17,8 +17,7 @@ fn models() -> Models {
 }
 fn cfg(patterns: &[&str]) -> Config {
     Config {
-        default_provider: "a".into(),
-        default_model: "gpt-5".into(),
+        default_model: "a/gpt-5/off".into(),
         enabled_models: patterns.iter().map(|pattern| pattern.to_string()).collect(),
         ..Config::default()
     }
@@ -120,7 +119,7 @@ fn startup_uses_scope_order_and_saved_default_but_reload_keeps_live_selection() 
         "gpt-5-fast"
     );
     assert_eq!(models.default_selection(&config).unwrap().thinking, "high");
-    config.default_provider = "b".into();
+    config.default_model = "b/gpt-5/medium".into();
     assert_eq!(models.default_selection(&config).unwrap().provider, "b");
     assert_eq!(
         models.default_selection(&config).unwrap().thinking,

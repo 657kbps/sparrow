@@ -57,8 +57,8 @@ MCP 支持客户端提供的 stdio 和 Streamable HTTP 连接，不支持旧 SSE
 
 `session/new`、`session/load`、`session/resume` 的响应均包含标准 `configOptions`，Paseo 等客户端无需读取 Sparrow 的私有元数据：
 
-- `id: "model"`、`category: "model"`：当前模型和模型列表。`value` 使用稳定的 `provider/model`，显示名称不作为标识。模型 ID 可以带命名空间；提供方名称中的 `%`、`/` 分别编码为 `%25`、`%2F`。客户端应原样传回 `value`。
-- `id: "thought_level"`、`category: "thought_level"`：当前模型支持的推理等级，遵循其 `thinkingLevelMap`，包括自定义等级名称。不支持推理的模型只有 `off`。
+- `id: "model"`、`category: "model"`：当前模型和模型列表。`value` 使用稳定的 `provider/model`，显示名称不作为标识。模型 ID 可以带命名空间（引用带 `/` 的模型时支持 `provider/<namespace/model>` 语法）；提供方名称中的 `%`、`/` 分别编码为 `%25`、`%2F`。客户端应原样传回 `value`。
+- `id: "thought_level"`、`category: "thought_level"`：当前模型支持的推理等级，选项的标识（`value`）为标准规范等级（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`），遵循模型的 `thinkingLevelMap`（键为规范等级，值为用户显示名称或 `null` 禁用）。不支持推理的模型只有 `off`。
 
 模型列表与 TUI 循环切换共用候选规则：按 `enabledModels` 范围和顺序列出，未匹配任何范围时使用完整目录，过滤尚未配置凭据或登录的提供方；允许显式无密钥的本地提供方。当前模型即使在范围外或暂时缺少凭据，也保留在列表中，确保 `currentValue` 对应一个选项。可选择不表示远程服务保证账号有权访问该模型。
 
@@ -135,9 +135,9 @@ Sparrow 在轮次中发送 `session/update`，必要时向客户端调用 `sessi
 
 模型可使用 `spawn_agent`、`send_input` 管理独立子代理；`bash` 的 `background: true` 和 `spawn_agent` 都只返回统一 `id`，任务选择使用 `id` / `ids`，不兼容旧字段。`task_output` 即时查询或分页读取两类任务，`task_wait` 被动等待显式选择的 `id` / 非空 `ids`（默认 `timeout_ms: 10000`，`mode: "any"`），`cancel_task` 关闭任一种 handle；`wait_agent` / `close_agent` 保留为 agent-only 入口。子代理继承工作目录、指令、技能与权限，不继承主会话聊天记录；共享工作区文件，不能继续创建子代理或通过 `/worktree` 切换工作区。
 
-`subagentModel` 与 `auxiliaryModel` 使用相同的语法和解析/归一化规则：`provider/model` 或 `provider/model/thinkingLevel`（末尾填写 `thinkingLevelMap` 的值，如 `high`，而非 `Thinking on` 等键；`auxiliaryModel` 同样如此），例如 `openai-codex/gpt-5.5/high`，不接受裸模型 ID。对默认/general 子代理，省略推理等级后缀时使用 `off`，独立于父会话的推理等级和模型默认值；整个设置未配置、为 `null`、空字符串或纯空白时，则继承当前主会话的模型/推理选择。启动或重载时，已失效的配置模型会被禁用并恢复继承，不支持的推理等级归一化为 `off`；语法格式错误会导致配置加载/重载报错。
+`defaultSubagentModel` 与 `auxiliaryModel` 使用相同的语法和解析/归一化规则：`provider/model` 或 `provider/model/thinkingLevel`，当模型 ID 包含斜杠时使用 `provider/<namespace/model>[/thinkingLevel]` 语法；提供方名称包含斜杠时同样用尖括号包裹，例如 `<provider/name>/<namespace/model>/high`。这些配置引用不解码 `%` 转义序列，ACP 模型选项值的百分号编码规则保持不变。末尾填写的 `thinkingLevel` 为规范等级（如 `high`，内置规范等级包括 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`），而非显示标签；`auxiliaryModel` 与配置的 `defaultModel` 同样支持此格式。不接受裸模型 ID。对默认/general 子代理，省略推理等级后缀时使用 `off`，独立于父会话的推理等级和模型默认值；整个设置未配置、为 `null`、空字符串或纯空白时，则继承当前主会话的模型/推理选择。启动或重载时，已失效的配置模型会被禁用并恢复继承，不支持的推理等级归一化为 `off`；语法格式错误会导致配置加载/重载报错。
 
-后缀推理等级（以及省略后缀时的 `off` 默认值）仅适用于默认/general 子代理，即未指定 `agent_type`，或指定 `general` 且没有匹配的自定义 profile。自定义 profile 显式指定的 `model` 优先；未指定模型的 profile 使用 `subagentModel`，但保留自身的推理/继承规则，不使用该后缀：显式 `thinking` 必须受目标模型支持，省略时继承父会话的等级（若支持），否则使用目标模型的默认值。名为 `general` 的自定义 profile 也遵循这些规则。Profile 的模型语法不变，支持精确的 `provider/model-id`（包括带命名空间的模型 ID）或唯一匹配的裸模型 ID；未知或有歧义的 profile 模型仍报错。
+后缀推理等级（以及省略后缀时的 `off` 默认值）仅适用于默认/general 子代理，即未指定 `agent_type`，或指定 `general` 且没有匹配的自定义 profile。自定义 profile 显式指定的 `model` 优先；未指定模型的 profile 使用 `defaultSubagentModel`，但保留自身的推理/继承规则，不使用该后缀：显式 `thinking` 使用规范推理等级且必须受目标模型支持，省略时继承父会话的等级（若支持），否则使用目标模型的默认值。名为 `general` 的自定义 profile 也遵循这些规则。Profile 的模型语法支持精确的 `provider/model-id`（带斜杠的模型 ID 使用 `provider/<namespace/model>`，带斜杠的提供方名称使用 `<provider/name>/model`）或唯一匹配的裸模型 ID；未知或有歧义的 profile 模型仍报错。
 
 需要结果时优先使用 `task_wait` 单次等待，避免反复短轮询 `task_output`；后者保留旧等待参数的兼容性。取消等待不会取消后台任务。等待结果只返回短预览、进度、工具调用统计和完整回复/transcript 的导出路径。`task_output` 支持 `view: "reply" | "transcript"`、Unicode 字符分页 `offset` / `limit`，关闭后的 agent 仍可从当前父会话的归档读取。`mode: "all"` 等待全部完成，`until_done: true` 无截止时间；等待期间每秒刷新状态 revision（不是向模型流式发送中间 tool result），`backgroundTasks[].progress` 可供客户端展示阶段与计数。完成/失败/被中断的 agent 可用 `send_input` 在同一历史中开始下一轮；`interrupt: true` 等待当前轮取消后追加纠正，不回滚文件。详见 [后台任务语义](background-tasks.md)。
 

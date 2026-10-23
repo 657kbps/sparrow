@@ -141,7 +141,7 @@ fn configure(home: &Path, url: &str) {
     fs::write(
         config.join("config.json"),
         json!({
-            "defaultProvider":"test", "defaultModel":"test-model", "permission":{"*":"allow"}
+            "defaultModel":"test/test-model/off", "permission":{"*":"allow"}
         })
         .to_string(),
     )

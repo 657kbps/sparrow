@@ -92,9 +92,7 @@ async fn reload_falls_back_when_current_or_default_models_and_providers_disappea
     prompt_and_wait(&service, "keep this conversation").await;
     let original = state(&service).await;
     let mut cfg = read(home.path(), "config.json").await;
-    cfg["defaultProvider"] = json!("replacement");
-    cfg["defaultModel"] = json!("second");
-    cfg["defaultThinkingLevel"] = json!("unknown");
+    cfg["defaultModel"] = json!("replacement/second/unknown");
     cfg["auxiliaryModel"] = json!("test/model/medium");
     let mut provider = read(home.path(), "models.json").await["providers"]["test"].clone();
     provider["models"] = json!([
@@ -112,12 +110,12 @@ async fn reload_falls_back_when_current_or_default_models_and_providers_disappea
     assert_eq!(state(&service).await.model_name, "Configured default");
     assert_eq!(state(&service).await.thinking_level, "off");
     // A new valid default must not override an existing, still-valid live selection.
-    cfg["defaultModel"] = json!("first");
+    cfg["defaultModel"] = json!("replacement/first");
     write(home.path(), "config.json", &cfg).await;
     reload(&service).await;
     assert_eq!(state(&service).await.model_name, "Configured default");
     provider["models"].as_array_mut().unwrap().pop();
-    cfg["defaultModel"] = json!("missing");
+    cfg["defaultModel"] = json!("replacement/missing");
     write(home.path(), "config.json", &cfg).await;
     write(
         home.path(),
@@ -178,30 +176,31 @@ async fn reload_thinking_falls_back_through_per_model_default_global_default_off
     let (home, service, _, server) = fixture("plain", json!({"*":"allow"})).await;
     let mut models = read(home.path(), "models.json").await;
     let mut cfg = read(home.path(), "config.json").await;
-    cfg["defaultThinkingLevel"] = json!("deep");
-    cfg["modelThinkingLevels"] = json!({"test/model":"fast"});
+    cfg["defaultModel"] = json!("test/model/high");
+    cfg["defaultThinkingLevels"] = json!({"test/model":"off"});
     models["providers"]["test"]["models"][0]["thinkingLevelMap"] =
-        json!({"fast":"off","deep":"high"});
+        json!({"off":"fast","high":"deep"});
     write(home.path(), "config.json", &cfg).await;
     write(home.path(), "models.json", &models).await;
     reload(&service).await;
-    assert_eq!(state(&service).await.thinking_level, "fast");
+    assert_eq!(state(&service).await.thinking_level, "off");
     models["providers"]["test"]["models"][0]["thinkingLevelMap"] =
-        json!({"quick":"off","deep":"high"});
+        json!({"off":null,"high":"deep"});
     write(home.path(), "models.json", &models).await;
     reload(&service).await;
-    assert_eq!(state(&service).await.thinking_level, "deep");
-    cfg["defaultThinkingLevel"] = json!("missing");
+    assert_eq!(state(&service).await.thinking_level, "high");
+    cfg["defaultModel"] = json!("test/model/unknown");
     models["providers"]["test"]["models"][0]["thinkingLevelMap"] =
-        json!({"quick":"off","other":"high"});
+        json!({"off":"quick","high":null,"low":"other"});
     write(home.path(), "config.json", &cfg).await;
     write(home.path(), "models.json", &models).await;
     reload(&service).await;
-    assert_eq!(state(&service).await.thinking_level, "quick");
-    models["providers"]["test"]["models"][0]["thinkingLevelMap"] = json!({"only":"high"});
+    assert_eq!(state(&service).await.thinking_level, "off");
+    models["providers"]["test"]["models"][0]["thinkingLevelMap"] =
+        json!({"off":null,"high":"only"});
     write(home.path(), "models.json", &models).await;
     reload(&service).await;
-    assert_eq!(state(&service).await.thinking_level, "only");
+    assert_eq!(state(&service).await.thinking_level, "high");
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;
@@ -365,7 +364,7 @@ async fn reload_missing_files_uses_defaults_without_recreating_files_and_auxilia
  {
     let home = tempfile::tempdir().unwrap();
     let (cfg, _) = config::reload(home.path()).await.unwrap();
-    assert_eq!(cfg.default_provider, "deepseek");
+    assert!(cfg.default_model.starts_with("deepseek/"));
     assert!(!home.path().join(".config").exists());
     config::load(home.path()).await.unwrap();
     let mut models = read(home.path(), "models.json").await;

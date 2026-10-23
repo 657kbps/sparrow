@@ -63,7 +63,7 @@ async fn fixture_with_config(
         .await
         .unwrap();
     let mut config = json!({
-        "defaultProvider":"test","defaultModel":"inherited-model","permission":permission,
+        "defaultModel":"test/inherited-model/off","permission":permission,
         "compaction":{"reserveTokens":1024,"keepRecentTokens":512}
     });
     config
@@ -596,8 +596,11 @@ async fn configured_subagent_model_is_sent_for_general_and_model_less_profiles()
             "Other ambiguous",
         ),
     ] {
-        let (home, service, requests, server) =
-            fixture_with_config(json!({"*":"allow"}), json!({"subagentModel":reference})).await;
+        let (home, service, requests, server) = fixture_with_config(
+            json!({"*":"allow"}),
+            json!({"defaultSubagentModel":reference}),
+        )
+        .await;
         enable_test_model_reasoning(home.path()).await;
         let directory = home.path().join(".config/sparrow/agents");
         tokio::fs::create_dir_all(&directory).await.unwrap();
@@ -667,7 +670,7 @@ async fn configured_subagent_model_is_sent_for_general_and_model_less_profiles()
             let mut data = service.shared.data.lock().await;
             let active = data.as_mut().unwrap();
             let mut config = serde_json::to_value(&active.config).unwrap();
-            config["subagentModel"] = json!("test/selected-model");
+            config["defaultSubagentModel"] = json!("test/selected-model");
             active.config = serde_json::from_value(config).unwrap();
         }
         tool(
@@ -708,8 +711,8 @@ async fn configured_thinking_only_applies_to_general_subagents() {
     tokio::fs::write(
         home.path().join(".config/sparrow/config.json"),
         serde_json::to_vec(&json!({
-            "defaultProvider":"test", "defaultModel":"inherited-model", "permission":{"*":"allow"},
-            "subagentModel":"test/subagent-model/high"
+            "defaultModel":"test/inherited-model/off", "permission":{"*":"allow"},
+            "defaultSubagentModel":"test/subagent-model/high"
         }))
         .unwrap(),
     )
@@ -779,7 +782,7 @@ async fn configured_subagent_effort_value_encodes_high_with_custom_labels() {
     let config_path = home.path().join(".config/sparrow/config.json");
     let mut config: Value =
         serde_json::from_slice(&tokio::fs::read(&config_path).await.unwrap()).unwrap();
-    config["subagentModel"] = json!("test/subagent-model/high");
+    config["defaultSubagentModel"] = json!("test/subagent-model/high");
     tokio::fs::write(&config_path, serde_json::to_vec(&config).unwrap())
         .await
         .unwrap();
@@ -792,7 +795,7 @@ async fn configured_subagent_effort_value_encodes_high_with_custom_labels() {
         .iter_mut()
         .find(|model| model["id"] == "subagent-model")
         .unwrap();
-    model["thinkingLevelMap"] = json!({"Thinking off":"off", "Thinking on":"high"});
+    model["thinkingLevelMap"] = json!({"off":"Thinking off", "high":"Thinking on"});
     tokio::fs::write(&models_path, serde_json::to_vec(&models).unwrap())
         .await
         .unwrap();
@@ -800,8 +803,8 @@ async fn configured_subagent_effort_value_encodes_high_with_custom_labels() {
     tokio::fs::create_dir_all(&directory).await.unwrap();
     for (name, metadata) in [
         ("helper", ""),
-        ("reviewer", "thinking: Thinking on\n"),
-        ("invalid", "thinking: high\n"),
+        ("reviewer", "thinking: high\n"),
+        ("invalid", "thinking: Thinking on\n"),
     ] {
         tokio::fs::write(
             directory.join(format!("{name}.md")),
@@ -815,29 +818,24 @@ async fn configured_subagent_effort_value_encodes_high_with_custom_labels() {
     {
         let data = service.shared.data.lock().await;
         assert_eq!(
-            data.as_ref().unwrap().config.subagent_model.as_deref(),
+            data.as_ref()
+                .unwrap()
+                .config
+                .default_subagent_model
+                .as_deref(),
             Some("test/subagent-model/high")
         );
     }
-    for (args, expected_label) in [
-        (json!({"message":"answer"}), "Thinking on"),
-        (
-            json!({"message":"answer", "agent_type":"general"}),
-            "Thinking on",
-        ),
-        (
-            json!({"message":"answer", "agent_type":"helper"}),
-            "Thinking off",
-        ),
-        (
-            json!({"message":"answer", "agent_type":"reviewer"}),
-            "Thinking on",
-        ),
+    for (args, expected_level) in [
+        (json!({"message":"answer"}), "high"),
+        (json!({"message":"answer", "agent_type":"general"}), "high"),
+        (json!({"message":"answer", "agent_type":"helper"}), "off"),
+        (json!({"message":"answer", "agent_type":"reviewer"}), "high"),
     ] {
         let id = spawn_and_wait(&service, args).await;
         let child = service.task_state(&id).await.unwrap();
         assert_eq!(child.model_name, "Subagent");
-        assert_eq!(child.thinking_level, expected_label);
+        assert_eq!(child.thinking_level, expected_level);
     }
     {
         let bodies = requests.lock().await;
@@ -847,7 +845,7 @@ async fn configured_subagent_effort_value_encodes_high_with_custom_labels() {
             assert_eq!(body["reasoning_effort"], effort, "{body}");
         }
     }
-    // Profile thinking still accepts internal labels, not optional-model effort values.
+    // Profile thinking rejects display labels and requires canonical effort keys.
     let rejected = dispatch(
         &service,
         "spawn_agent",
@@ -868,9 +866,9 @@ async fn configured_subagent_effort_value_encodes_high_with_custom_labels() {
 async fn absent_null_and_blank_subagent_models_inherit_current_session_selection() {
     for overrides in [
         json!({}),
-        json!({"subagentModel":null}),
-        json!({"subagentModel":""}),
-        json!({"subagentModel":" \t\n "}),
+        json!({"defaultSubagentModel":null}),
+        json!({"defaultSubagentModel":""}),
+        json!({"defaultSubagentModel":" \t\n "}),
     ] {
         let (home, service, requests, server) =
             fixture_with_config(json!({"*":"allow"}), overrides.clone()).await;
@@ -928,7 +926,7 @@ async fn bare_and_malformed_subagent_models_are_rejected_on_load_and_reload() {
         let path = home.path().join(".config/sparrow/config.json");
         let mut config: Value =
             serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
-        config["subagentModel"] = json!(reference);
+        config["defaultSubagentModel"] = json!(reference);
         tokio::fs::write(&path, serde_json::to_vec(&config).unwrap())
             .await
             .unwrap();
@@ -956,8 +954,11 @@ async fn bare_and_malformed_subagent_models_are_rejected_on_load_and_reload() {
 #[tokio::test]
 async fn stale_subagent_models_are_disabled_on_load_and_reload() {
     for reference in ["test/missing-model/high", "missing/subagent-model"] {
-        let (home, service, requests, server) =
-            fixture_with_config(json!({"*":"allow"}), json!({"subagentModel":reference})).await;
+        let (home, service, requests, server) = fixture_with_config(
+            json!({"*":"allow"}),
+            json!({"defaultSubagentModel":reference}),
+        )
+        .await;
         let id = spawn_and_wait(&service, json!({"message":"answer"})).await;
         assert_eq!(
             service.task_state(&id).await.unwrap().model_name,
@@ -976,7 +977,7 @@ async fn stale_subagent_models_are_disabled_on_load_and_reload() {
         let config_path = home.path().join(".config/sparrow/config.json");
         let mut config: Value =
             serde_json::from_slice(&tokio::fs::read(&config_path).await.unwrap()).unwrap();
-        config["subagentModel"] = json!("test/subagent-model");
+        config["defaultSubagentModel"] = json!("test/subagent-model");
         tokio::fs::write(&config_path, serde_json::to_vec(&config).unwrap())
             .await
             .unwrap();
@@ -1005,8 +1006,11 @@ async fn stale_subagent_models_are_disabled_on_load_and_reload() {
 #[tokio::test]
 async fn unsupported_subagent_thinking_is_normalized_off_on_load_and_reload() {
     for reference in ["test/subagent-model/high", "test/subagent-model/unknown"] {
-        let (home, service, requests, server) =
-            fixture_with_config(json!({"*":"allow"}), json!({"subagentModel":reference})).await;
+        let (home, service, requests, server) = fixture_with_config(
+            json!({"*":"allow"}),
+            json!({"defaultSubagentModel":reference}),
+        )
+        .await;
         let id = spawn_and_wait(&service, json!({"message":"answer"})).await;
         let child = service.task_state(&id).await.unwrap();
         assert_eq!(child.model_name, "Subagent");
@@ -1416,7 +1420,7 @@ async fn exit_stops_owned_background_descendants_even_with_parent_session_lock_h
 async fn custom_profiles_select_models_thinking_and_prompts_without_changing_parent() {
     let (home, service, requests, server) = fixture_with_config(
         json!({"*":"allow"}),
-        json!({"subagentModel":"test/subagent-model"}),
+        json!({"defaultSubagentModel":"test/subagent-model"}),
     )
     .await;
     let directory = home.path().join(".config/sparrow/agents");

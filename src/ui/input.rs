@@ -369,10 +369,15 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let state = app.conversation_state();
-    let thinking = if state.thinking_level == "off" {
+    let thinking_label = if state.thinking_label.is_empty() {
+        &state.thinking_level
+    } else {
+        &state.thinking_label
+    };
+    let thinking = if thinking_label == "off" {
         String::new()
     } else {
-        format!(" · {}", state.thinking_level)
+        format!(" · {thinking_label}")
     };
     let right = if app.viewed_task.is_some() {
         // A viewer is named by the task it shows, in the place the model and

@@ -151,8 +151,8 @@ impl Fixture {
         let directory = home.path().join(".config/sparrow");
         tokio::fs::create_dir_all(&directory).await.unwrap();
         tokio::fs::write(directory.join("config.json"), serde_json::to_vec(&json!({
-            "defaultProvider":"main", "defaultModel":"agent", "defaultThinkingLevel":"high",
-            "auxiliaryModel":auxiliary, "modelThinkingLevels":{"aux/title":"max"}, "permission":{"*":"allow"},
+            "defaultModel":"main/agent/high",
+            "auxiliaryModel":auxiliary, "defaultThinkingLevels":{"aux/title":"max"}, "permission":{"*":"allow"},
             "compaction":{"enabled":false, "keepRecentTokens":1}
         })).unwrap()).await.unwrap();
         tokio::fs::write(directory.join("models.json"), serde_json::to_vec(&json!({"providers":{

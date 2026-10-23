@@ -16,6 +16,9 @@ pub struct AgentState {
     pub items: Vec<ConversationItem>,
     pub model_name: String,
     pub thinking_level: String,
+    /// User-facing name; the level above remains a canonical effort value.
+    #[serde(default)]
+    pub thinking_label: String,
     pub context_window: u64,
     pub context_tokens: Option<u64>,
     /// Latest usable assistant request's cached input / total input, as a percentage.

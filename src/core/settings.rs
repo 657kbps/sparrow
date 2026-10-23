@@ -12,6 +12,7 @@ pub struct SessionSettings {
     pub models: Vec<ModelChoice>,
     pub current_model: String,
     pub thinking_levels: Vec<String>,
+    pub thinking_labels: std::collections::BTreeMap<String, String>,
     pub current_thinking: String,
 }
 

@@ -10,13 +10,13 @@ use std::{
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
-    pub default_provider: String,
+    /// provider/model[/thinkingLevel]; wrap slash-containing providers or model IDs in < >.
     pub default_model: String,
-    pub default_thinking_level: String,
     pub auxiliary_model: Option<String>,
     /// Optional provider/model[/thinkingLevel] for default subagents; None inherits the session.
-    pub subagent_model: Option<String>,
-    pub model_thinking_levels: BTreeMap<String, String>,
+    pub default_subagent_model: Option<String>,
+    /// Per-model canonical effort values, keyed by provider/model.
+    pub default_thinking_levels: BTreeMap<String, String>,
     pub enabled_models: Vec<String>,
     pub agent: AgentConfig,
     pub images: ImagesConfig,
@@ -28,12 +28,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            default_provider: "deepseek".into(),
-            default_model: "deepseek-flash".into(),
-            default_thinking_level: "off".into(),
+            default_model: "deepseek/deepseek-flash/off".into(),
             auxiliary_model: None,
-            subagent_model: None,
-            model_thinking_levels: BTreeMap::new(),
+            default_subagent_model: None,
+            default_thinking_levels: BTreeMap::new(),
             enabled_models: Vec::new(),
             agent: AgentConfig::default(),
             images: ImagesConfig::default(),
@@ -44,6 +42,16 @@ impl Default for Config {
         }
     }
 }
+impl Config {
+    fn default_reference(&self) -> Result<(&str, &str, &str)> {
+        model_reference(Some(&self.default_model), "defaultModel")?
+            .context("defaultModel must not be empty")
+    }
+}
+
+pub(crate) const THINKING_LEVELS: [&str; 7] =
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
 /// Configuring a SearXNG endpoint enables both native web tools.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -202,6 +210,8 @@ pub struct Model {
     pub max_tokens: u64,
     #[serde(default = "text_input")]
     pub input: Vec<String>,
+    /// Canonical effort -> display label; null disables a level. An empty map
+    /// uses standard levels, while a nonempty map lists the supported levels.
     #[serde(default)]
     pub thinking_level_map: BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,22 +274,23 @@ impl Models {
             .context("Configured model does not exist")?
             .clone();
         let levels = model.levels();
+        let default_thinking = config.default_reference()?.2;
         let requested = thinking
             .or_else(|| {
                 config
-                    .model_thinking_levels
+                    .default_thinking_levels
                     .get(&format!("{provider}/{}", model.id))
                     .map(String::as_str)
             })
-            .unwrap_or(&config.default_thinking_level);
+            .unwrap_or(default_thinking);
         let configured = config
-            .model_thinking_levels
+            .default_thinking_levels
             .get(&format!("{provider}/{}", model.id));
         let thinking = levels
             .iter()
             .find(|v| v.as_str() == requested)
             .or_else(|| configured.and_then(|default| levels.iter().find(|v| *v == default)))
-            .or_else(|| levels.iter().find(|v| *v == &config.default_thinking_level))
+            .or_else(|| levels.iter().find(|v| v.as_str() == default_thinking))
             .or_else(|| levels.iter().find(|v| model.effort(v) == "off"))
             .unwrap_or(&levels[0])
             .clone();
@@ -296,7 +307,10 @@ impl Models {
         self.optional_selection(config.auxiliary_model.as_deref(), "auxiliaryModel")
     }
     pub fn subagent_selection(&self, config: &Config) -> Result<Option<Selection>> {
-        self.optional_selection(config.subagent_model.as_deref(), "subagentModel")
+        self.optional_selection(
+            config.default_subagent_model.as_deref(),
+            "defaultSubagentModel",
+        )
     }
     fn optional_selection(
         &self,
@@ -310,7 +324,7 @@ impl Models {
             .find(provider, model)
             .with_context(|| format!("{field} model does not exist"))?
             .clone();
-        // References use provider effort values, not user-visible thinking labels.
+        // References use built-in effort values, never user-visible labels.
         // Never inherit conversational defaults or per-model thinking overrides.
         let thinking = optional_thinking_level(&model, thinking)
             .with_context(|| format!("Invalid {field} thinking effort"))?;
@@ -335,31 +349,24 @@ impl Models {
                 Some(&current.thinking),
             );
         }
+        let (default_provider, default_model, _) = config.default_reference()?;
         let scoped = self.scoped_selections(config)?;
         if !scoped.is_empty() {
             return Ok(scoped
                 .iter()
                 .find(|selection| {
-                    selection.provider == config.default_provider
-                        && selection.model.id == config.default_model
+                    selection.provider == default_provider && selection.model.id == default_model
                 })
                 .unwrap_or(&scoped[0])
                 .clone());
         }
-        if self
-            .find(&config.default_provider, &config.default_model)
-            .is_some()
-        {
+        if self.find(default_provider, default_model).is_some() {
             return self.default_selection(config);
         }
         let (provider, model) = self
             .providers
-            .get(&config.default_provider)
-            .and_then(|p| {
-                p.models
-                    .first()
-                    .map(|model| (config.default_provider.as_str(), model))
-            })
+            .get(default_provider)
+            .and_then(|p| p.models.first().map(|model| (default_provider, model)))
             .or_else(|| {
                 // An automatic provider must not steal the fallback from an
                 // explicitly configured provider (even an intentionally keyless one).
@@ -383,23 +390,16 @@ impl Models {
         self.select(config, provider, &model.id, None)
     }
     pub fn default_selection(&self, config: &Config) -> Result<Selection> {
+        let (provider, model, _) = config.default_reference()?;
         let scoped = self.scoped_selections(config)?;
         if !scoped.is_empty() {
             return Ok(scoped
                 .iter()
-                .find(|selection| {
-                    selection.provider == config.default_provider
-                        && selection.model.id == config.default_model
-                })
+                .find(|selection| selection.provider == provider && selection.model.id == model)
                 .unwrap_or(&scoped[0])
                 .clone());
         }
-        self.select(
-            config,
-            &config.default_provider,
-            &config.default_model,
-            None,
-        )
+        self.select(config, provider, model, None)
     }
 }
 impl Model {
@@ -452,11 +452,16 @@ impl Model {
         {
             resize.validate()?;
         }
-        for effort in self.thinking_level_map.values().flatten() {
+        for (effort, label) in &self.thinking_level_map {
             ensure!(
-                ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-                    .contains(&effort.as_str()),
-                "Invalid thinking mapping"
+                THINKING_LEVELS.contains(&effort.as_str()),
+                "Invalid thinking mapping key"
+            );
+            ensure!(
+                label.as_ref().is_none_or(
+                    |label| !label.trim().is_empty() && !label.chars().any(char::is_control)
+                ),
+                "Invalid thinking display label"
             );
         }
         ensure!(
@@ -465,42 +470,29 @@ impl Model {
         );
         Ok(())
     }
+    /// Supported protocol-neutral values, always ordered independently of display labels.
     pub fn levels(&self) -> Vec<String> {
-        if !self.thinking_level_map.is_empty() {
-            let mut levels: Vec<_> = self
-                .thinking_level_map
-                .iter()
-                .filter(|(_, v)| v.is_some() && (self.reasoning || v.as_deref() == Some("off")))
-                .map(|(k, _)| k.clone())
-                .collect();
-            let standard = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-            if levels
-                .iter()
-                .all(|level| standard.contains(&level.as_str()))
-            {
-                levels.sort_by_key(|level| {
-                    standard
-                        .iter()
-                        .position(|candidate| candidate == level)
-                        .unwrap()
-                });
-            }
-            return levels;
-        }
-        if self.reasoning {
-            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-                .into_iter()
-                .map(String::from)
-                .collect()
-        } else {
-            vec!["off".into()]
-        }
+        THINKING_LEVELS
+            .into_iter()
+            .filter(|level| self.reasoning || *level == "off")
+            .filter(|level| {
+                self.thinking_level_map.is_empty()
+                    || self
+                        .thinking_level_map
+                        .get(*level)
+                        .is_some_and(Option::is_some)
+            })
+            .map(String::from)
+            .collect()
     }
-    pub fn effort<'a>(&'a self, thinking: &'a str) -> &'a str {
+    pub fn thinking_label<'a>(&'a self, thinking: &'a str) -> &'a str {
         self.thinking_level_map
             .get(thinking)
-            .and_then(|effort| effort.as_deref())
+            .and_then(|label| label.as_deref())
             .unwrap_or(thinking)
+    }
+    pub fn effort<'a>(&self, thinking: &'a str) -> &'a str {
+        thinking
     }
     pub fn reasoning_effort<'a>(&'a self, thinking: &'a str) -> Option<&'a str> {
         if !self.reasoning
@@ -519,8 +511,8 @@ impl Model {
         }
     }
 }
-/// Resolve optional-task effort values to the labels used by Selection and the
-/// request adapters. `off` remains valid even if a model does not expose that label.
+/// Validate optional-task canonical effort values. `off` remains valid even if
+/// a model does not expose it as a selectable level.
 fn optional_thinking_level(model: &Model, effort: &str) -> Option<String> {
     if effort == "off" {
         return Some("off".into());
@@ -531,23 +523,73 @@ fn optional_thinking_level(model: &Model, effort: &str) -> Option<String> {
         .find(|level| model.effort(level) == effort)
 }
 
-fn model_reference<'a>(
+/// Split the provider boundary without splitting slashes inside a bracketed provider.
+/// The remainder is left intact for profiles that also accept raw namespaced model IDs.
+pub(crate) fn split_model_provider(reference: &str) -> Option<(&str, &str)> {
+    if let Some(reference) = reference.strip_prefix('<') {
+        let (provider, suffix) = reference.split_once('>')?;
+        Some((provider, suffix.strip_prefix('/')?))
+    } else {
+        reference.split_once('/')
+    }
+}
+
+pub(crate) fn model_reference<'a>(
     reference: Option<&'a str>,
     field: &str,
 ) -> Result<Option<(&'a str, &'a str, &'a str)>> {
     let Some(reference) = reference.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    let parts: Vec<_> = reference.split('/').collect();
+    let invalid = || {
+        anyhow::anyhow!(
+            "{field} must be provider/model[/thinkingLevel]; enclose providers or model IDs containing / in < >"
+        )
+    };
+    let (provider, rest) = split_model_provider(reference).ok_or_else(invalid)?;
+    let (model, thinking) = if let Some(rest) = rest.strip_prefix('<') {
+        let (model, suffix) = rest.split_once('>').ok_or_else(invalid)?;
+        let thinking = if suffix.is_empty() {
+            "off"
+        } else {
+            suffix.strip_prefix('/').ok_or_else(invalid)?
+        };
+        (model, thinking)
+    } else {
+        rest.split_once('/').unwrap_or((rest, "off"))
+    };
     ensure!(
-        (2..=3).contains(&parts.len()) && parts.iter().all(|v| !v.is_empty() && *v == v.trim()),
-        "{field} must be provider/model or provider/model/thinkingLevel"
+        [provider, model, thinking]
+            .iter()
+            .all(|part| !part.is_empty()
+                && *part == part.trim()
+                && !part.chars().any(|c| c.is_control() || c == '<' || c == '>'))
+            && !thinking.contains('/'),
+        "{field} has an invalid model reference"
     );
-    Ok(Some((
-        parts[0],
-        parts[1],
-        parts.get(2).copied().unwrap_or("off"),
-    )))
+    Ok(Some((provider, model, thinking)))
+}
+
+pub(crate) fn format_model_reference(
+    provider: &str,
+    model: &str,
+    thinking: Option<&str>,
+) -> String {
+    let provider = if provider.contains('/') {
+        format!("<{provider}>")
+    } else {
+        provider.to_owned()
+    };
+    let model = if model.contains('/') {
+        format!("<{model}>")
+    } else {
+        model.to_owned()
+    };
+    let reference = format!("{provider}/{model}");
+    match thinking {
+        Some(thinking) => format!("{reference}/{thinking}"),
+        None => reference,
+    }
 }
 
 pub fn credential(reference: Option<&str>) -> Result<Option<String>> {
@@ -621,6 +663,13 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
             && config.compaction.summary_max_tokens > 0,
         "Invalid compaction token limits"
     );
+    ensure!(
+        config
+            .default_thinking_levels
+            .values()
+            .all(|level| THINKING_LEVELS.contains(&level.as_str())),
+        "defaultThinkingLevels must use built-in thinking levels"
+    );
     crate::core::permissions::validate(&config.permission)?;
     if let Some(search) = &config.search {
         search.validate()?;
@@ -629,11 +678,14 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
     // files. Otherwise a successful reload could leave the next resume unusable.
     // Malformed documents, syntax and limits still fail rather than falling back.
     let default = models.fallback_selection(&config, None)?;
-    config.default_provider = default.provider;
-    config.default_model = default.model.id;
+    config.default_model = format_model_reference(
+        &default.provider,
+        &default.model.id,
+        Some(&default.thinking),
+    );
     for (field, reference) in [
         ("auxiliaryModel", &mut config.auxiliary_model),
-        ("subagentModel", &mut config.subagent_model),
+        ("defaultSubagentModel", &mut config.default_subagent_model),
     ] {
         if let Some((provider, model, requested)) = model_reference(reference.as_deref(), field)? {
             *reference = if let Some(model) = models.find(provider, model) {
@@ -642,7 +694,7 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
                 } else {
                     "off"
                 };
-                Some(format!("{provider}/{}/{thinking}", model.id))
+                Some(format_model_reference(provider, &model.id, Some(thinking)))
             } else {
                 // Do not silently bill an unrelated model for an optional task.
                 None
@@ -827,24 +879,22 @@ mod tests {
             "https://api.deepseek.com"
         );
         assert_eq!(models.default_selection(&config).unwrap().thinking, "off");
+        assert_eq!(config.default_model, "deepseek/deepseek-flash/off");
         assert_eq!(config.permission_timeout_ms, 180_000);
         assert_eq!(config.agent.request_timeout_ms, 120_000);
         assert_eq!(config.agent.stream_idle_timeout_ms, 300_000);
         assert_eq!(config.auxiliary_model, None);
-        assert_eq!(config.subagent_model, None);
-        assert!(
-            serde_json::to_value(&config)
-                .unwrap()
-                .get("subagentThinkingLevel")
-                .is_none()
-        );
-        assert!(serde_json::to_value(&config).unwrap()["subagentModel"].is_null());
+        assert_eq!(config.default_subagent_model, None);
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert!(serialized.get("defaultProvider").is_none());
+        assert!(serialized.get("defaultThinkingLevel").is_none());
+        assert!(serialized.get("subagentThinkingLevel").is_none());
+        assert!(serialized.get("subagentModel").is_none());
+        assert_eq!(serialized["defaultModel"], "deepseek/deepseek-flash/off");
+        assert!(serialized["defaultSubagentModel"].is_null());
         assert!(config.images.auto_resize);
-        assert!(serde_json::to_value(&config).unwrap()["auxiliaryModel"].is_null());
-        assert_eq!(
-            serde_json::to_value(&config).unwrap()["permissionTimeoutMs"],
-            180_000
-        );
+        assert!(serialized["auxiliaryModel"].is_null());
+        assert_eq!(serialized["permissionTimeoutMs"], 180_000);
         for name in ["config.json", "models.json"] {
             let bytes = tokio::fs::read(home.path().join(".config/sparrow").join(name))
                 .await
@@ -853,7 +903,7 @@ mod tests {
             assert!(value.get("version").is_none());
         }
         let file = home.path().join(".config/sparrow/config.json");
-        tokio::fs::write(&file, br#"{"defaultModel":"missing"}"#)
+        tokio::fs::write(&file, br#"{"defaultModel":"deepseek/missing"}"#)
             .await
             .unwrap();
         let (config, models) = load(home.path()).await.unwrap();
@@ -863,7 +913,7 @@ mod tests {
         );
         assert_eq!(
             tokio::fs::read(&file).await.unwrap(),
-            br#"{"defaultModel":"missing"}"#
+            br#"{"defaultModel":"deepseek/missing"}"#
         );
     }
     #[tokio::test]
@@ -1013,9 +1063,9 @@ mod tests {
     async fn auxiliary_selection_is_optional_strict_and_independent_of_main_thinking() {
         let home = tempfile::tempdir().unwrap();
         let (mut config, mut models) = load(home.path()).await.unwrap();
-        config.default_thinking_level = "high".into();
+        config.default_model = "deepseek/deepseek-flash/high".into();
         config
-            .model_thinking_levels
+            .default_thinking_levels
             .insert("deepseek/deepseek-flash".into(), "max".into());
         for reference in [None, Some(""), Some("  ")] {
             config.auxiliary_model = reference.map(String::from);
@@ -1082,12 +1132,12 @@ mod tests {
     async fn subagent_selection_is_optional_strict_and_independent_of_main_thinking() {
         let home = tempfile::tempdir().unwrap();
         let (mut config, mut models) = load(home.path()).await.unwrap();
-        config.default_thinking_level = "high".into();
+        config.default_model = "deepseek/deepseek-flash/high".into();
         config
-            .model_thinking_levels
+            .default_thinking_levels
             .insert("deepseek/deepseek-flash".into(), "max".into());
         for reference in [None, Some(""), Some("  ")] {
-            config.subagent_model = reference.map(String::from);
+            config.default_subagent_model = reference.map(String::from);
             assert!(models.subagent_selection(&config).unwrap().is_none());
         }
         for (reference, thinking) in [
@@ -1095,7 +1145,7 @@ mod tests {
             ("deepseek/deepseek-flash/off", "off"),
             ("deepseek/deepseek-flash/medium", "medium"),
         ] {
-            config.subagent_model = Some(reference.into());
+            config.default_subagent_model = Some(reference.into());
             let selected = models.subagent_selection(&config).unwrap().unwrap();
             assert_eq!(selected.provider, "deepseek");
             assert_eq!(selected.model.id, "deepseek-flash");
@@ -1112,17 +1162,17 @@ mod tests {
             "deepseek/deepseek-flash/unknown",
             "deepseek /deepseek-flash",
         ] {
-            config.subagent_model = Some(reference.into());
+            config.default_subagent_model = Some(reference.into());
             assert!(
                 models.subagent_selection(&config).is_err(),
                 "accepted {reference}"
             );
         }
         models.providers.get_mut("deepseek").unwrap().models[0].reasoning = false;
-        config.subagent_model = Some("deepseek/deepseek-flash/medium".into());
+        config.default_subagent_model = Some("deepseek/deepseek-flash/medium".into());
         assert!(models.subagent_selection(&config).is_err());
         for reference in ["deepseek/deepseek-flash", "deepseek/deepseek-flash/off"] {
-            config.subagent_model = Some(reference.into());
+            config.default_subagent_model = Some(reference.into());
             assert_eq!(
                 models
                     .subagent_selection(&config)
@@ -1135,7 +1185,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subagent_model_is_optional_and_validated_on_load_and_reload() {
+    async fn default_subagent_model_is_optional_and_validated_on_load_and_reload() {
         let home = tempfile::tempdir().unwrap();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
@@ -1147,7 +1197,7 @@ mod tests {
             (json!("deepseek/deepseek-flash/off"), Some("off")),
             (json!("deepseek/deepseek-flash/high"), Some("high")),
         ] {
-            let bytes = serde_json::to_vec(&json!({"subagentModel": value})).unwrap();
+            let bytes = serde_json::to_vec(&json!({"defaultSubagentModel": value})).unwrap();
             tokio::fs::write(&path, &bytes).await.unwrap();
             for (config, models) in [
                 load(home.path()).await.unwrap(),
@@ -1174,7 +1224,7 @@ mod tests {
             json!("deepseek/deepseek-flash/high/extra"),
             json!("deepseek /deepseek-flash"),
         ] {
-            let bytes = serde_json::to_vec(&json!({"subagentModel": value})).unwrap();
+            let bytes = serde_json::to_vec(&json!({"defaultSubagentModel": value})).unwrap();
             tokio::fs::write(&path, &bytes).await.unwrap();
             assert!(load(home.path()).await.is_err(), "accepted {value}");
             assert!(reload(home.path()).await.is_err(), "accepted {value}");
@@ -1188,10 +1238,10 @@ mod tests {
         for (reasoning, mapping, cases) in [
             (
                 true,
-                json!({"Thinking off":"off", "Thinking on":"high"}),
+                json!({"off":"Thinking off", "high":"Thinking on"}),
                 vec![
                     ("high", Some("Thinking on")),
-                    ("off", Some("off")),
+                    ("off", Some("Thinking off")),
                     ("Thinking on", None),
                     ("Thinking off", None),
                     ("low", None),
@@ -1199,23 +1249,27 @@ mod tests {
             ),
             (
                 true,
-                json!({"Thinking off":"off", "Thinking on":"high", "low":null}),
+                json!({"off":"Thinking off", "high":"Thinking on", "low":null}),
                 vec![("high", Some("Thinking on")), ("low", None)],
             ),
             (
                 true,
-                json!({"Thinking off":"off", "high":null}),
-                vec![("high", None), ("off", Some("off"))],
+                json!({"off":"Thinking off", "high":null}),
+                vec![("high", None), ("off", Some("Thinking off"))],
             ),
             (
                 false,
-                json!({"Thinking off":"off", "Thinking on":"high"}),
-                vec![("high", None), ("Thinking on", None), ("off", Some("off"))],
+                json!({"off":"Thinking off", "high":"Thinking on"}),
+                vec![
+                    ("high", None),
+                    ("Thinking on", None),
+                    ("off", Some("Thinking off")),
+                ],
             ),
             (
                 true,
-                json!({"Thinking on":"high"}),
-                vec![("high", Some("Thinking on")), ("off", Some("off"))],
+                json!({"high":"Thinking on"}),
+                vec![("high", Some("Thinking on")), ("off", None)],
             ),
             (
                 true,
@@ -1231,20 +1285,20 @@ mod tests {
                     ("Thinking on", None),
                 ],
             ),
-            (false, json!({}), vec![("high", None), ("off", Some("off"))]),
+            (false, json!({}), vec![("high", None), ("off", None)]),
         ] {
             let mut document = responses_models();
             let model = &mut document["providers"]["openai-responses"]["models"][0];
             model["reasoning"] = json!(reasoning);
             model["thinkingLevelMap"] = mapping.clone();
             let models = catalog_models(home.path(), &document).unwrap();
-            for field in ["auxiliaryModel", "subagentModel"] {
-                for (requested, expected) in &cases {
+            for field in ["auxiliaryModel", "defaultSubagentModel"] {
+                for (requested, expected_label) in &cases {
                     let reference = format!("openai-responses/gpt-5/{requested}");
                     let config: Config = serde_json::from_value(json!({
                         field: reference,
-                        "defaultThinkingLevel":"max",
-                        "modelThinkingLevels":{"openai-responses/gpt-5":"Thinking on"}
+                        "defaultModel":"openai-responses/gpt-5/max",
+                        "defaultThinkingLevels":{"openai-responses/gpt-5":"high"}
                     }))
                     .unwrap();
                     let selected = if field == "auxiliaryModel" {
@@ -1254,14 +1308,30 @@ mod tests {
                     };
                     let context =
                         format!("{field}: {requested}, reasoning={reasoning}, map={mapping}");
-                    if let Some(expected) = expected {
+                    if let Some(label) = expected_label {
                         let selected = selected.expect(&context).unwrap();
                         assert_eq!(selected.provider, "openai-responses", "{context}");
                         assert_eq!(selected.model.id, "gpt-5", "{context}");
-                        assert_eq!(selected.thinking, *expected, "{context}");
+                        assert_eq!(selected.thinking, *requested, "{context}");
+                        assert_eq!(
+                            selected.model.thinking_label(&selected.thinking),
+                            *label,
+                            "{context}"
+                        );
                         assert_eq!(
                             selected.model.effort(&selected.thinking),
                             *requested,
+                            "{context}"
+                        );
+                    } else if *requested == "off" && expected_label.is_none() {
+                        // "off" is always valid for optional selection even if unmapped/null-labeled
+                        let selected = selected.expect(&context).unwrap();
+                        assert_eq!(selected.provider, "openai-responses", "{context}");
+                        assert_eq!(selected.model.id, "gpt-5", "{context}");
+                        assert_eq!(selected.thinking, "off", "{context}");
+                        assert_eq!(
+                            selected.model.effort(&selected.thinking),
+                            "off",
                             "{context}"
                         );
                     } else {
@@ -1276,7 +1346,7 @@ mod tests {
                         if field == "auxiliaryModel" {
                             config.auxiliary_model.as_deref()
                         } else {
-                            config.subagent_model.as_deref()
+                            config.default_subagent_model.as_deref()
                         },
                         field,
                     )
@@ -1302,11 +1372,11 @@ mod tests {
             let model = &mut document["providers"]["openai-responses"]["models"][0];
             model["reasoning"] = json!(reasoning);
             model["thinkingLevelMap"] = json!({
-                "Thinking off":"off", "Thinking on":"high", "low":null
+                "off":"Thinking off", "high":"Thinking on", "low":null
             });
             let models_bytes = serde_json::to_vec(&document).unwrap();
             tokio::fs::write(&models_path, &models_bytes).await.unwrap();
-            for field in ["auxiliaryModel", "subagentModel"] {
+            for field in ["auxiliaryModel", "defaultSubagentModel"] {
                 for requested in [
                     "high",
                     "off",
@@ -1323,12 +1393,12 @@ mod tests {
                     let expected_label = if expected_effort == "high" {
                         "Thinking on"
                     } else {
-                        "off"
+                        "Thinking off"
                     };
                     let bytes = serde_json::to_vec(&json!({
                         field: format!("openai-responses/gpt-5/{requested}"),
-                        "defaultThinkingLevel":"Thinking on",
-                        "modelThinkingLevels":{"openai-responses/gpt-5":"Thinking on"}
+                        "defaultModel":"openai-responses/gpt-5/high",
+                        "defaultThinkingLevels":{"openai-responses/gpt-5":"high"}
                     }))
                     .unwrap();
                     tokio::fs::write(&path, &bytes).await.unwrap();
@@ -1349,7 +1419,12 @@ mod tests {
                         }
                         .unwrap()
                         .unwrap();
-                        assert_eq!(selected.thinking, expected_label, "{context}");
+                        assert_eq!(selected.thinking, expected_effort, "{context}");
+                        assert_eq!(
+                            selected.model.thinking_label(&selected.thinking),
+                            expected_label,
+                            "{context}"
+                        );
                         assert_eq!(
                             selected.model.effort(&selected.thinking),
                             expected_effort,
@@ -1368,7 +1443,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
-        for field in ["auxiliaryModel", "subagentModel"] {
+        for field in ["auxiliaryModel", "defaultSubagentModel"] {
             for (reference, expected) in [
                 ("missing/model", None),
                 ("deepseek/missing", None),
@@ -1396,7 +1471,7 @@ mod tests {
                         let normalized = if field == "auxiliaryModel" {
                             &config.auxiliary_model
                         } else {
-                            &config.subagent_model
+                            &config.default_subagent_model
                         };
                         assert!(normalized.is_none());
                     }
@@ -1415,7 +1490,7 @@ mod tests {
         let models_bytes = serde_json::to_vec(&models).unwrap();
         tokio::fs::write(&models_path, &models_bytes).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
-        for field in ["auxiliaryModel", "subagentModel"] {
+        for field in ["auxiliaryModel", "defaultSubagentModel"] {
             let bytes =
                 serde_json::to_vec(&json!({field: "deepseek/deepseek-flash/high"})).unwrap();
             tokio::fs::write(&path, &bytes).await.unwrap();
@@ -1594,6 +1669,359 @@ mod tests {
             assert!(reload(home.path()).await.is_err(), "accepted {search}");
             assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn model_reference_and_format_model_reference_handle_escaped_slashes() {
+        assert_eq!(
+            model_reference(Some("openai/gpt-4o"), "defaultModel").unwrap(),
+            Some(("openai", "gpt-4o", "off"))
+        );
+        assert_eq!(
+            model_reference(Some("openai/gpt-4o/high"), "defaultModel").unwrap(),
+            Some(("openai", "gpt-4o", "high"))
+        );
+        assert_eq!(
+            model_reference(
+                Some("openai/<meta-llama/Llama-3-70b-instruct>"),
+                "defaultModel"
+            )
+            .unwrap(),
+            Some(("openai", "meta-llama/Llama-3-70b-instruct", "off"))
+        );
+        assert_eq!(
+            model_reference(
+                Some("openai/<meta-llama/Llama-3-70b-instruct>/high"),
+                "defaultModel"
+            )
+            .unwrap(),
+            Some(("openai", "meta-llama/Llama-3-70b-instruct", "high"))
+        );
+        assert_eq!(
+            format_model_reference("openai", "gpt-4o", None),
+            "openai/gpt-4o"
+        );
+        assert_eq!(
+            format_model_reference("openai", "gpt-4o", Some("high")),
+            "openai/gpt-4o/high"
+        );
+        assert_eq!(
+            format_model_reference("openai", "meta-llama/Llama-3-70b-instruct", None),
+            "openai/<meta-llama/Llama-3-70b-instruct>"
+        );
+        assert_eq!(
+            format_model_reference("openai", "meta-llama/Llama-3-70b-instruct", Some("high")),
+            "openai/<meta-llama/Llama-3-70b-instruct>/high"
+        );
+    }
+
+    #[test]
+    fn model_references_round_trip_bracketed_providers_and_literal_percent_sequences() {
+        for provider in [
+            "openai",
+            "provider/name",
+            "provider%2Fname",
+            "provider%/name",
+        ] {
+            for model in ["plain", "org/model"] {
+                for thinking in [None, Some("high")] {
+                    let reference = format_model_reference(provider, model, thinking);
+                    assert_eq!(
+                        model_reference(Some(&reference), "defaultModel").unwrap(),
+                        Some((provider, model, thinking.unwrap_or("off"))),
+                        "{reference}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            format_model_reference("provider/name", "org/model", Some("high")),
+            "<provider/name>/<org/model>/high"
+        );
+        assert_eq!(
+            model_reference(Some("<openai>/plain"), "defaultModel").unwrap(),
+            Some(("openai", "plain", "off"))
+        );
+    }
+
+    #[tokio::test]
+    async fn default_merged_reference_serialization_omits_old_fields() {
+        let home = tempfile::tempdir().unwrap();
+        let (config, _) = load(home.path()).await.unwrap();
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert!(serialized.get("defaultProvider").is_none());
+        assert!(serialized.get("defaultThinkingLevel").is_none());
+        assert!(serialized.get("subagentThinkingLevel").is_none());
+        assert!(serialized.get("subagentModel").is_none());
+        assert_eq!(serialized["defaultModel"], "deepseek/deepseek-flash/off");
+        assert!(serialized["defaultSubagentModel"].is_null());
+        assert!(serialized["auxiliaryModel"].is_null());
+    }
+
+    #[tokio::test]
+    async fn escaped_slash_model_references_load_reload_and_round_trip() {
+        let home = tempfile::tempdir().unwrap();
+        load(home.path()).await.unwrap();
+        let models_path = home.path().join(".config/sparrow/models.json");
+        let config_path = home.path().join(".config/sparrow/config.json");
+
+        let mut doc = responses_models();
+        let mut model_with_slash = doc["providers"]["openai-responses"]["models"][0].clone();
+        model_with_slash["id"] = json!("meta-llama/Llama-3");
+        model_with_slash["name"] = json!("Llama-3");
+        doc["providers"]["openai-responses"]["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(model_with_slash);
+        tokio::fs::write(&models_path, serde_json::to_vec(&doc).unwrap())
+            .await
+            .unwrap();
+
+        let cfg = json!({
+            "defaultModel": "openai-responses/<meta-llama/Llama-3>/high",
+            "defaultSubagentModel": "openai-responses/<meta-llama/Llama-3>",
+            "auxiliaryModel": "openai-responses/<meta-llama/Llama-3>/low"
+        });
+        tokio::fs::write(&config_path, serde_json::to_vec(&cfg).unwrap())
+            .await
+            .unwrap();
+
+        for (config, models) in [
+            load(home.path()).await.unwrap(),
+            reload(home.path()).await.unwrap(),
+        ] {
+            assert_eq!(
+                config.default_model,
+                "openai-responses/<meta-llama/Llama-3>/high"
+            );
+            assert_eq!(
+                config.default_subagent_model,
+                Some("openai-responses/<meta-llama/Llama-3>/off".into())
+            );
+            assert_eq!(
+                config.auxiliary_model,
+                Some("openai-responses/<meta-llama/Llama-3>/low".into())
+            );
+
+            let def_sel = models.default_selection(&config).unwrap();
+            assert_eq!(def_sel.provider, "openai-responses");
+            assert_eq!(def_sel.model.id, "meta-llama/Llama-3");
+            assert_eq!(def_sel.thinking, "high");
+
+            let sub_sel = models.subagent_selection(&config).unwrap().unwrap();
+            assert_eq!(sub_sel.provider, "openai-responses");
+            assert_eq!(sub_sel.model.id, "meta-llama/Llama-3");
+            assert_eq!(sub_sel.thinking, "off");
+
+            let aux_sel = models.auxiliary_selection(&config).unwrap().unwrap();
+            assert_eq!(aux_sel.provider, "openai-responses");
+            assert_eq!(aux_sel.model.id, "meta-llama/Llama-3");
+            assert_eq!(aux_sel.thinking, "low");
+        }
+    }
+
+    #[tokio::test]
+    async fn slash_provider_references_load_reload_and_normalize_scoped_defaults() {
+        let home = tempfile::tempdir().unwrap();
+        load(home.path()).await.unwrap();
+        let directory = home.path().join(".config/sparrow");
+        let mut provider = responses_models()["providers"]["openai-responses"].clone();
+        provider["models"][0]["id"] = json!("org/model");
+        tokio::fs::write(
+            directory.join("models.json"),
+            serde_json::to_vec(&json!({"providers":{"provider/name":provider}})).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        for scoped in [false, true] {
+            let config = json!({
+                "defaultModel": "<provider/name>/<org/model>/high",
+                "defaultSubagentModel": "<provider/name>/<org/model>",
+                "auxiliaryModel": "<provider/name>/<org/model>/low",
+                "enabledModels": if scoped { vec!["provider/name/org/model"] } else { vec![] }
+            });
+            let bytes = serde_json::to_vec(&config).unwrap();
+            tokio::fs::write(directory.join("config.json"), &bytes)
+                .await
+                .unwrap();
+            for (config, models) in [
+                load(home.path()).await.unwrap(),
+                reload(home.path()).await.unwrap(),
+            ] {
+                assert_eq!(config.default_model, "<provider/name>/<org/model>/high");
+                for (selection, thinking) in [
+                    (models.default_selection(&config).unwrap(), "high"),
+                    (models.subagent_selection(&config).unwrap().unwrap(), "off"),
+                    (models.auxiliary_selection(&config).unwrap().unwrap(), "low"),
+                ] {
+                    assert_eq!(selection.provider, "provider/name");
+                    assert_eq!(selection.model.id, "org/model");
+                    assert_eq!(selection.thinking, thinking);
+                }
+                assert_eq!(
+                    config.default_subagent_model.as_deref(),
+                    Some("<provider/name>/<org/model>/off")
+                );
+                assert_eq!(
+                    config.auxiliary_model.as_deref(),
+                    Some("<provider/name>/<org/model>/low")
+                );
+            }
+            assert_eq!(
+                tokio::fs::read(directory.join("config.json"))
+                    .await
+                    .unwrap(),
+                bytes
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_bracket_references_and_default_model_rejected() {
+        let home = tempfile::tempdir().unwrap();
+        load(home.path()).await.unwrap();
+        let path = home.path().join(".config/sparrow/config.json");
+
+        for field in ["defaultModel", "defaultSubagentModel", "auxiliaryModel"] {
+            for malformed in [
+                "openai/<model",
+                "openai/model>",
+                "openai/<model>>",
+                "openai/<<model>",
+                "openai/<model>extra",
+                "openai/<model>/high/extra",
+                "openai/<model>/",
+                "<openai/model",
+                "<<openai>>/model",
+                "<openai>extra/model",
+                "<>/model",
+                "<openai>/",
+                "<openai>/model/high/extra",
+            ] {
+                let bytes = serde_json::to_vec(&json!({field: malformed})).unwrap();
+                tokio::fs::write(&path, &bytes).await.unwrap();
+                assert!(
+                    load(home.path()).await.is_err(),
+                    "accepted {field}: {malformed}"
+                );
+                assert!(
+                    reload(home.path()).await.is_err(),
+                    "accepted {field}: {malformed}"
+                );
+            }
+        }
+
+        for malformed in [
+            "",
+            "   ",
+            "missing",
+            "deepseek",
+            "deepseek/",
+            "/deepseek-flash",
+            "deepseek/deepseek-flash/extra/thinking",
+        ] {
+            let bytes = serde_json::to_vec(&json!({"defaultModel": malformed})).unwrap();
+            tokio::fs::write(&path, &bytes).await.unwrap();
+            assert!(
+                load(home.path()).await.is_err(),
+                "accepted defaultModel: {malformed}"
+            );
+            assert!(
+                reload(home.path()).await.is_err(),
+                "accepted defaultModel: {malformed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn default_thinking_levels_canonical_selection_and_validation() {
+        let home = tempfile::tempdir().unwrap();
+        load(home.path()).await.unwrap();
+        let config_path = home.path().join(".config/sparrow/config.json");
+
+        // Invalid non-canonical thinking level in defaultThinkingLevels rejected on load
+        for invalid in ["unknown", "Thinking on", "off-label", "HIGH"] {
+            let bytes = serde_json::to_vec(&json!({
+                "defaultThinkingLevels": {"deepseek/deepseek-flash": invalid}
+            }))
+            .unwrap();
+            tokio::fs::write(&config_path, &bytes).await.unwrap();
+            assert!(
+                load(home.path()).await.is_err(),
+                "accepted noncanonical level: {invalid}"
+            );
+            assert!(
+                reload(home.path()).await.is_err(),
+                "accepted noncanonical level: {invalid}"
+            );
+        }
+
+        // Canonical thinking level in defaultThinkingLevels overrides selection
+        let valid = serde_json::to_vec(&json!({
+            "defaultThinkingLevels": {"deepseek/deepseek-flash": "high"}
+        }))
+        .unwrap();
+        tokio::fs::write(&config_path, &valid).await.unwrap();
+        let (config, models) = load(home.path()).await.unwrap();
+        assert_eq!(
+            config
+                .default_thinking_levels
+                .get("deepseek/deepseek-flash"),
+            Some(&"high".to_string())
+        );
+        let selected = models
+            .select(&config, "deepseek", "deepseek-flash", None)
+            .unwrap();
+        assert_eq!(selected.thinking, "high");
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            serialized["defaultThinkingLevels"]["deepseek/deepseek-flash"],
+            "high"
+        );
+        assert!(serialized.get("modelThinkingLevels").is_none());
+        let (reloaded, models) = reload(home.path()).await.unwrap();
+        assert_eq!(
+            models.default_selection(&reloaded).unwrap().thinking,
+            "high"
+        );
+
+        // Invalid display labels in models.json thinkingLevelMap rejected on load
+        let models_path = home.path().join(".config/sparrow/models.json");
+        for invalid_label in ["", "   ", "\n", "\t"] {
+            let mut doc = responses_models();
+            doc["providers"]["openai-responses"]["models"][0]["thinkingLevelMap"] = json!({
+                "high": invalid_label
+            });
+            tokio::fs::write(&models_path, serde_json::to_vec(&doc).unwrap())
+                .await
+                .unwrap();
+            assert!(
+                load(home.path()).await.is_err(),
+                "accepted invalid display label: {invalid_label:?}"
+            );
+            assert!(
+                reload(home.path()).await.is_err(),
+                "accepted invalid display label: {invalid_label:?}"
+            );
+        }
+
+        // Non-canonical key in models.json thinkingLevelMap rejected on load
+        let mut doc = responses_models();
+        doc["providers"]["openai-responses"]["models"][0]["thinkingLevelMap"] = json!({
+            "noncanonical": "label"
+        });
+        tokio::fs::write(&models_path, serde_json::to_vec(&doc).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            load(home.path()).await.is_err(),
+            "accepted noncanonical thinkingLevelMap key"
+        );
+        assert!(
+            reload(home.path()).await.is_err(),
+            "accepted noncanonical thinkingLevelMap key"
+        );
     }
 
     #[test]

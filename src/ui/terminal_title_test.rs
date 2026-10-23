@@ -118,7 +118,7 @@ async fn fixture() -> (
     std::fs::write(
         directory.join("config.json"),
         serde_json::to_vec(&json!({
-            "defaultProvider":"mock", "defaultModel":"test", "defaultThinkingLevel":"off",
+            "defaultModel":"mock/test/off",
             "auxiliaryModel":null, "compaction":{"enabled":false}
         }))
         .unwrap(),

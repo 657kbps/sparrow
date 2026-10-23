@@ -3,7 +3,7 @@ use super::*;
 fn wire(id: &str) -> Value {
     json!({"id":id,"name":id,"provider":"openai-codex","api":"openai-codex-responses","reasoning":true,
         "contextWindow":272000,"maxTokens":128000,"input":["text","image"],
-        "thinkingLevelMap":{"off":null,"minimal":"low","xhigh":"xhigh"},
+        "thinkingLevelMap":{"off":null,"minimal":"Minimal Thinking","xhigh":"Extra High"},
         "compat":{"supportsOpenAIGrammarTools":true,"futureCapability":true},
         "inputLimits":{"maxRequestBytes":100,"images":{"maxPerRequest":5,"resize":{"maxWidth":1000,"futureField":true}}}})
 }
@@ -21,7 +21,10 @@ fn normalizes_pi_maps_capabilities_and_limits_without_accepting_remote_credentia
             model.levels(),
             ["minimal", "low", "medium", "high", "xhigh"]
         );
-        assert_eq!(model.effort("minimal"), "low");
+        assert_eq!(model.effort("minimal"), "minimal");
+        assert_eq!(model.thinking_label("minimal"), "Minimal Thinking");
+        assert_eq!(model.thinking_label("low"), "low");
+        assert_eq!(model.thinking_label("xhigh"), "Extra High");
         assert!(model.reasoning_effort("off").is_none());
         assert!(serde_json::to_value(model).unwrap().get("compat").is_none());
         let resize = model
@@ -37,12 +40,6 @@ fn normalizes_pi_maps_capabilities_and_limits_without_accepting_remote_credentia
         assert_eq!(resize.max_width, 1000);
         assert_eq!(resize.max_height, 2000);
     }
-    let mut model = wire("test");
-    model["thinkingLevelMap"]["off"] = json!("none");
-    assert_eq!(
-        parse(json!([model])).unwrap()[0].reasoning_effort("off"),
-        Some("off")
-    );
     let mut model = wire("test");
     model["baseUrl"] = json!("https://untrusted.invalid");
     model["apiKey"] = json!("remote-secret");
@@ -64,7 +61,7 @@ fn normalizes_pi_maps_capabilities_and_limits_without_accepting_remote_credentia
         ("provider", json!("other")),
         ("maxTokens", json!(0)),
         ("name", json!("bad\u{1b}")),
-        ("thinkingLevelMap", json!({"high":"unsupported"})),
+        ("thinkingLevelMap", json!({"unknown_key":"custom label"})),
         (
             "inputLimits",
             json!({"images":{"resize":{"jpegQuality":101}}}),
@@ -74,6 +71,11 @@ fn normalizes_pi_maps_capabilities_and_limits_without_accepting_remote_credentia
         model[field] = value;
         assert!(parse(json!([model])).is_err());
     }
+    // Rejects invalid canonical key, but allows any display label value
+    let mut model = wire("test");
+    model["thinkingLevelMap"] = json!({"high": "any custom display label"});
+    assert!(parse(json!([model])).is_ok());
+
     let provider = builtin();
     assert_eq!(provider.api, API);
     assert!(provider.api_key.is_none());
@@ -208,20 +210,18 @@ fn remote_defaults_do_not_apply_to_other_providers_or_a_replaced_codex_protocol(
 #[test]
 fn user_thinking_level_map_replaces_the_catalog_map_instead_of_merging_into_it() {
     let user = json!({"providers":{"openai-codex":{"models":[
-        {"id":"gpt-5.5","thinkingLevelMap":{"xhigh":"xhigh"}}]}}});
+        {"id":"gpt-5.5","thinkingLevelMap":{"xhigh":"Extra High"}}]}}});
     let models = compose(&user).unwrap();
     let model = models.find(auth::PROVIDER, "gpt-5.5").unwrap();
-    // The bundled map maps "minimal" to "low"; it must not survive the override.
+    // The bundled map disables "minimal" and maps "low" to "minimal"; it must not survive the override.
     assert_eq!(model.levels(), ["xhigh"]);
+    assert_eq!(model.effort("xhigh"), "xhigh");
+    assert_eq!(model.thinking_label("xhigh"), "Extra High");
     assert_eq!(model.effort("minimal"), "minimal");
     // Models without a user map keep the bundled one.
-    assert_eq!(
-        models
-            .find(auth::PROVIDER, "gpt-5.6-luna")
-            .unwrap()
-            .effort("minimal"),
-        "low"
-    );
+    let luna = models.find(auth::PROVIDER, "gpt-5.6-luna").unwrap();
+    assert_eq!(luna.effort("low"), "low");
+    assert_eq!(luna.thinking_label("low"), "minimal");
     // An explicitly empty map clears the bundled levels instead of keeping them.
     let user = json!({"providers":{"openai-codex":{"models":[
         {"id":"gpt-5.5","thinkingLevelMap":{}}]}}});

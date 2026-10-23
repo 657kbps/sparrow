@@ -38,9 +38,13 @@ impl Definition {
         // Model-less profiles use the default subagent model, but keep their own
         // thinking/inheritance rules rather than the default agent's effort suffix.
         let default_model = if self.model.is_none() {
-            models
-                .subagent_selection(config)?
-                .map(|selection| format!("{}/{}", selection.provider, selection.model.id))
+            models.subagent_selection(config)?.map(|selection| {
+                super::config::format_model_reference(
+                    &selection.provider,
+                    &selection.model.id,
+                    None,
+                )
+            })
         } else {
             None
         };
@@ -91,11 +95,22 @@ fn select(
         return Ok(parent.clone());
     }
     let (provider, model) = if let Some(reference) = reference {
-        // A qualified reference has precedence over coincidentally equal
-        // bare IDs in another provider (model IDs may themselves contain /).
-        if let Some((provider, id)) = reference.split_once('/')
+        // A qualified reference takes precedence over coincidentally equal bare
+        // IDs in another provider. Profiles keep thinking in its own field.
+        if let Some((provider, id)) = super::config::split_model_provider(reference)
             && models.providers.contains_key(provider)
         {
+            let id = if id.starts_with('<') {
+                let (_, id, _) = super::config::model_reference(Some(reference), "Agent model")?
+                    .context("Agent model must not be empty")?;
+                ensure!(
+                    reference.ends_with('>'),
+                    "Agent {name} uses a separate thinking field, not a model suffix"
+                );
+                id
+            } else {
+                id
+            };
             let model = models
                 .find(provider, id)
                 .with_context(|| format!("Agent {name} model is not configured: {reference}"))?;
@@ -255,13 +270,13 @@ mod tests {
             "high"
         );
         for reference in [None, Some(""), Some("  ")] {
-            config.subagent_model = reference.map(String::from);
+            config.default_subagent_model = reference.map(String::from);
             let selected = default_selection(&config, &models, &parent).unwrap();
             assert_eq!(selected.provider, "one");
             assert_eq!(selected.model.id, "shared");
             assert_eq!(selected.thinking, "high");
         }
-        config.subagent_model = Some("two/unique".into());
+        config.default_subagent_model = Some("two/unique".into());
         let selected = default_selection(&config, &models, &parent).unwrap();
         assert_eq!(selected.provider, "two");
         assert_eq!(selected.model.id, "unique");
@@ -270,7 +285,7 @@ mod tests {
             agent.selection(&config, &models, &parent).unwrap().model.id,
             "unique"
         );
-        config.subagent_model = Some("shared".into());
+        config.default_subagent_model = Some("shared".into());
         assert!(default_selection(&config, &models, &parent).is_err());
         agent.model = Some("shared".into());
         assert!(agent.selection(&config, &models, &parent).is_err());
@@ -299,16 +314,19 @@ mod tests {
         let models: Models = serde_json::from_value(serde_json::json!({"providers":{
             "test":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":[
                 {"id":"main","name":"Main","reasoning":true,"contextWindow":100000,"maxTokens":4096},
-                {"id":"child","name":"Child","reasoning":true,"thinkingLevelMap":{"disabled":"off","fast":"low","deep":"high"},"contextWindow":100000,"maxTokens":4096},
+                {"id":"child","name":"Child","reasoning":true,"thinkingLevelMap":{"off":"disabled","low":"fast","high":"deep"},"contextWindow":100000,"maxTokens":4096},
                 {"id":"plain","name":"Plain","reasoning":false,"contextWindow":100000,"maxTokens":4096}
             ]}
         }})).unwrap();
-        let mut config = Config::default();
+        let mut config = Config {
+            default_model: "test/main/medium".into(),
+            ..Config::default()
+        };
         let parent = models
             .select(&config, "test", "main", Some("medium"))
             .unwrap();
         for value in [None, Some(""), Some(" \t ")] {
-            config.subagent_model = value.map(String::from);
+            config.default_subagent_model = value.map(String::from);
             assert_eq!(
                 default_selection(&config, &models, &parent)
                     .unwrap()
@@ -316,18 +334,18 @@ mod tests {
                 "medium"
             );
         }
-        config.default_thinking_level = "high".into();
+        config.default_model = "test/main/high".into();
         config
-            .model_thinking_levels
+            .default_thinking_levels
             .insert("test/main".into(), "low".into());
-        config.subagent_model = Some("test/main".into());
+        config.default_subagent_model = Some("test/main".into());
         assert_eq!(
             default_selection(&config, &models, &parent)
                 .unwrap()
                 .thinking,
             "off"
         );
-        config.subagent_model = Some("test/main/high".into());
+        config.default_subagent_model = Some("test/main/high".into());
         let selected = default_selection(&config, &models, &parent).unwrap();
         assert_eq!(selected.model.id, "main");
         assert_eq!(selected.thinking, "high");
@@ -355,38 +373,39 @@ mod tests {
                 .thinking,
             "low"
         );
-        config.subagent_model = Some("test/child/high".into());
+        config.default_subagent_model = Some("test/child/high".into());
         config
-            .model_thinking_levels
-            .insert("test/child".into(), "fast".into());
+            .default_thinking_levels
+            .insert("test/child".into(), "low".into());
         let selected = default_selection(&config, &models, &parent).unwrap();
         assert_eq!(selected.model.id, "child");
-        assert_eq!(selected.thinking, "deep");
+        assert_eq!(selected.thinking, "high");
         assert_eq!(selected.model.effort(&selected.thinking), "high");
+        assert_eq!(selected.model.thinking_label(&selected.thinking), "deep");
         profile.thinking = None;
         assert_eq!(
             profile
                 .selection(&config, &models, &parent)
                 .unwrap()
                 .thinking,
-            "fast"
+            "low"
         );
-        config.model_thinking_levels.remove("test/child");
-        config.default_thinking_level = "deep".into();
+        config.default_thinking_levels.remove("test/child");
+        config.default_model = "test/main/high".into();
         assert_eq!(
             profile
                 .selection(&config, &models, &parent)
                 .unwrap()
                 .thinking,
-            "deep"
+            "high"
         );
-        config.default_thinking_level = "off".into();
+        config.default_model = "test/main/off".into();
         assert_eq!(
             profile
                 .selection(&config, &models, &parent)
                 .unwrap()
                 .thinking,
-            "disabled"
+            "off"
         );
         // An explicit profile model/thinking still takes precedence over the configured child.
         profile.model = Some("test/main".into());
@@ -407,11 +426,13 @@ mod tests {
         );
         profile.thinking = Some("unknown".into());
         assert!(profile.selection(&config, &models, &parent).is_err());
-        config.subagent_model = Some("test/child/unknown".into());
+        profile.thinking = Some("deep".into());
+        assert!(profile.selection(&config, &models, &parent).is_err());
+        config.default_subagent_model = Some("test/child/unknown".into());
         assert!(default_selection(&config, &models, &parent).is_err());
-        config.subagent_model = Some("test/plain/high".into());
+        config.default_subagent_model = Some("test/plain/high".into());
         assert!(default_selection(&config, &models, &parent).is_err());
-        config.subagent_model = Some("test/plain/off".into());
+        config.default_subagent_model = Some("test/plain/off".into());
         assert_eq!(
             default_selection(&config, &models, &parent)
                 .unwrap()
@@ -427,13 +448,16 @@ mod tests {
             "one":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":[{"id":"org/model","name":"Qualified","reasoning":false,"contextWindow":100000,"maxTokens":4096}]},
             "two":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":[{"id":"one/org/model","name":"Namespaced","reasoning":false,"contextWindow":100000,"maxTokens":4096},{"id":"org/model","name":"Ambiguous","reasoning":false,"contextWindow":100000,"maxTokens":4096},{"id":"one/missing","name":"Wrong provider","reasoning":false,"contextWindow":100000,"maxTokens":4096}]}
         }})).unwrap();
-        let config = Config::default();
+        let config = Config {
+            default_model: "one/<org/model>/off".into(),
+            ..Config::default()
+        };
         let parent = models.select(&config, "one", "org/model", None).unwrap();
         let mut agent = Definition {
             name: "reviewer".into(),
             display_name: "Reviewer".into(),
             description: String::new(),
-            model: Some("one/org/model".into()),
+            model: Some("one/<org/model>".into()),
             thinking: None,
             prompt: String::new(),
             replace_prompt: false,
@@ -442,15 +466,87 @@ mod tests {
         assert_eq!(selection.provider, "one");
         assert_eq!(selection.model.id, "org/model");
         let configured = Config {
-            subagent_model: Some("one/org/model".into()),
+            default_subagent_model: Some("one/org/model".into()),
             ..Config::default()
         };
-        // Configured selections use provider/model[/thinking], unlike explicit profile IDs.
+        // Configured selections require bracketed slash-containing IDs.
         assert!(default_selection(&configured, &models, &parent).is_err());
+        let bracketed_configured = Config {
+            default_subagent_model: Some("one/<org/model>".into()),
+            ..Config::default()
+        };
+        let selection = default_selection(&bracketed_configured, &models, &parent).unwrap();
+        assert_eq!(selection.provider, "one");
+        assert_eq!(selection.model.id, "org/model");
+        agent.model = Some("one/org/model".into());
+        assert_eq!(
+            agent.selection(&config, &models, &parent).unwrap().model.id,
+            "org/model"
+        );
+        for invalid in [
+            "one/<org/model>/high",
+            "one/<org/model>/off",
+            "one/<org/model",
+        ] {
+            agent.model = Some(invalid.into());
+            assert!(
+                agent.selection(&config, &models, &parent).is_err(),
+                "accepted {invalid}"
+            );
+        }
         agent.model = Some("org/model".into());
         assert!(agent.selection(&config, &models, &parent).is_err());
         agent.model = Some("one/missing".into());
         assert!(agent.selection(&config, &models, &parent).is_err());
+    }
+
+    #[test]
+    fn profiles_resolve_bracketed_providers_explicitly_and_from_subagent_defaults() {
+        let models: Models = serde_json::from_value(serde_json::json!({"providers":{
+            "provider/name":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":[
+                {"id":"org/model","name":"Model","reasoning":true,"contextWindow":100000,"maxTokens":4096}
+            ]}
+        }})).unwrap();
+        let config = Config {
+            default_model: "<provider/name>/<org/model>/high".into(),
+            default_subagent_model: Some("<provider/name>/<org/model>/low".into()),
+            ..Config::default()
+        };
+        let parent = models.default_selection(&config).unwrap();
+        let mut agent = Definition {
+            name: "reviewer".into(),
+            display_name: "Reviewer".into(),
+            description: String::new(),
+            model: None,
+            thinking: None,
+            prompt: String::new(),
+            replace_prompt: false,
+        };
+        for reference in [None, Some("<provider/name>/<org/model>")] {
+            agent.model = reference.map(String::from);
+            let selection = agent.selection(&config, &models, &parent).unwrap();
+            assert_eq!(selection.provider, "provider/name");
+            assert_eq!(selection.model.id, "org/model");
+            assert_eq!(selection.thinking, "high");
+        }
+        assert_eq!(
+            default_selection(&config, &models, &parent)
+                .unwrap()
+                .thinking,
+            "low"
+        );
+        for reference in [
+            "<provider/name>/<org/model>/high",
+            "<provider/name>/<org/model",
+            "<provider/name>/<missing/model>",
+            "<missing/provider>/<org/model>",
+        ] {
+            agent.model = Some(reference.into());
+            assert!(
+                agent.selection(&config, &models, &parent).is_err(),
+                "accepted {reference}"
+            );
+        }
     }
 
     #[tokio::test]

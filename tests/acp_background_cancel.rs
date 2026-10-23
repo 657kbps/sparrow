@@ -99,7 +99,7 @@ async fn assert_abort_stops_running_agents(cancel_permission: bool) {
     std::fs::write(
         config.join("config.json"),
         serde_json::to_vec(&json!({
-            "defaultProvider":"test","defaultModel":"test",
+            "defaultModel":"test/test/off",
             "permission":{"*":"allow","write":"ask"},"compaction":{"enabled":false}
         }))
         .unwrap(),

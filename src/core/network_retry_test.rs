@@ -219,7 +219,7 @@ async fn missing_terminal_events_retry_original_requests_for_every_protocol() {
             tokio::fs::write(
                 directory.join("config.json"),
                 serde_json::to_vec(&json!({
-                    "defaultProvider":"test","defaultModel":"model","permission":{"*":"allow"}
+                    "defaultModel":"test/model/off","permission":{"*":"allow"}
                 }))
                 .unwrap(),
             )

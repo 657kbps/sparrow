@@ -252,7 +252,7 @@ async fn thinking_only_reload_keeps_measured_input_and_skips_automatic_compactio
     )
     .unwrap();
     models_file["providers"]["test"]["models"][0]["thinkingLevelMap"] =
-        json!({"fast":"off","deep":"high"});
+        json!({"off":"fast","high":"deep"});
     tokio::fs::write(
         home.path().join(".config/sparrow/models.json"),
         serde_json::to_vec(&models_file).unwrap(),
@@ -260,7 +260,8 @@ async fn thinking_only_reload_keeps_measured_input_and_skips_automatic_compactio
     .await
     .unwrap();
     service.call("agent.reload", json!({})).await.unwrap();
-    assert_eq!(state(&service).await.thinking_level, "fast");
+    assert_eq!(state(&service).await.thinking_level, "off");
+    assert_eq!(state(&service).await.thinking_label, "fast");
     service
         .call("agent.prompt", json!({"text":"continue"}))
         .await
@@ -366,7 +367,7 @@ async fn local_compaction_summarizes_native_history_once_without_file_lists() {
     )
     .await
     .unwrap();
-    config.default_thinking_level = "max".into();
+    config.default_model = "test/model/max".into();
     config.compaction.summary_max_tokens = 819;
     config.compaction.keep_recent_tokens = 1;
     tokio::fs::write(

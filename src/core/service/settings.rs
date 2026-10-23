@@ -64,6 +64,16 @@ impl Service {
     pub async fn settings(&self) -> Result<SessionSettings> {
         let data = self.shared.data.lock().await;
         let active = data.as_ref().context("Initialize the agent first")?;
+        let thinking_levels = active.selection.model.levels();
+        let thinking_labels = thinking_levels
+            .iter()
+            .map(|level| {
+                (
+                    level.clone(),
+                    active.selection.model.thinking_label(level).to_owned(),
+                )
+            })
+            .collect();
         Ok(SessionSettings {
             models: selectable_models(active)?
                 .into_iter()
@@ -74,7 +84,8 @@ impl Service {
                 })
                 .collect(),
             current_model: model_id(&active.selection),
-            thinking_levels: active.selection.model.levels(),
+            thinking_levels,
+            thinking_labels,
             current_thinking: active.selection.thinking.clone(),
         })
     }
@@ -152,7 +163,7 @@ mod tests {
         tokio::fs::write(
             directory.join("config.json"),
             serde_json::to_vec(&json!({
-                "defaultProvider":"local","defaultModel":"plain","enabledModels":["local/*"]
+                "defaultModel":"local/plain","enabledModels":["local/*"]
             }))
             .unwrap(),
         )
@@ -162,7 +173,7 @@ mod tests {
             "local":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1","models":[
                 {"id":"plain","name":"Plain","reasoning":false,"contextWindow":10000,"maxTokens":1000},
                 {"id":"custom","name":"Custom","reasoning":true,"contextWindow":10000,"maxTokens":1000,
-                    "thinkingLevelMap":{"auto":"medium","deep":"high"}}
+                    "thinkingLevelMap":{"medium":"auto","high":"deep"}}
             ]}
         }})).unwrap()).await.unwrap();
         let service = Service::new(home.path().into(), home.path().into()).unwrap();
@@ -172,6 +183,47 @@ mod tests {
             .unwrap();
         (home, service)
     }
+    #[tokio::test]
+    async fn slash_provider_defaults_initialize_with_explicit_and_scoped_references() {
+        for explicit in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let directory = home.path().join(".config/sparrow");
+            tokio::fs::create_dir_all(&directory).await.unwrap();
+            let mut config = json!({"enabledModels":["provider/name/org/model"]});
+            if explicit {
+                config["defaultModel"] = json!("<provider/name>/<org/model>/high");
+            }
+            tokio::fs::write(
+                directory.join("config.json"),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .await
+            .unwrap();
+            tokio::fs::write(directory.join("models.json"), serde_json::to_vec(&json!({"providers":{
+                "provider/name":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1","models":[
+                    {"id":"org/model","name":"Model","reasoning":true,"contextWindow":10000,"maxTokens":1000}
+                ]}
+            }})).unwrap()).await.unwrap();
+            let service = Service::new(home.path().into(), home.path().into()).unwrap();
+            service
+                .execute(Operation::Initialize { resume: false })
+                .await
+                .unwrap();
+            let settings = service.settings().await.unwrap();
+            assert_eq!(settings.current_model, "provider%2Fname/org/model");
+            assert_eq!(
+                settings.current_thinking,
+                if explicit { "high" } else { "off" }
+            );
+            service
+                .execute(Operation::SetThinking("low".into()))
+                .await
+                .unwrap();
+            assert_eq!(service.settings().await.unwrap().current_thinking, "low");
+            service.close().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn custom_levels_are_strict_and_current_model_survives_scope_changes() {
         let (_home, service) = fixture().await;
@@ -187,15 +239,17 @@ mod tests {
             .unwrap();
         assert!(changes.has_changed().unwrap());
         let settings = service.settings().await.unwrap();
-        assert_eq!(settings.thinking_levels, ["auto", "deep"]);
-        assert_eq!(settings.current_thinking, "auto");
+        assert_eq!(settings.thinking_levels, ["medium", "high"]);
+        assert_eq!(settings.current_thinking, "medium");
+        assert_eq!(settings.thinking_labels.get("medium").unwrap(), "auto");
+        assert_eq!(settings.thinking_labels.get("high").unwrap(), "deep");
         service
-            .execute(Operation::SetThinking("deep".into()))
+            .execute(Operation::SetThinking("high".into()))
             .await
             .unwrap();
         assert!(
             service
-                .execute(Operation::SetThinking("high".into()))
+                .execute(Operation::SetThinking("deep".into()))
                 .await
                 .err()
                 .unwrap()
@@ -223,7 +277,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["local/plain", "local/custom"]
         );
-        assert_eq!(settings.current_thinking, "deep");
+        assert_eq!(settings.current_thinking, "high");
         service.close().await.unwrap();
     }
     #[tokio::test]

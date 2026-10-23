@@ -113,7 +113,7 @@ async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit()
         tokio::fs::write(
             home.path().join(".config/sparrow/config.json"),
             serde_json::to_vec(&json!({
-                "defaultProvider":"test","defaultModel":"responses",
+                "defaultModel":"test/responses/off",
                 "permission":{"*":"allow","mcp":{"*":"allow","mcp_call":"ask"}}
             }))
             .unwrap(),
