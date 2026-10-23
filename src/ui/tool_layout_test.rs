@@ -34,8 +34,8 @@ fn completed_tool_titles_share_colors_padding_and_capitalization_in_every_state(
         ("write", "Write", "!"),
         ("edit", "Edit", "&"),
         ("mcp", "MCP", "#"),
-        ("web_search", "Web Search", "+"),
-        ("web_fetch", "Web Fetch", "+"),
+        ("web_search", "WebSearch", "+"),
+        ("web_fetch", "WebFetch", "+"),
     ] {
         for status in ["success", "error"] {
             let mut app = app();
@@ -68,7 +68,7 @@ fn completed_tool_titles_share_colors_padding_and_capitalization_in_every_state(
                 Theme::tool_name().fg.unwrap()
             );
             assert_eq!(
-                terminal.backend().buffer()[(name.len() as u16 + 5, 0)].fg,
+                terminal.backend().buffer()[(title.len() as u16 + 5, 0)].fg,
                 Theme::tool_command().fg.unwrap()
             );
             for x in 0..80 {

@@ -58,9 +58,9 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
     } else if tool_name.eq_ignore_ascii_case("mcp") {
         "MCP".into()
     } else if tool_name.eq_ignore_ascii_case("web_search") {
-        "Web Search".into()
+        "WebSearch".into()
     } else if tool_name.eq_ignore_ascii_case("web_fetch") {
-        "Web Fetch".into()
+        "WebFetch".into()
     } else if let Some(family) = control_family(&tool_name) {
         family.into()
     } else {
@@ -289,8 +289,8 @@ mod tests {
     #[test]
     fn web_tool_titles_use_readable_labels_in_every_state() {
         for (name, label, command) in [
-            ("web_search", "Web Search", "Rust async"),
-            ("web_fetch", "Web Fetch", "https://example.com"),
+            ("web_search", "WebSearch", "Rust async"),
+            ("web_fetch", "WebFetch", "https://example.com"),
         ] {
             for kind in [ItemKind::ToolCall, ItemKind::ToolResult] {
                 for status in ["pending", "running", "success", "error"] {
@@ -366,8 +366,8 @@ mod tests {
             ("mcp", "MCP", "#"),
             ("edit", "Edit", "&"),
             ("custom", "Custom", "+"),
-            ("web_search", "Web Search", "+"),
-            ("web_fetch", "Web Fetch", "+"),
+            ("web_search", "WebSearch", "+"),
+            ("web_fetch", "WebFetch", "+"),
         ] {
             for status in ["success", "error"] {
                 let mut item = item(status);
