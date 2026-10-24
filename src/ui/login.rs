@@ -63,7 +63,7 @@ pub(super) fn update(app: &mut App, event: LoginEvent) {
 }
 pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> bool {
     if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        return true;
+        return super::keyboard::request_exit(app, key);
     }
     if key.code == KeyCode::Esc
         || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))

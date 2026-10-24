@@ -25,6 +25,117 @@ fn item(kind: &str, text: &str) -> ConversationItem {
     serde_json::from_value(serde_json::json!({"kind":kind,"text":text})).unwrap()
 }
 
+#[test]
+fn exit_requires_two_distinct_presses_and_timeout_rearms_it() {
+    use crossterm::event::KeyEventKind;
+    use std::time::{Duration, Instant};
+    let mut app = app();
+    let (tx, _) = mpsc::channel(8);
+    let key = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert!(!app.handle(Event::Key(key), &tx));
+    let deadline = app.exit_until.unwrap();
+    assert!(!app.handle(
+        Event::Key(KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key
+        }),
+        &tx
+    ));
+    assert!(!app.handle(
+        Event::Key(KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key
+        }),
+        &tx
+    ));
+    assert_eq!(app.exit_until, Some(deadline));
+    assert!(app.handle(Event::Key(key), &tx));
+
+    let now = Instant::now();
+    assert!(!app.request_exit(now));
+    assert!(!app.request_exit(now + Duration::from_secs(1)));
+    assert_eq!(app.exit_until, Some(now + Duration::from_secs(2)));
+    assert!(app.request_exit(now + Duration::from_millis(1999)));
+    assert!(!app.request_exit(now + Duration::from_secs(3)));
+    app.tick(now + Duration::from_secs(4), &tx);
+    assert!(app.exit_until.is_none());
+}
+
+#[test]
+fn exit_hold_with_repeats_does_not_trigger_exit_until_second_press() {
+    use crossterm::event::KeyEventKind;
+    let mut app = app();
+    let (tx, _) = mpsc::channel(8);
+    let press = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    let repeat = KeyEvent {
+        kind: KeyEventKind::Repeat,
+        ..press
+    };
+    let release = KeyEvent {
+        kind: KeyEventKind::Release,
+        ..press
+    };
+
+    // First press arms the exit confirmation.
+    assert!(!app.handle(Event::Key(press), &tx));
+    assert!(app.exit_until.is_some());
+    let deadline = app.exit_until;
+
+    // Autorepeat / long hold emits Repeat and Release events, which must not exit.
+    for _ in 0..5 {
+        assert!(!app.handle(Event::Key(repeat), &tx));
+    }
+    assert!(!app.handle(Event::Key(release), &tx));
+    assert_eq!(app.exit_until, deadline);
+
+    // A distinct second Press triggers exit.
+    assert!(app.handle(Event::Key(press), &tx));
+}
+
+#[test]
+fn first_exit_press_does_not_delete_text_in_a_queued_draft() {
+    let mut app = app();
+    let (tx, _) = mpsc::channel(8);
+    app.editor.insert_str("queued draft");
+    app.enqueue_input();
+    app.queue.expanded = true;
+    app.edit_queued();
+    assert!(app.queue.editing.is_some());
+    app.editor.move_cursor(CursorMove::Head);
+    let key = Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(!app.handle(key, &tx));
+    assert_eq!(app.editor.expanded_text(), "queued draft");
+}
+
+#[test]
+fn session_and_queue_screens_require_double_ctrl_d_too() {
+    let (tx, _) = mpsc::channel(8);
+    for queue in [false, true] {
+        let mut app = app();
+        if queue {
+            app.queue.expanded = true;
+        } else {
+            app.screen = Screen::Sessions {
+                entries: vec![],
+                selected: 0,
+                loading: false,
+                scroll: 0,
+                rows: 0,
+            };
+        }
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(!app.handle(key.clone(), &tx));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            super::render_test::screen(&terminal).contains("Press Ctrl+D again within 1s to exit")
+        );
+        assert!(app.handle(key, &tx));
+    }
+}
+
 fn history_app() -> App {
     let mut app = app();
     app.state.items = vec![

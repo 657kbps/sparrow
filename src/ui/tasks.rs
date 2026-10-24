@@ -213,16 +213,15 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
                 app.open_task(id, commands);
             }
         }
-        KeyCode::Delete | KeyCode::Char('d') if key.code == KeyCode::Delete || ctrl => {
+        // Ctrl+D belongs exclusively to the terminal's double-press exit gesture.
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
+        KeyCode::Delete => {
             if app.tasks.tab != Tab::Queued
                 && let Some(task) = entries(&app.state, app.tasks.tab, app.tasks.show_inactive)
                     .get(app.tasks.selected[app.tasks.tab.index()])
+                && task.status != "closed"
             {
-                if task.status != "closed" {
-                    app.send(commands, Command::CancelTask(task.id.clone()));
-                }
-            } else if ctrl {
-                return false;
+                app.send(commands, Command::CancelTask(task.id.clone()));
             }
         }
         _ => {}
@@ -487,9 +486,9 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         let hint = if app.tasks.tab == Tab::Queued {
             "Enter edit · Alt+Enter steer · Tab / Left / Right switch tabs"
         } else if app.tasks.tab == Tab::Subagents {
-            "Enter open · Ctrl+D stop · Ctrl+A inactive · Tab / Left / Right switch tabs"
+            "Enter open · Del stop · Ctrl+A inactive · Tab / Left / Right switch tabs"
         } else {
-            "Ctrl+D stop · Ctrl+A inactive · Tab / Left / Right switch tabs"
+            "Del stop · Ctrl+A inactive · Tab / Left / Right switch tabs"
         };
         frame.render_widget(
             Paragraph::new(super::slash::fit_detail(
@@ -1144,7 +1143,7 @@ mod tests {
         app.update(Update::State(next));
         keyboard::handle(
             &mut app,
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
             &tx,
         );
         assert!(matches!(rx.try_recv().unwrap(), Command::CancelTask(id) if id == "b"));
@@ -1309,6 +1308,42 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_d_only_confirms_exit_in_every_tasks_tab() {
+        for tab in [Tab::Queued, Tab::Subagents, Tab::Shell] {
+            for status in ["running", "completed", "closed", "empty"] {
+                let mut app = render_test::app();
+                if status != "empty" {
+                    app.state.background_tasks = vec![
+                        task("agent", "agent", status),
+                        task("shell", "bash", status),
+                    ];
+                }
+                app.editor.insert_str("main draft");
+                let (tx, mut rx) = mpsc::channel(8);
+                open_background(&mut app);
+                app.tasks.tab = tab;
+                app.tasks.set_inactive(&app.state, true);
+                let key = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+                assert!(!keyboard::handle(&mut app, key, &tx));
+                assert!(app.exit_until.is_some());
+                assert!(rx.try_recv().is_err());
+                assert_eq!(app.editor.expanded_text(), "main draft");
+                assert!(app.queue.expanded);
+                let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+                terminal
+                    .draw(|frame| render::render(frame, &mut app))
+                    .unwrap();
+                assert!(
+                    row(terminal.backend().buffer(), 23)
+                        .contains("Press Ctrl+D again within 1s to exit")
+                );
+                assert!(keyboard::handle(&mut app, key, &tx));
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn shell_menu_lists_commands_without_opening_a_view_and_can_stop_the_selection() {
         for kind in ["bash", "pwsh"] {
             for status in ["running", "completed"] {
@@ -1333,7 +1368,8 @@ mod tests {
                 let buffer = terminal.backend().buffer();
                 assert!(row(buffer, app.tasks.list.y).contains("npm run dev -- --host"));
                 let hint = row(buffer, app.tasks.list.bottom() + 1);
-                assert!(hint.contains("Ctrl+D stop"), "{hint}");
+                assert!(hint.contains("Del stop"), "{hint}");
+                assert!(!hint.contains("Ctrl+D"), "{hint}");
                 assert!(!hint.contains("Enter"), "{hint}");
                 let scroll = app.scroll_from_bottom;
                 keyboard::handle(
@@ -1348,18 +1384,14 @@ mod tests {
                 assert_eq!(app.scroll_from_bottom, scroll);
                 assert_eq!(app.editor.expanded_text(), "main draft");
                 assert!(app.queue.expanded);
-                if status == "running" {
-                    for key in [
-                        KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
-                        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
-                    ] {
-                        keyboard::handle(&mut app, key, &tx);
-                        assert!(
-                            matches!(rx.try_recv().unwrap(), Command::CancelTask(id) if id == "shell")
-                        );
-                        assert!(rx.try_recv().is_err());
-                    }
-                }
+                assert!(!keyboard::handle(
+                    &mut app,
+                    KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+                    &tx,
+                ));
+                assert!(matches!(rx.try_recv().unwrap(), Command::CancelTask(id) if id == "shell"));
+                assert!(rx.try_recv().is_err());
+                assert!(app.exit_until.is_none());
             }
         }
     }
@@ -1736,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_subagent_enter_inspects_and_ctrl_d_or_delete_does_not_repeat_cancel() {
+    fn closed_subagent_enter_inspects_and_delete_does_not_repeat_cancel() {
         let mut app = render_test::app();
         app.state.background_tasks = vec![
             task("closed-agent", "agent", "closed"),
@@ -1782,14 +1814,6 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
 
-        // Ctrl+D on closed agent must NOT send CancelTask
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
-            &tx,
-        );
-        assert!(rx.try_recv().is_err());
-
         // Delete key on closed agent must NOT send CancelTask
         keyboard::handle(
             &mut app,
@@ -1798,7 +1822,7 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
 
-        // Move to running-agent and verify Ctrl+D / Delete still cancels running agents
+        // Move to running-agent and verify Delete still cancels running agents
         keyboard::handle(
             &mut app,
             KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
@@ -1808,7 +1832,7 @@ mod tests {
 
         keyboard::handle(
             &mut app,
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
             &tx,
         );
         assert!(matches!(rx.try_recv().unwrap(), Command::CancelTask(id) if id == "running-agent"));

@@ -70,6 +70,8 @@ pub struct App {
     pub(super) rewind: Option<super::rewind::Menu>,
     /// Double-Esc gesture state and the abort it defers.
     pub(super) esc: super::rewind::EscTap,
+    /// Deadline for the second Ctrl+D press; unrelated to transient copy notices.
+    pub(super) exit_until: Option<std::time::Instant>,
     pub(super) git_branch: Option<String>,
     /// Visible branch label (including parentheses), copied without its decoration.
     pub(super) branch_area: Rect,
@@ -137,6 +139,7 @@ impl App {
             mention: super::mention::Menu::default(),
             rewind: None,
             esc: super::rewind::EscTap::default(),
+            exit_until: None,
             git_branch: None,
             branch_area: Rect::default(),
             path_scroll: 0,
@@ -780,9 +783,30 @@ impl App {
         }
     }
 
+    /// Only two distinct presses within one second request terminal shutdown.
+    pub(super) fn request_exit(&mut self, now: std::time::Instant) -> bool {
+        if self.exit_pending(now) {
+            self.exit_until = None;
+            true
+        } else {
+            self.exit_until = Some(now + std::time::Duration::from_secs(1));
+            false
+        }
+    }
+
+    pub(super) fn exit_pending(&self, now: std::time::Instant) -> bool {
+        self.exit_until.is_some_and(|until| now < until)
+    }
+
     /// Driven by the terminal redraw tick: settles deferred Esc aborts, and
     /// keeps a working status from outliving its maximum display time.
     pub(super) fn tick(&mut self, now: std::time::Instant, commands: &mpsc::Sender<Command>) {
+        if self.exit_until.is_some() && !self.exit_pending(now) {
+            self.exit_until = None;
+            // A drag can freeze a frame containing the temporary path hint.
+            // Expiration must restore the live path rather than that snapshot.
+            self.selection.clear();
+        }
         if self.esc.tick(now) {
             self.fire_abort(commands);
         }

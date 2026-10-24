@@ -90,6 +90,117 @@ fn only_control_z_is_a_suspend_key_and_all_key_kinds_are_consumed() {
     assert!(!job_control::is_suspend_key(&Event::Resize(80, 24)));
 }
 
+const EXIT_ROLE: &str = "SPARROW_TEST_EXIT_ROLE";
+const EXIT_TEST: &str =
+    "ui::terminal::job_control_tests::csi_u_repeat_does_not_exit_before_second_press";
+
+#[tokio::test]
+async fn csi_u_repeat_does_not_exit_before_second_press() {
+    match std::env::var(EXIT_ROLE).as_deref() {
+        Ok("ui") => {
+            while unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) != libc::getpgrp() } {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut app = crate::ui::render_test::app();
+            let (commands, _rx) = mpsc::channel(8);
+            let (_tx, mut updates) = mpsc::channel(1);
+            run(&mut app, &commands, &mut updates).await.unwrap();
+            return;
+        }
+        Ok("shell") => {
+            supervise_exit_repeat();
+            return;
+        }
+        _ => {}
+    }
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", EXIT_TEST, "--nocapture"])
+        .env(EXIT_ROLE, "shell")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // SAFETY: only an async-signal-safe syscall runs in the forked child.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        command.spawn().unwrap().wait_with_output(),
+    )
+    .await
+    .expect("Exit repeat regression test hung")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "Exit repeat regression failed ({}):\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn supervise_exit_repeat() {
+    let (mut master, slave) = pty();
+    let fd = slave.as_raw_fd();
+    assert_ne!(unsafe { libc::ioctl(fd, libc::TIOCSCTTY, 0) }, -1);
+    let original = termios(fd);
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    use std::os::unix::process::CommandExt;
+    command
+        .args(["--exact", EXIT_TEST, "--nocapture"])
+        .env(EXIT_ROLE, "ui")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    let mut child = command.spawn().unwrap();
+    foreground(fd, child.id() as libc::pid_t);
+    let mut output = Vec::new();
+    until(|| {
+        drain(&mut master, &mut output);
+        contains(&output, "\x1b[>3u")
+    });
+    assert_eq!(termios(fd).c_lflag & libc::ICANON, 0);
+
+    // Send CSI-u Ctrl+D: Press, Repeat, Release.
+    // In Kitty keyboard protocol: codepoint 100 ('d'), modifier 5 (Ctrl).
+    // Event types: :1 = Press, :2 = Repeat, :3 = Release.
+    master.write_all(b"\x1b[100;5:1u").unwrap();
+    master.write_all(b"\x1b[100;5:2u").unwrap();
+    master.write_all(b"\x1b[100;5:3u").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "Ctrl+D repeat must not trigger exit before second press"
+    );
+
+    // Second press exits normally.
+    master.write_all(b"\x1b[100;5:1u").unwrap();
+    until(|| child.try_wait().unwrap().is_some());
+    assert!(child.wait().unwrap().success());
+    drain(&mut master, &mut output);
+    assert_eq!(
+        output
+            .windows(b"\x1b[<1u".len())
+            .filter(|bytes| *bytes == b"\x1b[<1u")
+            .count(),
+        1,
+        "Normal exit must restore the keyboard stack exactly once"
+    );
+    foreground(fd, unsafe { libc::getpgrp() });
+    assert_termios(fd, &original);
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+}
+
 fn supervise() {
     let (mut master, slave) = pty();
     let fd = slave.as_raw_fd();
@@ -111,7 +222,7 @@ fn supervise() {
     let mut output = Vec::new();
     until(|| {
         drain(&mut master, &mut output);
-        contains(&output, DRAFT) && contains(&output, "\x1b[>1u")
+        contains(&output, DRAFT) && contains(&output, "\x1b[>3u")
     });
     assert_eq!(termios(fd).c_lflag & libc::ICANON, 0);
 
@@ -160,7 +271,7 @@ fn supervise() {
         assert_termios(fd, &original);
         drain(&mut master, &mut output);
         assert!(!contains(&output, "\x1b[?1049h"));
-        assert!(!contains(&output, "\x1b[>1u"));
+        assert!(!contains(&output, "\x1b[>3u"));
         master.write_all(b"shell-input\n").unwrap();
         let mut ready = libc::pollfd {
             fd,
@@ -201,14 +312,14 @@ fn supervise() {
         send(&child, libc::SIGCONT);
         until(|| {
             drain(&mut master, &mut output);
-            contains(&output, "\x1b[>1u") && contains(&output, DRAFT)
+            contains(&output, "\x1b[>3u") && contains(&output, DRAFT)
         });
         assert_eq!(termios(fd).c_lflag & libc::ICANON, 0);
         assert!(contains(&output, "\x1b[?2004h"));
         assert!(contains(&output, "\x1b[?1000h"));
         assert!(contains(&output, "\x1b[?1004h"));
     }
-    master.write_all(b"\x04").unwrap(); // Ctrl+D exits normally after resume.
+    master.write_all(b"\x04\x04").unwrap(); // Double Ctrl+D exits normally after resume.
     until(|| child.try_wait().unwrap().is_some());
     assert!(child.wait().unwrap().success());
     drain(&mut master, &mut output);

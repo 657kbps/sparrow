@@ -58,7 +58,7 @@ async fn resumed_title_changes_after_new_and_first_message() {
     let child = command.spawn().unwrap();
     let mut output = Vec::new();
     wait_for(&mut master, &mut output, &title(OLD)).await;
-    wait_for(&mut master, &mut output, b"\x1b[>1u").await;
+    wait_for(&mut master, &mut output, b"\x1b[>3u").await;
     master.write_all(b"/new\r").unwrap();
     wait_for(&mut master, &mut output, &title("New session")).await;
     master.write_all(format!("{PROMPT}\r").as_bytes()).unwrap();
@@ -77,7 +77,7 @@ async fn resumed_title_changes_after_new_and_first_message() {
     // Even a host that never reports focus changes gets a periodic refresh.
     output.clear();
     wait_for(&mut master, &mut output, &title(PROMPT)).await;
-    master.write_all(b"\x04").unwrap();
+    master.write_all(b"\x04\x04").unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
         .await
         .expect("Title test UI did not exit")

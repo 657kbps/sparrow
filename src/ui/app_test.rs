@@ -137,6 +137,7 @@ fn worktree_creation_keeps_cancel_and_exit_but_disables_hidden_controls() {
     assert_eq!(app.editor.lines(), &["/"]);
     assert!(matches!(app.screen, Screen::Conversation));
     assert_eq!(app.scroll_from_bottom, 0);
+    assert!(!app.handle(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
     assert!(app.handle(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
 }
 
@@ -725,5 +726,6 @@ fn handles_newlines_scroll_cancel_and_exit() {
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
     app.state.busy = false;
     assert!(!app.handle(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+    assert!(!app.handle(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
     assert!(app.handle(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
 }

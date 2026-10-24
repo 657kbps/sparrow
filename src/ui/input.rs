@@ -102,7 +102,11 @@ impl InputLayout {
     }
 
     pub(super) fn draw_directory(&self, frame: &mut Frame, app: &mut App) {
+        app.path_area = self.directory;
         app.branch_area = Rect::default();
+        if draw_exit_hint(frame, app) {
+            return;
+        }
         let path = markdown::sanitize(&display::home_path(
             &app.state.cwd,
             crate::paths::home().ok().as_deref(),
@@ -117,7 +121,6 @@ impl InputLayout {
             .saturating_sub(UnicodeWidthStr::width(branch.as_str()));
         app.path_limit = display::path_limit(&path, width);
         app.path_scroll = app.path_scroll.min(app.path_limit);
-        app.path_area = self.directory;
         let visible = display::path_window(&path, width, app.path_scroll);
         if !branch.is_empty() {
             // The separating space is not part of the branch target. Clip the
@@ -147,6 +150,22 @@ impl InputLayout {
             self.directory,
         );
     }
+}
+
+/// Also drawn after modal layers so an exit confirmation never gets covered.
+pub(super) fn draw_exit_hint(frame: &mut Frame, app: &mut App) -> bool {
+    if !app.exit_pending(std::time::Instant::now()) {
+        return false;
+    }
+    let directory = InputLayout::new(frame.area(), 1, false).directory;
+    app.path_text_width = 0;
+    app.branch_area = Rect::default();
+    frame.render_widget(Block::default().style(Theme::text()), directory);
+    frame.render_widget(
+        Paragraph::new("Press Ctrl+D again within 1s to exit").style(Theme::style(Role::Path)),
+        directory,
+    );
+    true
 }
 
 pub(super) fn draft() -> super::pastes::Draft {

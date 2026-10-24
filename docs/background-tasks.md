@@ -138,7 +138,8 @@ TUI 保持原有标签、快捷键和行为不变：
 - **Ctrl+O** 或 `/tasks` 打开统一的 **Queued messages / Subagents / Shell** 弹出窗口。
 - 在 Subagents 列表中，即使开启仅看活跃任务的过滤（Ctrl+A），已关闭的子代理依然保持可见，状态显示为 `Closed`。
 - 按键操作：Tab/Shift+Tab 或 Left/Right 切换标签，Up/Down 移动光标，Enter 查看子代理会话（只读，主会话保持不动）或 shell 输出。
-- Delete 或 Ctrl+D：关闭选中的活跃/完成子代理（释放 slot 并标记为 Closed）或终止选中的 shell 任务（从列表中移除）。对已处于 `Closed` 状态的子代理无法再次执行 Ctrl+D。
+- Del：关闭选中的活跃/完成子代理（释放 slot 并标记为 Closed）或终止选中的 shell 任务（从列表中移除）。对已处于 `Closed` 状态的子代理不会重复关闭。
+- Ctrl+D：与其他界面一致，1 秒内按两次退出 Sparrow，不再用于停止任务。
 
 ### ACP 扩展操作
 

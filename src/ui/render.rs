@@ -51,6 +51,7 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
         );
         app.message_area = Rect::default();
         app.selection.clear();
+        super::input::draw_exit_hint(frame, app);
         return None;
     }
     if let Some(frozen) = app.selection.frozen() {
@@ -61,6 +62,7 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
             if app.login.is_none() {
                 draw_menu(frame, app);
             }
+            super::input::draw_exit_hint(frame, app);
             return None;
         }
         app.selection.clear();
@@ -90,6 +92,7 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
     if app.login.is_none() {
         draw_menu(frame, app);
     }
+    super::input::draw_exit_hint(frame, app);
     cursor
 }
 

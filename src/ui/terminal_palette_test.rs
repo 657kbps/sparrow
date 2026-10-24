@@ -130,7 +130,7 @@ fn supervise(test: &str, st: bool) {
     let query = expected_query();
     until("startup query and keyboard modes", || {
         drain(&mut master, &mut output);
-        contains(&output, &query) && contains(&output, b"\x1b[>1u")
+        contains(&output, &query) && contains(&output, b"\x1b[>3u")
     });
     assert!(query.len() < 1024);
     assert_eq!(color_queries(&output), query);
@@ -202,7 +202,7 @@ fn supervise(test: &str, st: bool) {
     );
     // Ctrl+C currently copies the draft, rather than exiting. Use the actual
     // clean-exit binding so the child can assert the preserved editor contents.
-    master.write_all(b"\x04").unwrap();
+    master.write_all(b"\x04\x04").unwrap();
     until("clean UI exit", || {
         drain(&mut master, &mut output);
         child.0.try_wait().unwrap().is_some()

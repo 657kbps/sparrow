@@ -11,7 +11,9 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
         if key.code == KeyCode::Esc {
             app.escape(std::time::Instant::now());
         }
-        return key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL);
+        return key.code == KeyCode::Char('d')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && request_exit(app, key);
     }
     // Queue navigation takes precedence over history, submission and permission keys.
     if matches!(app.screen, Screen::Conversation) {
@@ -23,6 +25,9 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
             return false;
         }
         if app.queue.expanded {
+            if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return request_exit(app, key);
+            }
             match key.code {
                 KeyCode::Esc => app.close_menu(commands),
                 KeyCode::Up => app.queue.select(-1),
@@ -47,7 +52,7 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
                 _ if app.queue.editing.is_some() => conversation(app, key, commands),
                 _ => {}
             }
-            return key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL);
+            return false;
         }
     }
     // Legacy queue controls also work while a tool is waiting for permission.
@@ -72,7 +77,7 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
                     app.send(commands, Command::Cancel);
                     return false;
                 }
-                KeyCode::Char('d') => return true,
+                KeyCode::Char('d') => return request_exit(app, key),
                 _ => {}
             }
         }
@@ -96,9 +101,13 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
     false
 }
 
+pub(super) fn request_exit(app: &mut App, key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press && app.request_exit(std::time::Instant::now())
+}
+
 fn shortcut(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> Option<bool> {
     match key.code {
-        KeyCode::Char('d') => return Some(true),
+        KeyCode::Char('d') => return Some(request_exit(app, key)),
         KeyCode::Char('v') => app.request_clipboard_paste(),
         // These removed shortcuts must not fall through to TextArea's own bindings.
         KeyCode::Char('h' | 'n') => {}

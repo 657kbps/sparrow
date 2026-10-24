@@ -391,6 +391,10 @@ fn escape_denies_immediately_and_control_shortcuts_cannot_approve_or_change_the_
         &tx,
     );
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
+    assert!(!app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+        &tx
+    ));
     assert!(app.handle(
         Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
         &tx

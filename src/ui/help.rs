@@ -18,10 +18,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
         "Activity menu: queued messages / subagents / shell",
     ),
     ("Tab / ← / →", "Switch activity-menu tabs"),
-    (
-        "Ctrl+A / Ctrl+D",
-        "Show inactive / stop task in activity menu",
-    ),
+    ("Ctrl+A / Del", "Show inactive / stop task in activity menu"),
     ("Ctrl+↓", "Move last queued message to input"),
     ("Ctrl+↑", "Cancel task and send first queued message"),
     ("Shift+Enter / Ctrl+J", "New line"),
@@ -38,7 +35,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Esc Esc", "Rewind to an earlier message"),
     ("PageUp / PageDown", "Scroll messages"),
     ("Alt+↓ / Alt+↑", "Jump to bottom / previous message"),
-    ("Ctrl+D", "Exit"),
+    ("Ctrl+D", "Press twice within 1s to exit"),
 ];
 
 pub(super) fn item() -> ConversationItem {

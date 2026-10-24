@@ -509,6 +509,8 @@ changes through.
 
 ### Exiting the terminal UI
 
+Press `Ctrl+D` twice within one second to exit. The first press temporarily replaces the path row with a confirmation hint; if the second press does not arrive in time, the path returns. On terminals supporting keyboard enhancement, key repeat and release events are distinguished from presses so holding `Ctrl+D` does not trigger an accidental exit. As an unavoidable fallback, legacy terminals without keyboard protocol support cannot distinguish autorepeat from distinct keypresses.
+
 Exiting cancels active work immediately and skips the final session save. Resuming uses the last persisted checkpoint, so in-flight output may be lost. Sparrow allows up to one second for process and connection cleanup, then forcibly terminates any remaining owned process groups (including bash children, Git hooks, and stdio MCP servers). Cancelling generation without exiting and switching sessions retain their normal save behavior.
 
 ## Keyboard Shortcuts
@@ -532,7 +534,7 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 | `Esc Esc`                 | Rewind to an earlier message      |
 | `PageUp` / `PageDown`     | Scroll messages                   |
 | `Alt+↓` / `Alt+↑`        | Jump to bottom / previous message |
-| `Ctrl+D`                  | Exit                              |
+| `Ctrl+D`                  | Press twice within 1s to exit      |
 
 Mouse drags copy the selected text, rejoining lines split by terminal wrapping.
 Original Markdown is preserved only for logical lines selected completely,
@@ -679,8 +681,9 @@ the tabs on the left and the close label `[x] Esc` on the right, inset from that
 edge; the selected tab is only a text color, without a highlight band, and the
 hint row spells out `Tab / Left / Right switch tabs`. Tab/Shift+Tab or
 Left/Right switches tabs, Up/Down selects, Ctrl+A toggles inactive
-tasks, and Delete or Ctrl+D cancels a shell task (removing it) or closes
-an active/completed subagent. Ctrl+D cannot cancel an already-closed agent again.
+tasks, and Del cancels a shell task (removing it) or closes
+an active/completed subagent. Del cannot cancel an already-closed agent again.
+Ctrl+D remains the double-press exit shortcut while the menu is open.
 In the Subagents tab, closed subagents remain visible even when filtering active
 tasks, and their status `closed` is displayed as `Closed`. Esc
 closes the popup. `/tasks` opens the same picker, landing on the tab that has

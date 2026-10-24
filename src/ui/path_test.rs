@@ -81,6 +81,55 @@ fn branch_clicks_copy_only_the_full_branch_even_with_a_scrolled_path() {
 }
 
 #[test]
+fn exit_confirmation_replaces_the_path_and_expires_without_copy_targets() {
+    use crossterm::event::{KeyCode, KeyEvent};
+    let mut app = app();
+    app.git_branch = Some("main".into());
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let original = directory_row(&terminal, 23);
+    assert!(!app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+        &commands
+    ));
+    let deadline = app.exit_until.unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(directory_row(&terminal, 23).contains("Press Ctrl+D again within 1s to exit"));
+    assert_eq!(app.path_text_width, 0);
+    assert!(app.branch_area.is_empty());
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 5, 23),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), 5, 23),
+        &commands,
+    );
+    assert!(app.clipboard.is_none());
+    // Even a selection snapshot taken while the hint is visible must expire.
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), 5, 23),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Drag(MouseButton::Left), 8, 23),
+        &commands,
+    );
+    assert!(app.selection.frozen().is_some());
+    app.tick(deadline, &commands);
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(directory_row(&terminal, 23), original);
+    assert!(app.exit_until.is_none());
+}
+
+#[test]
 fn path_keeps_the_leaf_visible_and_reserves_the_branch_width() {
     let mut app = app();
     app.state.cwd = format!("/{}", "x".repeat(120));

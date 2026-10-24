@@ -259,8 +259,8 @@ fn test_shutdown(close_terminal: bool) {
                 String::from_utf8_lossy(&output)
             );
             output
-                .windows(b"\x1b[>1u".len())
-                .any(|bytes| bytes == b"\x1b[>1u")
+                .windows(b"\x1b[>3u".len())
+                .any(|bytes| bytes == b"\x1b[>3u")
         },
         "TUI did not initialize",
     );

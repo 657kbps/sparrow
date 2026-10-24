@@ -56,6 +56,18 @@ fn drawn(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
 }
 
 #[test]
+fn login_exit_needs_two_presses_and_shows_the_confirmation() {
+    let mut app = app();
+    open(&mut app);
+    let (commands, _) = mpsc::channel(8);
+    let key = Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(!app.handle(key.clone(), &commands));
+    let terminal = drawn(&mut app, 80, 24);
+    assert!(screen(&terminal).contains("Press Ctrl+D again within 1s to exit"));
+    assert!(app.handle(key, &commands));
+}
+
+#[test]
 fn provider_uses_list_layout_without_extra_description() {
     let mut app = app();
     open(&mut app);

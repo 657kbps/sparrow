@@ -63,6 +63,8 @@ fn help_has_aligned_columns_neutral_colors_and_includes_queue_shortcuts() {
     for key in ["Ctrl+D", "Alt+Enter", "Ctrl+O", "Ctrl+↓", "Ctrl+↑"] {
         assert!(screen.contains(key));
     }
+    assert!(screen.contains("Ctrl+A / Del"));
+    assert!(!screen.contains("Ctrl+A / Ctrl+D"));
     let mut column = None;
     for description in [
         "Send message",
@@ -72,7 +74,7 @@ fn help_has_aligned_columns_neutral_colors_and_includes_queue_shortcuts() {
         "Session list",
         "MCP servers",
         "Scroll messages",
-        "Exit",
+        "Press twice within 1s to exit",
     ] {
         let (y, line) = screen
             .lines()

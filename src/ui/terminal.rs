@@ -104,11 +104,15 @@ impl TerminalGuard {
         // Kitty enhancement commands, even inside Windows Terminal/ConPTY.
         #[cfg(not(windows))]
         {
+            // Distinguish autorepeat from a second Ctrl+D press on capable terminals.
             // Restore even if writing the enhancement command fails partway through.
             self.keyboard_enhanced = true;
             execute!(
                 std::io::stdout(),
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                )
             )?;
         }
         Ok(())
