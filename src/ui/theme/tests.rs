@@ -148,7 +148,7 @@ fn tool_text_is_between_body_and_command_colors() {
     for role in [Role::Tool, Role::ToolName] {
         let foreground = recipes.recipe(role, true);
         assert_eq!(foreground.base, Base::Foreground);
-        assert_eq!(foreground.mix, 0.18);
+        assert_eq!(foreground.mix, 0.3);
         assert_eq!(foreground.contrast, 4.5);
         for (fg, bg) in [([229; 3], [0; 3]), ([0; 3], [255; 3])] {
             let palette = palette(fg, bg, true, 256);
@@ -170,8 +170,8 @@ fn worked_uses_muted_terminal_foreground_and_inherits_background() {
     let recipes = Recipes::default();
     let foreground = recipes.recipe(Role::Worked, true);
     assert!(matches!(foreground.base, Base::Foreground));
-    assert_eq!(foreground.mix, 0.45);
-    assert_eq!(foreground.contrast, 4.5);
+    assert_eq!(foreground.mix, 0.6);
+    assert_eq!(foreground.contrast, 2.0);
     assert!(matches!(
         recipes.recipe(Role::Worked, false).base,
         Base::Inherit

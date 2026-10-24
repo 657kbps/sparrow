@@ -19,15 +19,15 @@
       "background": { "base": "inherit" }
     },
     "tool": {
-      "foreground": { "base": "terminal.foreground", "mix": 0.18, "contrast": 4.5 },
+      "foreground": { "base": "terminal.foreground", "mix": 0.3, "contrast": 4.5 },
       "background": { "base": "inherit" }
     },
     "toolName": {
-      "foreground": { "base": "terminal.foreground", "mix": 0.18, "contrast": 4.5 },
+      "foreground": { "base": "terminal.foreground", "mix": 0.3, "contrast": 4.5 },
       "background": { "base": "inherit" }
     },
     "toolCommand": {
-      "foreground": { "base": "terminal.foreground", "mix": 0.45, "contrast": 4.5 },
+      "foreground": { "base": "terminal.foreground", "mix": 0.6, "contrast": 2.0 },
       "background": { "base": "inherit" }
     },
     "input": {
@@ -39,7 +39,7 @@
       "background": { "base": "inherit" }
     },
     "contextDetail": {
-      "foreground": { "base": "terminal.foreground", "mix": 0.45, "contrast": 4.5 },
+      "foreground": { "base": "terminal.foreground", "mix": 0.6, "contrast": 2.0 },
       "background": { "base": "inherit" }
     },
     "model": {
@@ -47,7 +47,7 @@
       "background": { "base": "inherit" }
     },
     "path": {
-      "foreground": { "base": "terminal.foreground", "mix": 0.45, "contrast": 4.5 },
+      "foreground": { "base": "terminal.foreground", "mix": 0.6, "contrast": 2.0 },
       "background": { "base": "inherit" }
     },
     "notice": {
@@ -71,7 +71,7 @@
       "background": { "base": "inherit" }
     },
     "worked": {
-      "foreground": { "base": "terminal.foreground", "mix": 0.45, "contrast": 4.5 },
+      "foreground": { "base": "terminal.foreground", "mix": 0.6, "contrast": 2.0 },
       "background": { "base": "inherit" }
     },
     "inputSelection": {
