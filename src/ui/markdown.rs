@@ -625,6 +625,7 @@ mod tests {
             ("build", Role::Function),
             ("hello", Role::String),
             ("42", Role::Number),
+            ("//", Role::Comment),
             ("sample comment", Role::Comment),
             ("answer", Role::Code),
         ] {
@@ -680,6 +681,13 @@ mod tests {
             (vec!["constant.numeric.integer.rust"], 4),
             (vec!["entity.name.type.rust"], 5),
             (vec!["comment.line.rust"], 6),
+            (
+                vec![
+                    "comment.line.double-slash.rust",
+                    "punctuation.definition.comment.rust",
+                ],
+                6,
+            ),
             (vec!["constant.language.boolean.js"], 7),
             (vec!["entity.name.constant.rust"], 7),
             (vec!["variable.other.constant.js"], 7),
