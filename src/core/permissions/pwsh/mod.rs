@@ -193,6 +193,7 @@ mod tests {
             &values,
             rules,
             Path::new("/home/test"),
+            false,
         )
         .0
     }

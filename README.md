@@ -1118,6 +1118,8 @@ commands, and commands inside substitutions remain independently gated.
 
 Reading `~/.config/sparrow/skills/` is allowed by default: it is Sparrow's own instruction root, so it never crosses the `external_directory` boundary and never prompts. Symbolic links only inherit this allowance when their resolved target remains inside that root. A rule naming the directory explicitly can still restrict it, and writes there follow the normal rules.
 
+Cross-cutting path boundaries use `path` (directional members: `path_read`, `path_write`) and `external_directory` (directional members: `external_read`, `external_write`). A path allow pattern ending in `/*` (such as `this/is/example/path/*`) also allows reading the directory root itself (`this/is/example/path`), but only when the resolved target is an existing directory. Regular files and unresolved paths receive no extra allowance. Sibling paths remain denied or subject to rule ordering, and write grants are not expanded.
+
 The rule engine and shell-command analysis pipeline use these rules:
 the last matching rule decides, the most restrictive rule wins across surfaces (`deny` > `ask` > `allow`), every command in a shell chain is evaluated on its own, and anything the analyzer cannot prove — an unparseable command, or an indirection wrapper such as `sudo` or `bash -c` — fails closed to `ask` rather than running ungated.
 

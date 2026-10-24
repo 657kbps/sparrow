@@ -98,10 +98,10 @@
       "*.env.example": "ask"
     },
     "external_directory": "ask",
-    "external_directory_read": {
+    "external_read": {
       "~/Documents/reference/*": "allow"
     },
-    "external_directory_write": {
+    "external_write": {
       "~/.ssh/*": "deny"
     },
     "spawn_agent": "allow",

@@ -220,7 +220,7 @@ async fn permissions_are_rechecked_after_other_calls_permission_waits() {
     let (home, service, _, server) = fixture(
         "batch-stale-target",
         json!({
-            "*":"allow", "bash":"ask", "external_directory_write":"deny"
+            "*":"allow", "bash":"ask", "external_write":"deny"
         }),
     )
     .await;
@@ -274,7 +274,7 @@ async fn permissions_are_rechecked_after_waiting_for_the_file_lock() {
     let (home, service, _, server) = fixture(
         "batch-file-queue",
         json!({
-            "*":"allow", "external_directory_write":"deny"
+            "*":"allow", "external_write":"deny"
         }),
     )
     .await;

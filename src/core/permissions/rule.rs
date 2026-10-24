@@ -220,12 +220,13 @@ pub fn order_deny_first(checks: Vec<Check>) -> Vec<Check> {
 }
 
 /// Scan the ruleset from the end and return the last matching rule, or a
-/// synthesized `ask` when nothing matches.
+/// synthesized `ask` when nothing matches. A literal value has no confirmed
+/// filesystem type, so directory-root grants are disabled here.
 pub fn evaluate(surface: &str, value: &str, rules: &[Rule], home: &Path) -> Rule {
     if let Some(rule) = rules
         .iter()
         .rev()
-        .find(|rule| rule_matches(rule, surface, value, home))
+        .find(|rule| rule_matches(rule, surface, value, home, false))
     {
         return rule.clone();
     }
@@ -241,21 +242,24 @@ pub fn evaluate(surface: &str, value: &str, rules: &[Rule], home: &Path) -> Rule
 /// Evaluate one access through several alternative names, preserving rule
 /// ordering across the whole set: the last rule matching **any** value wins and
 /// the reported value is the first one that rule matches.
+/// Directory-root read grants require a confirmed directory target; aliases
+/// alone cannot establish its filesystem type.
 pub fn evaluate_any_value(
     surface: &str,
     values: &[String],
     rules: &[Rule],
     home: &Path,
+    target_is_directory: bool,
 ) -> (Rule, String) {
     let fallback = values.first().cloned().unwrap_or_else(|| "*".to_string());
     if let Some(rule) = rules.iter().rev().find(|rule| {
         values
             .iter()
-            .any(|value| rule_matches(rule, surface, value, home))
+            .any(|value| rule_matches(rule, surface, value, home, target_is_directory))
     }) {
         let value = values
             .iter()
-            .find(|value| rule_matches(rule, surface, value, home))
+            .find(|value| rule_matches(rule, surface, value, home, target_is_directory))
             .cloned()
             .unwrap_or_else(|| fallback.clone());
         return (rule.clone(), value);
@@ -264,7 +268,13 @@ pub fn evaluate_any_value(
     (rule, fallback)
 }
 
-fn rule_matches(rule: &Rule, surface: &str, value: &str, home: &Path) -> bool {
+fn rule_matches(
+    rule: &Rule,
+    surface: &str,
+    value: &str,
+    home: &Path,
+    target_is_directory: bool,
+) -> bool {
     let is_pwsh_surface = surface.eq_ignore_ascii_case("pwsh");
     let surface_matches = pattern_matches(&rule.surface, surface, home)
         || (is_pwsh_surface && rule.surface.eq_ignore_ascii_case("pwsh"));
@@ -281,6 +291,10 @@ fn rule_matches(rule: &Rule, surface: &str, value: &str, home: &Path) -> bool {
         }
     } else if is_path_matching(surface, &rule.surface) {
         pattern_matches_path(&rule.pattern, value, home)
+            || (target_is_directory
+                && is_read_path_surface(surface)
+                && rule.state == State::Allow
+                && pattern_matches_path_dir_root(&rule.pattern, value, home))
     } else {
         pattern_matches(&rule.pattern, value, home)
     }
@@ -322,7 +336,13 @@ pub fn is_path_surface(surface: &str) -> bool {
         surface,
         "read" | "write" | "edit" | "path" | "external_directory"
     ) || surface.starts_with("path_")
-        || surface.starts_with("external_directory_")
+        || surface.starts_with("external_")
+}
+
+/// Whether a surface is a path-reading surface whose allow grants can cover
+/// the directory root of a `/*` wildcard pattern.
+fn is_read_path_surface(surface: &str) -> bool {
+    surface == "read" || surface.ends_with("_read")
 }
 
 fn is_path_matching(surface: &str, rule_surface: &str) -> bool {
@@ -334,6 +354,69 @@ fn is_path_matching(surface: &str, rule_surface: &str) -> bool {
         return false;
     }
     is_path_surface(surface) || is_path_surface(rule_surface)
+}
+
+/// Match the directory root of a path wildcard pattern ending in `/*`.
+///
+/// A path allow pattern like `this/is/example/path/*` matches `this/is/example/path`
+/// or `this/is/example/path/`. Sibling paths like `this/is/example/path-other`
+/// do not match.
+fn pattern_matches_path_dir_root(pattern: &str, value: &str, home: &Path) -> bool {
+    let expanded = expand_home(pattern, home);
+
+    #[cfg(windows)]
+    {
+        let p_stripped = strip_verbatim_prefix(&expanded);
+        let v_stripped = strip_verbatim_prefix(value);
+        let p_norm = p_stripped.replace('\\', "/");
+        let v_norm = v_stripped.replace('\\', "/");
+
+        let p_lower = p_norm.to_ascii_lowercase();
+        let v_lower = v_norm.to_ascii_lowercase();
+
+        let Some(root) = p_lower.strip_suffix("/*") else {
+            return false;
+        };
+        let pattern_root = if root.is_empty() {
+            "/"
+        } else {
+            root.trim_end_matches('/')
+        };
+
+        let value_trimmed = v_lower.trim_end_matches('/');
+        let v_target = if value_trimmed.is_empty() && v_lower.starts_with('/') {
+            "/"
+        } else {
+            value_trimmed
+        };
+
+        let p_chars: Vec<char> = pattern_root.chars().collect();
+        let v_chars: Vec<char> = v_target.chars().collect();
+        glob(&p_chars, &v_chars)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let Some(root) = expanded.strip_suffix("/*") else {
+            return false;
+        };
+        let pattern_root = if root.is_empty() {
+            "/"
+        } else {
+            root.trim_end_matches('/')
+        };
+
+        let value_trimmed = value.trim_end_matches('/');
+        let v_target = if value_trimmed.is_empty() && value.starts_with('/') {
+            "/"
+        } else {
+            value_trimmed
+        };
+
+        let p_chars: Vec<char> = pattern_root.chars().collect();
+        let v_chars: Vec<char> = v_target.chars().collect();
+        glob(&p_chars, &v_chars)
+    }
 }
 
 /// Path permission glob match: handles native/forward separators and Windows casing on Windows,
@@ -526,7 +609,7 @@ mod tests {
             "github:search".to_string(),
             "github".to_string(),
         ];
-        let (rule, value) = evaluate_any_value("mcp", &values, &rules, &home());
+        let (rule, value) = evaluate_any_value("mcp", &values, &rules, &home(), false);
         assert_eq!(rule.state, State::Deny);
         assert_eq!(value, "github:search");
     }
@@ -748,7 +831,7 @@ mod tests {
             Rule::new("read", "C:/project/*.secret", State::Deny),
             Rule::new("write", r"C:\project\*.log", State::Allow),
             Rule::new("path_write", "C:/project/sensitive/*", State::Deny),
-            Rule::new("external_directory_read", r"\\server\share\*", State::Deny),
+            Rule::new("external_read", r"\\server\share\*", State::Deny),
         ];
         assert_eq!(
             evaluate("read", r"C:\project\file.secret", &rules, &home()).state,
@@ -778,7 +861,7 @@ mod tests {
         );
         assert_eq!(
             evaluate(
-                "external_directory_read",
+                "external_read",
                 r"\\?\UNC\server\share\data.csv",
                 &rules,
                 &home()
@@ -839,6 +922,190 @@ mod tests {
         assert!(!pattern_matches_path("~/notes", "/home/user/notes", home));
         assert!(!pattern_matches_path("/HOME/*", "/home/file", home));
         assert!(!pattern_matches_path(r"/home/a\b", "/home/a/b", home));
+    }
+
+    fn evaluate_directory(surface: &str, value: &str, rules: &[Rule], home: &Path) -> Rule {
+        evaluate_any_value(surface, &[value.to_string()], rules, home, true).0
+    }
+
+    #[test]
+    fn path_wildcard_allow_matches_directory_root_for_reads_and_denies_siblings() {
+        let rules = vec![
+            Rule::new("read", "*", State::Ask),
+            Rule::new("read", "this/is/example/path/*", State::Allow),
+            Rule::new("path_read", "~/notes/*", State::Allow),
+            Rule::new("external_read", "/var/log/*", State::Allow),
+        ];
+
+        // Exact directory root matches for read surfaces
+        assert_eq!(
+            evaluate_directory("read", "this/is/example/path", &rules, &home()).state,
+            State::Allow
+        );
+        assert_eq!(
+            evaluate_directory("read", "this/is/example/path/", &rules, &home()).state,
+            State::Allow
+        );
+        assert_eq!(
+            evaluate("read", "this/is/example/path/child.txt", &rules, &home()).state,
+            State::Allow
+        );
+
+        // Home-expanded directory root matches
+        assert_eq!(
+            evaluate_directory("path_read", "/home/test/notes", &rules, &home()).state,
+            State::Allow
+        );
+        assert_eq!(
+            evaluate_directory("path_read", "/home/test/notes/", &rules, &home()).state,
+            State::Allow
+        );
+
+        // External read directory root matches
+        assert_eq!(
+            evaluate_directory("external_read", "/var/log", &rules, &home()).state,
+            State::Allow
+        );
+
+        // Sibling denial: siblings must NOT match directory-root allow
+        for sibling in [
+            "this/is/example/path-sibling",
+            "this/is/example/path_sibling",
+            "this/is/example/paths",
+            "this/is/example/path.txt",
+            "/home/test/notes-private",
+            "/home/test/notes_archive",
+            "/var/logs",
+        ] {
+            let surface = if sibling.starts_with("/home") {
+                "path_read"
+            } else if sibling.starts_with("/var") {
+                "external_read"
+            } else {
+                "read"
+            };
+            assert_eq!(
+                evaluate_directory(surface, sibling, &rules, &home()).state,
+                State::Ask,
+                "sibling '{sibling}' should not be allowed"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directory_root_read_grants_normalize_windows_paths() {
+        for (pattern, value) in [
+            (r"C:\Reference\*", "c:/reference"),
+            ("C:/Reference/*", r"\\?\C:\REFERENCE"),
+            (
+                r"\\server\share\reference\*",
+                r"\\?\UNC\SERVER\SHARE\reference",
+            ),
+        ] {
+            let rules = vec![Rule::new("external_read", pattern, State::Allow)];
+            assert_eq!(
+                evaluate_directory("external_read", value, &rules, &home()).state,
+                State::Allow
+            );
+            assert_eq!(
+                evaluate_directory(
+                    "external_read",
+                    &format!("{value}-sibling"),
+                    &rules,
+                    &home()
+                )
+                .state,
+                State::Ask
+            );
+        }
+    }
+
+    #[test]
+    fn path_wildcard_rule_order_determines_verdict() {
+        // Later deny wins over earlier directory-root allow
+        let deny_after_allow = vec![
+            Rule::new("read", "*", State::Ask),
+            Rule::new("read", "this/is/example/path/*", State::Allow),
+            Rule::new("read", "this/is/example/path", State::Deny),
+        ];
+        assert_eq!(
+            evaluate_directory("read", "this/is/example/path", &deny_after_allow, &home()).state,
+            State::Deny
+        );
+        // Children of the directory are still allowed by the wildcard
+        assert_eq!(
+            evaluate(
+                "read",
+                "this/is/example/path/child.txt",
+                &deny_after_allow,
+                &home()
+            )
+            .state,
+            State::Allow
+        );
+
+        // Later allow wins over earlier deny
+        let allow_after_deny = vec![
+            Rule::new("read", "*", State::Ask),
+            Rule::new("read", "this/is/example/path", State::Deny),
+            Rule::new("read", "this/is/example/path/*", State::Allow),
+        ];
+        assert_eq!(
+            evaluate_directory("read", "this/is/example/path", &allow_after_deny, &home()).state,
+            State::Allow
+        );
+    }
+
+    #[test]
+    fn path_wildcard_root_grants_require_confirmed_directory_type() {
+        for surface in ["read", "path_read", "external_read"] {
+            let rules = vec![Rule::new(surface, "src/*/*", State::Allow)];
+            let values = vec!["src/file".to_string()];
+            assert_eq!(
+                evaluate_any_value(surface, &values, &rules, &home(), false)
+                    .0
+                    .state,
+                State::Ask
+            );
+            assert_eq!(
+                evaluate_any_value(surface, &values, &rules, &home(), true)
+                    .0
+                    .state,
+                State::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn path_wildcard_does_not_expand_write_grants_or_command_globs() {
+        let rules = vec![
+            Rule::new("*", "*", State::Ask),
+            Rule::new("write", "this/is/example/path/*", State::Allow),
+            Rule::new("path_write", "this/is/example/path/*", State::Allow),
+            Rule::new("external_write", "/var/log/*", State::Allow),
+            Rule::new("bash", "rm /*", State::Allow),
+        ];
+
+        // Write surfaces must NOT match directory root from 'path/*' allow
+        assert_eq!(
+            evaluate_directory("write", "this/is/example/path", &rules, &home()).state,
+            State::Ask
+        );
+        assert_eq!(
+            evaluate_directory("path_write", "this/is/example/path", &rules, &home()).state,
+            State::Ask
+        );
+        assert_eq!(
+            evaluate_directory("external_write", "/var/log", &rules, &home()).state,
+            State::Ask
+        );
+
+        // Command globs on bash must NOT expand bare commands
+        assert_eq!(
+            evaluate_directory("bash", "rm", &rules, &home()).state,
+            State::Ask
+        );
     }
 
     #[cfg(windows)]

@@ -248,7 +248,7 @@ fn rule_highlighting_handles_wildcards_exact_matches_multiple_rules_and_other_su
         (vec!["bash: *"], "git commit -m test", "git commit -m test"),
         (vec!["bash"], "git commit -m test", "git commit -m test"),
         (vec!["*"], "git commit -m test", "git commit -m test"),
-        (vec!["external_directory_read: *"], "git commit -m test", ""),
+        (vec!["external_read: *"], "git commit -m test", ""),
         (vec!["bash: rm *"], "git commit -m test", ""),
         (vec!["bash: ?"], "git commit -m test", ""),
         (vec!["bash: echo 你好*"], "echo 你好世界", "echo 你好"),
@@ -518,14 +518,14 @@ fn sequential_surfaces_show_only_current_rules_and_reset_pending_confirmation() 
     let (tx, mut rx) = mpsc::channel(8);
     let mut initial = state(Some("external"));
     let request = initial.permission_request.as_mut().unwrap();
-    request.surface = Some("external_directory_read".into());
-    request.rules = vec!["external_directory_read: *".into()];
+    request.surface = Some("external_read".into());
+    request.rules = vec!["external_read: *".into()];
     let mut app = App::new(initial);
     app.editor.insert_str("preserved draft");
     let (buffer, _) = draw(&mut app, 100, 40);
     let output = text(&buffer);
-    assert!(output.contains("surface      : external_directory_read"));
-    assert!(output.contains("rule         : external_directory_read: *"));
+    assert!(output.contains("surface      : external_read"));
+    assert!(output.contains("rule         : external_read: *"));
     assert!(!output.contains("rule         : git commit *"));
     app.handle(key(KeyCode::Char('s')), &tx);
     app.handle(key(KeyCode::Enter), &tx);
@@ -545,7 +545,7 @@ fn sequential_surfaces_show_only_current_rules_and_reset_pending_confirmation() 
     let (buffer, _) = draw(&mut app, 100, 40);
     let output = text(&buffer);
     assert!(output.contains("rule         : git commit *"));
-    assert!(!output.contains("external_directory_read"));
+    assert!(!output.contains("external_read"));
     assert!(!output.contains("surface      : bash"));
     app.handle(key(KeyCode::Char('y')), &tx);
     assert!(rx.try_recv().is_err());

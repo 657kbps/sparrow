@@ -28,11 +28,18 @@ pub enum AttributedEffect {
     Unproven,
 }
 
+fn member_name(family: &str, suffix: &str) -> String {
+    match family {
+        "external_directory" => format!("external{suffix}"),
+        _ => format!("{family}{suffix}"),
+    }
+}
+
 /// The narrowest surface in `family` that an attributed effect names.
 pub fn surface_for_effect(family: &str, effect: AttributedEffect) -> String {
     match effect {
-        AttributedEffect::Proven(Effect::Read) => format!("{family}_read"),
-        AttributedEffect::Proven(Effect::Write) => format!("{family}_write"),
+        AttributedEffect::Proven(Effect::Read) => member_name(family, CAPABILITY_SUFFIXES[0]),
+        AttributedEffect::Proven(Effect::Write) => member_name(family, CAPABILITY_SUFFIXES[1]),
         AttributedEffect::Unproven => family.to_string(),
     }
 }
@@ -44,10 +51,10 @@ pub fn surface_for_effect(family: &str, effect: AttributedEffect) -> String {
 /// nothing and reaches the bare family, whose members fold most-restrictive.
 pub fn surface_for_tool(family: &str, tool: &str) -> String {
     if READ_ONLY_PATH_BEARING_TOOLS.contains(&tool) {
-        return format!("{family}_read");
+        return member_name(family, CAPABILITY_SUFFIXES[0]);
     }
     if tool == "write" {
-        return format!("{family}_write");
+        return member_name(family, CAPABILITY_SUFFIXES[1]);
     }
     family.to_string()
 }
@@ -59,7 +66,7 @@ pub fn family_members(surface: &str) -> Option<(String, String)> {
         return None;
     }
     let [read, write] = CAPABILITY_SUFFIXES;
-    Some((format!("{surface}{read}"), format!("{surface}{write}")))
+    Some((member_name(surface, read), member_name(surface, write)))
 }
 
 /// Whether a surface name is the read member of its family.
@@ -78,7 +85,11 @@ mod tests {
         assert_eq!(surface_for_tool("path", "edit"), "path");
         assert_eq!(
             surface_for_tool("external_directory", "read"),
-            "external_directory_read"
+            "external_read"
+        );
+        assert_eq!(
+            surface_for_tool("external_directory", "write"),
+            "external_write"
         );
         assert_eq!(
             surface_for_tool("external_directory", "mcp"),
@@ -92,16 +103,21 @@ mod tests {
             family_members("path"),
             Some(("path_read".to_string(), "path_write".to_string()))
         );
+        assert_eq!(
+            family_members("external_directory"),
+            Some(("external_read".to_string(), "external_write".to_string()))
+        );
         assert_eq!(family_members("read"), None);
         assert_eq!(family_members("path_write"), None);
+        assert_eq!(family_members("external_read"), None);
     }
 
     #[test]
     fn read_members_are_recognized() {
-        assert!(is_read_surface("external_directory_read"));
+        assert!(is_read_surface("external_read"));
         assert!(is_read_surface("path_read"));
         assert!(!is_read_surface("external_directory"));
-        assert!(!is_read_surface("external_directory_write"));
+        assert!(!is_read_surface("external_write"));
         assert!(!is_read_surface("read"));
     }
 }

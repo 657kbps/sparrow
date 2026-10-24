@@ -214,6 +214,12 @@ impl AccessPath {
         &self.canonical
     }
 
+    /// Confirm the resolved target is a directory, never an unresolved literal
+    /// relative to the process's own working directory.
+    pub fn is_directory(&self) -> bool {
+        !self.canonical.is_empty() && Path::new(&self.canonical).is_dir()
+    }
+
     /// The rule-matching values: lexical aliases ∪ canonical.
     pub fn values(&self) -> &[String] {
         &self.values
@@ -435,6 +441,16 @@ mod tests {
         let path = AccessPath::for_literal("relative.txt");
         assert_eq!(path.values(), ["relative.txt"]);
         assert!(path.boundary().is_empty());
+    }
+
+    #[test]
+    fn directory_type_requires_a_resolved_target() {
+        let root = tempfile::tempdir().unwrap();
+        let resolved = AccessPath::for_path(".", root.path(), None, &home());
+        assert!(resolved.is_directory());
+        assert!(!AccessPath::for_literal(".").is_directory());
+        assert!(!AccessPath::for_literal(&root.path().to_string_lossy()).is_directory());
+        assert!(!AccessPath::for_path("missing", root.path(), None, &home()).is_directory());
     }
 
     #[test]

@@ -74,14 +74,20 @@ impl Policy {
     }
 
     /// Evaluate one surface, folding a bare family over its directional members.
-    pub fn resolve(&self, tool: &str, surface: &str, values: &[String]) -> Check {
+    pub fn resolve(
+        &self,
+        tool: &str,
+        surface: &str,
+        values: &[String],
+        target_is_directory: bool,
+    ) -> Check {
         let rules = self.composed();
         if let Some((read, write)) = family_members(surface) {
-            let first = self.resolve_surface(tool, &read, values, &rules);
-            let second = self.resolve_surface(tool, &write, values, &rules);
+            let first = self.resolve_surface(tool, &read, values, &rules, target_is_directory);
+            let second = self.resolve_surface(tool, &write, values, &rules, target_is_directory);
             return most_restrictive([first, second]).expect("a family has two members");
         }
-        self.resolve_surface(tool, surface, values, &rules)
+        self.resolve_surface(tool, surface, values, &rules, target_is_directory)
     }
 
     fn resolve_surface(
@@ -90,8 +96,10 @@ impl Policy {
         surface: &str,
         values: &[String],
         rules: &[Rule],
+        target_is_directory: bool,
     ) -> Check {
-        let (rule, value) = evaluate_any_value(surface, values, rules, &self.home);
+        let (rule, value) =
+            evaluate_any_value(surface, values, rules, &self.home, target_is_directory);
         Check::from_rule(tool, surface, &rule, Some(value))
     }
 
@@ -115,7 +123,7 @@ impl Policy {
             let rules = self.composed();
             gates.push(resolve_command_check(&program, |command, spellings| {
                 let values = bash_values(command, spellings);
-                evaluate_any_value("bash", &values, &rules, &self.home).0
+                evaluate_any_value("bash", &values, &rules, &self.home, false).0
             }));
             return Ok(order_deny_first(gates));
         }
@@ -128,7 +136,7 @@ impl Policy {
                 &program,
                 |command, spellings| {
                     let values = pwsh_values(command, spellings);
-                    evaluate_any_value("pwsh", &values, &rules, &self.home).0
+                    evaluate_any_value("pwsh", &values, &rules, &self.home, false).0
                 },
             ));
             return Ok(order_deny_first(gates));
@@ -142,7 +150,7 @@ impl Policy {
             if let Some(check) = self.external_directory_gate(tool, &path, &access) {
                 gates.push(check);
             }
-            let mut check = self.resolve(tool, tool, access.values());
+            let mut check = self.resolve(tool, tool, access.values(), access.is_directory());
             // The skills default trusts the actual target, not a lexical alias.
             // Explicit config and session rules keep their normal precedence.
             if tool == "read"
@@ -153,9 +161,9 @@ impl Policy {
             }
             gates.push(check);
         } else if tool == "mcp" {
-            gates.push(self.resolve(tool, tool, &mcp_values(args, &self.mcp_servers)));
+            gates.push(self.resolve(tool, tool, &mcp_values(args, &self.mcp_servers), false));
         } else {
-            gates.push(self.resolve(tool, tool, &["*".to_string()]));
+            gates.push(self.resolve(tool, tool, &["*".to_string()], false));
         }
         Ok(order_deny_first(gates))
     }
@@ -163,7 +171,7 @@ impl Policy {
     /// The cross-cutting `path` gate for a tool's path argument.
     fn path_gate(&self, tool: &str, raw: &str, access: &AccessPath) -> Option<Check> {
         let surface = surface_for_tool("path", tool);
-        let mut check = self.resolve(tool, &surface, access.values());
+        let mut check = self.resolve(tool, &surface, access.values(), access.is_directory());
         if check.state == State::Allow {
             return None;
         }
@@ -187,7 +195,7 @@ impl Policy {
         if self.user_skill_read(&surface, access.boundary()) {
             return None;
         }
-        let mut check = self.resolve(tool, &surface, access.values());
+        let mut check = self.resolve(tool, &surface, access.values(), access.is_directory());
         check.value = Some(raw.to_string());
         Some(check)
     }
@@ -211,7 +219,12 @@ impl Policy {
                 if self.user_skill_read(&surface, access.path.boundary()) {
                     return None;
                 }
-                let check = self.resolve("bash", &surface, access.path.values());
+                let check = self.resolve(
+                    "bash",
+                    &surface,
+                    access.path.values(),
+                    access.path.is_directory(),
+                );
                 (check.state != State::Allow).then(|| (check, access.path.lexical().to_string()))
             })
             .collect();
@@ -236,7 +249,12 @@ impl Policy {
             .iter()
             .filter_map(|candidate| {
                 let surface = surface_for_effect("path", candidate.effect.effect);
-                let check = self.resolve("bash", &surface, candidate.path.values());
+                let check = self.resolve(
+                    "bash",
+                    &surface,
+                    candidate.path.values(),
+                    candidate.path.is_directory(),
+                );
                 // No explicit path rule matched - only the universal default
                 // fired - so the token is unrestricted.
                 check.pattern.as_ref()?;
@@ -539,9 +557,7 @@ mod tests {
             .gates("read", &json!({"path": note.to_string_lossy()}))
             .unwrap();
         assert!(
-            gates
-                .iter()
-                .any(|gate| gate.surface == "external_directory_read"),
+            gates.iter().any(|gate| gate.surface == "external_read"),
             "{gates:?}"
         );
     }
@@ -598,7 +614,7 @@ mod tests {
         assert!(
             gates
                 .iter()
-                .any(|gate| gate.surface == "external_directory_write" && gate.state == State::Ask),
+                .any(|gate| gate.surface == "external_write" && gate.state == State::Ask),
             "{gates:?}"
         );
     }
@@ -633,9 +649,7 @@ mod tests {
             .gates("read", &json!({"path": link.to_string_lossy()}))
             .unwrap();
         assert!(
-            gates
-                .iter()
-                .any(|gate| gate.surface == "external_directory_read"),
+            gates.iter().any(|gate| gate.surface == "external_read"),
             "{gates:?}"
         );
     }
@@ -753,11 +767,7 @@ mod tests {
         let gates = policy
             .gates("read", &json!({"path": outside_path.to_string_lossy()}))
             .unwrap();
-        assert!(
-            gates
-                .iter()
-                .any(|gate| gate.surface == "external_directory_read")
-        );
+        assert!(gates.iter().any(|gate| gate.surface == "external_read"));
     }
 
     #[test]
@@ -772,6 +782,162 @@ mod tests {
             .unwrap();
         assert_eq!(gates[0].state, State::Deny);
         assert_eq!(gates[0].pattern.as_deref(), Some("rm *"));
+    }
+
+    #[test]
+    fn path_wildcard_allow_allows_reading_directory_root_via_gates() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let p = policy(
+            json!({
+                "*": "ask",
+                "read": {
+                    "sub/*": "allow"
+                }
+            }),
+            root.path(),
+        );
+
+        // Reading sub directory directly is allowed
+        let gates = p.gates("read", &json!({"path": "sub"})).unwrap();
+        assert!(
+            gates.iter().all(|gate| gate.state == State::Allow),
+            "expected Allow for reading directory root, got: {gates:?}"
+        );
+
+        // Sibling directory remains Ask
+        let sibling = root.path().join("sub-sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling_gates = p.gates("read", &json!({"path": "sub-sibling"})).unwrap();
+        assert!(
+            sibling_gates.iter().any(|gate| gate.state == State::Ask),
+            "expected Ask for sibling directory, got: {sibling_gates:?}"
+        );
+    }
+
+    #[test]
+    fn directory_root_read_grants_require_an_existing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("workspace");
+        let src = root.path().join("src");
+        let directory = src.join("child");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let secret = src.join(".env");
+        let notes = root.path().join("notes");
+        let missing = root.path().join("missing");
+        std::fs::write(&secret, "secret").unwrap();
+        std::fs::write(&notes, "notes").unwrap();
+
+        for surface in ["read", "path_read", "external_read"] {
+            let p = policy(
+                json!({
+                    "*": "allow",
+                    (surface): {
+                        "*": "ask",
+                        (format!("{}/*/*", src.display())): "allow",
+                        (format!("{}/*", notes.display())): "allow",
+                        (format!("{}/*", missing.display())): "allow"
+                    }
+                }),
+                &cwd,
+            );
+            for target in [&secret, &notes, &missing] {
+                let gates = p.gates("read", &json!({"path": target})).unwrap();
+                assert!(
+                    gates
+                        .iter()
+                        .any(|gate| gate.surface == surface && gate.state == State::Ask),
+                    "{surface} must not grant a non-directory root {target:?}: {gates:?}"
+                );
+                if surface != "read" {
+                    let gates = p
+                        .gates(
+                            "bash",
+                            &json!({"command": format!("cat '{}'", target.display())}),
+                        )
+                        .unwrap();
+                    assert!(
+                        gates
+                            .iter()
+                            .any(|gate| gate.surface == surface && gate.state == State::Ask),
+                        "bash {surface} must not grant a non-directory root {target:?}: {gates:?}"
+                    );
+                }
+            }
+            let gates = p.gates("read", &json!({"path": directory})).unwrap();
+            assert!(
+                gates.iter().all(|gate| gate.state == State::Allow),
+                "{surface} should still allow the directory root: {gates:?}"
+            );
+            if surface != "read" {
+                let gates = p
+                    .gates(
+                        "bash",
+                        &json!({"command": format!("cat '{}'", directory.display())}),
+                    )
+                    .unwrap();
+                assert!(
+                    gates.iter().all(|gate| gate.state == State::Allow),
+                    "bash {surface} should still allow the directory root: {gates:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn directory_root_read_grants_recheck_target_type() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("sub");
+        std::fs::create_dir(&target).unwrap();
+        let p = policy(json!({"*": "ask", "read": {"sub/*": "allow"}}), root.path());
+        let args = json!({"path": "sub"});
+        assert!(
+            p.gates("read", &args)
+                .unwrap()
+                .iter()
+                .all(|gate| gate.state == State::Allow)
+        );
+
+        std::fs::remove_dir(&target).unwrap();
+        std::fs::write(&target, "now a file").unwrap();
+        assert!(
+            p.gates("read", &args)
+                .unwrap()
+                .iter()
+                .any(|gate| gate.state == State::Ask)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_root_read_grants_follow_symlink_target_type() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("directory");
+        let file = root.path().join("file");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(&file, "content").unwrap();
+        std::os::unix::fs::symlink(&directory, root.path().join("dir-link")).unwrap();
+        std::os::unix::fs::symlink(&file, root.path().join("file-link")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), root.path().join("broken-link"))
+            .unwrap();
+        let p = policy(
+            json!({"*": "ask", "read": {"dir-link/*": "allow", "file-link/*": "allow", "broken-link/*": "allow"}}),
+            root.path(),
+        );
+        let gates = p.gates("read", &json!({"path": "dir-link"})).unwrap();
+        assert!(
+            gates.iter().all(|gate| gate.state == State::Allow),
+            "{gates:?}"
+        );
+        for path in ["file-link", "broken-link"] {
+            let gates = p.gates("read", &json!({"path": path})).unwrap();
+            assert!(
+                gates.iter().any(|gate| gate.state == State::Ask),
+                "{path}: {gates:?}"
+            );
+        }
     }
 
     #[test]
@@ -1046,8 +1212,8 @@ mod tests {
         let p = policy(
             json!({
                 "*": "allow",
-                "external_directory_read": "allow",
-                "external_directory_write": "deny"
+                "external_read": "allow",
+                "external_write": "deny"
             }),
             cwd.path(),
         );
@@ -1065,7 +1231,7 @@ mod tests {
             );
         }
 
-        // 2. Output redirection to external file proves write -> blocked by external_directory_write
+        // 2. Output redirection to external file proves write -> blocked by external_write
         let write_redirects = [
             format!("command -v cargo > {}", outside_out.display()),
             format!(
@@ -1082,17 +1248,17 @@ mod tests {
                 "expected Deny for external write redirect '{cmd}', got: {gates:?}"
             );
             assert_eq!(
-                gates[0].surface, "external_directory_write",
-                "expected external_directory_write gate for '{cmd}', got: {gates:?}"
+                gates[0].surface, "external_write",
+                "expected external_write gate for '{cmd}', got: {gates:?}"
             );
         }
 
-        // 3. Conversely, if external_directory_read is denied, external operand query is blocked
+        // 3. Conversely, if external_read is denied, external operand query is blocked
         let strict_read_policy = policy(
             json!({
                 "*": "allow",
-                "external_directory_read": "deny",
-                "external_directory_write": "allow"
+                "external_read": "deny",
+                "external_write": "allow"
             }),
             cwd.path(),
         );
@@ -1103,7 +1269,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(gates[0].state, State::Deny);
-        assert_eq!(gates[0].surface, "external_directory_read");
+        assert_eq!(gates[0].surface, "external_read");
     }
 
     #[test]
