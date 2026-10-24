@@ -29,6 +29,9 @@ pub(super) struct TranscriptCache {
     dirty: bool,
     total: usize,
     viewport: usize,
+    /// Viewport height excluding temporary menu reservations, so menu open/close
+    /// and tab switching do not get mistaken for status band changes.
+    base_viewport: usize,
     width: u16,
     /// Relative completion labels must age even when no state update arrives.
     day: Option<chrono::NaiveDate>,
@@ -42,7 +45,7 @@ pub(super) struct TranscriptCache {
     /// rows back when it goes away; holding them blank keeps the visible messages in
     /// place instead of sliding them down, and new content fills them before the tail
     /// scrolls again.
-    slack: usize,
+    pub(super) slack: usize,
 }
 
 impl TranscriptCache {
@@ -57,15 +60,14 @@ impl TranscriptCache {
         state: &'a AgentState,
         diagnostics: &'a [LocalMessage],
         transient: impl IntoIterator<Item = &'a LocalMessage>,
-        area: Rect,
-        band_rows: u16,
+        viewport: Viewport,
         scroll: &mut usize,
     ) {
         self.update_content(
             state,
             diagnostics,
             transient,
-            Viewport { area, band_rows },
+            viewport,
             scroll,
             super::display::now_ms(),
         );
@@ -77,7 +79,11 @@ impl TranscriptCache {
             state,
             &[],
             None,
-            Viewport { area, band_rows: 0 },
+            Viewport {
+                area,
+                band_rows: 0,
+                menu_rows: 0,
+            },
             scroll,
             now,
         );
@@ -92,8 +98,13 @@ impl TranscriptCache {
         scroll: &mut usize,
         now: u64,
     ) {
-        let Viewport { area, band_rows } = viewport;
+        let Viewport {
+            area,
+            band_rows,
+            menu_rows,
+        } = viewport;
         let height = usize::from(area.height);
+        let base = height.saturating_add(usize::from(menu_rows));
         let same = self.session == state.session_id;
         if !same {
             self.blocks.clear();
@@ -138,10 +149,12 @@ impl TranscriptCache {
             // Rows the band hands back stay blank below the conversation: sliding the
             // messages down for a layout change would move everything the user reads.
             // Growth spends the slack first, so the tail still follows without a jump.
+            // Menu open/close and tab switching adjust visible height without changing
+            // the base transcript budget, so temporary chrome deltas do not create slack.
             self.slack = self
                 .slack
-                .saturating_add(height.saturating_sub(self.viewport))
-                .saturating_sub(self.viewport.saturating_sub(height))
+                .saturating_add(base.saturating_sub(self.base_viewport))
+                .saturating_sub(self.base_viewport.saturating_sub(base))
                 .saturating_sub(total.saturating_sub(self.total));
         } else {
             self.slack = 0;
@@ -159,6 +172,7 @@ impl TranscriptCache {
         self.session.clone_from(&state.session_id);
         self.total = total;
         self.viewport = height;
+        self.base_viewport = base;
         self.width = width;
         self.day = day;
     }
@@ -359,12 +373,24 @@ impl TranscriptCache {
     }
 }
 
-/// The rows a frame draws the conversation into, and the rows the status band may hand
-/// back to it once the band goes away.
+/// The rows a frame draws the conversation into, the rows the status band may hand
+/// back to it once the band goes away, and the rows reserved by temporary menu chrome.
 #[derive(Clone, Copy)]
-struct Viewport {
-    area: Rect,
-    band_rows: u16,
+pub(super) struct Viewport {
+    pub(super) area: Rect,
+    pub(super) band_rows: u16,
+    pub(super) menu_rows: u16,
+}
+
+#[cfg(test)]
+impl Viewport {
+    fn new(area: Rect, band_rows: u16, menu_rows: u16) -> Self {
+        Self {
+            area,
+            band_rows,
+            menu_rows,
+        }
+    }
 }
 
 /// Most rows the conversation may rest above the viewport bottom. Its last row stays on

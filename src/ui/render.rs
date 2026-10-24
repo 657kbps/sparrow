@@ -133,8 +133,11 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
                 .iter()
                 .chain(app.pending_message.iter())
                 .filter(|_| app.viewed_task.is_none()),
-            transcript,
-            resting,
+            super::transcript::Viewport {
+                area: transcript,
+                band_rows: resting,
+                menu_rows: 0,
+            },
             &mut app.scroll_from_bottom,
         );
         let (wraps, blocks) = app.cache.draw(frame, transcript, app.scroll_from_bottom);
@@ -226,8 +229,11 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             .iter()
             .chain(app.pending_message.iter())
             .filter(|_| app.viewed_task.is_none()),
-        layout.transcript,
-        resting,
+        super::transcript::Viewport {
+            area: layout.transcript,
+            band_rows: resting,
+            menu_rows: extra + blend,
+        },
         &mut app.scroll_from_bottom,
     );
     let (wraps, blocks) = app
