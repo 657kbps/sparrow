@@ -87,11 +87,7 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
         ]
     );
     let menu_row = text.lines().position(|line| line.contains("/new")).unwrap();
-    // The wordmark of a new session keeps its own rows above the menu and the input.
-    assert_eq!(
-        app.message_area.height,
-        18 - super::logo::height(true, 80, 18)
-    );
+    assert_eq!(app.message_area.height, 18);
     assert!(menu_row >= usize::from(super::logo::HEIGHT));
     assert!(menu_row < usize::from(app.message_area.bottom()));
     assert!(menu_row > usize::from(super::slash::popup(&app).y));

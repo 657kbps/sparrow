@@ -4,7 +4,7 @@ use super::{
 };
 use ratatui::{
     Frame,
-    layout::{Margin, Rect},
+    layout::Rect,
     style::{Color, Style},
     text::{Line, Span},
     widgets::Paragraph,
@@ -32,8 +32,8 @@ const MATRIX: [&str; 8] = [
 ];
 
 /// Columns and rows of the drawn wordmark: one half block cell per design unit.
-const WIDTH: u16 = (MATRIX[0].len() / 2) as u16;
-const ROWS: usize = MATRIX.len().div_ceil(2);
+pub(super) const WIDTH: u16 = (MATRIX[0].len() / 2) as u16;
+pub(super) const ROWS: usize = MATRIX.len().div_ceil(2);
 
 /// Half blocks paint one color per half cell, so two design rows fit in one cell.
 const UPPER: char = '▀';
@@ -41,37 +41,35 @@ const LOWER: char = '▄';
 /// Both halves share one color, which a single full block paints without the background.
 const FULL: char = '█';
 
-/// Empty row between the top of the terminal and the wordmark.
-const TOP_PADDING: u16 = 1;
+/// Rows the drawn wordmark occupies.
+pub(super) const HEIGHT: u16 = ROWS as u16;
 
-/// Rows the band above the transcript occupies: the empty row above the wordmark, the wordmark
-/// itself and the empty row that separates it from the transcript.
-pub(super) const HEIGHT: u16 = TOP_PADDING + ROWS as u16 + 1;
-
-/// Rows reserved above the transcript, or zero when the wordmark is hidden or cannot fit.
-///
-/// A terminal too narrow for the whole wordmark keeps the transcript instead of a cut-off
-/// logo, and the transcript always keeps at least one row for its own content.
-pub(super) fn height(visible: bool, width: u16, rows: u16) -> u16 {
-    let fits = width >= WIDTH + HORIZONTAL_PADDING * 2 && rows > HEIGHT;
-    if visible && fits { HEIGHT } else { 0 }
+/// Position and size of the wordmark centered vertically between the display area top and the
+/// input box top, and horizontally in the entire width, or empty when hidden or cannot fit.
+pub(super) fn area(visible: bool, bounds: Rect) -> Rect {
+    let fits = bounds.width >= WIDTH + HORIZONTAL_PADDING * 2 && bounds.height >= HEIGHT;
+    if visible && fits {
+        let x = bounds.x + (bounds.width.saturating_sub(WIDTH)) / 2;
+        let y = bounds.y + (bounds.height.saturating_sub(HEIGHT)) / 2;
+        Rect::new(x, y, WIDTH, HEIGHT)
+    } else {
+        Rect::default()
+    }
 }
 
 /// Draw the wordmark across `area`.
 pub(super) fn draw(frame: &mut Frame, area: Rect) {
+    if area.width < WIDTH || area.height < HEIGHT {
+        return;
+    }
     let lines: Vec<Line<'static>> = (0..ROWS)
         .map(|index| line(MATRIX[index * 2], MATRIX.get(index * 2 + 1).copied()))
         .collect();
-    // The band keeps an empty row above the wordmark, clear of the top of the terminal.
-    let area = Rect::new(
-        area.x,
-        area.y.saturating_add(TOP_PADDING),
-        area.width,
-        area.height.saturating_sub(TOP_PADDING),
-    );
+    let x = area.x + (area.width.saturating_sub(WIDTH)) / 2;
+    let y = area.y + (area.height.saturating_sub(HEIGHT)) / 2;
     frame.render_widget(
         Paragraph::new(lines).style(Theme::text()),
-        area.inner(Margin::new(HORIZONTAL_PADDING, 0)),
+        Rect::new(x, y, WIDTH, HEIGHT),
     );
 }
 

@@ -689,11 +689,7 @@ fn editor_has_full_row_padding_and_status_keeps_half_height_padding() {
     let text = screen(&terminal);
     assert!(text.lines().nth(19).unwrap().contains("DRAFT"));
     assert!(text.lines().nth(21).unwrap().contains("0.0%/272K"));
-    // The new session keeps the top rows for the wordmark, above the transcript.
-    assert_eq!(
-        app.message_area.height,
-        18 - super::logo::height(true, 80, 18)
-    );
+    assert_eq!(app.message_area.height, 18);
     for y in [18, 20] {
         assert!(text.lines().nth(usize::from(y)).unwrap().trim().is_empty());
         for x in 0..80 {
@@ -734,10 +730,7 @@ fn collapsed_pastes_show_a_marker_on_a_single_editor_row() {
     assert!(text.contains("[paste #1 +12 lines]"));
     assert!(!text.contains("line 11"));
     // The marker keeps the editor one row high instead of growing it by the pasted lines.
-    assert_eq!(
-        app.message_area.height,
-        18 - super::logo::height(true, 80, 18)
-    );
+    assert_eq!(app.message_area.height, 18);
 }
 
 #[test]

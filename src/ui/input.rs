@@ -46,15 +46,11 @@ impl InputLayout {
             Constraint::Length(padding),
         ])
         .split(panel);
-        let header_height = super::logo::height(welcome, area.width, top_height);
+        let top_bounds = Rect::new(area.x, area.y, area.width, top_height);
+        let header = super::logo::area(welcome, top_bounds);
         Self {
-            transcript: Rect::new(
-                area.x,
-                area.y.saturating_add(header_height),
-                area.width,
-                top_height.saturating_sub(header_height),
-            ),
-            header: Rect::new(area.x, area.y, area.width, header_height),
+            transcript: top_bounds,
+            header,
             panel,
             editor: parts[1],
             status: parts[3].inner(Margin::new(HORIZONTAL_PADDING, 0)),
