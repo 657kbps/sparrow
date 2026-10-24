@@ -25,7 +25,7 @@ fn kind(name: &str) -> acp::ToolKind {
     match name {
         "read" => acp::ToolKind::Read,
         "write" | "edit" => acp::ToolKind::Edit,
-        "bash" => acp::ToolKind::Execute,
+        "bash" | "pwsh" => acp::ToolKind::Execute,
         _ => acp::ToolKind::Other,
     }
 }
@@ -265,6 +265,11 @@ mod tests {
                 "bash",
                 r#"{"command":"cat .sparrow/skills/pdf-tools/SKILL.md"}"#,
             ),
+            (
+                "pwsh-shell",
+                "pwsh",
+                r#"{"command":"Get-Content .sparrow/skills/pdf-tools/SKILL.md"}"#,
+            ),
         ] {
             message.calls.push(crate::core::session::ToolCall {
                 id: id.into(),
@@ -288,5 +293,9 @@ mod tests {
         assert_eq!(skill["kind"], "read");
         assert_eq!(call("file")["title"], "read");
         assert_eq!(call("shell")["title"], "bash");
+        assert_eq!(call("shell")["kind"], "execute");
+        assert_eq!(call("pwsh-shell")["title"], "pwsh");
+        assert_eq!(call("pwsh-shell")["name"], "pwsh");
+        assert_eq!(call("pwsh-shell")["kind"], "execute");
     }
 }

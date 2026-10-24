@@ -81,6 +81,7 @@ impl CandidateMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::render_test::edge_symbol;
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
@@ -105,7 +106,7 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer();
         for x in 2..14 {
-            assert_eq!(buffer[(x, 1)].symbol(), "▄");
+            assert_eq!(buffer[(x, 1)].symbol(), edge_symbol("▄"));
             assert_eq!(buffer[(x, 1)].fg, Theme::panel().bg.unwrap());
             assert_eq!(buffer[(x, 1)].bg, Theme::text().bg.unwrap());
             assert_eq!(buffer[(x, 2)].bg, Theme::panel().bg.unwrap());

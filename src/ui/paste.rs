@@ -143,24 +143,60 @@ fn read_clipboard() -> Result<Paste> {
                 .map_err(anyhow::Error::from_boxed)
         },
         || clipboard.get_text().map_err(anyhow::Error::from_boxed),
-        Path::new("/tmp"),
+        &std::env::temp_dir(),
     )
 }
 
 fn format_extension(format: &str) -> Option<&'static str> {
-    // Linux uses MIME types; macOS advertises pasteboard UTIs.
+    // Linux uses MIME types; macOS advertises pasteboard UTIs; Windows registers format names.
     match format {
-        "image/png" | "public.png" => Some("png"),
-        "image/jpeg" | "image/jpg" | "public.jpeg" => Some("jpg"),
-        "image/gif" | "com.compuserve.gif" => Some("gif"),
-        "image/webp" | "org.webmproject.webp" => Some("webp"),
+        "image/png" | "public.png" | "PNG" | "png" => Some("png"),
+        "image/jpeg" | "image/jpg" | "public.jpeg" | "JFIF" | "jfif" | "JPEG" | "jpeg" | "JPG"
+        | "jpg" => Some("jpg"),
+        "image/gif" | "com.compuserve.gif" | "GIF" | "gif" => Some("gif"),
+        "image/webp" | "org.webmproject.webp" | "WEBP" | "webp" => Some("webp"),
         "image/bmp" | "image/x-bmp" | "image/x-ms-bmp" | "com.microsoft.bmp" => Some("bmp"),
-        _ => None,
+        _ => {
+            if format.eq_ignore_ascii_case("image/png")
+                || format.eq_ignore_ascii_case("public.png")
+                || format.eq_ignore_ascii_case("png")
+            {
+                Some("png")
+            } else if format.eq_ignore_ascii_case("image/jpeg")
+                || format.eq_ignore_ascii_case("image/jpg")
+                || format.eq_ignore_ascii_case("public.jpeg")
+                || format.eq_ignore_ascii_case("jfif")
+                || format.eq_ignore_ascii_case("jpeg")
+                || format.eq_ignore_ascii_case("jpg")
+            {
+                Some("jpg")
+            } else if format.eq_ignore_ascii_case("image/gif")
+                || format.eq_ignore_ascii_case("com.compuserve.gif")
+                || format.eq_ignore_ascii_case("gif")
+            {
+                Some("gif")
+            } else if format.eq_ignore_ascii_case("image/webp")
+                || format.eq_ignore_ascii_case("org.webmproject.webp")
+                || format.eq_ignore_ascii_case("webp")
+            {
+                Some("webp")
+            } else if format.eq_ignore_ascii_case("image/bmp")
+                || format.eq_ignore_ascii_case("image/x-bmp")
+                || format.eq_ignore_ascii_case("image/x-ms-bmp")
+                || format.eq_ignore_ascii_case("com.microsoft.bmp")
+            {
+                Some("bmp")
+            } else {
+                None
+            }
+        }
     }
 }
 
 fn is_image_format(format: &str) -> bool {
-    format.starts_with("image/")
+    format
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
         || format_extension(format).is_some()
         || matches!(
             format,
@@ -181,7 +217,25 @@ fn is_image_format(format: &str) -> bool {
                 | "com.truevision.tga-image"
                 | "com.ilm.openexr-image"
                 | "com.adobe.photoshop-image"
+                | "CF_DIB"
+                | "CF_DIBV5"
+                | "CF_BITMAP"
+                | "CF_TIFF"
+                | "CF_ENHMETAFILE"
+                | "CF_METAFILEPICT"
+                | "DeviceIndependentBitmap"
+                | "Bitmap"
+                | "DIB"
         )
+        || format.eq_ignore_ascii_case("cf_dib")
+        || format.eq_ignore_ascii_case("cf_dibv5")
+        || format.eq_ignore_ascii_case("cf_bitmap")
+        || format.eq_ignore_ascii_case("cf_tiff")
+        || format.eq_ignore_ascii_case("cf_enhmetafile")
+        || format.eq_ignore_ascii_case("cf_metafilepict")
+        || format.eq_ignore_ascii_case("deviceindependentbitmap")
+        || format.eq_ignore_ascii_case("bitmap")
+        || format.eq_ignore_ascii_case("dib")
 }
 
 fn contents(
@@ -214,6 +268,37 @@ fn contents(
         .context("Cannot read clipboard text")
 }
 
+fn cleanup_failed_image(path: &Path, extension: &str) {
+    #[cfg(unix)]
+    {
+        if let Ok(home) = crate::paths::home() {
+            let trash = home.join(".local/share/Trash/files");
+            if std::fs::create_dir_all(&trash).is_ok() {
+                let destination = trash.join(format!(
+                    "sparrow-image-{}.{extension}",
+                    uuid::Uuid::new_v4()
+                ));
+                if std::fs::rename(path, &destination).is_ok() {
+                    return;
+                }
+                // /tmp and home can be on different filesystems.
+                if std::process::Command::new("mv")
+                    .arg("-n")
+                    .arg(path)
+                    .arg(&destination)
+                    .status()
+                    .is_ok_and(|status| status.success())
+                {
+                    return;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = extension;
+    let _ = std::fs::remove_file(path);
+}
+
 fn save_image(bytes: &[u8], extension: &str, directory: &Path) -> Result<PathBuf> {
     let seed = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
     let mut random = StdRng::seed_from_u64(seed);
@@ -234,24 +319,8 @@ fn save_image(bytes: &[u8], extension: &str, directory: &Path) -> Result<PathBuf
             Ok(mut file) => {
                 let written = file.write_all(bytes);
                 drop(file);
-                if written.is_err()
-                    && let Some(home) = dirs::home_dir()
-                {
-                    let trash = home.join(".local/share/Trash/files");
-                    if std::fs::create_dir_all(&trash).is_ok() {
-                        let destination = trash.join(format!(
-                            "sparrow-image-{}.{extension}",
-                            uuid::Uuid::new_v4()
-                        ));
-                        if std::fs::rename(&path, &destination).is_err() {
-                            // /tmp and home can be on different filesystems.
-                            let _ = std::process::Command::new("mv")
-                                .arg("-n")
-                                .arg(&path)
-                                .arg(&destination)
-                                .output();
-                        }
-                    }
+                if written.is_err() {
+                    cleanup_failed_image(&path, extension);
                 }
                 written.with_context(|| {
                     format!("Cannot save clipboard image to {}", path.display())
@@ -427,6 +496,169 @@ mod tests {
         );
         assert!(save_image(b"data", "png", &directory.path().join("missing")).is_err());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn windows_registered_image_formats_are_recognized() {
+        let directory = tempfile::tempdir().unwrap();
+        for (format, extension, header) in [
+            ("PNG", "png", b"\x89PNG\r\n\x1a\n".as_slice()),
+            ("png", "png", b"\x89PNG\r\n\x1a\n".as_slice()),
+            ("JFIF", "jpg", b"\xff\xd8\xff\xdb".as_slice()),
+            ("jfif", "jpg", b"\xff\xd8\xff\xdb".as_slice()),
+            ("JPEG", "jpg", b"\xff\xd8\xff\xdb".as_slice()),
+            ("JPG", "jpg", b"\xff\xd8\xff\xdb".as_slice()),
+            ("GIF", "gif", b"GIF89a".as_slice()),
+            ("gif", "gif", b"GIF89a".as_slice()),
+            ("WEBP", "webp", b"RIFF\x24\x00\x00\x00WEBP".as_slice()),
+            ("webp", "webp", b"RIFF\x24\x00\x00\x00WEBP".as_slice()),
+        ] {
+            let bytes = [header, b"windows registered image payload".as_slice()].concat();
+            let path = PathBuf::from(text(contents(
+                &[format.into()],
+                |requested| {
+                    assert_eq!(requested, format);
+                    Ok(bytes.clone())
+                },
+                || panic!("image takes priority"),
+                directory.path(),
+            )));
+            assert_eq!(path.extension().unwrap(), extension);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn raw_dib_and_cf_bitmap_are_not_treated_as_bmp() {
+        let directory = tempfile::tempdir().unwrap();
+
+        // 1. Raw DIB and CF_BITMAP formats alone return UnsupportedImage, never falling back to text
+        for raw_format in [
+            "CF_DIB",
+            "CF_DIBV5",
+            "CF_BITMAP",
+            "DeviceIndependentBitmap",
+            "Bitmap",
+            "DIB",
+            "cf_dib",
+            "cf_bitmap",
+        ] {
+            assert!(matches!(
+                contents(
+                    &[raw_format.into(), "CF_UNICODETEXT".into()],
+                    |_| panic!("raw DIB/CF_BITMAP buffers must not be fetched as encoded image"),
+                    || panic!("unsupported raw image formats must not fall back to text"),
+                    directory.path(),
+                )
+                .unwrap(),
+                Paste::UnsupportedImage
+            ));
+        }
+
+        // 2. When CF_DIB comes before PNG in formats, PNG is selected and saved
+        let png_bytes = [
+            b"\x89PNG\r\n\x1a\n".as_slice(),
+            b"valid png bytes".as_slice(),
+        ]
+        .concat();
+        let path = PathBuf::from(text(contents(
+            &["CF_DIB".into(), "CF_BITMAP".into(), "PNG".into()],
+            |requested| {
+                assert_eq!(requested, "PNG");
+                Ok(png_bytes.clone())
+            },
+            || panic!("image takes priority"),
+            directory.path(),
+        )));
+        assert_eq!(path.extension().unwrap(), "png");
+        assert_eq!(std::fs::read(&path).unwrap(), png_bytes);
+
+        // 3. Raw DIB bytes provided under an image format fail infer (no BM header) and return UnsupportedImage
+        let raw_dib = [
+            &[
+                0x28u8, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+            ][..],
+            &[0x01, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00][..],
+            &[0u8; 64][..],
+        ]
+        .concat();
+        assert!(matches!(
+            contents(
+                &["image/bmp".into()],
+                |_| Ok(raw_dib),
+                || panic!("do not fall back to text"),
+                directory.path(),
+            )
+            .unwrap(),
+            Paste::UnsupportedImage
+        ));
+
+        // 4. format_extension directly rejects DIB / CF_BITMAP formats, but is_image_format recognizes them
+        for raw_format in [
+            "CF_DIB",
+            "CF_DIBV5",
+            "CF_BITMAP",
+            "DeviceIndependentBitmap",
+            "Bitmap",
+            "DIB",
+            "cf_dib",
+            "cf_bitmap",
+        ] {
+            assert_eq!(format_extension(raw_format), None);
+            assert!(is_image_format(raw_format));
+        }
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn windows_text_clipboard_formats_paste_text() {
+        let directory = tempfile::tempdir().unwrap();
+        for text_format in ["CF_UNICODETEXT", "CF_TEXT", "CF_OEMTEXT"] {
+            let result = contents(
+                &[text_format.into(), "CF_LOCALE".into()],
+                |_| panic!("not an image"),
+                || Ok("windows pasted text".into()),
+                directory.path(),
+            );
+            assert_eq!(text(result), "windows pasted text");
+        }
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn contents_saves_supported_image_to_native_temp_dir() {
+        let temp_dir = std::env::temp_dir();
+        let bytes = b"\x89PNG\r\n\x1a\nvalid png payload".to_vec();
+        let result = contents(
+            &["PNG".into()],
+            |_| Ok(bytes.clone()),
+            || panic!("text should not be called"),
+            &temp_dir,
+        );
+        let path_str = text(result);
+        let path = PathBuf::from(&path_str);
+        assert!(path.exists());
+        assert_eq!(path.parent(), Some(temp_dir.as_path()));
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("png"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_image_cleanup_removes_file_without_deleting_unrelated_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let unrelated = directory.path().join("unrelated.txt");
+        std::fs::write(&unrelated, b"do not delete").unwrap();
+
+        let failed_file = directory.path().join("image-failed-temp.png");
+        std::fs::write(&failed_file, b"incomplete bytes").unwrap();
+        assert!(failed_file.exists());
+
+        cleanup_failed_image(&failed_file, "png");
+
+        assert!(!failed_file.exists());
+        assert!(unrelated.exists());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"do not delete");
     }
 
     #[cfg(unix)]

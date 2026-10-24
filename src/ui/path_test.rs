@@ -247,6 +247,23 @@ fn short_paths_ignore_horizontal_scrolling_and_keep_the_branch_adjacent() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_directory_row_and_copy_hide_verbatim_prefix_without_changing_cwd() {
+    let mut app = app();
+    app.state.cwd = r"\\?\Z:\Sparrow UI\project".into();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(
+        directory_row(&terminal, 23).trim_end(),
+        r" Z:\Sparrow UI\project"
+    );
+    assert_eq!(app.full_path(), r"Z:\Sparrow UI\project");
+    assert_eq!(app.state.cwd, r"\\?\Z:\Sparrow UI\project");
+}
+
 #[test]
 fn changing_directory_resets_the_path_scroll() {
     let mut app = app();

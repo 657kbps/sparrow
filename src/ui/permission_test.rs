@@ -192,6 +192,45 @@ fn command_highlighting_marks_rule_literals_and_only_the_matching_shell_node() {
 }
 
 #[test]
+fn pwsh_permission_extracts_command_and_highlights_rules_without_tree_sitter() {
+    let mut app = App::new(state(None));
+    app.state.permission_request = Some(
+        serde_json::from_value(json!({
+            "id": "pwsh-1",
+            "tool": "pwsh",
+            "input": "{\"command\": \"Get-ChildItem -Recurse\"}",
+            "rules": ["pwsh: Get-ChildItem *"],
+            "command": "Get-ChildItem -Recurse",
+            "fullCommand": "Get-ChildItem -Recurse"
+        }))
+        .unwrap(),
+    );
+    let (buffer, _) = draw(&mut app, 140, 40);
+    assert_eq!(warning_text(&buffer, "command      :"), "Get-ChildItem");
+    assert_eq!(warning_text(&buffer, "full command :"), "Get-ChildItem");
+    assert_eq!(warning_text(&buffer, "rule         :"), "Get-ChildItem *");
+    let full_text = text(&buffer);
+    assert!(full_text.contains("tool         : pwsh"));
+    assert!(full_text.contains("Yes, allow pwsh \"Get-ChildItem *\" for this session"));
+
+    // Also test extraction fallback from raw JSON input when command/fullCommand are absent
+    let mut app2 = App::new(state(None));
+    app2.state.permission_request = Some(
+        serde_json::from_value(json!({
+            "id": "pwsh-2",
+            "tool": "pwsh",
+            "input": "{\"command\": \"Get-Service\"}",
+            "rules": ["pwsh: Get-Service"]
+        }))
+        .unwrap(),
+    );
+    let (buffer2, _) = draw(&mut app2, 140, 40);
+    assert_eq!(warning_text(&buffer2, "command      :"), "Get-Service");
+    assert_eq!(warning_text(&buffer2, "full command :"), "Get-Service");
+    assert!(text(&buffer2).contains("command      : Get-Service"));
+}
+
+#[test]
 fn rule_highlighting_handles_wildcards_exact_matches_multiple_rules_and_other_surfaces() {
     for (rules, command, expected) in [
         (vec!["bash: git commit *"], "git commit", "git commit"),
@@ -213,9 +252,19 @@ fn rule_highlighting_handles_wildcards_exact_matches_multiple_rules_and_other_su
         (vec!["bash: rm *"], "git commit -m test", ""),
         (vec!["bash: ?"], "git commit -m test", ""),
         (vec!["bash: echo 你好*"], "echo 你好世界", "echo 你好"),
+        (
+            vec!["pwsh: Get-Process *"],
+            "Get-Process -Name sparrow",
+            "Get-Process",
+        ),
+        (vec!["pwsh: *"], "Get-Service", "Get-Service"),
+        (vec!["pwsh"], "Get-Service", "Get-Service"),
     ] {
         let mut app = App::new(state(Some("one")));
         let request = app.state.permission_request.as_mut().unwrap();
+        if rules[0].starts_with("pwsh") {
+            request.tool = "pwsh".into();
+        }
         request.rules = rules.iter().map(|rule| (*rule).to_owned()).collect();
         request.command = Some(command.into());
         request.full_command = Some(command.into());

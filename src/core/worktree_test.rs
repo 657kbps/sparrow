@@ -10,6 +10,16 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+async fn git_test_slot() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    if !cfg!(windows) {
+        return None;
+    }
+    // Bound Git-heavy test cases, not operations within a case: the race tests
+    // still run both services concurrently. Other test modules remain parallel.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    Some(SLOTS.acquire().await.unwrap())
+}
+
 fn git(cwd: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .current_dir(cwd)
@@ -46,6 +56,7 @@ async fn repo_fixture(
     unused.close().await.unwrap();
     let repo = home.path().join("repo");
     repository(&repo);
+    let repo = std::fs::canonicalize(&repo).unwrap_or(repo);
     let service = Service::new(home.path().into(), repo.clone()).unwrap();
     initialize(&service).await;
     (home, repo, service, mock, server)
@@ -58,17 +69,31 @@ async fn prompt(service: &Service, text: &str) {
     wait_idle(service).await;
 }
 async fn saved(home: &Path, owner: &Path) -> Session {
-    Store::new(home, owner).load(None).await.unwrap().unwrap()
+    let owner = std::fs::canonicalize(owner).unwrap_or_else(|_| owner.to_path_buf());
+    Store::new(home, &owner).load(None).await.unwrap().unwrap()
 }
-async fn requested(mock: &MockState) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while mock.count.load(Ordering::Relaxed) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
+async fn requested(mock: &MockState, service: &Service, minimum: usize) {
+    let mut requests = mock.request_events.subscribe();
+    // This is a deadlock watchdog, not a latency assertion. Real Git preflight
+    // must finish before a request can arrive, especially under Windows CI load.
+    let reached = tokio::time::timeout(
+        Duration::from_secs(30),
+        requests.wait_for(|received| *received >= minimum),
+    )
     .await
-    .unwrap();
+    .is_ok_and(|result| result.is_ok());
+    if !reached {
+        let current = state(service).await;
+        panic!(
+            "expected at least {minimum} model requests, received {}; busy={}, error={:?}, items={:?}",
+            mock.count.load(Ordering::Relaxed),
+            current.busy,
+            current.error,
+            current.items
+        );
+    }
 }
+#[cfg(unix)]
 async fn exists(path: &Path) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while !path.exists() {
@@ -137,6 +162,7 @@ fn command_boundaries_normalization_and_suffixes() {
 
 #[tokio::test]
 async fn descendant_branch_conflicts_use_suffixes_for_loose_and_packed_refs() {
+    let _git_slot = git_test_slot().await;
     for packed in [false, true] {
         let (home, repo, service, _, server) = repo_fixture("worktree").await;
         git(&repo, &["branch", "modify-title-style/topic"]);
@@ -162,6 +188,7 @@ async fn descendant_branch_conflicts_use_suffixes_for_loose_and_packed_refs() {
 
 #[tokio::test]
 async fn descendant_branch_races_are_confirmed_without_retrying_other_git_errors() {
+    let _git_slot = git_test_slot().await;
     let home = tempfile::tempdir().unwrap();
     let repo = home.path().join("repo");
     repository(&repo);
@@ -212,6 +239,7 @@ async fn descendant_branch_races_are_confirmed_without_retrying_other_git_errors
 
 #[tokio::test]
 async fn successful_switch_preserves_dirty_original_and_uses_new_tools_and_history() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, mock, server) = repo_fixture("worktree-tool").await;
     let baseline = git(&repo, &["rev-parse", "HEAD"]);
     std::fs::write(repo.join("tracked.txt"), "staged").unwrap();
@@ -229,7 +257,9 @@ async fn successful_switch_preserves_dirty_original_and_uses_new_tools_and_histo
     assert_eq!(state.session_id, id);
     let target = PathBuf::from(&state.cwd);
     assert_ne!(target, repo);
-    assert!(target.starts_with(home.path().join(".local/share/sparrow/worktrees")));
+    let expected_worktrees =
+        std::fs::canonicalize(home.path().join(".local/share/sparrow/worktrees")).unwrap();
+    assert!(target.starts_with(&expected_worktrees));
     assert_eq!(target.file_name().unwrap(), "modify-title-style");
     assert_eq!(
         git(&target, &["branch", "--show-current"]),
@@ -287,6 +317,7 @@ async fn successful_switch_preserves_dirty_original_and_uses_new_tools_and_histo
 
 #[tokio::test]
 async fn successful_switch_refreshes_project_prompts_and_preserves_user_prompts() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, _, server) = repo_fixture("worktree").await;
     let project_prompts = repo.join(".sparrow/prompts");
     let user_prompts = home.path().join(".config/sparrow/prompts");
@@ -358,6 +389,7 @@ async fn successful_switch_refreshes_project_prompts_and_preserves_user_prompts(
 
 #[tokio::test]
 async fn successful_switch_refreshes_project_skills_and_preserves_user_skills() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, _, server) = repo_fixture("worktree").await;
     let project_skills = repo.join(".sparrow/skills");
     let user_skills = home.path().join(".config/sparrow/skills");
@@ -431,10 +463,14 @@ async fn successful_switch_refreshes_project_skills_and_preserves_user_skills() 
         .unwrap()
         .text
         .clone();
+    let expected_skill_dir = Path::new(&switched.cwd)
+        .join(".sparrow")
+        .join("skills")
+        .join("review");
     assert!(
         text.contains(&format!(
-            "Skill directory: {}/.sparrow/skills/review",
-            switched.cwd
+            "Skill directory: {}",
+            expected_skill_dir.display()
         )),
         "{text}"
     );
@@ -445,6 +481,7 @@ async fn successful_switch_refreshes_project_skills_and_preserves_user_skills() 
 
 #[tokio::test]
 async fn failed_switch_keeps_the_original_prompt_catalog() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, _, server) = repo_fixture("worktree-invalid").await;
     let project_prompts = repo.join(".sparrow/prompts");
     std::fs::create_dir_all(&project_prompts).unwrap();
@@ -467,6 +504,7 @@ async fn failed_switch_keeps_the_original_prompt_catalog() {
 
 #[tokio::test]
 async fn repeated_switches_share_one_store_resume_actual_branch_and_new_uses_current_directory() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, _, server) = repo_fixture("worktree").await;
     prompt(&service, "/worktree first task").await;
     let first = PathBuf::from(state(&service).await.cwd);
@@ -554,6 +592,7 @@ async fn repeated_switches_share_one_store_resume_actual_branch_and_new_uses_cur
 #[tokio::test]
 async fn local_failures_and_empty_description_never_call_a_model_and_notice_only_sessions_restore()
 {
+    let _git_slot = git_test_slot().await;
     let (home, service, mock, server) = fixture("worktree", json!({"*":"allow"})).await;
     for input in ["/worktree", "/worktree \n\t"] {
         assert!(
@@ -591,6 +630,7 @@ async fn local_failures_and_empty_description_never_call_a_model_and_notice_only
     let empty = home.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
     git(&empty, &["init"]);
+    let empty = std::fs::canonicalize(&empty).unwrap_or(empty);
     let service = Service::new(home.path().into(), empty.clone()).unwrap();
     initialize(&service).await;
     prompt(&service, input).await;
@@ -603,6 +643,7 @@ async fn local_failures_and_empty_description_never_call_a_model_and_notice_only
 
 #[tokio::test]
 async fn invalid_name_and_main_model_failure_have_distinct_commit_boundaries() {
+    let _git_slot = git_test_slot().await;
     for mode in ["worktree-invalid", "worktree-main-error"] {
         let (home, repo, service, mock, server) = repo_fixture(mode).await;
         prompt(&service, "/worktree title task").await;
@@ -635,6 +676,7 @@ async fn invalid_name_and_main_model_failure_have_distinct_commit_boundaries() {
 
 #[tokio::test]
 async fn rejected_branch_names_are_retried_with_the_error_before_failing() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, mock, server) = repo_fixture("worktree-retry").await;
     prompt(&service, "/worktree title task").await;
     let state = state(&service).await;
@@ -663,6 +705,7 @@ async fn rejected_branch_names_are_retried_with_the_error_before_failing() {
 
 #[tokio::test]
 async fn a_successful_creation_drops_superseded_failure_notices() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, mock, server) = repo_fixture("worktree-fail-twice-then-create").await;
     let mut app = crate::ui::App::new(state(&service).await);
     let missing = service
@@ -762,6 +805,7 @@ async fn a_successful_creation_drops_superseded_failure_notices() {
 
 #[tokio::test]
 async fn empty_branch_outputs_are_corrected_once_with_an_accurate_error() {
+    let _git_slot = git_test_slot().await;
     for mode in ["worktree-empty-retry", "worktree-empty"] {
         let (home, repo, service, mock, server) = repo_fixture(mode).await;
         prompt(&service, "/worktree title task").await;
@@ -800,6 +844,7 @@ async fn empty_branch_outputs_are_corrected_once_with_an_accurate_error() {
 
 #[tokio::test]
 async fn branch_transport_failures_are_not_guided_retries() {
+    let _git_slot = git_test_slot().await;
     let (_home, repo, service, mock, server) = repo_fixture("worktree-http-error").await;
     prompt(&service, "/worktree title task").await;
     let current = state(&service).await;
@@ -813,6 +858,7 @@ async fn branch_transport_failures_are_not_guided_retries() {
 
 #[tokio::test]
 async fn correction_shares_the_deadline_but_gets_at_least_half_the_budget() {
+    let _git_slot = git_test_slot().await;
     for (mode, succeeds) in [
         ("worktree-retry-floor", true),
         ("worktree-retry-budget", false),
@@ -847,18 +893,13 @@ async fn correction_shares_the_deadline_but_gets_at_least_half_the_budget() {
 
 #[tokio::test]
 async fn cancellation_during_correction_does_not_create_a_worktree() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, mock, server) = repo_fixture("worktree-retry-cancel").await;
     service
         .call("agent.prompt", json!({"text":"/worktree title task"}))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while mock.count.load(Ordering::Relaxed) < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    requested(&mock, &service, 2).await;
     tokio::time::timeout(
         Duration::from_secs(1),
         service.call("agent.cancel", json!({})),
@@ -880,6 +921,7 @@ async fn cancellation_during_correction_does_not_create_a_worktree() {
 
 #[tokio::test]
 async fn successful_creation_clears_preparation_notices_but_keeps_conversation_history() {
+    let _git_slot = git_test_slot().await;
     for established in [false, true] {
         let mode = if established {
             "worktree"
@@ -978,13 +1020,14 @@ async fn successful_creation_clears_preparation_notices_but_keeps_conversation_h
 
 #[tokio::test]
 async fn cancellation_and_interrupted_recovery_keep_input_without_user_history() {
-    let (home, repo, service, mock, server) = repo_fixture("slow").await;
+    let _git_slot = git_test_slot().await;
+    let (home, repo, service, mock, server) = repo_fixture("worktree-gated").await;
     let input = "/worktree title task";
     service
         .call("agent.prompt", json!({"text":input}))
         .await
         .unwrap();
-    requested(&mock).await;
+    requested(&mock, &service, 1).await;
     for method in [
         "session.new",
         "session.resume",
@@ -1038,10 +1081,12 @@ async fn cancellation_and_interrupted_recovery_keep_input_without_user_history()
 
 #[tokio::test]
 async fn filesystem_conflicts_use_random_suffixes_and_pin_head_in_subdirectory() {
-    let (home, repo, unused, mock, server) = repo_fixture("worktree-delayed").await;
+    let _git_slot = git_test_slot().await;
+    let (home, repo, unused, mock, server) = repo_fixture("worktree-gated").await;
     unused.close().await.unwrap();
     let subdir = repo.join("subdir");
     std::fs::create_dir(&subdir).unwrap();
+    let subdir = std::fs::canonicalize(&subdir).unwrap_or(subdir);
     let service = Service::new(home.path().into(), subdir.clone()).unwrap();
     initialize(&service).await;
     let plan = worktree::preflight(home.path(), &subdir, &CancellationToken::new())
@@ -1052,10 +1097,12 @@ async fn filesystem_conflicts_use_random_suffixes_and_pin_head_in_subdirectory()
         .call("agent.prompt", json!({"text":"/worktree title task"}))
         .await
         .unwrap();
-    requested(&mock).await;
+    requested(&mock, &service, 1).await;
     std::fs::write(repo.join("tracked.txt"), "new HEAD").unwrap();
     git(&repo, &["add", "tracked.txt"]);
     git(&repo, &["commit", "-m", "external change"]);
+    // The model cannot release creation until the external HEAD change is done.
+    mock.branch_responses.add_permits(1);
     wait_idle(&service).await;
     let target = PathBuf::from(state(&service).await.cwd);
     assert_random_branch(
@@ -1078,6 +1125,7 @@ async fn filesystem_conflicts_use_random_suffixes_and_pin_head_in_subdirectory()
 
 #[tokio::test]
 async fn destination_outside_workspaces_and_repository_identity_checks() {
+    let _git_slot = git_test_slot().await;
     let home = tempfile::tempdir().unwrap();
     let first = home.path().join("one/repo");
     let second = home.path().join("two/repo");
@@ -1117,6 +1165,7 @@ async fn destination_outside_workspaces_and_repository_identity_checks() {
 
 #[tokio::test]
 async fn missing_or_replaced_worktree_preserves_history_blocks_tasks_and_allows_new() {
+    let _git_slot = git_test_slot().await;
     let (_home, repo, service, mock, server) = repo_fixture("worktree").await;
     prompt(&service, "/worktree title task").await;
     let state_before = state(&service).await;
@@ -1160,6 +1209,7 @@ fn hook(repo: &Path, script: &str) {
 #[cfg(unix)]
 #[tokio::test]
 async fn cancel_git_kills_and_waits_for_hooks_and_retains_residuals() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, _, server) = repo_fixture("worktree").await;
     let started = home.path().join("hook-started");
     let late = home.path().join("hook-late");
@@ -1199,7 +1249,7 @@ async fn cancel_git_kills_and_waits_for_hooks_and_retains_residuals() {
 #[cfg(unix)]
 #[tokio::test]
 async fn final_save_failure_keeps_old_directory_and_retained_worktree() {
-    use sha2::{Digest, Sha256};
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, mock, server) = repo_fixture("worktree").await;
     let prompts = repo.join(".sparrow/prompts");
     std::fs::create_dir_all(&prompts).unwrap();
@@ -1222,12 +1272,7 @@ async fn final_save_failure_keeps_old_directory_and_retained_worktree() {
         .unwrap();
     exists(&started).await;
     let id = state(&service).await.session_id;
-    let hash = format!("{:x}", Sha256::digest(repo.to_string_lossy().as_bytes()));
-    let snapshot = home
-        .path()
-        .join(".local/share/sparrow/sessions")
-        .join(&hash[..24])
-        .join(format!("{id}.jsonl"));
+    let snapshot = Store::new(home.path(), &repo).snapshot_path_for_test(&id);
     std::fs::rename(&snapshot, snapshot.with_extension("backup")).unwrap();
     std::fs::create_dir(&snapshot).unwrap();
     std::fs::write(&release, "release").unwrap();
@@ -1253,7 +1298,8 @@ async fn final_save_failure_keeps_old_directory_and_retained_worktree() {
 
 #[tokio::test]
 async fn concurrent_creations_use_distinct_names_and_share_the_catalog() {
-    let (home, repo, first, _, server) = repo_fixture("worktree-delayed").await;
+    let _git_slot = git_test_slot().await;
+    let (home, repo, first, mock, server) = repo_fixture("worktree-gated").await;
     let second = Service::new(home.path().into(), repo.clone()).unwrap();
     initialize(&second).await;
     let (a, b) = tokio::join!(
@@ -1262,6 +1308,9 @@ async fn concurrent_creations_use_distinct_names_and_share_the_catalog() {
     );
     a.unwrap();
     b.unwrap();
+    // Both services must pin their baseline before either gets a branch name.
+    requested(&mock, &first, 2).await;
+    mock.branch_responses.add_permits(2);
     tokio::join!(wait_idle(&first), wait_idle(&second));
     let a = state(&first).await;
     let b = state(&second).await;
@@ -1307,17 +1356,12 @@ async fn concurrent_creations_use_distinct_names_and_share_the_catalog() {
 
 #[tokio::test]
 async fn retired_sessions_are_rejected_without_rewriting_ownership_or_history() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, _, server) = repo_fixture("worktree").await;
     prompt(&service, "legacy task").await;
     let old = saved(home.path(), &repo).await;
     let timestamp = old.last_activity_at();
-    use sha2::{Digest, Sha256};
-    let hash = format!("{:x}", Sha256::digest(repo.to_string_lossy().as_bytes()));
-    let path = home
-        .path()
-        .join(".local/share/sparrow/sessions")
-        .join(&hash[..24])
-        .join(format!("{}.jsonl", old.id));
+    let path = Store::new(home.path(), &repo).snapshot_path_for_test(&old.id);
     // A session saved before ownership tracking carries no owner in either line.
     let header = json!({
         "formatVersion":1,
@@ -1354,13 +1398,15 @@ async fn retired_sessions_are_rejected_without_rewriting_ownership_or_history() 
 
 #[tokio::test]
 async fn changed_worktree_identity_remains_read_only_even_when_started_from_that_directory() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, _, server) = repo_fixture("worktree").await;
     prompt(&service, "/worktree title task").await;
     let before = state(&service).await;
     let target = PathBuf::from(&before.cwd);
     let git_dir = git(&target, &["rev-parse", "--absolute-git-dir"]);
+    let git_dir = std::fs::canonicalize(&git_dir).unwrap_or_else(|_| PathBuf::from(&git_dir));
     std::fs::write(
-        Path::new(&git_dir).join("sparrow-identity"),
+        git_dir.join("sparrow-identity"),
         uuid::Uuid::new_v4().to_string(),
     )
     .unwrap();
@@ -1389,6 +1435,7 @@ async fn changed_worktree_identity_remains_read_only_even_when_started_from_that
 
 #[tokio::test]
 async fn cancelled_snapshot_commit_does_not_replace_the_original_session() {
+    let _git_slot = git_test_slot().await;
     let home = tempfile::tempdir().unwrap();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();
     let mut original = Session::new(
@@ -1411,6 +1458,7 @@ async fn cancelled_snapshot_commit_does_not_replace_the_original_session() {
 
 #[tokio::test]
 async fn auxiliary_branch_model_does_not_change_main_selection_and_timeout_is_a_creation_failure() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, mock, server) = repo_fixture("worktree").await;
     let settings = home.path().join(".config/sparrow");
     let mut models: Value =
@@ -1477,6 +1525,7 @@ async fn auxiliary_branch_model_does_not_change_main_selection_and_timeout_is_a_
 #[tokio::test]
 async fn environment_preparation_failure_does_not_commit_switch_and_initial_save_failure_does_not_start_git()
  {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, mock, server) = repo_fixture("worktree").await;
     // Commit invalid project instructions but keep usable instructions in the original working tree.
     std::fs::rename(repo.join("AGENTS.md"), repo.join("original-agents.backup")).unwrap();
@@ -1534,7 +1583,8 @@ async fn wait_permission_or_idle(
     // changed().await is not lost. Permission and idle must use the same snapshot.
     let mut changes = service.subscribe();
     let mut last_state = "no snapshot received".to_owned();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    let budget = Duration::from_secs(if cfg!(windows) { 15 } else { 3 });
+    tokio::time::timeout(budget, async {
         loop {
             let current = state(service).await;
             last_state = format!(
@@ -1570,6 +1620,7 @@ async fn wait_permission_or_idle(
 
 #[tokio::test]
 async fn temporary_permission_grants_are_cleared_on_switch() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, _, server) = repo_fixture("worktree-permission").await;
     let path = home.path().join(".config/sparrow/config.json");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1651,6 +1702,7 @@ async fn permission_or_idle_waits_for_busy_to_idle_transition_without_sleep() {
 #[cfg(unix)]
 #[tokio::test]
 async fn worktree_switch_refreshes_mcp_prompt_catalog_without_rewriting_history() {
+    let _git_slot = git_test_slot().await;
     let (home, repo, service, mock, server) = repo_fixture("worktree").await;
     let config_path = home.path().join(".config/sparrow/mcp.json");
     tokio::fs::write(
@@ -1701,8 +1753,10 @@ async fn worktree_switch_refreshes_mcp_prompt_catalog_without_rewriting_history(
     let _ = server.await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn switching_replaces_stdio_mcp_connections_with_relative_and_absolute_cwds() {
+    let _git_slot = git_test_slot().await;
     use crate::protocol::McpStatus;
     let (home, repo, service, _, server) = repo_fixture("worktree").await;
     std::fs::create_dir(repo.join("environment")).unwrap();
@@ -1823,6 +1877,7 @@ done
 
 #[tokio::test]
 async fn branch_request_truncates_long_input_and_includes_trailing_prompt() {
+    let _git_slot = git_test_slot().await;
     let (_home, _repo, service, mock, server) = repo_fixture("worktree").await;
     let long_req = format!("/worktree 任务需求：{}", "详细长指令".repeat(200));
     prompt(&service, &long_req).await;

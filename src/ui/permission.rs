@@ -209,7 +209,7 @@ fn details(request: &PermissionRequest) -> Text<'static> {
             Theme::on(Role::Warning, Role::Input),
         ),
     ]));
-    if request.tool == "bash" {
+    if request.tool == "bash" || request.tool == "pwsh" {
         let parsed = serde_json::from_str::<serde_json::Value>(&request.input).ok();
         let original = parsed
             .as_ref()
@@ -220,7 +220,12 @@ fn details(request: &PermissionRequest) -> Text<'static> {
         let full = request.full_command.as_deref().unwrap_or(original);
         let ranges = rule_ranges(request, command);
         lines.extend(command_lines("command      : ", command, &ranges));
-        let full_ranges = command_occurrences(full, command)
+        let offsets = if request.tool == "bash" {
+            command_occurrences(full, command)
+        } else {
+            plain_command_occurrences(full, command)
+        };
+        let full_ranges = offsets
             .into_iter()
             .flat_map(|offset| {
                 ranges
@@ -246,10 +251,12 @@ fn details(request: &PermissionRequest) -> Text<'static> {
 fn rule_ranges(request: &PermissionRequest, command: &str) -> Vec<std::ops::Range<usize>> {
     let mut ranges = Vec::new();
     for rule in &request.rules {
-        if rule == "*" || rule == "bash" || request.session_scope == PermissionScope::Request {
+        if rule == "*" || rule == &request.tool || request.session_scope == PermissionScope::Request
+        {
             return std::iter::once(0..command.len()).collect();
         }
-        let Some(pattern) = rule.strip_prefix("bash: ") else {
+        let prefix = format!("{}: ", request.tool);
+        let Some(pattern) = rule.strip_prefix(&prefix) else {
             continue;
         };
         let pattern = pattern
@@ -315,6 +322,16 @@ fn command_occurrences(full: &str, command: &str) -> Vec<usize> {
         nodes.extend(node.named_children(&mut cursor));
     }
     offsets
+}
+
+/// Conservative plain command offset finder without tree-sitter AST parsing.
+fn plain_command_occurrences(full: &str, command: &str) -> Vec<usize> {
+    if full == command {
+        return vec![0];
+    }
+    full.match_indices(command)
+        .map(|(offset, _)| offset)
+        .collect()
 }
 
 fn command_lines(

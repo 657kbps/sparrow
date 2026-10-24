@@ -29,7 +29,8 @@ fn click(app: &mut super::App, x: u16, y: u16) {
 #[test]
 fn completed_tool_titles_share_colors_padding_and_capitalization_in_every_state() {
     for (name, title, marker) in [
-        ("bash", "Bash", "$"),
+        ("bash", "Shell", "$"),
+        ("pwsh", "Shell", "$"),
         ("read", "Read", "%"),
         ("write", "Write", "!"),
         ("edit", "Edit", "&"),
@@ -165,18 +166,18 @@ fn unfinished_tools_are_not_clickable_and_completed_tools_keep_expansion_until_a
         terminal
             .draw(|frame| render::render(frame, &mut app))
             .unwrap();
-        assert!(screen(&terminal).contains("Bash git log"));
+        assert!(screen(&terminal).contains("Shell git log"));
         assert!(!screen(&terminal).contains("RESULT"));
-        assert!(!screen(&terminal).contains("$ Bash"));
+        assert!(!screen(&terminal).contains("$ Shell"));
         if status == "pending" {
-            assert!(screen(&terminal).contains("~ Bash git log"));
+            assert!(screen(&terminal).contains("~ Shell git log"));
         }
     }
     app.state.items[0].status = Some("success".into());
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("$ Bash git log"));
+    assert!(screen(&terminal).contains("$ Shell git log"));
     click(&mut app, 4, 0);
     terminal
         .draw(|frame| render::render(frame, &mut app))
@@ -188,14 +189,14 @@ fn unfinished_tools_are_not_clickable_and_completed_tools_keep_expansion_until_a
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("- Bash git log"));
+    assert!(screen(&terminal).contains("- Shell git log"));
     assert!(screen(&terminal).contains("UPDATE"));
     next.session_id = "new".into();
     app.update(Update::State(next));
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("$ Bash git log"));
+    assert!(screen(&terminal).contains("$ Shell git log"));
     assert!(!screen(&terminal).contains("UPDATE"));
 }
 
@@ -218,7 +219,7 @@ fn expanding_a_tool_keeps_its_name_row_while_the_details_unfold_below() {
     let before = screen(&terminal);
     let name_row = before
         .lines()
-        .position(|line| line.contains("$ Bash git log"))
+        .position(|line| line.contains("$ Shell git log"))
         .unwrap();
     click(&mut app, 4, name_row as u16);
     terminal
@@ -231,7 +232,7 @@ fn expanding_a_tool_keeps_its_name_row_while_the_details_unfold_below() {
             .lines()
             .nth(name_row)
             .unwrap()
-            .contains("- Bash git log")
+            .contains("- Shell git log")
     );
     assert!(after.lines().nth(name_row + 1).unwrap().contains("╷"));
     assert!(after.lines().nth(name_row + 2).unwrap().contains("OUT"));
@@ -245,7 +246,7 @@ fn expanding_a_tool_keeps_its_name_row_while_the_details_unfold_below() {
             .lines()
             .nth(name_row)
             .unwrap()
-            .contains("$ Bash git log")
+            .contains("$ Shell git log")
     );
 }
 
@@ -270,7 +271,7 @@ fn expanded_results_are_plain_text_and_can_scroll_through_all_rows() {
         .unwrap();
     // The details unfold below the name, which keeps its row on screen.
     let text = screen(&terminal);
-    assert!(text.lines().next().unwrap().contains("- Bash git log"));
+    assert!(text.lines().next().unwrap().contains("- Shell git log"));
     assert!(text.contains("row-000 **literal** `code`"));
     assert!(!text.contains("row-099"));
     assert_eq!(text.matches('╷').count(), 1);
@@ -284,12 +285,12 @@ fn expanded_results_are_plain_text_and_can_scroll_through_all_rows() {
     assert!(!screen(&terminal).contains('╷'));
     assert!(!screen(&terminal).contains('╵'));
     assert_eq!(terminal.backend().buffer()[(2, 0)].symbol(), "│");
-    assert!(!screen(&terminal).contains("- Bash"));
+    assert!(!screen(&terminal).contains("- Shell"));
     click(&mut app, 5, 3);
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("$ Bash git log"));
+    assert!(screen(&terminal).contains("$ Shell git log"));
     assert!(!screen(&terminal).contains("row-"));
     click(&mut app, 4, 0);
     terminal
@@ -299,7 +300,7 @@ fn expanded_results_are_plain_text_and_can_scroll_through_all_rows() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("- Bash git log"));
+    assert!(screen(&terminal).contains("- Shell git log"));
     assert!(screen(&terminal).contains("row-000 **literal** `code`"));
     assert!(!screen(&terminal).contains("row-099"));
     assert_eq!(terminal.backend().buffer()[(2, 1)].symbol(), "╷");
@@ -309,7 +310,7 @@ fn expanded_results_are_plain_text_and_can_scroll_through_all_rows() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("$ Bash git log"));
+    assert!(screen(&terminal).contains("$ Shell git log"));
     assert!(!screen(&terminal).contains("row-000"));
 }
 

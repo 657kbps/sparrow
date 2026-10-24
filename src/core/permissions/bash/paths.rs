@@ -662,7 +662,7 @@ mod tests {
             paths
                 .external
                 .iter()
-                .any(|entry| entry.path.lexical().contains("/etc/passwd")),
+                .any(|entry| Path::new(entry.path.lexical()).ends_with("etc/passwd")),
             "{:?}",
             paths.external
         );
@@ -719,11 +719,11 @@ mod tests {
             paths
                 .external
                 .iter()
-                .any(|entry| entry.path.lexical().ends_with("../x")
-                    || entry.path.lexical().ends_with("/x"))
+                .any(|entry| Path::new(entry.path.lexical()).ends_with("x"))
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn safe_devices_are_never_external() {
         let root = tempfile::tempdir().unwrap();

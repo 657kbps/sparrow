@@ -1,4 +1,5 @@
 use super::palette::{Palette, Rgb};
+#[cfg(any(unix, test))]
 use std::io::{self, Write};
 
 const ANSI_COLORS: usize = 16;
@@ -12,7 +13,7 @@ fn component(value: &str) -> Option<u8> {
     Some((f64::from(number) * 255.0 / f64::from(maximum)).round() as u8)
 }
 
-fn rgb(value: &str) -> Option<Rgb> {
+pub(super) fn rgb(value: &str) -> Option<Rgb> {
     if let Some(hex) = value.strip_prefix('#') {
         if hex.len() != 6 || !hex.is_ascii() {
             return None;
@@ -34,6 +35,7 @@ fn rgb(value: &str) -> Option<Rgb> {
     ])
 }
 
+#[cfg(any(unix, test))]
 fn request(tmux: bool) -> String {
     let mut query = String::from("\x1b]10;?\x07\x1b]11;?\x07");
     // Query only the user-customizable ANSI colors. Do not
@@ -48,6 +50,7 @@ fn request(tmux: bool) -> String {
     query
 }
 
+#[cfg(any(unix, test))]
 pub(super) fn send(writer: &mut impl Write, tmux: bool) -> io::Result<()> {
     // Use the normal output writer, not a /dev/tty descriptor opened with
     // O_NONBLOCK: write_all does not retry WouldBlock after a partial write.

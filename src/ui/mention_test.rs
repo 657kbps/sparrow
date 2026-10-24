@@ -66,8 +66,9 @@ fn menu_shown(app: &mut App) -> bool {
     let terminal = draw(app);
     let popup = super::mention::popup(app);
     !popup.is_empty()
-        && (popup.x..popup.right())
-            .any(|x| terminal.backend().buffer()[(x, popup.y)].symbol() != " ")
+        && (popup.y..popup.bottom()).any(|y| {
+            (popup.x..popup.right()).any(|x| terminal.backend().buffer()[(x, y)].symbol() != " ")
+        })
 }
 
 /// The trimmed popup rows: the leaf name column and the muted parent folder.

@@ -168,6 +168,7 @@ impl Service {
             worktree::outside_workspaces(&cwd, &path, cancel).await?;
             self.checkpoint_worktree(&repo.baseline, Some((&branch, &path)))
                 .await?;
+            let git_path = worktree::git_path_argument(&path)?;
             let output = worktree::git(
                 &cwd,
                 &[
@@ -176,7 +177,7 @@ impl Service {
                     "--no-track",
                     "-b",
                     &branch,
-                    path.to_str().context("Worktree path is not UTF-8")?,
+                    &git_path,
                     &repo.baseline,
                 ],
                 cancel,

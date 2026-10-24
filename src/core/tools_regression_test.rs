@@ -57,8 +57,8 @@ fn tool_validation_rejects_invalid_arguments_before_execution() {
             "edit",
             json!({"path":"file","edits":[{"oldText":"","newText":"data"}]}),
         ),
-        ("bash", json!({"command":"true","timeout":"60"})),
-        ("bash", json!({"command":"true","unexpected":true})),
+        (SHELL_TOOL, json!({"command":"true","timeout":"60"})),
+        (SHELL_TOOL, json!({"command":"true","unexpected":true})),
         ("unknown", json!({})),
     ] {
         assert!(validate(name, &args).is_err(), "{name}: {args}");
@@ -199,6 +199,7 @@ async fn read_images_respects_model_capabilities_and_preserves_payload() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn bash_cancellation_works_with_open_and_closed_output_pipes() {
     for close_pipes in [false, true] {

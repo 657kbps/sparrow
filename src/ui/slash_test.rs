@@ -1,4 +1,7 @@
-use super::{Action, App, Command, Screen, Update, render, render_test::app};
+use super::{
+    Action, App, Command, Screen, Update, render,
+    render_test::{app, edge_symbol},
+};
 use crate::protocol::PromptCommand;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
@@ -37,8 +40,9 @@ fn menu_shown(app: &mut App) -> bool {
     let terminal = draw(app);
     let popup = super::slash::popup(app);
     !popup.is_empty()
-        && (popup.x..popup.right())
-            .any(|x| terminal.backend().buffer()[(x, popup.y)].symbol() != " ")
+        && (popup.y..popup.bottom()).any(|y| {
+            (popup.x..popup.right()).any(|x| terminal.backend().buffer()[(x, y)].symbol() != " ")
+        })
 }
 
 #[test]
@@ -584,7 +588,7 @@ fn menu_top_padding_uses_lower_half_blocks_without_covering_rows_in_tiny_windows
             if height > 1 {
                 for x in 0..width {
                     let cell = &buffer[(x, 0)];
-                    assert_eq!(cell.symbol(), "▄");
+                    assert_eq!(cell.symbol(), edge_symbol("▄"));
                     assert_eq!(cell.fg, super::theme::Theme::panel().bg.unwrap());
                     assert_eq!(cell.bg, super::theme::Theme::text().bg.unwrap());
                 }

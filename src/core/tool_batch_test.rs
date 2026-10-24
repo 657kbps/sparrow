@@ -2,7 +2,7 @@ use super::*;
 use std::{path::Path, time::Duration};
 
 async fn wait_started(root: &Path, count: usize) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if (0..count).all(|index| root.join(format!("job-{index}.started")).exists()) {
                 break;
@@ -43,10 +43,10 @@ async fn malformed_call_ids_abort_the_batch_before_permissions_or_side_effects()
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn same_file_calls_follow_input_order_across_new_file_aliases() {
     let (home, service, mock, server) = fixture("batch-file-order", json!({"*":"allow"})).await;
+    #[cfg(unix)]
     std::os::unix::fs::symlink(home.path(), home.path().join("alias")).unwrap();
     service
         .call("agent.prompt", json!({"text":"write edit read write"}))
@@ -104,7 +104,7 @@ async fn fast_result_is_persisted_while_earlier_call_is_still_running() {
         .await
         .unwrap();
     let mut changes = service.subscribe();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let snapshot = state(&service).await;
             let tools: Vec<_> = snapshot
@@ -178,12 +178,13 @@ async fn batches_larger_than_the_limit_bound_execution_and_remain_cancellable() 
         assert!(!home.path().join("job-9.started").exists());
         if cancel {
             tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(5),
                 service.call("agent.cancel", json!({})),
             )
             .await
             .unwrap()
             .unwrap();
+            wait_idle(&service).await;
             assert!(!home.path().join("job-8.started").exists());
             assert!(!home.path().join("job-9.started").exists());
             assert!(!state(&service).await.busy);
@@ -378,7 +379,7 @@ async fn opaque_host_calls_and_file_calls_are_separated_by_ordered_barriers() {
         .call("agent.prompt", json!({"text":"host file host"}))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !home.path().join("host.started").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

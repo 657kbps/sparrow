@@ -94,12 +94,8 @@ impl Palette {
         let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
         // SSH normally forwards TERM but not COLORTERM. A *-direct terminfo
         // entry is an explicit RGB hint too; xterm-256color alone is not.
-        palette.truecolor = supports_truecolor(&term, &color);
-        palette.limit = if palette.truecolor || term.contains("256") {
-            256
-        } else {
-            usize::from(crossterm::style::available_color_count()).clamp(8, 256)
-        };
+        let available = crossterm::style::available_color_count();
+        (palette.truecolor, palette.limit) = capabilities(&term, &color, cfg!(windows), available);
         palette
     }
 
@@ -147,6 +143,18 @@ impl Palette {
     }
 }
 
+fn capabilities(term: &str, colorterm: &str, windows: bool, available: u16) -> (bool, usize) {
+    // Windows Terminal normally sets neither TERM nor COLORTERM. Crossterm
+    // checks the native console's VT support and reports RGB as u16::MAX.
+    let truecolor = supports_truecolor(term, colorterm) || (windows && available == u16::MAX);
+    let limit = if truecolor || term.contains("256") {
+        256
+    } else {
+        usize::from(available).clamp(8, 256)
+    };
+    (truecolor, limit)
+}
+
 fn supports_truecolor(term: &str, colorterm: &str) -> bool {
     matches!(colorterm, "truecolor" | "24bit") || term.ends_with("-direct")
 }
@@ -158,6 +166,15 @@ fn is_neutral(rgb: Rgb) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_windows_vt_support_does_not_require_unix_environment_variables() {
+        assert_eq!(capabilities("", "", true, u16::MAX), (true, 256));
+        assert_eq!(capabilities("", "", true, 16), (false, 16));
+        assert_eq!(capabilities("", "", true, 8), (false, 8));
+        assert_eq!(capabilities("xterm-256color", "", false, 256), (false, 256));
+        assert_eq!(capabilities("", "truecolor", false, u16::MAX), (true, 256));
+    }
 
     #[test]
     fn ssh_term_is_a_hint_not_a_truecolor_guarantee() {

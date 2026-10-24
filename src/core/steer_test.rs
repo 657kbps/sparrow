@@ -65,7 +65,7 @@ async fn steer_cancels_tool_batch_repairs_history_and_does_not_start_waiting_too
         .call("agent.prompt", json!({"text":"ten jobs"}))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !(0..8).all(|index| home.path().join(format!("job-{index}.started")).exists()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

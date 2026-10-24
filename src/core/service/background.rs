@@ -207,7 +207,7 @@ impl Task {
                 let full_output_path = text
                     .rsplit_once("[Output truncated. Full output: ")
                     .and_then(|(_, tail)| tail.split_once(']').map(|(path, _)| path));
-                Ok(json!({"id":id,"kind":"bash","status":status,
+                Ok(json!({"id":id,"kind":tools::SHELL_TOOL,"status":status,
                     "output":preview(text),"output_chars":text.chars().count(),
                     "output_truncated":preview(text) != text,"full_output_path":full_output_path}))
             }
@@ -508,7 +508,7 @@ pub(crate) fn declarations() -> Vec<Value> {
     let specs = [
         (
             "spawn_agent",
-            "Delegate an independent task to a subagent and immediately return a subagent id (not a background-command id). Uses the configured defaultSubagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in defaultSubagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Optional tools is a built-in tool allowlist (mcp also permits loaded MCP aliases); writable_paths limits built-in write/edit to the listed files or directory trees; mcp_servers limits MCP discovery and calls to listed server names. Omitted lists inherit; empty lists deny all. These restrictions never grant permissions and persist across prompt_agent. Writable paths are not a sandbox for bash or MCP side effects; exclude those tools for file-only work. Before spawning, verify prerequisites and give an accurate self-contained message explaining what to do, why it is needed, concrete inputs/current state, owned files, expected deliverables and who runs validation. Explicitly choose the least-privileged tools, writable_paths and mcp_servers; do not rely only on prose restrictions. Agents share files; assign disjoint work and never revert another worker's changes. Delegate only when work is independently actionable and parallelism is likely to improve speed or quality; avoid trivial or tightly coupled tasks, and prefer parallel read-only exploration, review and test triage. When coordinating multiple agents, define each deliverable and whether to wait for all results, wait for any result or continue independent work; the parent owns synthesis, integration, conflict resolution and final validation. Request concise, evidence-backed reports with file or symbol references, findings, blockers and validation performed rather than raw logs. At most six agents; nesting is disabled. Use wait_agent when you need a result instead of repeated short status polls; continue independent work in parallel without waiting otherwise. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait_agent/view_agent returns a short preview and artifact paths. Ask for a concise final summary; use view_agent view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
+            "Delegate an independent task to a subagent and immediately return a subagent id (not a background-command id). Uses the configured defaultSubagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in defaultSubagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Optional tools is a built-in tool allowlist (mcp also permits loaded MCP aliases); writable_paths limits built-in write/edit to the listed files or directory trees; mcp_servers limits MCP discovery and calls to listed server names. Omitted lists inherit; empty lists deny all. These restrictions never grant permissions and persist across prompt_agent. Writable paths are not a sandbox for shell or MCP side effects; exclude those tools for file-only work. Before spawning, verify prerequisites and give an accurate self-contained message explaining what to do, why it is needed, concrete inputs/current state, owned files, expected deliverables and who runs validation. Explicitly choose the least-privileged tools, writable_paths and mcp_servers; do not rely only on prose restrictions. Agents share files; assign disjoint work and never revert another worker's changes. Delegate only when work is independently actionable and parallelism is likely to improve speed or quality; avoid trivial or tightly coupled tasks, and prefer parallel read-only exploration, review and test triage. When coordinating multiple agents, define each deliverable and whether to wait for all results, wait for any result or continue independent work; the parent owns synthesis, integration, conflict resolution and final validation. Request concise, evidence-backed reports with file or symbol references, findings, blockers and validation performed rather than raw logs. At most six agents; nesting is disabled. Use wait_agent when you need a result instead of repeated short status polls; continue independent work in parallel without waiting otherwise. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait_agent/view_agent returns a short preview and artifact paths. Ask for a concise final summary; use view_agent view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
             json!({"message":{"type":"string"},"agent_type":{"type":"string"},
                 "tools":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
                 "writable_paths":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
@@ -541,19 +541,19 @@ pub(crate) fn declarations() -> Vec<Value> {
         ),
         (
             "wait_background",
-            "Wait only for background commands started with bash background=true; subagent ids are rejected. Select id or nonempty ids; mode=any (default) returns when any selected command finishes, mode=all waits for all. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline. Returns compact status/output previews and log paths, not paged output. Cancelling the wait leaves commands running. Publishes a state heartbeat every second, not intermediate model tool results. Continue independent work before waiting; use view_background for immediate status or paged output.",
+            "Wait only for background commands started with a shell tool (bash or pwsh) background=true; subagent ids are rejected. Select id or nonempty ids; mode=any (default) returns when any selected command finishes, mode=all waits for all. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline. Returns compact status/output previews and log paths, not paged output. Cancelling the wait leaves commands running. Publishes a state heartbeat every second, not intermediate model tool results. Continue independent work before waiting; use view_background for immediate status or paged output.",
             json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":false}}),
             vec![],
         ),
         (
             "view_background",
-            "Immediately inspect background commands without waiting; subagent ids are rejected. {} lists only background commands; id selects one, ids selects several. Summary lists return at most 64 entries, with offset counting entries and top-level next_offset (null at end) and total_count; pass next_offset as offset to continue. List offsets are not stable while commands are added or removed. view=output pages the retained output for one id with zero-based Unicode-character offset and limit (default/max 4096); next_offset=null means end. full_output_path names the complete private log when bash truncated. Output becomes available when execution finishes. No wait parameters are accepted; use wait_background for completion.",
+            "Immediately inspect background commands without waiting; subagent ids are rejected. {} lists only background commands; id selects one, ids selects several. Summary lists return at most 64 entries, with offset counting entries and top-level next_offset (null at end) and total_count; pass next_offset as offset to continue. List offsets are not stable while commands are added or removed. view=output pages the retained output for one id with zero-based Unicode-character offset and limit (default/max 4096); next_offset=null means end. full_output_path names the complete private log when shell output was truncated. Output becomes available when execution finishes. No wait parameters are accepted; use wait_background for completion.",
             json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"view":{"type":"string","enum":["summary","output"],"default":"summary"},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":4096}}),
             vec![],
         ),
         (
             "stop_background",
-            "Stop only a background command started with bash background=true, terminate its process group, await cleanup and remove it from the background list. Subagent ids are rejected; use close_agent for subagents.",
+            "Stop only a background command started with a shell tool (bash or pwsh) background=true, terminate its process group, await cleanup and remove it from the background list. Subagent ids are rejected; use close_agent for subagents.",
             json!({"id":{"type":"string"}}),
             vec!["id"],
         ),
@@ -644,7 +644,7 @@ impl Service {
                 state.restored_input = None;
                 let mut item =
                     crate::core::session::item(crate::protocol::ItemKind::ToolCall, String::new());
-                item.tool_name = Some("bash".into());
+                item.tool_name = Some(tools::SHELL_TOOL.into());
                 item.command = Some(task.description.clone());
                 item.status = Some(
                     if state.busy {
@@ -729,7 +729,12 @@ impl Service {
         let job = tokio::spawn(self.shared.processes.clone().scope(async move {
             use futures_util::FutureExt;
             let result = std::panic::AssertUnwindSafe(tools::execute(
-                "bash", args, &cwd, &home, &cancel, false,
+                tools::SHELL_TOOL,
+                args,
+                &cwd,
+                &home,
+                &cancel,
+                false,
             ))
             .catch_unwind()
             .await
@@ -745,7 +750,9 @@ impl Service {
         *handle = Some(job);
         drop(handle);
         self.changed();
-        Ok(output(json!({"id":id,"kind":"bash","status":"running"})))
+        Ok(output(
+            json!({"id":id,"kind":tools::SHELL_TOOL,"status":"running"}),
+        ))
     }
 
     // Explicit boxing breaks the recursive type through run_job -> tools -> spawn.
@@ -1109,7 +1116,10 @@ impl Service {
                         .as_ref()
                         .map(|o| o.text.clone())
                         .unwrap_or_default();
-                    (text, json!({"id":id,"kind":"bash","snapshot":true}))
+                    (
+                        text,
+                        json!({"id":id,"kind":tools::SHELL_TOOL,"snapshot":true}),
+                    )
                 }
                 Kind::ClosedAgent(_) => unreachable!("Closed agents read their archive"),
             }

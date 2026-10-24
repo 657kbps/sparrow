@@ -557,7 +557,7 @@ pub fn item(kind: ItemKind, text: String) -> ConversationItem {
 pub fn tool_command(name: &str, args: &Value) -> String {
     match name {
         "read" | "write" | "edit" => args["path"].as_str().unwrap_or("").into(),
-        "bash" => args["command"].as_str().unwrap_or("").into(),
+        "bash" | "pwsh" => args["command"].as_str().unwrap_or("").into(),
         "web_search" => args["query"].as_str().unwrap_or("").into(),
         "web_fetch" => args["url"].as_str().unwrap_or("").into(),
         "mcp" => {
@@ -687,6 +687,71 @@ impl SessionHeader {
     }
 }
 
+#[cfg(any(windows, test))]
+fn normalize_windows_directory_str(path: &str) -> String {
+    let mut s = path.replace('/', "\\");
+    if s.starts_with(r"\\?\") || s.starts_with(r"\??\") {
+        let rest = &s[4..];
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
+        {
+            s = format!(r"\\{}", &rest[4..]);
+        } else if rest
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|prefix| prefix[0].is_ascii_alphabetic() && prefix[1] == b':')
+        {
+            s = rest.to_owned();
+        }
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        s = format!("{drive}{}", &s[1..]);
+    }
+    let is_drive_root = s.len() == 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && s.as_bytes()[2] == b'\\';
+    if !is_drive_root {
+        while s.len() > 1 && s.ends_with('\\') {
+            if s == r"\\" {
+                break;
+            }
+            s.pop();
+        }
+    }
+    s
+}
+
+#[cfg(windows)]
+fn normalize_store_directory_str(path: &str) -> String {
+    normalize_windows_directory_str(path)
+}
+
+#[cfg(not(windows))]
+fn normalize_store_directory_str(path: &str) -> String {
+    path.to_owned()
+}
+
+fn normalize_store_directory(path: &Path) -> String {
+    normalize_store_directory_str(&path.to_string_lossy())
+}
+
+fn same_store_directory(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let a = normalize_windows_directory_str(a);
+        let b = normalize_windows_directory_str(b);
+        a.eq_ignore_ascii_case(&b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
@@ -696,8 +761,14 @@ pub struct Store {
 }
 impl Store {
     pub fn new(home: &Path, cwd: &Path) -> Self {
-        let cwd = cwd.to_string_lossy().into_owned();
-        let hash = format!("{:x}", Sha256::digest(cwd.as_bytes()));
+        let cwd = normalize_store_directory(cwd);
+        // Case-equivalent Windows spellings must share the hash as well as the
+        // ownership comparison; preserve display casing in `cwd` itself.
+        #[cfg(windows)]
+        let hash_input = cwd.to_ascii_lowercase();
+        #[cfg(not(windows))]
+        let hash_input = &cwd;
+        let hash = format!("{:x}", Sha256::digest(hash_input.as_bytes()));
         Self {
             directory: home.join(".local/share/sparrow/sessions").join(&hash[..24]),
             cwd,
@@ -705,6 +776,11 @@ impl Store {
             writer_order: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
+    #[cfg(test)]
+    pub(super) fn snapshot_path_for_test(&self, id: &str) -> PathBuf {
+        self.directory.join(format!("{id}.jsonl"))
+    }
+
     /// Child transcripts do not change the parent's latest-session pointer or
     /// appear in the normal session picker. They remain available for auditing.
     pub(super) fn for_subagent(mut self, parent: &str) -> Self {
@@ -809,7 +885,8 @@ impl Store {
             return Ok(());
         }
         ensure!(
-            session.owner == self.cwd || (session.owner.is_empty() && session.cwd == self.cwd),
+            same_store_directory(&session.owner, &self.cwd)
+                || (session.owner.is_empty() && same_store_directory(&session.cwd, &self.cwd)),
             "Session ownership directory mismatch"
         );
         let permit = self.write_permit().await?;
@@ -1014,7 +1091,7 @@ impl Store {
             session.first_kept = checkpoint.boundary(&session)?;
         }
         ensure!(
-            session.id == id && session.owner == self.cwd,
+            session.id == id && same_store_directory(&session.owner, &self.cwd),
             "Invalid session identity"
         );
         ensure!(
@@ -1060,7 +1137,7 @@ impl Store {
         );
         if let Some(attempt) = &session.worktree_attempt {
             ensure!(
-                attempt.original_cwd == session.cwd
+                same_store_directory(&attempt.original_cwd, &session.cwd)
                     && session
                         .notices
                         .get(attempt.notice_index)
@@ -1106,7 +1183,7 @@ impl Store {
                 continue;
             };
             for header in &headers {
-                if header.owner_or_cwd() != owner {
+                if !same_store_directory(header.owner_or_cwd(), owner) {
                     continue;
                 }
                 catalog.push((
@@ -1130,7 +1207,9 @@ impl Store {
             .context("Session reader failed")??;
         let mut summaries = headers
             .into_iter()
-            .filter(|header| header.owner.is_empty() || header.owner == self.cwd)
+            .filter(|header| {
+                header.owner.is_empty() || same_store_directory(header.owner_or_cwd(), &self.cwd)
+            })
             .map(|header| header.summary())
             .collect::<Vec<_>>();
         summaries.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at).then(a.id.cmp(&b.id)));
@@ -1349,6 +1428,16 @@ fn is_missing_file(error: &anyhow::Error) -> bool {
 mod tests {
     use super::*;
     use crate::core::config;
+
+    #[test]
+    fn shell_tool_titles_use_the_command() {
+        for name in ["bash", "pwsh"] {
+            assert_eq!(
+                tool_command(name, &json!({"command":"echo hello"})),
+                "echo hello"
+            );
+        }
+    }
 
     #[test]
     fn control_tool_titles_lead_with_action_and_target_before_the_prompt() {
@@ -2450,5 +2539,145 @@ mod tests {
         assert_eq!(session.messages[1].tool_call_id, "one");
         assert!(session.messages[1].is_error);
         assert_eq!(session.first_kept, 0);
+    }
+
+    #[test]
+    fn windows_directory_normalization_handles_prefixes_slashes_and_unc() {
+        assert_eq!(
+            normalize_windows_directory_str(r"\\?\C:\Users\User\Repo"),
+            r"C:\Users\User\Repo"
+        );
+        assert_eq!(
+            normalize_windows_directory_str(r"\??\c:\users\user\repo\"),
+            r"C:\users\user\repo"
+        );
+        assert_eq!(
+            normalize_windows_directory_str(r"c:/users/user/repo/"),
+            r"C:\users\user\repo"
+        );
+        assert_eq!(normalize_windows_directory_str(r"c:\"), r"C:\");
+        assert_eq!(normalize_windows_directory_str(r"\\?\c:\"), r"C:\");
+        assert_eq!(normalize_windows_directory_str(r"C:"), r"C:");
+        assert_eq!(normalize_windows_directory_str(r"\\?\中文"), r"\\?\中文");
+        assert_eq!(
+            normalize_windows_directory_str(r"\\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            normalize_windows_directory_str(r"\??\unc\server\share\repo\"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            normalize_windows_directory_str(r"//server/share/repo/"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            normalize_windows_directory_str(r"\\server\share"),
+            r"\\server\share"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_plain_and_canonical_prefixed_stores_share_identity_and_ownership() {
+        let home = tempfile::tempdir().unwrap();
+        let (config, models) = config::load(home.path()).await.unwrap();
+        let selection = models.default_selection(&config).unwrap();
+        let plain_cwd = home.path();
+        let canonical_str = format!(r"\\?\{}", plain_cwd.display());
+        let canonical_cwd = Path::new(&canonical_str);
+
+        let store_plain = Store::new(home.path(), plain_cwd);
+        let store_canonical = Store::new(home.path(), canonical_cwd);
+        assert_eq!(store_plain.directory, store_canonical.directory);
+        assert_eq!(store_plain.cwd, store_canonical.cwd);
+
+        // Save with canonical-prefixed session and canonical store
+        let mut session = Session::new(canonical_cwd, &selection, String::new());
+        session
+            .messages
+            .push(Message::user("canonical task".into()));
+        store_canonical.save(&session).await.unwrap();
+
+        // Load with plain store
+        let loaded = store_plain.load(Some(&session.id)).await.unwrap().unwrap();
+        assert_eq!(loaded.id, session.id);
+        assert_eq!(loaded.title(), "canonical task");
+
+        // List with plain store finds the session and passes ownership filter
+        let listed = store_plain.list().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, session.id);
+
+        // Save modification with plain store
+        let mut modified = loaded.clone();
+        modified.messages.push(Message {
+            role: "assistant".into(),
+            text: "reply".into(),
+            finished_at: Some(now()),
+            ..Message::default()
+        });
+        store_plain.save(&modified).await.unwrap();
+
+        // Load with canonical store
+        let loaded_again = store_canonical.load(None).await.unwrap().unwrap();
+        assert_eq!(loaded_again.id, session.id);
+        assert_eq!(loaded_again.messages.len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_case_and_unc_literal_identity_resolution() {
+        let home = tempfile::tempdir().unwrap();
+
+        // Drive letter case and slash normalization
+        let drive_upper = Path::new(r"C:\Sparrow\Workspace");
+        let drive_lower = Path::new(r"c:\sparrow\workspace");
+        let drive_slashes = Path::new(r"c:/sparrow/workspace/");
+        let drive_verbatim = Path::new(r"\\?\c:\sparrow\workspace\");
+        let drive_device = Path::new(r"\??\C:\Sparrow\Workspace");
+
+        let store_upper = Store::new(home.path(), drive_upper);
+        let store_lower = Store::new(home.path(), drive_lower);
+        let store_slashes = Store::new(home.path(), drive_slashes);
+        let store_verbatim = Store::new(home.path(), drive_verbatim);
+        let store_device = Store::new(home.path(), drive_device);
+
+        assert_eq!(store_upper.directory, store_device.directory);
+        assert_eq!(store_upper.directory, store_lower.directory);
+        assert_eq!(store_slashes.directory, store_verbatim.directory);
+        assert_eq!(store_slashes.directory, store_lower.directory);
+        assert!(same_store_directory(
+            &drive_upper.to_string_lossy(),
+            &drive_lower.to_string_lossy()
+        ));
+        assert!(same_store_directory(
+            &drive_verbatim.to_string_lossy(),
+            &drive_slashes.to_string_lossy()
+        ));
+
+        // UNC literal normalization
+        let unc_plain = Path::new(r"\\server\share\repo");
+        let unc_verbatim = Path::new(r"\\?\UNC\server\share\repo");
+        let unc_device = Path::new(r"\??\UNC\server\share\repo\");
+        let unc_slashes = Path::new(r"//server/share/repo");
+
+        let store_unc_plain = Store::new(home.path(), unc_plain);
+        let store_unc_verbatim = Store::new(home.path(), unc_verbatim);
+        let store_unc_device = Store::new(home.path(), unc_device);
+        let store_unc_slashes = Store::new(home.path(), unc_slashes);
+
+        assert_eq!(store_unc_plain.directory, store_unc_verbatim.directory);
+        assert_eq!(store_unc_plain.directory, store_unc_device.directory);
+        assert_eq!(store_unc_plain.directory, store_unc_slashes.directory);
+        assert_eq!(store_unc_plain.cwd, r"\\server\share\repo");
+        assert!(same_store_directory(
+            &unc_plain.to_string_lossy(),
+            &unc_verbatim.to_string_lossy()
+        ));
+        assert!(same_store_directory(
+            &unc_slashes.to_string_lossy(),
+            &unc_device.to_string_lossy()
+        ));
     }
 }

@@ -343,13 +343,13 @@ fn thinking_lifecycle_and_tool_titles_follow_the_confirmed_design() {
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     let success = terminal.backend().buffer()[(1, 0)].bg;
-    assert!(screen(&terminal).contains("$ Bash pwd"));
+    assert!(screen(&terminal).contains("$ Shell pwd"));
     assert!(!screen(&terminal).contains('✓'));
     app.state.items[0].status = Some("error".into());
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("$ Bash pwd"));
+    assert!(screen(&terminal).contains("$ Shell pwd"));
     assert!(!screen(&terminal).contains('×'));
     assert_eq!(success, super::theme::Theme::text().bg.unwrap());
     assert_eq!(terminal.backend().buffer()[(1, 0)].bg, success);
@@ -777,7 +777,7 @@ fn dragging_over_a_tool_name_leaves_the_clipboard_alone() {
         );
     };
     draw(&mut app, &mut terminal);
-    assert!(screen(&terminal).contains("$ Bash git log"));
+    assert!(screen(&terminal).contains("$ Shell git log"));
     // A drag over the name of the closed card copies nothing.
     drag(&mut app, &commands, 0);
     assert!(app.clipboard.is_none(), "the name is not the message");
@@ -787,7 +787,7 @@ fn dragging_over_a_tool_name_leaves_the_clipboard_alone() {
         &commands,
     );
     draw(&mut app, &mut terminal);
-    assert!(screen(&terminal).contains("- Bash git log") && screen(&terminal).contains("one"));
+    assert!(screen(&terminal).contains("- Shell git log") && screen(&terminal).contains("one"));
     drag(&mut app, &commands, 0);
     assert!(app.clipboard.is_none(), "the name is not the message");
     // The body the name stands for still is: the drag asks for it through the name.

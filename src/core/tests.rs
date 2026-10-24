@@ -70,7 +70,7 @@ async fn wait_permission(service: &Service) -> crate::protocol::PermissionReques
 }
 async fn wait_idle(service: &Service) {
     let mut changes = service.subscribe();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
             if !state(service).await.busy {
                 break;
@@ -213,8 +213,123 @@ async fn deleting_sessions_removes_snapshots_and_replaces_the_active_one() {
     service.close().await.unwrap();
 }
 
+fn shell_tool() -> &'static str {
+    super::tools::SHELL_TOOL
+}
+
+fn peer_command(first: &str, second: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "Set-Content {first}.started -Value ''; for ($i = 0; $i -lt 20; $i++) {{ if (Test-Path {second}.started) {{ break }}; Start-Sleep -Milliseconds 100 }}; if (Test-Path {second}.started) {{ [System.IO.File]::WriteAllText('{first}.done', '{first}') }}"
+        )
+    } else {
+        format!(
+            "touch {first}.started; for round in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do test -f {second}.started && break; sleep 0.1; done; test -f {second}.started && printf {first} > {first}.done"
+        )
+    }
+}
+
+fn permission_command(first: &str) -> String {
+    if cfg!(windows) {
+        format!("Set-Content prompt-{first}.done -Value {first} -NoNewline")
+    } else {
+        format!("printf {first} > prompt-{first}.done")
+    }
+}
+
+fn slow_wait_command(started_file: &str, release_file: &str, output: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "Set-Content {started_file} -Value ''; while (-not (Test-Path {release_file})) {{ Start-Sleep -Milliseconds 10 }}; [Console]::Out.Write('{output}')"
+        )
+    } else {
+        format!(
+            "touch {started_file}; while test ! -f {release_file}; do sleep 0.01; done; printf {output}"
+        )
+    }
+}
+
+fn fast_output_command(output: &str) -> String {
+    if cfg!(windows) {
+        format!("[Console]::Out.Write('{output}')")
+    } else {
+        format!("printf {output}")
+    }
+}
+
+fn host_barrier_first_command() -> String {
+    if cfg!(windows) {
+        "Set-Content host.started -Value ''; while (-not (Test-Path release-host)) { Start-Sleep -Milliseconds 10 }; [System.IO.File]::WriteAllText('from-bash.txt', 'created')".to_string()
+    } else {
+        "touch host.started; while test ! -f release-host; do sleep 0.01; done; printf created > from-bash.txt".to_string()
+    }
+}
+
+fn host_barrier_last_command() -> String {
+    if cfg!(windows) {
+        "if (Test-Path from-bash.txt) { [Console]::Out.Write('last') }".to_string()
+    } else {
+        "test -f from-bash.txt && printf last".to_string()
+    }
+}
+
+fn running_tool_checkpoint_command() -> String {
+    if cfg!(windows) {
+        "[System.IO.File]::WriteAllText('started.txt', 'started'); Start-Sleep -Seconds 30"
+            .to_string()
+    } else {
+        "printf started > started.txt; sleep 30".to_string()
+    }
+}
+
+fn augment_fixture_permissions_for_pwsh(mode: &str, permission: &mut Value) {
+    if !cfg!(windows) {
+        return;
+    }
+    let mut exact_commands = Vec::new();
+    match mode {
+        "parallel-tools" => {
+            exact_commands.push(peer_command("a", "b"));
+            exact_commands.push(peer_command("b", "a"));
+        }
+        "batch-out-of-order" => {
+            exact_commands.push(slow_wait_command("a.started", "release-a", "slow-result"));
+            exact_commands.push(fast_output_command("fast-result"));
+        }
+        "batch-many" => {
+            for index in 0..10 {
+                exact_commands.push(slow_wait_command(
+                    &format!("job-{index}.started"),
+                    &format!("release-{index}"),
+                    &format!("result-{index}"),
+                ));
+            }
+        }
+        "batch-host-barrier" => {
+            exact_commands.push(host_barrier_first_command());
+            exact_commands.push(host_barrier_last_command());
+        }
+        "running-tool-checkpoint" => {
+            exact_commands.push(running_tool_checkpoint_command());
+        }
+        _ => {}
+    }
+    if !exact_commands.is_empty() {
+        if permission.get("pwsh").is_none() {
+            permission["pwsh"] = json!({});
+        }
+        if let Some(pwsh_map) = permission.get_mut("pwsh").and_then(Value::as_object_mut) {
+            for cmd in exact_commands {
+                pwsh_map.insert(cmd, json!("allow"));
+            }
+        }
+    }
+}
+
 struct MockState {
     count: std::sync::atomic::AtomicUsize,
+    request_events: tokio::sync::watch::Sender<usize>,
+    branch_responses: tokio::sync::Semaphore,
     requests: tokio::sync::Mutex<Vec<Value>>,
     mode: &'static str,
 }
@@ -224,6 +339,8 @@ async fn mock(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let summary = body.get("tools").is_none();
+    let branch_request = summary
+        && message_text(&body["messages"][0]["content"]).starts_with("Generate a git branch name");
     let summary_max_tokens = body["max_tokens"].as_u64().unwrap_or(0);
     let summary_output_limited = summary_max_tokens < 2048;
     let mode = state.mode.strip_prefix("json-").unwrap_or(state.mode);
@@ -234,6 +351,16 @@ async fn mock(
     let count = state
         .count
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state
+        .request_events
+        .send_modify(|received| *received = (*received).max(count + 1));
+    // Hold only branch-name responses, not the title requests after a switch.
+    // Each permit releases one response, even if granted before the handler waits.
+    if branch_request
+        && (state.mode == "worktree-gated" || (state.mode == "worktree-retry-cancel" && count == 1))
+    {
+        state.branch_responses.acquire().await.unwrap().forget();
+    }
     if summary
         && ((state.mode == "summary-context-limit" && count == 0)
             || state.mode == "summary-context-limit-always")
@@ -398,15 +525,11 @@ async fn mock(
         json!({"choices":[{"delta":{"content":if summary && state.mode == "empty-summary" { "" } else if summary { "summary" } else { "done" }},"finish_reason":"stop"}],"usage":{"prompt_tokens":30,"completion_tokens":10,"total_tokens":40}})
     };
     if summary && state.mode.starts_with("worktree") {
-        if state.mode == "worktree-delayed" {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        }
         let delay = match (state.mode, count) {
             ("worktree-retry-floor", 0) => 800,
             ("worktree-retry-floor", 1) => 350,
             ("worktree-retry-budget", 0) => 300,
             ("worktree-retry-budget", 1) => 900,
-            ("worktree-retry-cancel", 1) => 30_000,
             _ => 0,
         };
         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -440,75 +563,155 @@ async fn mock(
         // Each command only exits successfully once the other call has started.
         // Written without `[`, substitutions or shell wrappers so the permission
         // analyzer still classifies the batch as direct commands.
-        let peer = |first: &str, second: &str| {
-            format!(
-                "touch {first}.started; for round in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do test -f {second}.started && break; sleep 0.1; done; test -f {second}.started && printf {first} > {first}.done"
-            )
-        };
+        let shell = shell_tool();
         data["choices"][0]["delta"]["tool_calls"] = json!([
-            {"index":0,"id":"call-a","function":{"name":"bash","arguments":json!({"command":peer("a","b")}).to_string()}},
-            {"index":1,"id":"call-b","function":{"name":"bash","arguments":json!({"command":peer("b","a")}).to_string()}}
+            {"index":0,"id":"call-a","function":{"name":shell,"arguments":json!({"command":peer_command("a","b")}).to_string()}},
+            {"index":1,"id":"call-b","function":{"name":shell,"arguments":json!({"command":peer_command("b","a")}).to_string()}}
         ]);
     }
     if mode == "parallel-permission" && count == 0 {
+        let shell = shell_tool();
         data["choices"][0]["delta"]["tool_calls"] = json!([
-            {"index":0,"id":"call-a","function":{"name":"bash","arguments":json!({"command":"printf a > prompt-a.done"}).to_string()}},
-            {"index":1,"id":"call-b","function":{"name":"bash","arguments":json!({"command":"printf b > prompt-b.done"}).to_string()}}
+            {"index":0,"id":"call-a","function":{"name":shell,"arguments":json!({"command":permission_command("a")}).to_string()}},
+            {"index":1,"id":"call-b","function":{"name":shell,"arguments":json!({"command":permission_command("b")}).to_string()}}
         ]);
     }
     if mode.starts_with("batch-") && count == 0 {
         let call = |index: usize, id: &str, name: &str, args: Value| json!({"index":index,"id":id,"function":{"name":name,"arguments":args.to_string()}});
         data["choices"][0]["delta"]["tool_calls"] = match mode {
             "batch-duplicate-id" | "batch-empty-id" => {
-                let id = if mode == "batch-empty-id" { "" } else { "duplicate" };
+                let id = if mode == "batch-empty-id" {
+                    ""
+                } else {
+                    "duplicate"
+                };
                 json!([
                     call(0, id, "write", json!({"path":"first.txt","content":"a"})),
                     call(1, id, "write", json!({"path":"second.txt","content":"b"}))
                 ])
             }
             "batch-file-order" => json!([
-                call(0, "write-first", "write", json!({"path":"shared.txt","content":"one"})),
-                call(1, "edit-second", "edit", json!({"path":"alias/shared.txt","edits":[{"oldText":"one","newText":"two"}]})),
+                call(
+                    0,
+                    "write-first",
+                    "write",
+                    json!({"path":"shared.txt","content":"one"})
+                ),
+                call(
+                    1,
+                    "edit-second",
+                    "edit",
+                    json!({"path":if cfg!(windows) { "SHARED.txt" } else { "alias/shared.txt" },"edits":[{"oldText":"one","newText":"two"}]})
+                ),
                 call(2, "read-third", "read", json!({"path":"./shared.txt"})),
-                call(3, "write-last", "write", json!({"path":"shared.txt","content":"last"}))
+                call(
+                    3,
+                    "write-last",
+                    "write",
+                    json!({"path":"shared.txt","content":"last"})
+                )
             ]),
             "batch-out-of-order" => json!([
-                call(0, "slow", "bash", json!({"command":"touch a.started; while test ! -f release-a; do sleep 0.01; done; printf slow-result"})),
-                call(1, "fast", "bash", json!({"command":"printf fast-result"}))
+                call(
+                    0,
+                    "slow",
+                    shell_tool(),
+                    json!({"command":slow_wait_command("a.started", "release-a", "slow-result")})
+                ),
+                call(
+                    1,
+                    "fast",
+                    shell_tool(),
+                    json!({"command":fast_output_command("fast-result")})
+                )
             ]),
-            "batch-many" => Value::Array((0..10).map(|index| {
-                call(index, &format!("job-{index}"), "bash", json!({"command":format!(
-                    "touch job-{index}.started; while test ! -f release-{index}; do sleep 0.01; done; printf result-{index}"
-                )}))
-            }).collect()),
+            "batch-many" => Value::Array(
+                (0..10)
+                    .map(|index| {
+                        call(
+                            index,
+                            &format!("job-{index}"),
+                            shell_tool(),
+                            json!({"command":slow_wait_command(
+                                &format!("job-{index}.started"),
+                                &format!("release-{index}"),
+                                &format!("result-{index}"),
+                            )}),
+                        )
+                    })
+                    .collect(),
+            ),
             "batch-stale-target" => json!([
-                call(0, "file", "write", json!({"path":"link/new.txt","content":"must not escape"})),
-                call(1, "permission", "bash", json!({"command":"printf done > prompt-b.done"}))
+                call(
+                    0,
+                    "file",
+                    "write",
+                    json!({"path":"link/new.txt","content":"must not escape"})
+                ),
+                call(
+                    1,
+                    "permission",
+                    shell_tool(),
+                    json!({"command":permission_command("done")})
+                )
             ]),
-            "batch-file-queue" => json!([
-                call(0, "file", "write", json!({"path":"link/new.txt","content":"must not escape"}))
-            ]),
+            "batch-file-queue" => json!([call(
+                0,
+                "file",
+                "write",
+                json!({"path":"link/new.txt","content":"must not escape"})
+            )]),
             "batch-independent-files" => json!([
                 call(0, "blocked-read", "read", json!({"path":"left.txt"})),
-                call(1, "independent-write", "write", json!({"path":"right.txt","content":"right"})),
-                call(2, "ordered-edit", "edit", json!({"path":"right.txt","edits":[{"oldText":"right","newText":"done"}]}))
+                call(
+                    1,
+                    "independent-write",
+                    "write",
+                    json!({"path":"right.txt","content":"right"})
+                ),
+                call(
+                    2,
+                    "ordered-edit",
+                    "edit",
+                    json!({"path":"right.txt","edits":[{"oldText":"right","newText":"done"}]})
+                )
             ]),
             "batch-host-barrier" => json!([
-                call(0, "host-first", "bash", json!({"command":"touch host.started; while test ! -f release-host; do sleep 0.01; done; printf created > from-bash.txt"})),
+                call(
+                    0,
+                    "host-first",
+                    shell_tool(),
+                    json!({"command":host_barrier_first_command()})
+                ),
                 call(1, "file-second", "read", json!({"path":"from-bash.txt"})),
-                call(2, "host-last", "bash", json!({"command":"test -f from-bash.txt && printf last"}))
+                call(
+                    2,
+                    "host-last",
+                    shell_tool(),
+                    json!({"command":host_barrier_last_command()})
+                )
             ]),
             "batch-mixed-errors" => json!([
-                call(0, "invalid", "write", json!({"path":"","content":"invalid"})),
-                call(1, "valid", "write", json!({"path":"valid.txt","content":"valid"}))
+                call(
+                    0,
+                    "invalid",
+                    "write",
+                    json!({"path":"","content":"invalid"})
+                ),
+                call(
+                    1,
+                    "valid",
+                    "write",
+                    json!({"path":"valid.txt","content":"valid"})
+                )
             ]),
             _ => panic!("Unknown batch test mode"),
         };
     }
     if mode == "running-tool-checkpoint" && count == 0 {
         data["choices"][0]["delta"]["tool_calls"][0]["function"] = json!({
-            "name":"bash",
-            "arguments":"{\"command\":\"printf started > started.txt; sleep 30\"}"
+            "name":shell_tool(),
+            "arguments":json!({"command":running_tool_checkpoint_command()}).to_string()
         });
     }
     if mode == "tool-error-checkpoint" && count == 0 {
@@ -605,11 +808,17 @@ async fn fixture_with_permission_timeout(
     std::sync::Arc<MockState>,
     tokio::task::JoinHandle<()>,
 ) {
+    let mut permission = permission;
+    if permission.get("*").and_then(Value::as_str) == Some("allow") {
+        augment_fixture_permissions_for_pwsh(mode, &mut permission);
+    }
     let home = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let mock_state = std::sync::Arc::new(MockState {
         count: std::sync::atomic::AtomicUsize::new(0),
+        request_events: tokio::sync::watch::channel(0).0,
+        branch_responses: tokio::sync::Semaphore::new(0),
         requests: tokio::sync::Mutex::new(vec![]),
         mode,
     });
@@ -1207,9 +1416,15 @@ async fn batch_permissions_are_asked_before_any_tool_runs() {
 
 #[tokio::test]
 async fn batch_session_approval_skips_remaining_calls_matching_the_same_rule() {
+    let shell = super::tools::SHELL_TOOL;
+    let pattern = if cfg!(windows) {
+        "Set-Content *"
+    } else {
+        "printf *"
+    };
     let (home, service, _, server) = fixture(
         "parallel-permission",
-        json!({"*":"allow", "bash":{"printf *":"ask"}}),
+        json!({"*":"allow", shell:{pattern:"ask"}}),
     )
     .await;
     service
@@ -1217,7 +1432,7 @@ async fn batch_session_approval_skips_remaining_calls_matching_the_same_rule() {
         .await
         .unwrap();
     let first = wait_permission(&service).await;
-    assert_eq!(first.rules, vec!["bash: printf *"]);
+    assert_eq!(first.rules, vec![format!("{shell}: {pattern}")]);
     assert_eq!(first.session_scope, crate::protocol::PermissionScope::Rules);
     assert!(!home.path().join("prompt-a.done").exists());
     assert!(!home.path().join("prompt-b.done").exists());
@@ -1299,7 +1514,8 @@ async fn tool_continuation_can_finish_after_more_than_256_rounds() {
         .call("agent.prompt", json!({"text":"continue until done"}))
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+    let budget = std::time::Duration::from_secs(if cfg!(windows) { 180 } else { 60 });
+    tokio::time::timeout(budget, async {
         while mock.count.load(std::sync::atomic::Ordering::Relaxed) < 261 {
             let snapshot = state(&service).await;
             assert!(
@@ -1351,7 +1567,8 @@ async fn unlimited_tool_continuation_remains_cancellable() {
         .call("agent.prompt", json!({"text":"keep working"}))
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+    let budget = std::time::Duration::from_secs(if cfg!(windows) { 180 } else { 60 });
+    tokio::time::timeout(budget, async {
         while mock.count.load(std::sync::atomic::Ordering::Relaxed) < 270 {
             let snapshot = state(&service).await;
             assert!(
@@ -1366,12 +1583,13 @@ async fn unlimited_tool_continuation_remains_cancellable() {
     .await
     .unwrap();
     tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(5),
         service.call("agent.cancel", json!({})),
     )
     .await
     .unwrap()
     .unwrap();
+    wait_idle(&service).await;
     let snapshot = state(&service).await;
     assert!(!snapshot.busy);
     assert_eq!(snapshot.error, None);

@@ -9,6 +9,7 @@ use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -70,7 +71,29 @@ pub(super) struct GitOutput {
     pub error: String,
 }
 
-// Kill and reap the process (and its hooks on Unix) before acknowledging cancellation.
+/// Git for Windows rejects verbatim paths in `worktree add` even though Rust
+/// returns them from canonicalize. Keep native canonical paths internally and
+/// convert only filesystem path arguments at the external-command boundary.
+pub(super) fn git_path_argument(path: &Path) -> Result<Cow<'_, str>> {
+    let text = path.to_str().context("Worktree path is not UTF-8")?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let ordinary = match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::VerbatimDisk(_) => Cow::Borrowed(&text[4..]),
+                Prefix::VerbatimUNC(_, _) => Cow::Owned(format!(r"\\{}", &text[8..])),
+                _ => Cow::Borrowed(text),
+            },
+            _ => Cow::Borrowed(text),
+        };
+        Ok(Cow::Owned(ordinary.replace('\\', "/")))
+    }
+    #[cfg(not(windows))]
+    Ok(Cow::Borrowed(text))
+}
+
+// Kill and reap the process (and its descendants) before acknowledging cancellation.
 pub(super) async fn git(
     cwd: &Path,
     args: &[&str],
@@ -230,6 +253,7 @@ pub(super) async fn outside_workspaces(
 }
 
 pub(super) fn naming_conflict(error: &str, branch: &str, path: &Path) -> bool {
+    let git_path = git_path_argument(path).unwrap_or_else(|_| path.to_string_lossy());
     let branch_exists = format!("fatal: a branch named '{branch}' already exists");
     let reference = format!("refs/heads/{branch}");
     let lock_error = format!("fatal: cannot lock ref '{reference}': ");
@@ -242,7 +266,8 @@ pub(super) fn naming_conflict(error: &str, branch: &str, path: &Path) -> bool {
                 && line.ends_with(&cannot_create))
             || (line.starts_with("fatal: ")
                 && ((line.contains(&reference) && line.contains("reference already exists"))
-                    || (line.contains(path.to_string_lossy().as_ref())
+                    || ((line.contains(path.to_string_lossy().as_ref())
+                        || line.contains(git_path.as_ref()))
                         && [
                             "already exists",
                             "already registered",
@@ -476,6 +501,24 @@ async fn branch_name(
     .await
     .context("Branch name generation timed out")?
     .context("Branch name generation failed")
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn git_path_arguments_strip_only_windows_verbatim_filesystem_prefixes() {
+    for (input, expected) in [
+        (r"\\?\C:\Users\test\repo", "C:/Users/test/repo"),
+        (r"\\?\UNC\server\share\repo", "//server/share/repo"),
+        (r"C:\Users\test\项目", "C:/Users/test/项目"),
+        (r"\\server\share\repo", "//server/share/repo"),
+    ] {
+        assert_eq!(git_path_argument(Path::new(input)).unwrap(), expected);
+    }
+    assert!(naming_conflict(
+        "fatal: 'C:/Users/test/repo' already exists",
+        "branch",
+        Path::new(r"\\?\C:\Users\test\repo"),
+    ));
 }
 
 #[cfg(all(test, unix))]

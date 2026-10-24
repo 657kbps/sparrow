@@ -1,6 +1,5 @@
 //! Separate subagent/background views, output retention and long-wait regressions.
 use super::*;
-use sha2::Digest;
 
 async fn read_pages(service: &Service, id: &str, view: &str) -> String {
     let tool_name = if view == "output" {
@@ -64,25 +63,11 @@ async fn long_reports_are_exported_paged_and_readable_after_close_and_resume() {
     assert_eq!(report["output_chars"], long_answer().chars().count());
     let reply_path = report["reply_path"].as_str().unwrap();
     let transcript_path = report["transcript_path"].as_str().unwrap();
-    let cwd_hash = format!(
-        "{:x}",
-        sha2::Sha256::digest(home.path().to_string_lossy().as_bytes())
-    );
-    let export_directory = home
-        .path()
-        .join(".local/share/sparrow/sessions")
-        .join(&cwd_hash[..24])
-        .join("agents")
-        .join(&parent)
-        .join("exports");
-    assert_eq!(
-        Path::new(reply_path),
-        export_directory.join(format!("{id}-1.md"))
-    );
-    assert_eq!(
-        Path::new(transcript_path),
-        export_directory.join(format!("{id}-1.json"))
-    );
+    let (expected_reply, expected_transcript) = Store::new(home.path(), home.path())
+        .for_subagent(&parent)
+        .subagent_artifacts(id, 1);
+    assert_eq!(Path::new(reply_path), expected_reply);
+    assert_eq!(Path::new(transcript_path), expected_transcript);
     assert_eq!(
         tokio::fs::read_to_string(reply_path).await.unwrap(),
         long_answer()
@@ -207,12 +192,14 @@ async fn long_reports_are_exported_paged_and_readable_after_close_and_resume() {
 #[tokio::test]
 async fn independent_group_waits_heartbeats_cancellation_and_kind_isolation() {
     let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let command = if cfg!(windows) {
+        "while (-not (Test-Path release-shell)) { Start-Sleep -Milliseconds 10 }; [Console]::Write('shell-done')"
+    } else {
+        "while [ ! -f release-shell ]; do sleep 0.01; done; printf shell-done"
+    };
     let shell = json(
         &service
-            .background_bash(
-                json!({"command":"while [ ! -f release-shell ]; do sleep 0.01; done; printf shell-done"}),
-                home.path(),
-            )
+            .background_bash(json!({"command": command}), home.path())
             .await
             .unwrap()
             .text,
@@ -467,9 +454,14 @@ async fn foreground_cancel_preserves_idle_agents_and_interrupted_agents_can_cont
 #[tokio::test]
 async fn shell_summary_keeps_full_log_path_and_viewer_keeps_retained_output() {
     let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let command = if cfg!(windows) {
+        "[Console]::Write(('0' * 60000))"
+    } else {
+        "printf '%060000d' 0"
+    };
     let launched = json(
         &service
-            .background_bash(json!({"command":"printf '%060000d' 0"}), home.path())
+            .background_bash(json!({"command": command}), home.path())
             .await
             .unwrap()
             .text,
@@ -539,7 +531,7 @@ async fn concurrent_shell_closers_both_wait_for_cleanup() {
 fn output_is_always_bounded_valid_json_and_pagination_is_unicode_safe() {
     let text = "中文\n\"\\\u{1}".repeat(60_000);
     for key in ["agents", "backgrounds"] {
-        let value = json!({key:(0..MAX_TASKS).map(|_| json!({"id":uuid::Uuid::new_v4().to_string(),"kind":"bash","status":"completed","output":preview(&text)})).collect::<Vec<_>>()});
+        let value = json!({key:(0..MAX_TASKS).map(|_| json!({"id":uuid::Uuid::new_v4().to_string(),"kind":tools::SHELL_TOOL,"status":"completed","output":preview(&text)})).collect::<Vec<_>>()});
         let result = output(value);
         assert!(result.text.len() <= tools::OUTPUT_LIMIT);
         assert_eq!(json(&result.text)[key].as_array().unwrap().len(), MAX_TASKS);

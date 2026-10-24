@@ -9,6 +9,7 @@ pub mod bash;
 mod intent;
 mod normalize;
 mod path;
+pub mod pwsh;
 mod rule;
 mod surfaces;
 

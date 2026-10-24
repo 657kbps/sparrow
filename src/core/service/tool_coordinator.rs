@@ -50,7 +50,6 @@ impl PreparedTool {
     }
 }
 
-#[derive(PartialEq, Eq)]
 struct ToolPermission {
     checks: Vec<permissions::Check>,
     target: Option<PathBuf>,
@@ -58,6 +57,20 @@ struct ToolPermission {
     /// so the execution-time recheck never acquires the coordinator's data lock,
     /// which is held while tool futures are polled concurrently.
     session: permissions::Ruleset,
+}
+
+impl ToolPermission {
+    fn matches(&self, previous: &Self) -> bool {
+        self.checks == previous.checks
+            && self.session == previous.session
+            && match (&self.target, &previous.target) {
+                (Some(current), Some(previous)) => {
+                    crate::core::file_identity::same_destination(current, previous)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 // Opaque host tools may have arbitrary side effects. Keep them apart from file
@@ -78,7 +91,7 @@ fn tool_calls_conflict(
         return true;
     }
     match (left_tool.file_target(), right_tool.file_target()) {
-        (Some(left), Some(right)) => left.starts_with(right) || right.starts_with(left),
+        (Some(left), Some(right)) => crate::core::file_identity::overlaps(left, right),
         (None, None) => false,
         _ => true,
     }
@@ -269,7 +282,7 @@ impl Service {
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
             let (name, args, declaration) = if matches!(
                 call.name.as_str(),
-                "read" | "write" | "edit" | "bash" | "mcp"
+                "read" | "write" | "edit" | "bash" | "pwsh" | "mcp"
             ) || super::background::is_tool(&call.name)
                 || crate::core::web::is_tool(&call.name)
             {
@@ -444,7 +457,7 @@ impl Service {
                     &prepared.permission.session,
                 )
                 .await?
-                    == prepared.permission,
+                .matches(&prepared.permission),
                 "Permission target or rules changed before execution; submit a new call"
             );
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
@@ -458,7 +471,7 @@ impl Service {
             if super::background::is_tool(&prepared.name) {
                 self.background_tool(&prepared.name, prepared.args, cancel)
                     .await
-            } else if prepared.name == "bash" && prepared.args["background"] == true {
+            } else if prepared.name == tools::SHELL_TOOL && prepared.args["background"] == true {
                 self.background_bash(prepared.args, cwd).await
             } else if prepared.name == "mcp" {
                 match prepared.declaration.as_deref() {
@@ -477,7 +490,7 @@ impl Service {
                     cancel,
                 )
                 .await
-            } else if prepared.name == "bash" {
+            } else if prepared.name == tools::SHELL_TOOL {
                 tools::execute(
                     &prepared.name,
                     prepared.args,
@@ -557,11 +570,12 @@ impl Service {
         // received. Oversized errors still need the generic output safety net.
         let bounded_web_output = crate::core::web::is_tool(&message.tool_name)
             && output.text.len() <= tools::OUTPUT_LIMIT;
-        message.text = if message.tool_name == "bash" || bounded_web_output {
-            output.text
-        } else {
-            tools::truncate(output.text)
-        };
+        message.text =
+            if matches!(message.tool_name.as_str(), "bash" | "pwsh") || bounded_web_output {
+                output.text
+            } else {
+                tools::truncate(output.text)
+            };
         message.images = if images { output.images } else { vec![] };
         message.structured = output.structured;
         message.tool_line_ranges = output.line_ranges;

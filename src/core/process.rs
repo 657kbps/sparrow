@@ -3,15 +3,19 @@
 //! MCP transports capture that registry explicitly because their tasks outlive calls.
 use anyhow::{Result, bail};
 use std::{
-    collections::HashSet,
     future::Future,
     sync::{Arc, Mutex},
 };
 
-/// Detach tool/server children from Sparrow's controlling terminal on Unix.
-/// A process group alone is insufficient: interactive shells can still open
-/// /dev/tty and steal the foreground group, suspending the TUI with SIGTTIN.
-/// setsid also creates a group whose ID is the child PID, preserving group cleanup.
+#[cfg(unix)]
+use std::collections::HashSet;
+
+#[cfg(windows)]
+mod windows;
+
+/// Detach tool/server children from Sparrow's controlling terminal on Unix,
+/// or launch them suspended without a console window on Windows so they can
+/// be assigned to a Job Object before executing any instructions.
 pub(super) fn isolate_command(command: &mut tokio::process::Command) {
     #[cfg(unix)]
     // SAFETY: the post-fork hook only calls the async-signal-safe setsid syscall
@@ -25,7 +29,14 @@ pub(super) fn isolate_command(command: &mut tokio::process::Command) {
             Ok(())
         });
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        command.creation_flags(
+            windows_sys::Win32::System::Threading::CREATE_SUSPENDED
+                | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+        );
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = command;
 }
 
@@ -36,7 +47,10 @@ tokio::task_local! {
 #[derive(Default)]
 struct State {
     stopped: bool,
+    #[cfg(unix)]
     groups: HashSet<u32>,
+    #[cfg(windows)]
+    entries: std::collections::HashMap<u32, windows::ProcessEntry>,
 }
 
 #[derive(Clone, Default)]
@@ -55,10 +69,19 @@ impl ChildProcesses {
     pub fn register(&self, pid: u32) -> Result<ProcessGroup> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped {
+            #[cfg(unix)]
             kill_group(pid);
+            #[cfg(windows)]
+            windows::terminate_pid(pid);
             bail!("Child processes stopped for exit");
         }
+        #[cfg(unix)]
         state.groups.insert(pid);
+        #[cfg(windows)]
+        {
+            let entry = windows::register_process(pid)?;
+            state.entries.insert(pid, entry);
+        }
         Ok(ProcessGroup {
             pid,
             processes: self.clone(),
@@ -70,8 +93,13 @@ impl ChildProcesses {
     pub fn terminate(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.stopped = true;
+        #[cfg(unix)]
         for pid in state.groups.drain() {
             kill_group(pid);
+        }
+        #[cfg(windows)]
+        for (_pid, mut entry) in state.entries.drain() {
+            entry.terminate();
         }
     }
 }
@@ -87,24 +115,25 @@ impl Drop for ProcessGroup {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // Forced exit already removed the PID. Never signal it again after a
+        // Forced exit already removed the registration. Never signal it again after a
         // subsequent await/reap, when the OS might have reused it.
+        #[cfg(unix)]
         if state.groups.remove(&self.pid) {
             kill_group(self.pid);
+        }
+        #[cfg(windows)]
+        if let Some(mut entry) = state.entries.remove(&self.pid) {
+            entry.terminate();
         }
     }
 }
 
+#[cfg(unix)]
 fn kill_group(pid: u32) {
-    #[cfg(unix)]
     // Registrations own exclusively-created process groups, never the parent's.
     unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
     }
-    // On other platforms the existing Child kill_on_drop still handles leaders;
-    // process-tree termination requires a platform-specific ownership mechanism.
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 #[cfg(all(test, unix))]
@@ -171,3 +200,6 @@ mod tests {
             .unwrap();
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests;

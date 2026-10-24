@@ -2,21 +2,46 @@
 mod common;
 use common::{Core, configure};
 use serde_json::{Value, json};
-use std::{process::Command, time::Duration};
+use std::process::Command;
+#[cfg(unix)]
+use std::time::Duration;
 
 #[test]
 fn help_advertises_acp_and_removes_http_rpc() {
     let home = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_sparrow"))
-        .env("SPARROW_LOG_DIR", home.path())
-        .arg("--help")
-        .output()
-        .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sparrow"));
+    common::isolate_std_cmd(&mut cmd, home.path());
+    let output = cmd.arg("--help").output().unwrap();
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("--acp"));
     assert!(!text.contains("--rpc") && !text.contains("--port") && !text.contains("--core-dir"));
 }
+#[cfg(windows)]
+#[test]
+fn default_logs_follow_the_explicit_windows_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sparrow"));
+    common::isolate_std_cmd(&mut cmd, home.path());
+    let output = cmd
+        .env_remove("SPARROW_LOG_DIR")
+        .env_remove("XDG_STATE_HOME")
+        .env("SPARROW_LOG_LEVEL", "info")
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let logs = home.path().join(".local/state/sparrow/logs");
+    assert!(std::fs::read_dir(&logs).unwrap().any(|entry| {
+        let entry = entry.unwrap();
+        entry.file_type().unwrap().is_file() && entry.metadata().unwrap().len() > 0
+    }));
+}
+
 #[tokio::test]
 async fn initialization_is_required_and_version_one_is_negotiated() {
     let home = tempfile::tempdir().unwrap();
@@ -104,13 +129,15 @@ async fn sessions_use_requested_directories_and_are_independent() {
     let a = core.new_session(&first).await;
     let b = core.new_session(&second).await;
     assert_ne!(a, b);
+    let first_canonical = std::fs::canonicalize(&first).unwrap();
+    let second_canonical = std::fs::canonicalize(&second).unwrap();
     assert_eq!(
         core.extension(&a, json!({"type":"state"})).await["cwd"],
-        first.to_string_lossy().as_ref()
+        first_canonical.to_string_lossy().as_ref()
     );
     assert_eq!(
         core.extension(&b, json!({"type":"state"})).await["cwd"],
-        second.to_string_lossy().as_ref()
+        second_canonical.to_string_lossy().as_ref()
     );
     let request = core
         .request("session/new", json!({"cwd":"relative","mcpServers":[]}))

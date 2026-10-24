@@ -55,6 +55,8 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
     let mut chars = tool_name.chars();
     let name = if skill.is_some() {
         "Skill".into()
+    } else if tool_name.eq_ignore_ascii_case("bash") || tool_name.eq_ignore_ascii_case("pwsh") {
+        "Shell".into()
     } else if tool_name.eq_ignore_ascii_case("mcp") {
         "MCP".into()
     } else if tool_name.eq_ignore_ascii_case("web_search") {
@@ -122,7 +124,7 @@ fn control_family(tool_name: &str) -> Option<&'static str> {
 
 fn collapsed_marker(name: &str) -> &'static str {
     match name.to_ascii_lowercase().as_str() {
-        "bash" => "$",
+        "bash" | "pwsh" => "$",
         "write" => "!",
         "read" => "%",
         "edit" => "&",
@@ -237,19 +239,19 @@ mod tests {
     fn titles_cover_waiting_running_success_and_failure_without_status_decoration() {
         assert_eq!(
             heading(&item("pending"), false, 80, 100).to_string(),
-            "~ Bash git log"
+            "~ Shell git log"
         );
         for status in ["success", "error"] {
             assert_eq!(
                 heading(&item(status), false, 80, 100).to_string(),
-                "$ Bash git log"
+                "$ Shell git log"
             );
             assert_eq!(
                 heading(&item(status), true, 80, 100).to_string(),
-                "- Bash git log"
+                "- Shell git log"
             );
         }
-        for name in ["bash", "write", "read", "edit", "mcp"] {
+        for name in ["bash", "pwsh", "write", "read", "edit", "mcp"] {
             for status in ["pending", "running"] {
                 let mut tool = item(status);
                 tool.tool_name = Some(name.into());
@@ -270,8 +272,14 @@ mod tests {
         let complete = heading(&item, false, 100, 100).to_string();
         assert_eq!(
             complete,
-            "$ Bash git log   中文 e\u{301} 👩‍💻 👍🏽 🇨🇳    --format='a  b'"
+            "$ Shell git log   中文 e\u{301} 👩‍💻 👍🏽 🇨🇳    --format='a  b'"
         );
+        item.tool_name = Some("\x07pwsh".into());
+        assert_eq!(
+            heading(&item, false, 100, 100).to_string(),
+            "$ Shell git log   中文 e\u{301} 👩‍💻 👍🏽 🇨🇳    --format='a  b'"
+        );
+        item.tool_name = Some("\x07bash".into());
         for width in 0..50 {
             let line = heading(&item, false, width, 100);
             assert!(line.width() <= usize::from(width));
@@ -360,7 +368,8 @@ mod tests {
     #[test]
     fn collapsed_markers_distinguish_tools_and_expansion_always_uses_minus() {
         for (name, label, marker) in [
-            ("bash", "Bash", "$"),
+            ("bash", "Shell", "$"),
+            ("pwsh", "Shell", "$"),
             ("write", "Write", "!"),
             ("read", "Read", "%"),
             ("mcp", "MCP", "#"),
@@ -420,7 +429,12 @@ mod tests {
         item.command = Some(".sparrow/skills/pdf-tools/SKILL.md".into());
         assert_eq!(
             heading(&item, false, 80, 100).to_string(),
-            "$ Bash .sparrow/skills/pdf-tools/SKILL.md"
+            "$ Shell .sparrow/skills/pdf-tools/SKILL.md"
+        );
+        item.tool_name = Some("pwsh".into());
+        assert_eq!(
+            heading(&item, false, 80, 100).to_string(),
+            "$ Shell .sparrow/skills/pdf-tools/SKILL.md"
         );
     }
 
@@ -434,7 +448,8 @@ mod tests {
                 "searxng:searxng_web_search",
                 "# MCP searxng:searxng_web_search",
             ),
-            ("bash", "cargo test", "$ Bash cargo test"),
+            ("bash", "cargo test", "$ Shell cargo test"),
+            ("pwsh", "cargo test", "$ Shell cargo test"),
             (
                 "read",
                 "~/.config/sparrow/config.json",
@@ -552,6 +567,34 @@ mod tests {
                 assert_eq!(block.height(), 2);
                 assert!(block.body.lines.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn shell_headings_handle_case_insensitivity_and_sanitization() {
+        for name in [
+            "bash",
+            "BASH",
+            "Bash",
+            "\x07bash",
+            "pwsh",
+            "PWSH",
+            "PwSh",
+            "\x1b[31mpwsh\x1b[0m\x07",
+        ] {
+            let mut tool = item("success");
+            tool.tool_name = Some(name.into());
+            tool.command = Some("echo hi".into());
+            assert_eq!(
+                heading(&tool, false, 80, 100).to_string(),
+                "$ Shell echo hi"
+            );
+            assert_eq!(heading(&tool, true, 80, 100).to_string(), "- Shell echo hi");
+            tool.status = Some("running".into());
+            assert_eq!(
+                heading(&tool, false, 80, 100).to_string(),
+                "~ Shell echo hi"
+            );
         }
     }
 

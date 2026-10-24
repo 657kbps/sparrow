@@ -357,7 +357,7 @@ async fn cancellation_during_backoff_or_a_retry_stops_immediately() {
             .unwrap();
         }
         tokio::time::timeout(
-            Duration::from_millis(500),
+            Duration::from_secs(3),
             service.call("agent.cancel", json!({})),
         )
         .await

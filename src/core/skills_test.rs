@@ -175,18 +175,18 @@ async fn malformed_skill_files_warn_while_undeclared_markdown_stays_silent() {
     let discovery = load(home.path(), project.path()).await;
     assert!(discovery.entries.is_empty(), "{:?}", discovery.entries);
     assert!(
-        discovery
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("broken/SKILL.md") && warning.contains("frontmatter")),
+        discovery.warnings.iter().any(|warning| warning
+            .replace('\\', "/")
+            .contains("broken/SKILL.md")
+            && warning.contains("frontmatter")),
         "{:?}",
         discovery.warnings
     );
     assert!(
-        discovery
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("empty/SKILL.md") && warning.contains("description")),
+        discovery.warnings.iter().any(|warning| warning
+            .replace('\\', "/")
+            .contains("empty/SKILL.md")
+            && warning.contains("description")),
         "{:?}",
         discovery.warnings
     );

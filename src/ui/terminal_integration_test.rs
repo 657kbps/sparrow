@@ -293,3 +293,18 @@ fn failed_operations_and_local_errors_notify_details_without_losing_the_draft() 
     let mut initial = App::new(state);
     assert_eq!(take(&mut initial), [Notification::error("initial error")]);
 }
+
+#[test]
+fn pwsh_permissions_extract_command_from_json_input() {
+    let request: PermissionRequest = serde_json::from_value(serde_json::json!({
+        "id": "pwsh-req",
+        "tool": "pwsh",
+        "input": "{\"command\": \"Get-Process | Select-Object -First 5\"}",
+        "rules": ["pwsh: Get-Process *"],
+    }))
+    .unwrap();
+    let notification = Notification::permission(&request);
+    let mut plain = permission("expected");
+    plain.input = "Get-Process | Select-Object -First 5".into();
+    assert_eq!(notification, Notification::permission(&plain));
+}

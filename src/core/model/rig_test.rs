@@ -545,6 +545,43 @@ fn fold_only_thinking_records_no_thinking_clock() {
 }
 
 #[tokio::test]
+async fn system_prompt_environment_survives_instruction_updates_and_projection() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(
+        home.path(),
+        &selection,
+        "Original workspace instructions".into(),
+    );
+    session.messages.push(Message::user("hello".into()));
+    assert!(session.sync_instructions("Updated workspace instructions".into()));
+
+    let request = projection(&session, &selection, provider, 8192);
+    let prompts: Vec<_> = request
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            Input::Instructions { text, .. } if !text.is_empty() => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    for prompt in &prompts {
+        assert!(prompt.contains(environment::prompt()));
+        assert_eq!(prompt.matches("## Runtime environment").count(), 1);
+        assert!(prompt.contains(&format!(
+            "Use read to inspect files, {} to run commands",
+            crate::core::tools::SHELL_TOOL
+        )));
+    }
+    assert!(prompts[0].contains("Original workspace instructions"));
+    assert!(prompts[1].contains("System instructions updated"));
+    assert!(prompts[1].contains("Updated workspace instructions"));
+}
+
+#[tokio::test]
 async fn system_prompt_and_projection_include_subagent_delegation_guidelines() {
     let home = tempfile::tempdir().unwrap();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();

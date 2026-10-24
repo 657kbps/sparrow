@@ -1,6 +1,6 @@
 //! Wire-level ACP turns, reverse permission requests, cancellation and replay.
 mod common;
-use common::Core;
+use common::{Core, SHELL_TOOL, SHELL_WRITE_EFFECT, isolate_tokio_cmd};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -18,13 +18,13 @@ struct Fixture {
     server: tokio::task::JoinHandle<()>,
 }
 impl Fixture {
-    /// A session whose first model response calls `bash`, which asks for
+    /// A session whose first model response calls the platform shell tool, which asks for
     /// permission before it runs.
     async fn new(tools: bool) -> Self {
         let call = tools.then(|| {
             (
-                "bash".to_owned(),
-                json!({"command":"printf x >> effects.txt"}).to_string(),
+                SHELL_TOOL.to_owned(),
+                json!({"command": SHELL_WRITE_EFFECT}).to_string(),
             )
         });
         Self::with_first_call(call, json!({"*":"ask"})).await
@@ -123,14 +123,14 @@ async fn official_sdk_client_can_initialize_prompt_and_answer_permissions() {
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
     let fixture = Fixture::new(true).await;
     fixture.release.notify_one();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrow"))
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_sparrow"));
+    isolate_tokio_cmd(&mut cmd, fixture.home.path());
+    let mut child = cmd
         .arg("--acp")
-        .env("HOME", fixture.home.path())
-        .env("SPARROW_LOG_DIR", fixture.home.path().join("logs"))
         .current_dir(fixture.home.path())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
         .unwrap();

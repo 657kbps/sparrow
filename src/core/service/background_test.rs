@@ -46,7 +46,19 @@ async fn fixture_with_config(
             let delta = if last["role"] != "tool" && prompt == "write-file" {
                 json!({"tool_calls":[{"index":0,"id":"child-write","type":"function","function":{"name":"write","arguments":"{\"path\":\"child.txt\",\"content\":\"child output\"}"}}]})
             } else if last["role"] != "tool" && prompt == "hold" {
-                json!({"tool_calls":[{"index":0,"id":"child-hold","type":"function","function":{"name":"bash","arguments":"{\"command\":\"sleep 30 & printf ready > agent-ready; wait\"}"}}]})
+                let (command, tool_name) = if cfg!(windows) {
+                    (
+                        "Set-Content -NoNewline -Path agent-ready -Value ready; Start-Sleep -Seconds 30",
+                        tools::SHELL_TOOL,
+                    )
+                } else {
+                    (
+                        "sleep 30 & printf ready > agent-ready; wait",
+                        tools::SHELL_TOOL,
+                    )
+                };
+                let arguments = json!({"command": command}).to_string();
+                json!({"tool_calls":[{"index":0,"id":"child-hold","type":"function","function":{"name":tool_name,"arguments":arguments}}]})
             } else if prompt == "long-answer" {
                 json!({"content":long_answer()})
             } else { json!({"content":"child answer"}) };
@@ -212,7 +224,10 @@ fn schemas_and_validation_cover_background_and_agent_arguments() {
             json!({"id":valid_id.clone(),"view":"output"}),
         ),
         ("stop_background", json!({"id":valid_id.clone()})),
-        ("bash", json!({"command":"true","background":true})),
+        (
+            tools::SHELL_TOOL,
+            json!({"command":"true","background":true}),
+        ),
     ] {
         assert!(tools::validate(name, &args).is_ok(), "{name}: {args}");
     }
@@ -299,7 +314,10 @@ fn schemas_and_validation_cover_background_and_agent_arguments() {
         ("cancel_task", json!({"id":valid_id})),
         ("task_wait", json!({"id":valid_id})),
         ("task_output", json!({})),
-        ("bash", json!({"command":"true","background":"yes"})),
+        (
+            tools::SHELL_TOOL,
+            json!({"command":"true","background":"yes"}),
+        ),
     ] {
         assert!(tools::validate(name, &args).is_err(), "{name}: {args}");
     }
@@ -400,8 +418,8 @@ async fn dynamic_scope_filters_requests_enforces_writes_and_survives_followups()
             json!({"path":"outside.txt","edits":[{"oldText":"x","newText":"bad"}]}),
         ),
         (
-            "bash",
-            json!({"command":"touch shell-escape","background":true}),
+            tools::SHELL_TOOL,
+            json!({"command": if cfg!(windows) { "Set-Content -NoNewline -Path shell-escape -Value ''" } else { "touch shell-escape" }, "background": true}),
         ),
         ("mcp", json!({})),
     ] {
@@ -445,7 +463,11 @@ async fn dynamic_scope_filters_requests_enforces_writes_and_survives_followups()
             .any(|message| message.is_error && message.text.contains("writable paths"))
     );
     for body in requests.lock().await.iter() {
-        assert!(!body["tools"].to_string().contains("\"bash\""));
+        assert!(
+            !body["tools"]
+                .to_string()
+                .contains(&format!("\"{}\"", tools::SHELL_TOOL))
+        );
         assert!(!body["tools"].to_string().contains("\"mcp\""));
     }
     service.close().await.unwrap();
@@ -1258,7 +1280,7 @@ async fn wait_timeout_does_not_stop_agent_interrupt_replaces_turn_and_nesting_is
     assert_eq!(timeout["agents"][0]["status"], "running");
     assert_eq!(
         timeout["agents"][0]["progress"]["pending_tools"],
-        json!(["bash"])
+        json!([tools::SHELL_TOOL])
     );
     let task = service.shared.background.get(&id).unwrap();
     let Kind::Agent(child) = &task.kind else {
@@ -1300,11 +1322,13 @@ async fn wait_timeout_does_not_stop_agent_interrupt_replaces_turn_and_nesting_is
 #[tokio::test]
 async fn aborting_the_main_turn_stops_its_subagents_and_keeps_background_commands() {
     let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let command = if cfg!(windows) {
+        "while (-not (Test-Path release)) { Start-Sleep -Milliseconds 10 }; [Console]::Write('shell-done')"
+    } else {
+        "while [ ! -f release ]; do sleep 0.01; done; printf shell-done"
+    };
     let launch = service
-        .background_bash(
-            json!({"command":"while [ ! -f release ]; do sleep 0.01; done; printf shell-done"}),
-            home.path(),
-        )
+        .background_bash(json!({"command": command}), home.path())
         .await
         .unwrap();
     let shell = json(&launch.text)["id"].as_str().unwrap().to_owned();
@@ -1341,17 +1365,66 @@ async fn aborting_the_main_turn_stops_its_subagents_and_keeps_background_command
 }
 
 #[tokio::test]
+async fn platform_shell_background_reports_native_tool_and_command() {
+    let (_home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let command = if cfg!(windows) {
+        "Write-Output shell-result"
+    } else {
+        "printf shell-result"
+    };
+    let launch = dispatch(
+        &service,
+        tools::SHELL_TOOL,
+        json!({"command":command,"background":true}),
+    )
+    .await;
+    assert!(!launch.is_error, "{}", launch.text);
+    let launch = json(&launch.text);
+    assert_eq!(launch["kind"], tools::SHELL_TOOL);
+    let id = launch["id"].as_str().unwrap();
+    let waited = tool(
+        &service,
+        "wait_background",
+        json!({"id":id,"timeout_ms":10000}),
+    )
+    .await;
+    assert_eq!(waited["timed_out"], false);
+    let done = tool(&service, "view_background", json!({"id":id})).await;
+    assert_eq!(done["backgrounds"][0]["kind"], tools::SHELL_TOOL);
+    assert_eq!(done["backgrounds"][0]["status"], "completed");
+    assert_eq!(
+        done["backgrounds"][0]["output"].as_str().unwrap().trim(),
+        "shell-result"
+    );
+    let state = service.task_state(id).await.unwrap();
+    assert_eq!(state.items[0].tool_name.as_deref(), Some(tools::SHELL_TOOL));
+    assert_eq!(state.items[0].command.as_deref(), Some(command));
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn background_launch_is_permission_gated_and_results_survive_foreground_cancel() {
-    let (home, service, _, server) = fixture(json!({"*":"allow","bash":"deny"})).await;
+    let (home, service, _, server) = fixture(json!({"*":"allow", tools::SHELL_TOOL:"deny"})).await;
+    let forbidden_cmd = if cfg!(windows) {
+        "Set-Content -NoNewline -Path forbidden -Value ''"
+    } else {
+        "touch forbidden"
+    };
     let rejected = dispatch(
         &service,
-        "bash",
-        json!({"command":"touch forbidden","background":true}),
+        tools::SHELL_TOOL,
+        json!({"command":forbidden_cmd,"background":true}),
     )
     .await;
     assert!(rejected.is_error);
     assert!(!home.path().join("forbidden").exists());
     assert!(service.state().await.unwrap().background_tasks.is_empty());
+    let command = if cfg!(windows) {
+        "while (-not (Test-Path release)) { Start-Sleep -Milliseconds 10 }; [Console]::Write('background-result')"
+    } else {
+        "while [ ! -f release ]; do sleep 0.01; done; printf background-result"
+    };
     service
         .shared
         .data
@@ -1360,8 +1433,13 @@ async fn background_launch_is_permission_gated_and_results_survive_foreground_ca
         .as_mut()
         .unwrap()
         .config
-        .permission = json!({"*":"allow"});
-    let launch = dispatch(&service, "bash", json!({"command":"while [ ! -f release ]; do sleep 0.01; done; printf background-result","background":true})).await;
+        .permission = json!({"*":"allow",(tools::SHELL_TOOL):{(command):"allow"}});
+    let launch = dispatch(
+        &service,
+        tools::SHELL_TOOL,
+        json!({"command":command,"background":true}),
+    )
+    .await;
     assert!(!launch.is_error, "{}", launch.text);
     let id = json(&launch.text)["id"].as_str().unwrap().to_owned();
     service.cancel().await.unwrap();
@@ -1386,11 +1464,23 @@ async fn background_launch_is_permission_gated_and_results_survive_foreground_ca
 
 #[tokio::test]
 async fn background_timeout_and_session_replacement_cleanup() {
-    let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let command = if cfg!(windows) {
+        "Set-Content -NoNewline -Path shell-ready -Value ready; while (-not (Test-Path release)) { Start-Sleep -Milliseconds 10 }; Set-Content -NoNewline -Path leaked -Value ''"
+    } else {
+        "(while [ ! -f release ]; do sleep 0.01; done; touch leaked) & printf ready > shell-ready; wait"
+    };
+    // An opaque PowerShell loop needs an exact fixture approval, not a blanket allow.
+    let (home, service, _, server) =
+        fixture(json!({"*":"allow",(tools::SHELL_TOOL):{(command):"allow"}})).await;
+    let sleep_cmd = if cfg!(windows) {
+        "Start-Sleep -Seconds 30"
+    } else {
+        "sleep 30 & wait"
+    };
     let launch = dispatch(
         &service,
-        "bash",
-        json!({"command":"sleep 30 & wait","background":true,"timeout":0.05}),
+        tools::SHELL_TOOL,
+        json!({"command":sleep_cmd,"background":true,"timeout":0.05}),
     )
     .await;
     let id = json(&launch.text)["id"].as_str().unwrap().to_owned();
@@ -1408,7 +1498,12 @@ async fn background_timeout_and_session_replacement_cleanup() {
             .unwrap()
             .contains("timed out")
     );
-    let launch = dispatch(&service, "bash", json!({"command":"(while [ ! -f release ]; do sleep 0.01; done; touch leaked) & printf ready > shell-ready; wait","background":true})).await;
+    let launch = dispatch(
+        &service,
+        tools::SHELL_TOOL,
+        json!({"command":command,"background":true}),
+    )
+    .await;
     let running_id = json(&launch.text)["id"].as_str().unwrap().to_owned();
     until(async || home.path().join("shell-ready").exists()).await;
     let wait_cancel = CancellationToken::new();
@@ -1523,7 +1618,15 @@ async fn exit_stops_owned_background_descendants_even_with_parent_session_lock_h
     let Kind::Agent(child) = &task.kind else {
         panic!()
     };
-    child.background_bash(json!({"command":"(while [ ! -f release ]; do sleep 0.01; done; touch escaped) & printf ready > nested-ready; wait"}), home.path()).await.unwrap();
+    let command = if cfg!(windows) {
+        "Set-Content -NoNewline -Path nested-ready -Value ready; while (-not (Test-Path release)) { Start-Sleep -Milliseconds 10 }; Set-Content -NoNewline -Path escaped -Value ''"
+    } else {
+        "(while [ ! -f release ]; do sleep 0.01; done; touch escaped) & printf ready > nested-ready; wait"
+    };
+    child
+        .background_bash(json!({"command": command}), home.path())
+        .await
+        .unwrap();
     until(async || home.path().join("nested-ready").exists()).await;
     let guard = service.shared.data.lock().await;
     service.force_exit();
@@ -1753,10 +1856,11 @@ async fn task_and_agent_limits_are_bounded_and_cancel_releases_slots() {
             .insert(uuid::Uuid::new_v4().to_string(), task)
             .unwrap();
     }
+    let command = if cfg!(windows) { "$true" } else { "true" };
     assert!(
         service
             .background_bash(
-                json!({"command":"true"}),
+                json!({"command": command}),
                 Path::new(&service.state().await.unwrap().cwd)
             )
             .await
@@ -2103,11 +2207,13 @@ async fn closed_agents_consume_no_slots_allowing_full_live_capacity_and_shell_ca
     }
 
     // Contrast with background shell tasks: stop_background removes shell tasks completely
+    let command = if cfg!(windows) {
+        "while (-not (Test-Path release)) { Start-Sleep -Milliseconds 10 }; [Console]::Write('shell-done')"
+    } else {
+        "while [ ! -f release ]; do sleep 0.01; done; printf shell-done"
+    };
     let launch = service
-        .background_bash(
-            json!({"command":"while [ ! -f release ]; do sleep 0.01; done; printf shell-done"}),
-            home.path(),
-        )
+        .background_bash(json!({"command": command}), home.path())
         .await
         .unwrap();
     let shell_id = json(&launch.text)["id"].as_str().unwrap().to_owned();
@@ -2121,7 +2227,7 @@ async fn closed_agents_consume_no_slots_allowing_full_live_capacity_and_shell_ca
             .unwrap()
             .background_tasks
             .iter()
-            .any(|t| t.id == shell_id && t.kind == "bash")
+            .any(|t| t.id == shell_id && t.kind == tools::SHELL_TOOL)
     );
 
     // Cancel shell task via stop_background: it must be completely removed, NOT retained as closed
@@ -2213,9 +2319,14 @@ async fn stop_background_and_session_replacement_clear_closed_agent_registry() {
 async fn cross_kind_tool_invocations_fail_atomically_without_side_effects() {
     let (home, service, _requests, server) = fixture(json!({"*":"allow"})).await;
     let agent_id = spawn_and_wait(&service, json!({"message":"answer"})).await;
+    let command = if cfg!(windows) {
+        "[Console]::Write('shell-result')"
+    } else {
+        "printf shell-result"
+    };
     let shell = json(
         &service
-            .background_bash(json!({"command":"printf shell-result"}), home.path())
+            .background_bash(json!({"command": command}), home.path())
             .await
             .unwrap()
             .text,

@@ -1,6 +1,7 @@
 mod acp;
 mod core;
 mod logging;
+mod paths;
 mod protocol;
 mod runtime;
 mod ui;
@@ -18,7 +19,10 @@ fn diagnostic(message: impl std::fmt::Display) {
 fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .max_blocking_threads(4)
+        // Tokio's Windows child pipes each occupy a blocking worker while idle.
+        // Four workers deadlock persistence/ACP once two shells run concurrently.
+        // Use Tokio's normal pool budget there; Unix pipes are nonblocking.
+        .max_blocking_threads(if cfg!(windows) { 512 } else { 4 })
         .build()
     {
         Ok(runtime) => runtime,

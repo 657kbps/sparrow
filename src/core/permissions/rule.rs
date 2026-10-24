@@ -265,33 +265,136 @@ pub fn evaluate_any_value(
 }
 
 fn rule_matches(rule: &Rule, surface: &str, value: &str, home: &Path) -> bool {
-    pattern_matches(&rule.surface, surface, home) && pattern_matches(&rule.pattern, value, home)
+    let is_pwsh_surface = surface.eq_ignore_ascii_case("pwsh");
+    let surface_matches = pattern_matches(&rule.surface, surface, home)
+        || (is_pwsh_surface && rule.surface.eq_ignore_ascii_case("pwsh"));
+    if !surface_matches {
+        return false;
+    }
+    if is_pwsh_surface {
+        if rule.state == State::Allow {
+            pattern_matches_pwsh_allow(&rule.pattern, value, home)
+        } else {
+            // Keep existing asks and denials conservative: cmdlet parameter
+            // names are case-insensitive even though native arguments are not.
+            pattern_matches_case_insensitive(&rule.pattern, value, home)
+        }
+    } else if is_path_matching(surface, &rule.surface) {
+        pattern_matches_path(&rule.pattern, value, home)
+    } else {
+        pattern_matches(&rule.pattern, value, home)
+    }
 }
 
-/// Expand a leading `~`, `$HOME`, or `${HOME}` on a **pattern**. Values are
-/// spelled by the producer that knows what home means there, so only the
-/// pattern side is expanded here.
+/// Strip Windows verbatim drive (`\\?\C:`) or UNC (`\\?\UNC\server\share`) prefix.
+#[cfg(windows)]
+pub fn strip_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    let after_prefix = if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest
+    } else if let Some(rest) = path.strip_prefix(r"\??\") {
+        rest
+    } else {
+        return std::borrow::Cow::Borrowed(path);
+    };
+
+    if after_prefix.get(..4).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("UNC\\") || prefix.eq_ignore_ascii_case("UNC/")
+    }) {
+        return std::borrow::Cow::Owned(format!(r"\\{}", &after_prefix[4..]));
+    }
+
+    let mut chars = after_prefix.chars();
+    if let (Some(drive), Some(':')) = (chars.next(), chars.next())
+        && drive.is_ascii_alphabetic()
+    {
+        let next_char = chars.next();
+        if next_char.is_none() || next_char == Some('\\') || next_char == Some('/') {
+            return std::borrow::Cow::Borrowed(after_prefix);
+        }
+    }
+
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// Whether a surface is a path permission surface.
+pub fn is_path_surface(surface: &str) -> bool {
+    matches!(
+        surface,
+        "read" | "write" | "edit" | "path" | "external_directory"
+    ) || surface.starts_with("path_")
+        || surface.starts_with("external_directory_")
+}
+
+fn is_path_matching(surface: &str, rule_surface: &str) -> bool {
+    if surface == "bash" || surface.eq_ignore_ascii_case("pwsh") || surface == "mcp" {
+        return false;
+    }
+    if rule_surface == "bash" || rule_surface.eq_ignore_ascii_case("pwsh") || rule_surface == "mcp"
+    {
+        return false;
+    }
+    is_path_surface(surface) || is_path_surface(rule_surface)
+}
+
+/// Path permission glob match: handles native/forward separators and Windows casing on Windows,
+/// preserving native Unix path semantics exactly on non-Windows.
+pub fn pattern_matches_path(pattern: &str, value: &str, home: &Path) -> bool {
+    let expanded = expand_home(pattern, home);
+
+    #[cfg(windows)]
+    {
+        let p_stripped = strip_verbatim_prefix(&expanded);
+        let v_stripped = strip_verbatim_prefix(value);
+        let p_norm = p_stripped.replace('\\', "/");
+        let v_norm = v_stripped.replace('\\', "/");
+
+        // Unicode lowercasing can expand one character into several and alias
+        // distinct NTFS names. Match ASCII casing conservatively, as containment does.
+        let p_chars: Vec<char> = p_norm.to_ascii_lowercase().chars().collect();
+        let v_chars: Vec<char> = v_norm.to_ascii_lowercase().chars().collect();
+
+        if glob(&p_chars, &v_chars) {
+            return true;
+        }
+        if p_chars.len() >= 2
+            && p_chars[p_chars.len() - 2] == ' '
+            && p_chars[p_chars.len() - 1] == '*'
+        {
+            return glob(&p_chars[..p_chars.len() - 2], &v_chars);
+        }
+        false
+    }
+
+    #[cfg(not(windows))]
+    {
+        pattern_matches(&expanded, value, home)
+    }
+}
+
+/// Expand a leading `~`, `~/`, `~\`, `$HOME`, or `${HOME}` on a **pattern**.
+/// Preserves forward slash expansion for command patterns; Windows filesystem
+/// normalization is handled separately in path matching. Values are spelled
+/// by the producer that knows what home means there, so only the pattern side
+/// is expanded here.
 pub fn expand_home(pattern: &str, home: &Path) -> String {
-    let home = home.to_string_lossy();
-    for prefix in ["${HOME}", "$HOME"] {
+    let home_str = home.to_string_lossy();
+    #[cfg(windows)]
+    let home_trimmed = home_str.trim_end_matches(['/', '\\']);
+    #[cfg(not(windows))]
+    let home_trimmed = home_str.trim_end_matches('/');
+    for prefix in ["${HOME}", "$HOME", "~"] {
         if pattern == prefix {
-            return home.into_owned();
+            return home_str.into_owned();
         }
-        if let Some(rest) = pattern.strip_prefix(&format!("{prefix}/")) {
-            return Path::new(home.as_ref())
-                .join(rest)
-                .to_string_lossy()
-                .into_owned();
+        if let Some(rest) = pattern.strip_prefix(prefix) {
+            if let Some(relative) = rest.strip_prefix('/') {
+                return format!("{home_trimmed}/{relative}");
+            }
+            #[cfg(windows)]
+            if let Some(relative) = rest.strip_prefix('\\') {
+                return format!("{home_trimmed}\\{relative}");
+            }
         }
-    }
-    if pattern == "~" {
-        return home.into_owned();
-    }
-    if let Some(rest) = pattern.strip_prefix("~/") {
-        return Path::new(home.as_ref())
-            .join(rest)
-            .to_string_lossy()
-            .into_owned();
     }
     pattern.to_string()
 }
@@ -301,15 +404,50 @@ pub fn expand_home(pattern: &str, home: &Path) -> String {
 /// A pattern ending in `" *"` also matches the bare prefix, so `git *` matches
 /// `git` as well as `git status`.
 pub fn pattern_matches(pattern: &str, value: &str, home: &Path) -> bool {
+    pattern_matches_case(pattern, value, home, true)
+}
+
+/// Case-insensitive wildcard match for conservative PowerShell asks and denials.
+pub fn pattern_matches_case_insensitive(pattern: &str, value: &str, home: &Path) -> bool {
+    pattern_matches_case(pattern, value, home, false)
+}
+
+/// PowerShell command lookup ignores case, but native flags and literal values
+/// may not. An allow must never fold its argument suffix into a broader grant.
+fn pattern_matches_pwsh_allow(pattern: &str, value: &str, home: &Path) -> bool {
+    fn command_chars(text: &str) -> Vec<char> {
+        let end = text.find(char::is_whitespace).unwrap_or(text.len());
+        text[..end]
+            .to_lowercase()
+            .chars()
+            .chain(text[end..].chars())
+            .collect()
+    }
+    let p_chars = command_chars(&expand_home(pattern, home));
+    let v_chars = command_chars(value);
+    glob_pattern(&p_chars, &v_chars)
+}
+
+fn pattern_matches_case(pattern: &str, value: &str, home: &Path, case_sensitive: bool) -> bool {
     let expanded = expand_home(pattern, home);
-    let pattern: Vec<char> = expanded.chars().collect();
-    let value: Vec<char> = value.chars().collect();
-    if glob(&pattern, &value) {
+    let (p_chars, v_chars): (Vec<char>, Vec<char>) = if case_sensitive {
+        (expanded.chars().collect(), value.chars().collect())
+    } else {
+        (
+            expanded.to_lowercase().chars().collect(),
+            value.to_lowercase().chars().collect(),
+        )
+    };
+    glob_pattern(&p_chars, &v_chars)
+}
+
+fn glob_pattern(pattern: &[char], value: &[char]) -> bool {
+    if glob(pattern, value) {
         return true;
     }
     if pattern.len() >= 2 && pattern[pattern.len() - 2] == ' ' && pattern[pattern.len() - 1] == '*'
     {
-        return glob(&pattern[..pattern.len() - 2], &value);
+        return glob(&pattern[..pattern.len() - 2], value);
     }
     false
 }
@@ -413,5 +551,315 @@ mod tests {
         assert_eq!(ordered[0].state, State::Deny);
         assert_eq!(ordered[1].state, State::Allow);
         assert_eq!(ordered[2].state, State::Ask);
+    }
+
+    #[test]
+    fn pwsh_case_insensitive_matching() {
+        assert!(pattern_matches_case_insensitive(
+            "Remove-Item *",
+            "remove-item file.txt",
+            &home()
+        ));
+        assert!(pattern_matches_case_insensitive(
+            "remove-item *",
+            "REMOVE-ITEM file.txt",
+            &home()
+        ));
+        assert!(pattern_matches_case_insensitive(
+            "git status",
+            "GIT STATUS",
+            &home()
+        ));
+        let rules = vec![
+            Rule::new("*", "*", State::Ask),
+            Rule::new("pwsh", "Remove-Item *", State::Deny),
+            Rule::new("pwsh", "Get-ChildItem *", State::Allow),
+        ];
+        assert_eq!(
+            evaluate("pwsh", "remove-item foo", &rules, &home()).state,
+            State::Deny
+        );
+        assert_eq!(
+            evaluate("pwsh", "REMOVE-ITEM foo", &rules, &home()).state,
+            State::Deny
+        );
+        assert_eq!(
+            evaluate("pwsh", "get-childitem C:\\", &rules, &home()).state,
+            State::Allow
+        );
+    }
+
+    #[test]
+    fn pwsh_allows_preserve_argument_case_for_config_and_session_rules() {
+        for allow in [
+            Rule::new("pwsh", "git branch -d *", State::Allow),
+            Rule::session("pwsh", "git branch -d *"),
+        ] {
+            let rules = [Rule::new("pwsh", "*", State::Ask), allow];
+            for (command, expected) in [
+                ("git branch -d topic", State::Allow),
+                ("GIT branch -d topic", State::Allow),
+                ("git branch -D topic", State::Ask),
+                ("git BRANCH -d topic", State::Ask),
+            ] {
+                assert_eq!(
+                    evaluate("pwsh", command, &rules, &home()).state,
+                    expected,
+                    "{command}"
+                );
+            }
+        }
+        let rules = [
+            Rule::new("pwsh", "*", State::Ask),
+            Rule::new("pwsh", "Get-Content Public.txt", State::Allow),
+        ];
+        assert_eq!(
+            evaluate("pwsh", "get-content Public.txt", &rules, &home()).state,
+            State::Allow
+        );
+        assert_eq!(
+            evaluate("pwsh", "get-content public.txt", &rules, &home()).state,
+            State::Ask
+        );
+    }
+
+    #[test]
+    fn pwsh_non_allow_rules_keep_conservative_case_insensitive_matching() {
+        for state in [State::Ask, State::Deny] {
+            let rules = [
+                Rule::new("pwsh", "*", State::Allow),
+                Rule::new("pwsh", "Remove-Item -Recurse *", state),
+            ];
+            assert_eq!(
+                evaluate("pwsh", "REMOVE-ITEM -recurse private", &rules, &home()).state,
+                state
+            );
+        }
+    }
+
+    #[test]
+    fn pwsh_rules_do_not_affect_read_or_bash_surfaces() {
+        let rules = vec![
+            Rule::new("*", "*", State::Allow),
+            Rule::new("pwsh", "*", State::Ask),
+            Rule::new("pwsh", "git status", State::Deny),
+        ];
+        // Read surface should remain Allow from '*' rule, not affected by pwsh rules
+        assert_eq!(
+            evaluate("read", "some/file.txt", &rules, &home()).state,
+            State::Allow
+        );
+        // Bash surface should remain Allow from '*' rule, not affected by pwsh rules
+        assert_eq!(
+            evaluate("bash", "git status", &rules, &home()).state,
+            State::Allow
+        );
+        // Pwsh surface is affected by pwsh rules
+        assert_eq!(
+            evaluate("pwsh", "git status", &rules, &home()).state,
+            State::Deny
+        );
+        assert_eq!(
+            evaluate("pwsh", "cargo check", &rules, &home()).state,
+            State::Ask
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expand_home_windows_native_separators() {
+        let win_home = PathBuf::from(r"C:\Users\test");
+        assert_eq!(
+            expand_home(r"~\notes\*.md", &win_home),
+            r"C:\Users\test\notes\*.md"
+        );
+        assert_eq!(
+            expand_home("~/notes/*.md", &win_home),
+            r"C:\Users\test/notes/*.md"
+        );
+        assert_eq!(
+            expand_home(r"$HOME\notes\*.md", &win_home),
+            r"C:\Users\test\notes\*.md"
+        );
+        assert_eq!(
+            expand_home("${HOME}/notes/*.md", &win_home),
+            r"C:\Users\test/notes/*.md"
+        );
+        assert_eq!(expand_home("~", &win_home), r"C:\Users\test");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_surface_separator_and_casing_portability() {
+        let win_home = PathBuf::from(r"C:\Users\test");
+        assert!(pattern_matches_path(
+            "~/notes/*.md",
+            r"C:\Users\test\notes\a.md",
+            &win_home
+        ));
+        assert!(pattern_matches_path(
+            r"~\notes\*.md",
+            "C:/Users/test/notes/a.md",
+            &win_home
+        ));
+        // Native/forward separator matching on path surfaces
+        assert!(pattern_matches_path(
+            "C:/project/*.rs",
+            r"C:\project\main.rs",
+            &home()
+        ));
+        assert!(pattern_matches_path(
+            r"C:\project\*.rs",
+            "C:/project/main.rs",
+            &home()
+        ));
+        // Verbatim prefix matching on path surfaces
+        assert!(pattern_matches_path(
+            "C:/project/*",
+            r"\\?\C:\project\main.rs",
+            &home()
+        ));
+        assert!(pattern_matches_path(
+            r"\\?\C:\project\*",
+            "C:/project/main.rs",
+            &home()
+        ));
+        // UNC prefix matching on path surfaces
+        assert!(pattern_matches_path(
+            r"\\server\share\*",
+            r"\\?\UNC\server\share\doc.txt",
+            &home()
+        ));
+        assert!(pattern_matches_path(
+            r"//server/share/*",
+            r"\\server\share\doc.txt",
+            &home()
+        ));
+        // Windows drive casing
+        assert!(pattern_matches_path(
+            "c:/PROJECT/*.rs",
+            r"C:\project\main.rs",
+            &home()
+        ));
+
+        // Evaluate across path surfaces with ruleset
+        let rules = vec![
+            Rule::new("read", "*", State::Allow),
+            Rule::new("read", "C:/project/*.secret", State::Deny),
+            Rule::new("write", r"C:\project\*.log", State::Allow),
+            Rule::new("path_write", "C:/project/sensitive/*", State::Deny),
+            Rule::new("external_directory_read", r"\\server\share\*", State::Deny),
+        ];
+        assert_eq!(
+            evaluate("read", r"C:\project\file.secret", &rules, &home()).state,
+            State::Deny
+        );
+        assert_eq!(
+            evaluate("read", r"\\?\C:\project\file.secret", &rules, &home()).state,
+            State::Deny
+        );
+        assert_eq!(
+            evaluate("read", r"c:\PROJECT\file.secret", &rules, &home()).state,
+            State::Deny
+        );
+        assert_eq!(
+            evaluate("write", "C:/project/test.log", &rules, &home()).state,
+            State::Allow
+        );
+        assert_eq!(
+            evaluate(
+                "path_write",
+                r"\\?\C:\project\sensitive\key",
+                &rules,
+                &home()
+            )
+            .state,
+            State::Deny
+        );
+        assert_eq!(
+            evaluate(
+                "external_directory_read",
+                r"\\?\UNC\server\share\data.csv",
+                &rules,
+                &home()
+            )
+            .state,
+            State::Deny
+        );
+    }
+
+    #[test]
+    fn bash_and_mcp_command_pattern_semantics_preserved() {
+        let rules = vec![
+            Rule::new("bash", "git *", State::Allow),
+            Rule::new("bash", "rm a/b", State::Deny),
+            Rule::new("mcp", "github:search", State::Deny),
+            Rule::new("pwsh", "git status", State::Deny),
+        ];
+        // Bash surface does NOT normalize separators in command patterns
+        assert_eq!(
+            evaluate("bash", r"rm a\b", &rules, &home()).state,
+            State::Ask
+        );
+        assert_eq!(
+            evaluate("bash", "rm a/b", &rules, &home()).state,
+            State::Deny
+        );
+        // Bash surface remains case-sensitive
+        assert_eq!(
+            evaluate("bash", "GIT status", &rules, &home()).state,
+            State::Ask
+        );
+        assert_eq!(
+            evaluate("bash", "git status", &rules, &home()).state,
+            State::Allow
+        );
+        // MCP surface remains case-sensitive
+        assert_eq!(
+            evaluate("mcp", "GITHUB:SEARCH", &rules, &home()).state,
+            State::Ask
+        );
+        assert_eq!(
+            evaluate("mcp", "github:search", &rules, &home()).state,
+            State::Deny
+        );
+        // pwsh surface remains case-insensitive
+        assert_eq!(
+            evaluate("pwsh", "GIT STATUS", &rules, &home()).state,
+            State::Deny
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_paths_preserve_literal_backslashes_and_case() {
+        let home = Path::new("/home/user\\");
+        assert_eq!(expand_home("~/notes", home), "/home/user\\/notes");
+        assert!(pattern_matches_path("~/notes", "/home/user\\/notes", home));
+        assert!(!pattern_matches_path("~/notes", "/home/user/notes", home));
+        assert!(!pattern_matches_path("/HOME/*", "/home/file", home));
+        assert!(!pattern_matches_path(r"/home/a\b", "/home/a/b", home));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_path_rules() {
+        assert!(!pattern_matches_path(
+            "C:\\Repo\\İ",
+            "C:\\Repo\\i\u{0307}",
+            &home()
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path_str = dir.path().to_string_lossy().into_owned();
+        let pattern_forward = format!("{path_str}/*.tmp").replace('\\', "/");
+        let rules = vec![
+            Rule::new("read", "*", State::Ask),
+            Rule::new("read", pattern_forward, State::Allow),
+        ];
+        let file_path = dir.path().join("test.tmp").to_string_lossy().into_owned();
+        assert_eq!(
+            evaluate("read", &file_path, &rules, &home()).state,
+            State::Allow
+        );
     }
 }

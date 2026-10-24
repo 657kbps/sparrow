@@ -4,6 +4,7 @@ mod compaction;
 pub(crate) mod config;
 mod context;
 mod events;
+mod file_identity;
 pub(crate) use events::Event;
 mod images;
 pub(crate) mod mcp;

@@ -19,8 +19,13 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(windows)]
+mod windows;
+
 pub const OUTPUT_LIMIT: usize = 50 * 1024;
 const LINE_LIMIT: usize = 2000;
+/// Only the native shell is advertised and accepted on each platform.
+pub const SHELL_TOOL: &str = if cfg!(windows) { "pwsh" } else { "bash" };
 #[derive(Default)]
 pub struct ToolOutput {
     pub structured: Option<Value>,
@@ -111,11 +116,16 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
         .collect()
 }
 pub fn declarations() -> Value {
+    let shell_description = if cfg!(windows) {
+        "Run PowerShell (pwsh.exe) in the project directory, without profiles or interactive prompts. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 2000 lines/50 KiB; full truncated output saved on disk. Set background=true to return a background id immediately; use wait_background, view_background, and stop_background to manage it. Cancellation stops the shell. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit."
+    } else {
+        "Run bash in the project directory. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 2000 lines/50 KiB; full truncated output saved on disk. Cancellation terminates the process group. Set background=true to return a background id immediately; use wait_background with id to wait for completion, view_background for immediate status or paged results, and stop_background to stop it. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit."
+    };
     let mut declarations = json!([
         {"type":"function","function":{"name":"read","description":"Read text (first 2000 lines/50 KiB) or an image. Use offset (1-based) and limit to continue large files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically. Use a single edits array for multiple changes.","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"bash","description":"Run bash in the project directory. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 2000 lines/50 KiB; full truncated output saved on disk. Cancellation terminates the process group. Set background=true to return a background id immediately; use wait_background with id to wait for completion, view_background for immediate status or paged results, and stop_background to stop it. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.","parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","default":false},"timeout":{"type":"number","exclusiveMinimum":0,"default":60}},"required":["command"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":SHELL_TOOL,"description":shell_description,"parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","default":false},"timeout":{"type":"number","exclusiveMinimum":0,"default":60}},"required":["command"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"mcp","description":"MCP gateway: {} status; {server} lists tools; {connect} connects; {search,server?} searches; {describe,server?} shows schema; {tool,server?,args} calls. Search, list and describe load selected schemas as directly callable model tools. Qualified gateway names are server:tool; search results also include modelName aliases. Do not automatically retry failed calls.","parameters":{"type":"object","properties":{"server":{"type":"string"},"connect":{"type":"string"},"search":{"type":"string"},"describe":{"type":"string"},"tool":{"type":"string"},"args":{"type":"object"},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}}}
     ]);
     declarations
@@ -146,13 +156,13 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
                 "Invalid edit parameters"
             );
         }
-        "bash" => {
+        name if name == SHELL_TOOL => {
             let a: BashArgs = serde_json::from_value(args.clone())?;
             ensure!(
                 !a.command.is_empty()
                     && a.timeout
                         .is_none_or(|t| t.is_finite() && t > 0.0 && t <= 86400.0 * 365.0),
-                "Invalid bash parameters"
+                "Invalid {name} parameters"
             );
         }
         name if super::service::background::is_tool(name) => {
@@ -203,11 +213,11 @@ pub(super) async fn execute_unlocked(
         },
         "write" => write(serde_json::from_value(args)?, cwd, home, cancel).await,
         "edit" => edit(serde_json::from_value(args)?, cwd, home, cancel).await,
-        "bash" => {
+        name if name == SHELL_TOOL => {
             let args: BashArgs = serde_json::from_value(args)?;
             ensure!(
                 !args.background,
-                "Background bash requires the agent service"
+                "Background shell requires the agent service"
             );
             bash(args, cwd, cancel).await
         }
@@ -276,7 +286,7 @@ async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> 
         if line_number >= offset {
             if buffer.len() > OUTPUT_LIMIT && output.is_empty() {
                 return Ok(ToolOutput::text(format!(
-                    "Line {line_number} exceeds 50 KiB. Use bash to inspect this long line in smaller chunks."
+                    "Line {line_number} exceeds 50 KiB. Use {SHELL_TOOL} to inspect this long line in smaller chunks."
                 )));
             }
             if lines >= limit || output.len() + buffer.len() > OUTPUT_LIMIT {
@@ -340,7 +350,13 @@ pub(super) async fn lock_file(
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         queues.retain(|_, queue| queue.strong_count() > 0);
-        match queues.get(&key).and_then(Weak::upgrade) {
+        // Missing Windows names have no on-disk casing yet. Scan this small
+        // live registry so case-equivalent spellings share a queue as well.
+        match queues
+            .iter()
+            .find(|(path, _)| super::file_identity::same_queue(path, &key))
+            .and_then(|(_, queue)| Weak::upgrade(queue))
+        {
             Some(lock) => lock,
             None => {
                 let lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -355,7 +371,7 @@ pub(super) async fn lock_file(
         guard = lock.lock_owned() => guard,
     };
     ensure!(
-        super::permissions::canonical(path)? == key,
+        super::file_identity::same_destination(&super::permissions::canonical(path)?, &key),
         "File target changed while waiting for its lock"
     );
     Ok(guard)
@@ -538,6 +554,13 @@ fn commit_file(
         // Match ordinary file creation (0666 & !umask), not tempfile's 0600.
         builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
+    #[cfg(windows)]
+    let mut stage = if permissions.is_some() {
+        windows::stage_with_dacl(&builder, parent, &target)?
+    } else {
+        builder.tempfile_in(parent)?
+    };
+    #[cfg(not(windows))]
     let mut stage = builder.tempfile_in(parent)?;
     write(stage.as_file_mut())?;
     if let Some(permissions) = permissions {
@@ -561,7 +584,7 @@ struct OutputBuffer {
 impl OutputBuffer {
     fn new() -> Result<Self> {
         let temporary = tempfile::Builder::new()
-            .prefix("sparrow-bash-")
+            .prefix("sparrow-shell-")
             .suffix(".log")
             .tempfile()?;
         let (file, path) = temporary.into_parts();
@@ -608,20 +631,38 @@ impl OutputBuffer {
         Ok(output)
     }
 }
-async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<ToolOutput> {
-    let mut command = Command::new("bash");
+fn shell_command(tool: &str, script: &str) -> Command {
+    let mut command = Command::new(tool);
+    if tool == "pwsh" {
+        command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+        // pwsh defaults to UTF-8; also encode its native-command pipes as UTF-8.
+        // Console setters can fail without an attached console (e.g. ACP), and
+        // stdin is null, so do not require Console.InputEncoding to be writable.
+        // Promote cmdlet errors to failures rather than returning a false success.
+        command.arg(format!(
+            "$ErrorActionPreference = 'Stop'; $OutputEncoding = [System.Text.UTF8Encoding]::new($false); try {{ [Console]::OutputEncoding = $OutputEncoding }} catch {{}}; {script}"
+        ));
+    } else {
+        command.args(["-c", script]);
+    }
     command
-        .arg("-c")
-        .arg(&args.command)
+}
+
+// Both shell tools share output bounds, deadlines and cancellation handling.
+async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<ToolOutput> {
+    let mut command = shell_command(SHELL_TOOL, &args.command);
+    command
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     isolate_command(&mut command);
-    let mut child = command.spawn().context("Cannot start bash")?;
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("Cannot start {SHELL_TOOL}"))?;
     let mut group =
-        Some(ChildProcesses::current().register(child.id().context("Missing bash process ID")?)?);
+        Some(ChildProcesses::current().register(child.id().context("Missing shell process ID")?)?);
     let mut stdout = child.stdout.take().context("Missing stdout")?;
     let mut stderr = child.stderr.take().context("Missing stderr")?;
     let mut output = OutputBuffer::new()?;
@@ -738,6 +779,31 @@ mod tests {
         assert_eq!(peak.load(Ordering::SeqCst), 1);
         assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "16");
     }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_missing_case_aliases_wait_on_the_same_file_queue() {
+        let root = tempfile::tempdir().unwrap();
+        for (first, alias) in [("Foo.txt", "foo.txt"), ("Ä.txt", "ä.txt")] {
+            let path = root.path().join(first);
+            let alias = root.path().join(alias);
+            let cancel = CancellationToken::new();
+            let held = lock_file(&path, &cancel).await.unwrap();
+            let waiting = lock_file(&alias, &cancel);
+            tokio::pin!(waiting);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+                    .await
+                    .is_err()
+            );
+            std::fs::write(&path, "created while waiting").unwrap();
+            drop(held);
+            let _guard = tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn file_mutations_do_not_serialize_other_paths() {
         let root = tempfile::tempdir().unwrap();
@@ -1237,11 +1303,16 @@ mod tests {
         assert!(result.text.contains("exceeds 50 KiB"));
     }
     #[tokio::test]
-    async fn truncated_bash_output_keeps_private_full_log_path() {
+    async fn truncated_shell_output_keeps_private_full_log_path() {
         let root = tempfile::tempdir().unwrap();
         let result = bash(
             BashArgs {
-                command: "printf '%*s' 100000 ''".into(),
+                command: if cfg!(windows) {
+                    "[Console]::Write(('x' * 100000))"
+                } else {
+                    "printf '%*s' 100000 ''"
+                }
+                .into(),
                 background: false,
                 timeout: Some(2.0),
             },
@@ -1268,25 +1339,135 @@ mod tests {
         std::fs::rename(path, root.path().join("output.log")).unwrap();
     }
     #[test]
-    fn bash_defaults_to_sixty_seconds_and_accepts_explicit_overrides() {
+    fn shell_defaults_to_sixty_seconds_and_accepts_explicit_overrides() {
         for args in [
             json!({"command":"true"}),
             json!({"command":"true","timeout":null}),
         ] {
-            validate("bash", &args).unwrap();
+            validate(SHELL_TOOL, &args).unwrap();
             let args: BashArgs = serde_json::from_value(args).unwrap();
             assert_eq!(args.timeout_duration(), Duration::from_secs(60));
         }
         for seconds in [0.05, 120.0] {
             let args = json!({"command":"true","timeout":seconds});
-            validate("bash", &args).unwrap();
+            validate(SHELL_TOOL, &args).unwrap();
             let args: BashArgs = serde_json::from_value(args).unwrap();
             assert_eq!(args.timeout_duration(), Duration::from_secs_f64(seconds));
         }
         for seconds in [0.0, -1.0, 86400.0 * 366.0] {
-            assert!(validate("bash", &json!({"command":"true","timeout":seconds})).is_err());
+            assert!(validate(SHELL_TOOL, &json!({"command":"true","timeout":seconds})).is_err());
         }
     }
+    #[test]
+    fn only_the_platform_shell_is_available() {
+        let other = if cfg!(windows) { "bash" } else { "pwsh" };
+        let definitions = definitions();
+        assert!(definitions.iter().any(|tool| tool.name == SHELL_TOOL));
+        assert!(!definitions.iter().any(|tool| tool.name == other));
+        validate(
+            SHELL_TOOL,
+            &json!({"command":"echo hello","background":true}),
+        )
+        .unwrap();
+        assert!(validate(other, &json!({"command":"echo hello"})).is_err());
+        for args in [
+            json!({"command":""}),
+            json!({"command":"echo hello","background":"yes"}),
+            json!({"command":"echo hello","unexpected":true}),
+        ] {
+            assert!(validate(SHELL_TOOL, &args).is_err());
+        }
+    }
+
+    #[test]
+    fn shell_command_preserves_scripts_without_host_shell_interpolation() {
+        let script = "Write-Output '中文'; Write-Output \"$env:USERPROFILE\"";
+        let pwsh = shell_command("pwsh", script);
+        let args: Vec<_> = pwsh
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(pwsh.as_std().get_program(), "pwsh");
+        assert_eq!(
+            &args[..4],
+            &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
+        );
+        assert!(args[4].ends_with(script));
+        assert!(args[4].contains("$OutputEncoding = [System.Text.UTF8Encoding]"));
+        assert!(!args[4].contains("InputEncoding"));
+        assert!(args[4].contains("$ErrorActionPreference = 'Stop'"));
+        let bash = shell_command("bash", script);
+        assert_eq!(
+            bash.as_std().get_args().collect::<Vec<_>>(),
+            vec!["-c", script]
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pwsh_output_errors_and_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        for (command, timeout, expected, is_error) in [
+            (
+                "Write-Output '你好 PowerShell'",
+                10.0,
+                "你好 PowerShell",
+                false,
+            ),
+            ("Write-Output hello; exit 2", 10.0, "hello", true),
+            ("Write-Error 'failure'", 10.0, "failure", true),
+            ("Start-Sleep -Seconds 30", 0.1, "timed out", true),
+        ] {
+            let result = execute(
+                SHELL_TOOL,
+                json!({"command":command,"timeout":timeout}),
+                root.path(),
+                root.path(),
+                &CancellationToken::new(),
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(result.text.contains(expected), "{}", result.text);
+            assert_eq!(result.is_error, is_error);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pwsh_cancellation_stops_a_running_command() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let operation = execute(
+            SHELL_TOOL,
+            json!({"command":"Set-Content ready ok; Start-Sleep -Seconds 30"}),
+            root.path(),
+            root.path(),
+            &cancel,
+            false,
+        );
+        let stop = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !root.path().join("ready").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            cancel.cancel();
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(operation, stop)
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap();
+        assert!(result.is_error);
+        assert!(result.text.contains("Command cancelled"));
+    }
+
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn bash_timeout_and_exit_status() {
         let root = tempfile::tempdir().unwrap();

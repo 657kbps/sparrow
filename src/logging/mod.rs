@@ -142,7 +142,7 @@ pub(crate) fn initialize() -> Result<PathBuf> {
                 .filter(|path| path.is_absolute());
             let state_home = match state_home {
                 Some(path) => path,
-                None => dirs::home_dir()
+                None => crate::paths::home()
                     .context("Cannot determine log home")?
                     .join(".local/state"),
             };

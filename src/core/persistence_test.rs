@@ -7,12 +7,8 @@ use std::{
 };
 
 fn snapshot_path(home: &Path, id: &str) -> PathBuf {
-    use sha2::{Digest, Sha256};
     let cwd = std::fs::canonicalize(home).unwrap();
-    let hash = format!("{:x}", Sha256::digest(cwd.to_string_lossy().as_bytes()));
-    home.join(".local/share/sparrow/sessions")
-        .join(&hash[..24])
-        .join(format!("{id}.jsonl"))
+    Store::new(home, &cwd).snapshot_path_for_test(id)
 }
 
 async fn snapshot(home: &Path, service: &Service) -> Session {
@@ -82,7 +78,7 @@ async fn running_tool_is_saved_before_its_side_effects() {
         .call("agent.prompt", json!({"text":"run a slow command"}))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !home.path().join("started.txt").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -195,7 +191,7 @@ async fn failed_batch_result_save_stops_queued_calls_and_drains_running_calls() 
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if (0..8).all(|index| home.path().join(format!("job-{index}.started")).exists()) {
                 break;

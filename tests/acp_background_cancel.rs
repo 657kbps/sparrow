@@ -1,6 +1,6 @@
 //! Explicit ACP aborts stop running subagents; steering preserves background work.
 mod common;
-use common::Core;
+use common::{Core, SHELL_BG_READY, SHELL_HOLD_CHILD, SHELL_PARENT_READY, SHELL_TOOL};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
@@ -15,7 +15,7 @@ async fn wait_file(path: &Path) {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("Timed out waiting for {}", path.display()));
 }
 
 async fn wait_agent_status(core: &mut Core, id: &str, status: &str) -> Value {
@@ -51,18 +51,18 @@ async fn assert_abort_stops_running_agents(cancel_permission: bool) {
             let call = if last["role"] == "user" {
                 match last["content"].as_str().unwrap_or_default() {
                     "shell" => Some((
-                        "bash",
-                        json!({"command":"sleep 30 & printf ready > shell-ready; wait","background":true}),
+                        SHELL_TOOL,
+                        json!({"command":SHELL_BG_READY,"background":true}),
                     )),
                     "delegate-idle" => Some(("spawn_agent", json!({"message":"answer"}))),
                     "delegate" => Some(("spawn_agent", json!({"message":"hold-child"}))),
                     "hold-child" => Some((
-                        "bash",
-                        json!({"command":"printf ready > child-ready; while [ ! -f release-child ]; do sleep 0.01; done; touch leaked-child"}),
+                        SHELL_TOOL,
+                        json!({"command":SHELL_HOLD_CHILD}),
                     )),
                     "hold-parent" => Some((
-                        "bash",
-                        json!({"command":"sleep 30 & printf ready > parent-ready; wait"}),
+                        SHELL_TOOL,
+                        json!({"command":SHELL_PARENT_READY}),
                     )),
                     "ask-parent" => Some((
                         "write",
@@ -100,7 +100,8 @@ async fn assert_abort_stops_running_agents(cancel_permission: bool) {
         config.join("config.json"),
         serde_json::to_vec(&json!({
             "defaultModel":"test/test/off",
-            "permission":{"*":"allow","write":"ask"},"compaction":{"enabled":false}
+            // Approve this exact loop fixture, not arbitrary opaque scripts.
+            "permission":{"*":"allow","write":"ask",(SHELL_TOOL):{(SHELL_HOLD_CHILD):"allow"}},"compaction":{"enabled":false}
         }))
         .unwrap(),
     )
@@ -195,7 +196,7 @@ async fn assert_abort_stops_running_agents(cancel_permission: bool) {
     assert!(
         tasks
             .iter()
-            .any(|task| task["kind"] == "bash" && task["status"] == "running")
+            .any(|task| task["kind"] == SHELL_TOOL && task["status"] == "running")
     );
     assert!(!home.path().join("parent-effect.txt").exists());
     std::fs::write(home.path().join("release-child"), "").unwrap();

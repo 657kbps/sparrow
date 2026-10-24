@@ -661,7 +661,7 @@ pub fn credential(reference: Option<&str>) -> Result<Option<String>> {
     Ok(Some(key))
 }
 pub fn home() -> Result<PathBuf> {
-    dirs::home_dir().context("Cannot determine home directory")
+    crate::paths::home()
 }
 
 pub async fn load(home: &Path) -> Result<(Config, Models)> {

@@ -47,8 +47,11 @@ async fn skill_catalog_commands_and_expansion_reach_the_model() {
         transcript.contains("Extract PDF text. Use when handling PDFs."),
         "{transcript}"
     );
+    // JSON escapes native separators; producers can also retain forward slashes
+    // inside joined path components, so normalize both spellings for this check.
+    let locations = transcript.replace(r"\\", "/");
     assert!(
-        transcript.contains(".config/sparrow/skills/pdf-tools/SKILL.md"),
+        locations.contains(".config/sparrow/skills/pdf-tools/SKILL.md"),
         "{transcript}"
     );
     // The hidden skill is reachable only through its explicit command.

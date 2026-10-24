@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 mod context_usage;
+mod environment;
 mod rig_backend;
 mod rig_http;
 mod rig_wire;
@@ -28,13 +29,16 @@ pub fn supported_api(api: &str) -> bool {
 fn system_prompt(session: &Session, at: usize) -> String {
     let cwd = session.cwd_at(at);
     let instructions = workspace_instructions(session, session.instructions_at(at), at);
+    let shell = super::tools::SHELL_TOOL;
     let mut prompt = format!(
-        "You are a coding assistant. Work in {cwd}.\n\nUse read to inspect files, bash to run commands, write only for new files or complete rewrites, and edit for unique non-overlapping exact replacements against the original file. Use mcp to discover/describe configured tools before calling them."
+        "You are a coding assistant. Work in {cwd}.\n\nUse read to inspect files, {shell} to run commands, write only for new files or complete rewrites, and edit for unique non-overlapping exact replacements against the original file. Use mcp to discover/describe configured tools before calling them."
     );
+    prompt.push_str("\n\n");
+    prompt.push_str(environment::prompt());
     prompt.push_str(
         "\n\n## Subagent delegation guidelines\n\
          - Follow least privilege: explicitly specify tools, writable_paths, and mcp_servers. \
-         For file-only tasks, exclude bash and MCP; writable_paths restricts only built-in write/edit and does not sandbox shell or MCP side effects.\n\
+         For file-only tasks, exclude shell tools (bash/pwsh) and MCP; writable_paths restricts only built-in write/edit and does not sandbox shell or MCP side effects.\n\
          - Verify prerequisites before spawning: check that required files, interfaces, and environment setup are ready. \
          Finish prerequisite changes first, or clearly explain remaining dependencies and the handoff; do not leave the child to guess.\n\
          - Provide an accurate, self-contained task message: explain WHAT and WHY, necessary context, concrete inputs and current state, \

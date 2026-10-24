@@ -6,6 +6,44 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 
+pub const SHELL_TOOL: &str = if cfg!(windows) { "pwsh" } else { "bash" };
+
+pub const SHELL_WRITE_EFFECT: &str = if cfg!(windows) {
+    "Add-Content -NoNewline -Path 'effects.txt' -Value 'x'"
+} else {
+    "printf x >> effects.txt"
+};
+
+pub const SHELL_BG_READY: &str = if cfg!(windows) {
+    "Set-Content -Path 'shell-ready' -Value 'ready'; Start-Sleep -Seconds 30"
+} else {
+    "sleep 30 & printf ready > shell-ready; wait"
+};
+
+pub const SHELL_PARENT_READY: &str = if cfg!(windows) {
+    "Set-Content -Path 'parent-ready' -Value 'ready'; Start-Sleep -Seconds 30"
+} else {
+    "sleep 30 & printf ready > parent-ready; wait"
+};
+
+pub const SHELL_HOLD_CHILD: &str = if cfg!(windows) {
+    "Set-Content -Path 'child-ready' -Value 'ready'; while (-not (Test-Path -Path 'release-child')) { Start-Sleep -Milliseconds 10 }; Set-Content -Path 'leaked-child' -Value ''"
+} else {
+    "printf ready > child-ready; while [ ! -f release-child ]; do sleep 0.01; done; touch leaked-child"
+};
+
+pub fn isolate_tokio_cmd(cmd: &mut Command, home: &Path) {
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("SPARROW_LOG_DIR", home.join("logs"));
+}
+
+pub fn isolate_std_cmd(cmd: &mut std::process::Command, home: &Path) {
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("SPARROW_LOG_DIR", home.join("logs"));
+}
+
 pub struct Core {
     pub child: Child,
     pub input: Option<ChildStdin>,
@@ -16,10 +54,10 @@ pub struct Core {
 }
 impl Core {
     pub fn spawn(home: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sparrow"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sparrow"));
+        isolate_tokio_cmd(&mut command, home);
+        let mut child = command
             .arg("--acp")
-            .env("HOME", home)
-            .env("SPARROW_LOG_DIR", home.join("logs"))
             .current_dir(home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

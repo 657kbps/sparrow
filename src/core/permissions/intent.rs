@@ -13,6 +13,7 @@ use serde_json::Value;
 use super::bash::{BashProgram, resolve_command_check};
 use super::normalize;
 use super::path::{AccessPath, canonical, inside, outside_working_directory};
+use super::pwsh::{PwshProgram, pwsh_values, resolve_pwsh_command_check};
 use super::rule::{
     Check, Rule, Ruleset, State, evaluate_any_value, most_restrictive, order_deny_first,
 };
@@ -116,6 +117,20 @@ impl Policy {
                 let values = bash_values(command, spellings);
                 evaluate_any_value("bash", &values, &rules, &self.home).0
             }));
+            return Ok(order_deny_first(gates));
+        }
+
+        if tool == "pwsh" {
+            let command = args["command"].as_str().context("Missing command")?;
+            let program = PwshProgram::parse(command)?;
+            let rules = self.composed();
+            gates.push(resolve_pwsh_command_check(
+                &program,
+                |command, spellings| {
+                    let values = pwsh_values(command, spellings);
+                    evaluate_any_value("pwsh", &values, &rules, &self.home).0
+                },
+            ));
             return Ok(order_deny_first(gates));
         }
 
@@ -444,9 +459,14 @@ mod tests {
     fn reading_the_user_skills_directory_is_allowed_by_default() {
         let fixture = skills_fixture(json!({"*": "ask"}));
         let root = fixture.skill.parent().unwrap().parent().unwrap();
+        #[cfg(unix)]
         let alias = fixture._cwd.path().join("skill-link.md");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&fixture.skill, &alias).unwrap();
-        for path in [fixture.skill.as_path(), root, alias.as_path()] {
+        let paths = [fixture.skill.as_path(), root].into_iter();
+        #[cfg(unix)]
+        let paths = paths.chain(std::iter::once(alias.as_path()));
+        for path in paths {
             let gates = fixture
                 .policy
                 .gates("read", &json!({"path": path.to_string_lossy()}))
@@ -476,6 +496,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_user_skills_root_is_still_readable_by_default() {
         let home = tempfile::tempdir().unwrap();
@@ -540,6 +561,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn explicit_read_rules_and_session_approvals_still_match_symlink_aliases() {
         let fixture = skills_fixture(json!({
@@ -597,6 +619,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn user_skills_symlinks_cannot_smuggle_external_reads() {
         let fixture = skills_fixture(json!({"*": "allow", "external_directory": "ask"}));
@@ -617,6 +640,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn user_skills_symlinks_into_cwd_do_not_bypass_read_approval() {
         let fixture = skills_fixture(json!({"*": "ask"}));
@@ -635,6 +659,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn user_skills_symlinks_do_not_bypass_reads_when_external_access_is_allowed() {
         let fixture = skills_fixture(json!({"*": "ask", "external_directory": "allow"}));
@@ -655,6 +680,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn unresolved_user_skills_symlinks_do_not_inherit_the_read_default() {
         let fixture = skills_fixture(json!({"*": "ask"}));
@@ -1178,5 +1204,288 @@ mod tests {
             .gates("bash", &json!({"command": "command -- -v rm"}))
             .unwrap();
         assert_eq!(command_terminator_gates[0].state, State::Ask);
+    }
+
+    #[test]
+    fn pwsh_template_permissions_safe_denied_floored_and_session_approvals() {
+        let root = tempfile::tempdir().unwrap();
+        let example: serde_json::Value =
+            serde_json::from_str(include_str!("../../../assets/config.example.json")).unwrap();
+        let policy = crate::core::permissions::Policy::new(
+            &example["permission"],
+            root.path(),
+            Path::new("/home/test"),
+            Vec::new(),
+        )
+        .unwrap();
+
+        // 1. Proven simple literal introspection commands are Allowed
+        let simple_allows = [
+            "Get-Command cargo",
+            "get-command cargo",
+            "gcm cargo",
+            "Get-Location",
+            "gl",
+            "pwd",
+            "git status",
+        ];
+        for cmd in simple_allows {
+            let gates = policy.gates("pwsh", &json!({"command": cmd})).unwrap();
+            assert!(
+                gates.iter().all(|gate| gate.state == State::Allow),
+                "expected Allow for simple command '{cmd}', got: {gates:?}"
+            );
+        }
+
+        // Without a PowerShell path analyzer, file reads and other execution
+        // remain ask-by-default rather than bypassing path/external-directory rules.
+        for cmd in [
+            "Get-Content .env",
+            "cat .env",
+            "Get-ChildItem C:\\",
+            "git diff",
+            "cargo test",
+            "Start-Process app -Verb RunAs",
+            "Invoke-WebRequest https://example.com",
+        ] {
+            let gates = policy.gates("pwsh", &json!({"command":cmd})).unwrap();
+            assert_eq!(gates[0].state, State::Ask, "{cmd}");
+        }
+
+        // 2. Redirection and non-simple syntax MUST floor to synthetic Ask
+        let floored_cases = [
+            "git diff > file.txt",
+            "git diff >> file.txt",
+            "git diff < input.txt",
+            "git diff | Out-File list.txt",
+            "git diff $file",
+            "git diff $(Get-Date)",
+            "& git diff",
+            "powershell -enc SQBFAFgA...",
+            "pwsh -enc SQBFAFgA...",
+            "iex $cmd",
+            "Invoke-Expression $cmd",
+            "if ($true) { git diff }",
+        ];
+        for cmd in floored_cases {
+            let gates = policy.gates("pwsh", &json!({"command": cmd})).unwrap();
+            assert_eq!(
+                gates[0].state,
+                State::Ask,
+                "expected floored Ask for non-simple command '{cmd}', got: {gates:?}"
+            );
+            assert!(
+                gates[0].request_only,
+                "expected request_only=true for '{cmd}'"
+            );
+            assert_eq!(gates[0].rule, "pwsh: <opaque-pwsh-script>");
+        }
+
+        // 3. Destructive deletion, formatting, disk operations, and cargo publish are Denied
+        let denied_cases = [
+            ("Remove-Item file.txt", "Remove-Item *"),
+            ("remove-item file.txt", "Remove-Item *"),
+            ("REMOVE-ITEM file.txt", "Remove-Item *"),
+            ("rm -Force file", "rm *"),
+            ("rM -Force file", "rm *"),
+            ("del /f /q C:\\", "del *"),
+            ("DEL C:\\file", "del *"),
+            ("erase file.txt", "erase *"),
+            ("rd /s C:\\dir", "rd *"),
+            ("ri file.txt", "ri *"),
+            ("rmdir C:\\dir", "rmdir *"),
+            ("format C:", "format *"),
+            ("FORMAT C:", "format *"),
+            ("format.com C:", "format *"),
+            ("diskpart", "diskpart *"),
+            ("Clear-Disk -Number 1", "Clear-Disk *"),
+            ("Initialize-Disk -Number 1", "Initialize-Disk *"),
+            ("Format-Volume -DriveLetter D", "Format-Volume *"),
+            (
+                "Remove-Partition -DiskNumber 1 -PartitionNumber 2",
+                "Remove-Partition *",
+            ),
+            ("Remove-Volume -DriveLetter E", "Remove-Volume *"),
+            ("cargo publish --locked", "cargo publish *"),
+            ("git status && Remove-Item foo", "Remove-Item *"),
+            ("git diff > file && rm -rf foo", "rm *"),
+            ("Write-Host $(rm foo)", "rm *"),
+            ("& { Remove-Item foo }", "Remove-Item *"),
+            ("Get-ChildItem | Remove-Item", "Remove-Item *"),
+            (
+                "Microsoft.PowerShell.Management\\Remove-Item foo",
+                "Remove-Item *",
+            ),
+            ("r`m foo", "rm *"),
+            ("Remove-Item \"unclosed quote", "Remove-Item *"),
+        ];
+        for (cmd, _) in denied_cases {
+            let gates = policy.gates("pwsh", &json!({"command": cmd})).unwrap();
+            assert_eq!(
+                gates[0].state,
+                State::Deny,
+                "expected Deny for '{cmd}', got: {gates:?}"
+            );
+        }
+
+        // 4. Exact session approval allows opaque/redirection command without blanket grant and without loop
+        let opaque_cmd = "git diff > file.txt";
+        let initial_gates = policy
+            .gates("pwsh", &json!({"command": opaque_cmd}))
+            .unwrap();
+        assert_eq!(initial_gates[0].state, State::Ask);
+        assert!(initial_gates[0].request_only);
+
+        let session_rule = policy.session_rule(&initial_gates[0]);
+        let approved_policy = policy.clone().with_session(vec![session_rule]);
+
+        let approved_gates = approved_policy
+            .gates("pwsh", &json!({"command": opaque_cmd}))
+            .unwrap();
+        assert_eq!(
+            approved_gates[0].state,
+            State::Allow,
+            "session approved opaque command should be Allow without looping"
+        );
+
+        // Different redirection still prompts (no blanket granting)
+        let other_cmd = "git diff > other.txt";
+        let other_gates = approved_policy
+            .gates("pwsh", &json!({"command": other_cmd}))
+            .unwrap();
+        assert_eq!(other_gates[0].state, State::Ask);
+
+        // Session approval cannot bypass denial
+        let hijacked_cmd = "git diff > file.txt && rm -rf foo";
+        let hijacked_gates = approved_policy
+            .gates("pwsh", &json!({"command": hijacked_cmd}))
+            .unwrap();
+        assert_eq!(hijacked_gates[0].state, State::Deny);
+
+        // 5. Blanket Session('*') does NOT suppress opacity floor
+        let blanket_policy = policy
+            .clone()
+            .with_session(vec![Rule::session("pwsh", "*")]);
+        let simple_gates = blanket_policy
+            .gates("pwsh", &json!({"command": "git diff"}))
+            .unwrap();
+        assert!(simple_gates.iter().all(|gate| gate.state == State::Allow));
+
+        let opaque_blanket_gates = blanket_policy
+            .gates("pwsh", &json!({"command": "git diff > file.txt"}))
+            .unwrap();
+        assert_eq!(
+            opaque_blanket_gates[0].state,
+            State::Ask,
+            "Blanket Session('*') must NOT suppress opacity floor in policy"
+        );
+        assert!(opaque_blanket_gates[0].request_only);
+    }
+
+    #[test]
+    fn pwsh_native_arguments_do_not_inherit_case_changed_approvals() {
+        let root = tempfile::tempdir().unwrap();
+        let p = policy(
+            json!({"pwsh": {"*": "ask", "git branch -d *": "allow"}}),
+            root.path(),
+        );
+        for p in [
+            p.clone(),
+            p.with_session(vec![Rule::session("pwsh", "git branch -d *")]),
+        ] {
+            for (command, expected) in [
+                ("git branch -d topic", State::Allow),
+                ("GIT branch -d topic", State::Allow),
+                ("git branch -D topic", State::Ask),
+                ("git branch -d topic; git branch -D other", State::Ask),
+            ] {
+                let gates = p.gates("pwsh", &json!({"command": command})).unwrap();
+                assert_eq!(gates[0].state, expected, "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn pwsh_legacy_aliases_cannot_grant_native_commands() {
+        let root = tempfile::tempdir().unwrap();
+        for (cmdlet, alias, command) in [
+            ("Set-Content", "sc", "sc stop Spooler"),
+            ("Invoke-WebRequest", "curl", "curl https://example.com"),
+            ("Invoke-WebRequest", "wget", "wget https://example.com"),
+        ] {
+            let pattern = format!("{cmdlet} *");
+            let p = policy(
+                json!({"pwsh": {"*": "ask", &pattern: "allow"}}),
+                root.path(),
+            );
+            for p in [
+                p.clone(),
+                p.with_session(vec![Rule::session("pwsh", &pattern)]),
+            ] {
+                let gates = p.gates("pwsh", &json!({"command": command})).unwrap();
+                assert_eq!(gates[0].state, State::Ask, "{command}");
+            }
+            // Legacy equivalences remain deny-only, including the reverse direction.
+            for (denied_name, attempted_name) in [(cmdlet, alias), (alias, cmdlet)] {
+                let p = policy(
+                    json!({"pwsh": {"*": "allow", format!("{denied_name} *"): "deny"}}),
+                    root.path(),
+                );
+                let gates = p
+                    .gates(
+                        "pwsh",
+                        &json!({"command": format!("{attempted_name} argument")}),
+                    )
+                    .unwrap();
+                assert_eq!(gates[0].state, State::Deny, "{attempted_name}");
+            }
+        }
+    }
+
+    #[test]
+    fn pwsh_ask_rules_do_not_change_read_or_bash_decisions() {
+        let root = tempfile::tempdir().unwrap();
+        let p = policy(
+            json!({
+                "*": "allow",
+                "bash": { "*": "allow" },
+                "read": { "*": "allow" },
+                "pwsh": {
+                    "*": "ask",
+                    "Remove-Item *": "deny",
+                    "rm *": "deny"
+                }
+            }),
+            root.path(),
+        );
+
+        // Read surface remains Allow and is NOT overridden by pwsh rules
+        let read_gates = p.gates("read", &json!({"path": "file.txt"})).unwrap();
+        assert!(
+            read_gates.iter().all(|gate| gate.state == State::Allow),
+            "expected Allow for read, got: {read_gates:?}"
+        );
+
+        // Bash surface remains Allow and is NOT overridden by pwsh rules
+        let bash_gates = p.gates("bash", &json!({"command": "rm file.txt"})).unwrap();
+        assert!(
+            bash_gates.iter().all(|gate| gate.state == State::Allow),
+            "expected Allow for bash rm, got: {bash_gates:?}"
+        );
+
+        // Pwsh surface correctly evaluates under pwsh rules
+        let pwsh_rm_gates = p.gates("pwsh", &json!({"command": "rm file.txt"})).unwrap();
+        assert_eq!(
+            pwsh_rm_gates[0].state,
+            State::Deny,
+            "expected Deny for pwsh rm, got: {pwsh_rm_gates:?}"
+        );
+
+        let pwsh_ask_gates = p.gates("pwsh", &json!({"command": "cargo build"})).unwrap();
+        assert_eq!(
+            pwsh_ask_gates[0].state,
+            State::Ask,
+            "expected Ask for pwsh cargo build, got: {pwsh_ask_gates:?}"
+        );
     }
 }

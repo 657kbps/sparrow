@@ -4,6 +4,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Terminal,
     backend::TestBackend,
+    layout::Rect,
     style::{Color, Modifier},
 };
 use serde_json::json;
@@ -46,6 +47,19 @@ pub(crate) fn rendered_screen(app: &mut App) -> String {
         })
         .unwrap();
     screen(&terminal)
+}
+
+/// Returns the expected glyph drawn by [`super::input::draw_edge`].
+///
+/// When the terminal palette is unknown (`Theme::panel().bg == Color::Reset`),
+/// edges render as spaces to avoid a bright line from the text-colored Reset
+/// foreground. Known concrete panel backgrounds preserve the half-block glyph.
+pub(crate) fn edge_symbol(symbol: &str) -> &str {
+    if super::theme::Theme::panel().bg == Some(Color::Reset) {
+        " "
+    } else {
+        symbol
+    }
 }
 
 #[test]
@@ -690,7 +704,7 @@ fn editor_has_full_row_padding_and_status_keeps_half_height_padding() {
     }
     for x in 0..80 {
         let cell = &terminal.backend().buffer()[(x, 22)];
-        assert_eq!(cell.symbol(), "▀");
+        assert_eq!(cell.symbol(), edge_symbol("▀"));
         assert_eq!(cell.fg, super::theme::Theme::panel().bg.unwrap());
         assert_eq!(cell.bg, super::theme::Theme::text().bg.unwrap());
     }
@@ -1002,7 +1016,7 @@ fn tool_headers_show_static_tilde_and_hide_unfinished_output() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("$ Bash date"));
+    assert!(screen(&terminal).contains("$ Shell date"));
     assert!(!screen(&terminal).contains("line"));
     assert!(!screen(&terminal).contains('×'));
     app.state.items[0].status = Some("running".into());
@@ -1017,10 +1031,18 @@ fn tool_headers_show_static_tilde_and_hide_unfinished_output() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("Bash date"));
-    assert!(!screen(&terminal).contains("$ Bash"));
+    assert!(screen(&terminal).contains("Shell date"));
+    assert!(!screen(&terminal).contains("$ Shell"));
     assert!(!screen(&terminal).contains("Running for"));
     assert_eq!(terminal.backend().buffer()[(2, 0)].symbol(), "~");
+
+    // pwsh tool also renders Shell heading
+    app.state.items[0].tool_name = Some("pwsh".into());
+    app.state.items[0].status = Some("success".into());
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(screen(&terminal).contains("$ Shell date"));
 }
 
 #[test]
@@ -1168,4 +1190,26 @@ fn small_windows_and_long_input_remain_safe_and_height_is_bounded() {
     }
     assert_eq!(render::editor_height(40, 100), 12);
     assert_eq!(render::editor_height(10, 100), 2);
+}
+
+#[test]
+fn unknown_palette_edges_are_blank_rather_than_bright_line() {
+    // When Theme::panel().bg is Reset (unknown terminal palette),
+    // half-block edges must render as spaces (" ") to avoid drawing a bright
+    // line with default text foreground color.
+    assert_eq!(super::theme::Theme::panel().bg, Some(Color::Reset));
+    assert_eq!(edge_symbol("▀"), " ");
+    assert_eq!(edge_symbol("▄"), " ");
+
+    let mut terminal = Terminal::new(TestBackend::new(10, 1)).unwrap();
+    terminal
+        .draw(|frame| {
+            super::input::draw_edge(frame, Rect::new(0, 0, 10, 1), "▀");
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    for x in 0..10 {
+        assert_eq!(buffer[(x, 0)].symbol(), " ");
+        assert_eq!(buffer[(x, 0)].fg, Color::Reset);
+    }
 }

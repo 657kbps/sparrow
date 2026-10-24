@@ -1,5 +1,5 @@
 use chrono::{DateTime, Local, TimeZone};
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -10,16 +10,38 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Hide Windows' filesystem-only extended-length prefixes in user-facing paths.
+/// Keep device namespaces intact, and never change the actual filesystem path.
+pub fn path_text(path: &str) -> Cow<'_, str> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = Path::new(path).components().next() {
+            match prefix.kind() {
+                Prefix::VerbatimDisk(_) => return Cow::Borrowed(&path[4..]),
+                Prefix::VerbatimUNC(_, _) => return Cow::Owned(format!(r"\\{}", &path[8..])),
+                _ => {}
+            }
+        }
+    }
+    Cow::Borrowed(path)
+}
+
 pub fn home_path(cwd: &str, home: Option<&Path>) -> String {
+    let cwd = path_text(cwd);
+    #[cfg(windows)]
+    let home_storage = home.map(|path| path_text(&path.to_string_lossy()).into_owned());
+    #[cfg(windows)]
+    let home = home_storage.as_deref().map(Path::new);
     if let Some(home) = home
-        && let Ok(relative) = Path::new(cwd).strip_prefix(home)
+        && let Ok(relative) = Path::new(cwd.as_ref()).strip_prefix(home)
     {
         if relative.as_os_str().is_empty() {
             return "~".into();
         }
         return format!("~/{}", relative.display());
     }
-    cwd.into()
+    cwd.into_owned()
 }
 
 /// Display columns of `text`, measured grapheme by grapheme.
@@ -205,6 +227,42 @@ mod tests {
             "/home/test2"
         );
         assert_eq!(home_path("/home/test", Some(Path::new("/home/test"))), "~");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_display_paths_hide_only_filesystem_verbatim_prefixes() {
+        for (input, expected) in [
+            (r"\\?\C:\Users\lwq", r"C:\Users\lwq"),
+            (r"\\?\UNC\server\share\项目", r"\\server\share\项目"),
+            (r"C:\Users\lwq", r"C:\Users\lwq"),
+            (r"\\.\COM1", r"\\.\COM1"),
+            (r"\\?\Volume{example}\", r"\\?\Volume{example}\"),
+        ] {
+            assert_eq!(path_text(input), expected);
+            assert_eq!(home_path(input, None), expected);
+        }
+        assert_eq!(
+            home_path(r"\\?\C:\Users\lwq", Some(Path::new(r"C:\Users\lwq"))),
+            "~"
+        );
+        assert_eq!(
+            home_path(
+                r"C:\Users\lwq\project",
+                Some(Path::new(r"\\?\C:\Users\lwq"))
+            ),
+            "~/project"
+        );
+        assert_eq!(
+            home_path(r"\\?\C:\Users\lwq2", Some(Path::new(r"C:\Users\lwq"))),
+            r"C:\Users\lwq2"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_display_paths_preserve_backslash_filenames() {
+        assert_eq!(path_text(r"\\?\C:\Users\lwq"), r"\\?\C:\Users\lwq");
     }
 
     #[test]

@@ -816,7 +816,7 @@ impl App {
 
     /// The complete real directory behind the width-limited, home-shortened path row.
     pub(super) fn full_path(&self) -> String {
-        self.state.cwd.clone()
+        super::display::path_text(&self.state.cwd).into_owned()
     }
 
     pub(super) fn worktree_creation(&self) -> Option<&ConversationItem> {

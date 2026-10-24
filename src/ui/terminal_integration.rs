@@ -67,7 +67,7 @@ impl Notification {
         {
             return Self::new("Permission required", [command]);
         }
-        if request.tool == "bash" {
+        if request.tool == "bash" || request.tool == "pwsh" {
             let parsed = serde_json::from_str::<serde_json::Value>(&request.input).ok();
             if let Some(command) = parsed
                 .as_ref()

@@ -1,7 +1,7 @@
 //! An abrupt executable exit must not lose a completed tool or replay its effects.
 use serde_json::{Value, json};
 mod common;
-use common::Core;
+use common::{Core, SHELL_TOOL, SHELL_WRITE_EFFECT};
 use std::{
     sync::{
         Arc,
@@ -27,7 +27,7 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
                     return std::future::pending::<([(&str, &str); 1], String)>().await;
                 }
                 let call = json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,
-                    "id":"effect-call","type":"function","function":{"name":"bash","arguments":"{\"command\":\"printf x >> effects.txt\"}"}
+                    "id":"effect-call","type":"function","function":{"name":SHELL_TOOL,"arguments":json!({"command":SHELL_WRITE_EFFECT}).to_string()}
                 }]}}]});
                 let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
                 ([("content-type", "text/event-stream")], format!("data: {call}\n\ndata: {finish}\n\ndata: [DONE]\n\n"))
@@ -74,15 +74,16 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
     core.child.kill().await.unwrap();
     assert!(!core.child.wait().await.unwrap().success());
 
-    use sha2::{Digest, Sha256};
-    let cwd = std::fs::canonicalize(home.path()).unwrap();
-    let hash = format!("{:x}", Sha256::digest(cwd.to_string_lossy().as_bytes()));
-    let path = home
-        .path()
-        .join(".local/share/sparrow/sessions")
-        .join(&hash[..24])
-        .join(format!("{session_id}.jsonl"));
-    let saved_text = std::fs::read_to_string(&path).unwrap();
+    // Directory identity is platform-specific (Windows folds case and verbatim
+    // prefixes). Locate the externally observable snapshot, not a copied hash.
+    let paths: Vec<_> = std::fs::read_dir(home.path().join(".local/share/sparrow/sessions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join(format!("{session_id}.jsonl")))
+        .filter(|path| path.is_file())
+        .collect();
+    assert_eq!(paths.len(), 1, "expected one session snapshot: {paths:?}");
+    let path = &paths[0];
+    let saved_text = std::fs::read_to_string(path).unwrap();
     assert!(
         !path.parent().unwrap().join("runs").exists(),
         "AgentRun must not duplicate saved history"

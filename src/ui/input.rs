@@ -108,7 +108,7 @@ impl InputLayout {
     pub(super) fn draw_directory(&self, frame: &mut Frame, app: &mut App) {
         let path = markdown::sanitize(&display::home_path(
             &app.state.cwd,
-            dirs::home_dir().as_deref(),
+            crate::paths::home().ok().as_deref(),
         ));
         let branch = app
             .git_branch
@@ -310,10 +310,19 @@ fn scroll_overshoot(editor: &TextArea<'_>, area: Rect, rows: usize) -> Option<us
 /// the upper half with the panel background, as a panel closing downward does;
 /// `▄` fills the lower half, as a panel opening upward does.
 pub(super) fn draw_edge(frame: &mut Frame, area: Rect, symbol: &str) {
+    let panel_background = Theme::panel()
+        .bg
+        .expect("input background must be resolved");
+    // Reset as a foreground means the terminal's default *text* color, not
+    // its background. With no palette reply yet, a half block would become a
+    // bright line instead of a panel edge. Leave that row blank until known.
+    let symbol = if panel_background == ratatui::style::Color::Reset {
+        " "
+    } else {
+        symbol
+    };
     let style = ratatui::style::Style::default()
-        .fg(Theme::panel()
-            .bg
-            .expect("input background must be resolved"))
+        .fg(panel_background)
         .bg(Theme::text()
             .bg
             .expect("surface background must be defined"));

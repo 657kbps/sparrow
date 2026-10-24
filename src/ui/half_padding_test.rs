@@ -1,6 +1,6 @@
 use super::{
     render,
-    render_test::{app, screen},
+    render_test::{app, edge_symbol, screen},
 };
 use ratatui::{Terminal, backend::TestBackend};
 
@@ -16,7 +16,7 @@ fn multiline_editor_keeps_full_padding_and_half_status_edge_outside_editable_row
     assert!(text.lines().nth(17).unwrap().contains("first"));
     assert!(text.lines().nth(18).unwrap().contains("second"));
     assert!(text.lines().nth(19).unwrap().contains("third"));
-    for (y, symbol) in [(16, " "), (20, " "), (22, "▀")] {
+    for (y, symbol) in [(16, " "), (20, " "), (22, edge_symbol("▀"))] {
         assert_eq!(terminal.backend().buffer()[(0, y)].symbol(), symbol);
     }
     assert!(text.lines().nth(21).unwrap().contains("0.0%/272K"));
@@ -87,7 +87,13 @@ fn resizing_across_the_padding_threshold_keeps_content_and_cursor_valid() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!panel.contains('▄'));
-        assert_eq!(panel.contains('▀'), padded);
+        assert_eq!(panel.contains('▀'), padded && edge_symbol("▀") == "▀");
+        if padded {
+            assert_eq!(
+                terminal.backend().buffer()[(0, height - 2)].symbol(),
+                edge_symbol("▀")
+            );
+        }
         terminal.backend_mut().assert_cursor_position((7, cursor_y));
     }
 }

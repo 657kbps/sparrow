@@ -1,6 +1,6 @@
 //! Background child approvals continue after the foreground ACP turn ends.
 mod common;
-use common::Core;
+use common::{Core, SHELL_BG_READY, SHELL_TOOL};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Notify;
@@ -23,7 +23,7 @@ async fn child_permissions_outlive_turns_and_shell_tasks_can_be_cancelled_by_cli
                 gate.notified().await;
                 Some(("write", json!({"path":"child-effect.txt","content":"approved child"})))
             } else if last["role"] == "user" && prompt == "shell" {
-                Some(("bash", json!({"command":"sleep 30 & printf ready > shell-ready; wait","background":true})))
+                Some((SHELL_TOOL, json!({"command":SHELL_BG_READY,"background":true})))
             } else { None };
             let (delta, reason) = if let Some((name, args)) = call {
                 (json!({"tool_calls":[{"index":0,"id":"same-model-call-id","type":"function","function":{"name":name,"arguments":args.to_string()}}]}), "tool_calls")
@@ -117,7 +117,10 @@ async fn child_permissions_outlive_turns_and_shell_tasks_can_be_cancelled_by_cli
     let state = core.extension(&id, json!({"type":"state"})).await;
     let tasks = state["backgroundTasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 2);
-    let shell = tasks.iter().find(|task| task["kind"] == "bash").unwrap();
+    let shell = tasks
+        .iter()
+        .find(|task| task["kind"] == SHELL_TOOL)
+        .unwrap();
     let task_id = shell["id"].as_str().unwrap();
 
     // Reject wrong-kind cancellation without side effects.
@@ -137,7 +140,7 @@ async fn child_permissions_outlive_turns_and_shell_tasks_can_be_cancelled_by_cli
             .unwrap()
             .iter()
             .any(|task| task["id"] == task_id
-                && task["kind"] == "bash"
+                && task["kind"] == SHELL_TOOL
                 && task["status"] == "running")
     );
 

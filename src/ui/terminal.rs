@@ -4,12 +4,15 @@ use std::{
 };
 
 use anyhow::Result;
+#[cfg(not(windows))]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::{
     SynchronizedUpdate,
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture, EventStream, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        EnableFocusChange, EnableMouseCapture, EventStream,
     },
     execute,
     terminal::EndSynchronizedUpdate,
@@ -51,6 +54,7 @@ mod job_control_tests;
 
 struct TerminalGuard {
     active: bool,
+    #[cfg(not(windows))]
     keyboard_enhanced: bool,
     integration: Integration,
 }
@@ -59,6 +63,7 @@ impl TerminalGuard {
         if !std::mem::take(&mut self.active) {
             return;
         }
+        #[cfg(not(windows))]
         if std::mem::take(&mut self.keyboard_enhanced) {
             let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         }
@@ -94,13 +99,18 @@ impl TerminalGuard {
     }
 
     fn enable_keyboard(&mut self) -> Result<()> {
-        // Restore even if writing the enhancement command fails partway through.
-        self.keyboard_enhanced = true;
-        execute!(
-            std::io::stdout(),
-            EnableFocusChange,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )?;
+        execute!(std::io::stdout(), EnableFocusChange)?;
+        // Crossterm's Windows backend uses native console key events and rejects
+        // Kitty enhancement commands, even inside Windows Terminal/ConPTY.
+        #[cfg(not(windows))]
+        {
+            // Restore even if writing the enhancement command fails partway through.
+            self.keyboard_enhanced = true;
+            execute!(
+                std::io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
         Ok(())
     }
 
@@ -179,6 +189,7 @@ pub(crate) async fn run(
     // Restore even if terminal initialization fails partway through.
     let mut guard = TerminalGuard {
         active: false,
+        #[cfg(not(windows))]
         keyboard_enhanced: false,
         integration: Integration::new(),
     };
@@ -210,13 +221,15 @@ fn route_input(
     }
 }
 
-fn refresh_colors(colors: &mut super::theme::ColorProbe) {
-    if let Err(error) = colors.refresh() {
-        log(
+fn refresh_colors(colors: &mut super::theme::ColorProbe, app: &mut App) {
+    match colors.refresh() {
+        Ok(true) => app.cache.invalidate(),
+        Ok(false) => {}
+        Err(error) => log(
             Level::Warn,
             "Cannot refresh terminal palette",
             json!({"error": error.to_string()}),
-        );
+        ),
     }
 }
 
@@ -262,9 +275,10 @@ async fn run_terminal(
     let mut terminal = UiTerminal::new(std::io::stdout())?;
     sync_title(&mut guard.integration, &app.state.session_title);
     execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
-    // One input owner throughout startup and normal operation. The response
-    // adapter stays alive across SSH delays and suspend/resume; there is no
-    // probe timeout that can flush an unfinished OSC payload into the editor.
+    // One input owner at a time. On Unix the response adapter stays alive
+    // across SSH delays and suspend/resume. Windows probes VT defaults during
+    // initialize(), before EventStream exists, and replays non-response input
+    // before handing ownership to the normal native console event reader.
     let mut colors = super::theme::ColorProbe::default();
     let mut responses = ColorResponses::new(
         std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some(),
@@ -308,12 +322,12 @@ async fn run_terminal(
                     guard
                         .suspend(&job_control, &mut terminal, &mut events)
                         .await?;
-                    refresh_colors(&mut colors);
+                    refresh_colors(&mut colors, app);
                 }
                 continue;
             }
             if matches!(event, crossterm::event::Event::FocusGained) {
-                refresh_colors(&mut colors);
+                refresh_colors(&mut colors, app);
             }
             guard.integration.handle_focus(&event);
             if app.handle(event, commands) {
@@ -348,7 +362,7 @@ async fn run_terminal(
                 // an unfinished frame whose tail it may consume in cooked mode.
                 responses.reset();
                 guard.suspend(&job_control, &mut terminal, &mut events).await?;
-                refresh_colors(&mut colors);
+                refresh_colors(&mut colors, app);
             },
             event = events.as_mut().expect("Active terminal event stream").next() => match event {
                 Some(Ok(event)) => {

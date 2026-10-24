@@ -672,7 +672,7 @@ mod tests {
     #[test]
     fn the_heading_a_block_draws_is_the_card_around_its_body() {
         let mut buffer = Buffer::empty(ratatui::layout::Rect::new(0, 0, 12, 3));
-        buffer.set_string(0, 0, "$ Bash ls", ratatui::style::Style::default());
+        buffer.set_string(0, 0, "$ Shell ls", ratatui::style::Style::default());
         buffer.set_string(0, 2, "one", ratatui::style::Style::default());
         let blocks = vec![BlockRows {
             block: 0..3,

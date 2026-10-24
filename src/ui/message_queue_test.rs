@@ -1,4 +1,8 @@
-use super::{Action, App, Command, Update, render, render_test::app, theme::Theme};
+use super::{
+    Action, App, Command, Update, render,
+    render_test::{app, edge_symbol},
+    theme::Theme,
+};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -516,7 +520,7 @@ fn queued_candidates_match_slash_menu_chrome_and_move_the_full_row_highlight() {
     // The row the band keeps above the container is the half-block row that opens
     // it, like the candidate menu's own top edge.
     for x in 0..80 {
-        assert_eq!(buffer[(x, popup.y - 1)].symbol(), "▄");
+        assert_eq!(buffer[(x, popup.y - 1)].symbol(), edge_symbol("▄"));
         assert_eq!(
             buffer[(x, popup.y - 1)].fg,
             slash_buffer[(x, slash_area.y)].fg
@@ -537,7 +541,7 @@ fn queued_candidates_match_slash_menu_chrome_and_move_the_full_row_highlight() {
     }
     // Its last row is the input panel's own half-block blend row.
     for x in 0..80 {
-        assert_eq!(buffer[(x, popup.bottom() - 1)].symbol(), "▀");
+        assert_eq!(buffer[(x, popup.bottom() - 1)].symbol(), edge_symbol("▀"));
         assert_eq!(
             buffer[(x, popup.bottom() - 1)].fg,
             Theme::panel().bg.unwrap()

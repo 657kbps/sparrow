@@ -177,6 +177,9 @@ async fn authenticate<H: rig_core::http_client::HttpClientExt>(
         .persist(path)
         .map_err(|error| error.error)
         .context("Cannot save OAuth cache")?;
+    // Opening directories for fsync is a Unix durability step. Windows ordinary
+    // File::open cannot open directory handles (and reports access denied).
+    #[cfg(unix)]
     std::fs::File::open(path.parent().context("Missing OAuth directory")?)?.sync_all()?;
     Ok(credential)
 }

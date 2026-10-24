@@ -6,7 +6,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 
 - **Terminal-native TUI** — Full-featured terminal interface built on Ratatui + Crossterm with keyboard shortcuts, Markdown rendering, and syntax highlighting.
 - **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and OpenAI Codex Responses, connecting to DeepSeek, OpenAI (including ChatGPT subscriptions), Xiaomi MiMo, and other providers.
-- **Built-in tools** — File operations (`read`, `write`, `edit`), shell execution (`bash`), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned subagent/background-task management.
+- **Built-in tools** — File operations (`read`, `write`, `edit`), shell execution (`bash` on Unix, `pwsh` on Windows), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned subagent/background-task management.
 - **Subagents and background jobs** — Delegate independent work to agents with separate conversations, or run shell commands in the background. Inspect results and cancel work with `/tasks`.
 - **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), dynamically discovering and invoking third-party tools.
 - **Permission control** — Configurable permission system with allow / ask / deny policies for file access, command execution, and MCP calls, with glob pattern matching.
@@ -24,7 +24,10 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 ### Requirements
 
 - Rust ≥ 1.99 (2024 edition)
-- Linux / macOS terminal
+- Linux / macOS terminal, or Windows 10/11 with Windows Terminal
+- Bash on Unix; PowerShell 7+ (`pwsh.exe` on `PATH`) on Windows
+- Git on `PATH` for Git/worktree features
+- On Windows, the Rust MSVC toolchain and Visual Studio C++ Build Tools (including the Windows SDK)
 
 ### Build
 
@@ -32,11 +35,27 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 cargo build --release --locked
 ```
 
-The binary is located at `target/release/sparrow`.
+The binary is located at `target/release/sparrow` (`target\release\sparrow.exe`
+on Windows). Build and run from a local Windows directory with the native
+Windows Rust toolchain, not the WSL toolchain, to produce a Windows executable.
+For example, in PowerShell:
+
+```powershell
+cargo build --release --locked
+.\target\release\sparrow.exe
+```
+
+Windows and WSL are separate runtimes: a Linux build running inside WSL still
+uses Bash, while the native Windows executable uses PowerShell.
 
 ### Configuration
 
-On first run Sparrow generates default configuration files under `~/.config/sparrow/`. You can also create them manually using the examples in `assets/`:
+On first run Sparrow generates default configuration files under `~/.config/sparrow/`
+(`$env:USERPROFILE\.config\sparrow` on native Windows). Windows honors an absolute
+`USERPROFILE` override before falling back to the system profile directory.
+Configuration, sessions, default logs, user themes, and UI home-path abbreviations
+all use that same home directory (explicit log-directory overrides still apply).
+You can also create them manually using the examples in `assets/`:
 
 - **`config.json`** — Default model (`provider/model[/thinkingLevel]`), timeouts, permission rules, and other global settings.
 - **`models.json`** — Model providers, API endpoints, keys, and model definitions.
@@ -166,7 +185,18 @@ terminals, panels keep the default background and selections use reverse video.
 If no palette candidate meets a requested contrast ratio, text falls back to the
 terminal foreground. Terminal colors are re-queried on focus gain and resume;
 changed replies invalidate cached transcript styles. This does not reload the
-user's theme file.
+user's theme file. On Windows, a bounded startup-only OSC 10/11 query temporarily
+enables VT input before the normal event reader starts. Valid terminal replies
+supply the foreground/background; non-response console input records are replayed
+without losing shortcuts or Unicode input, and the original input mode is restored.
+The native console's 16-color table supplies ANSI colors and fallback defaults
+when OSC is unsupported. This distinction matters because a Windows Terminal
+profile's actual background need not equal its legacy color-table slot 0. Windows
+detects RGB output without requiring `TERM` or `COLORTERM`. Focus refreshes retain
+verified defaults and the original default color slots, not the last drawn cell's
+attributes; restart after changing a Windows Terminal profile's default colors.
+If palette detection is unavailable, panel edges stay blank instead of becoming
+bright default-foreground lines.
 
 The algorithm identifier is `terminal-relative-v1`. The old `lightness` recipes
 are not supported. Besides `selected`, `accent`, and `warning`, the remaining UI
@@ -521,7 +551,7 @@ only the visible selected text, without expanding to the rest of a paragraph.
 
 Sparrow separates long-running work into two distinct tool groups:
 **subagents** (`spawn_agent`, `prompt_agent`, `wait_agent`, `view_agent`, `close_agent`)
-and **background commands** (`bash` with `background: true`, `wait_background`,
+and **background commands** (`bash` / `pwsh` with `background: true`, `wait_background`,
 `view_background`, `stop_background`). There are no generic task tools externally, and no
 tool aliases. An internal shared registry manages process lifecycles and provides the
 shared UI state `backgroundTasks` to preserve the TUI, but this is strictly an internal
@@ -582,7 +612,7 @@ Omitting a list inherits access; `[]` denies everything in that dimension.
 Restrictions persist across `prompt_agent` turns, do not change the parent's
 capabilities, and cannot override ordinary permission denials or be widened by
 session approvals. **This is not an OS sandbox:** `writable_paths` does not
-constrain indirect writes by Bash or MCP. For file-only tasks, leave those tools
+constrain indirect writes by shell tools or MCP. For file-only tasks, leave those tools
 out of `tools`, as in the example above.
 
 For long-running commands, the model can call:
@@ -630,9 +660,9 @@ Both tool groups provide distinct waiting and instant-view tools:
     summary list in the `backgrounds` array of background commands in the live session (at most 64
     entries per response, with top-level entry `offset`, `total_count`, and `next_offset`, following
     the same summary pagination rules as `view_agent`). When querying a single `id`,
-    `view: "output"` with `offset` and `limit` pages the retained bash output (typically up to 2000
+    `view: "output"` with `offset` and `limit` pages the retained shell output (typically up to 2000
     lines/50 KiB; zero-based Unicode-character offset/limit; follow `page.next_offset`).
-    If bash truncated output, `full_output_path` points to the complete private log.
+    If shell output was truncated, `full_output_path` points to the complete private log.
   - `stop_background`: `{"id":"…"}` terminates the process group, waits for cleanup, and
     removes the shell task from the registry.
 
@@ -680,7 +710,7 @@ names the task (for example `Reviewer`) where the model and thinking level sit i
 the main conversation.
 
 Subagents are driven with `spawn_agent`, `prompt_agent`, `wait_agent`, `view_agent`, and
-`close_agent`, not from the input line. Background shell tasks are driven with `bash(background: true)`,
+`close_agent`, not from the input line. Background shell tasks are driven with `bash(background: true)` (or `pwsh` on Windows),
 `wait_background`, `view_background`, and `stop_background`.
 Main-session queued messages keep running independently while you inspect a child.
 
@@ -1018,13 +1048,53 @@ Both tools write a complete temporary file beside the resolved target, sync it,
 and atomically replace the target. A staging failure or cancellation observed
 before the commit leaves an existing file unchanged. Symbolic links are followed rather
 than replaced, including dangling links when `write` creates their target.
-Existing file permissions are preserved; new Unix files use normal creation
-permissions (`0666 & !umask`). Read-only files and non-regular targets are rejected.
+Existing file permissions are preserved, including the discretionary ACL (DACL)
+on Windows. The replacement receives that DACL before any content is written.
+New Unix files use normal creation permissions (`0666 & !umask`). Read-only files
+and non-regular targets are rejected.
 Atomic replacement creates a new inode: other hard links keep the old contents,
 and inode-specific metadata beyond file permissions is not preserved. Use an
 explicit shell command if in-place inode updates are required. These tools are
 not a filesystem sandbox and do not serialize external writers. A directory-sync
 error after replacement is reported, but cannot roll back the committed file.
+
+## Shell tools
+
+Sparrow exposes `bash` on Unix and `pwsh` on Windows; the other tool is hidden
+and cannot be called. On Windows, install PowerShell 7+ and make `pwsh.exe`
+available on `PATH`. Commands run in the project directory with no PowerShell
+profile or interactive prompts, and UTF-8 output. Both tools are displayed as
+**Shell** in the conversation list.
+
+The system prompt includes the process's operating system, CPU architecture,
+and the corresponding shell tool and syntax. Linux processes with WSL environment
+markers are identified as WSL and still use Bash and Linux paths; access to
+Windows executables does not switch the tool to PowerShell. Native Windows
+processes use `pwsh` with PowerShell syntax and Windows paths. Arbitrary
+environment-variable values are not included in the prompt.
+
+Both accept `command`, an optional `timeout` in seconds (default 60), and
+`background: true`. They share output limits and the `wait_background`,
+`view_background`, and `stop_background` controls. Background snapshots retain
+the actual platform tool name (`bash` or `pwsh`). On Unix, child commands run in
+isolated process groups. On Windows, children start suspended and are assigned
+to owned Job Objects before execution; cancellation and shutdown terminate the
+job, including descendant processes. Registration failure rejects the command
+instead of running an untracked process.
+
+PowerShell permissions use the separate `permission.pwsh` surface; Bash rules
+do not apply to it. The generated configuration includes conservative defaults
+for PowerShell, including denial of destructive commands and confirmation for
+other execution. PowerShell command analysis is intentionally conservative,
+not a full PowerShell parser or filesystem sandbox: opaque or dynamic scripts
+require confirmation rather than inheriting a safe command prefix's approval.
+Path-qualified and module-qualified commands do not inherit allows for bare
+command names; allowing them requires a matching qualified rule. Deny checks
+also consider the unqualified command name and its known aliases.
+Unlike Bash, PowerShell arguments are not projected onto `path` or
+`external_directory` permission gates. File-reading commands therefore require
+confirmation by default; explicit `pwsh` allows must not be treated as a path
+sandbox. Use the built-in file tools when path-level permissions are needed.
 
 ## Permission System
 
@@ -1070,7 +1140,7 @@ src/
 │   ├── model/         #   Rig provider service and conversation/UI projections
 │   ├── service.rs     #   Application lifecycle; generation delegates to Rig AgentRun
 │   ├── session.rs     #   Session state and persistence
-│   ├── tools.rs       #   Built-in tool implementations (read/write/edit/bash/mcp)
+│   ├── tools.rs       #   Built-in tool implementations (read/write/edit/bash/pwsh/mcp)
 │   ├── mcp.rs         #   MCP server lifecycle management
 │   ├── permissions/   #   Permission rule engine
 │   ├── prompts.rs     #   Custom prompt template loading
