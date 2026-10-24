@@ -156,7 +156,7 @@ async fn automatic_compaction_uses_server_total_plus_only_unmeasured_tool_output
         let estimate = ContextEstimate::new(&saved, &selection, provider);
         assert_eq!(estimate.tokens(), 77_115 + (tool_bytes as u64).div_ceil(4));
         if should_compact {
-            let request = model::compaction_request(&saved, &selection, provider, 819, false);
+            let request = model::compaction_request(&saved, &selection, provider, 819);
             assert_eq!(estimate.output_limit(&request, &selection), 0);
         }
         let store = Store::new(home.path(), home.path());
@@ -516,7 +516,7 @@ async fn input_recovery_recalculates_output_capacity_after_trimming() {
         },
         Message::user("current task".into()),
     ];
-    let request = model::compaction_request(&session, &selection, provider, 819, false);
+    let request = model::compaction_request(&session, &selection, provider, 819);
     let initial_count = request.inputs.len();
     let summary = model::summarize(
         &reqwest::Client::new(),
@@ -565,7 +565,7 @@ async fn zero_output_capacity_recovery_is_bounded_and_protects_the_current_task(
             .collect();
         session.messages.push(Message::user("current task".into()));
         let original = serde_json::to_value(&session.messages).unwrap();
-        let request = model::compaction_request(&session, &selection, provider, 819, false);
+        let request = model::compaction_request(&session, &selection, provider, 819);
         let evaluations = AtomicUsize::new(0);
         let error = model::summarize(
             &reqwest::Client::new(),
@@ -604,7 +604,7 @@ async fn zero_output_capacity_recovery_honors_cancellation() {
         Message::user("older progress".into()),
         Message::user("current task".into()),
     ];
-    let request = model::compaction_request(&session, &selection, provider, 819, false);
+    let request = model::compaction_request(&session, &selection, provider, 819);
     let cancel = tokio_util::sync::CancellationToken::new();
     let evaluations = AtomicUsize::new(0);
     let error = model::summarize(
@@ -642,7 +642,7 @@ async fn capacity_recovery_preserves_the_provider_input_retry_limit() {
         .map(|index| Message::user(format!("old task {index}")))
         .collect();
     session.messages.push(Message::user("current task".into()));
-    let request = model::compaction_request(&session, &selection, provider, 819, false);
+    let request = model::compaction_request(&session, &selection, provider, 819);
     let initial_count = request.inputs.len();
     let error = model::summarize(
         &reqwest::Client::new(),
@@ -713,7 +713,6 @@ async fn summary_output_retries_stop_at_remaining_context_and_preserve_the_check
         &selection,
         provider,
         config.compaction.summary_max_tokens,
-        false,
     );
     let limit =
         ContextEstimate::new(&saved, &selection, provider).output_limit(&request, &selection);

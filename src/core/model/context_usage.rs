@@ -56,9 +56,6 @@ fn native_bytes(state: &ProviderState) -> Option<u64> {
                         .len() as u64,
                 ),
             AssistantContent::Opaque(item) if !item.replay => 0,
-            AssistantContent::Opaque(item) if item.kind() == Some("compaction") => {
-                (item.item["encrypted_content"].as_str()?.len() as u64).div_ceil(3)
-            }
             _ => return None,
         };
         Some(total.saturating_add(bytes))
@@ -67,7 +64,6 @@ fn native_bytes(state: &ProviderState) -> Option<u64> {
 
 pub(super) fn input_bytes(input: &Input, origin: &super::super::compaction::Source) -> Option<u64> {
     let bytes = match input {
-        Input::CompactionTrigger => 0,
         Input::Instructions { text, .. } => text.len() as u64,
         Input::User(parts) => parts.iter().fold(0u64, |bytes, part| {
             bytes.saturating_add(match part {

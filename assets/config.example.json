@@ -16,7 +16,6 @@
   },
   "compaction": {
     "enabled": true,
-    "mode": "auto",
     "autoCompactTokenLimit": null,
     "summaryMaxTokens": 8192
   },

@@ -4,7 +4,7 @@
 //! See assets/licenses/codex-LICENSE and docs/rig-migration.md.
 
 use super::{
-    config::{CompactionConfig, CompactionMode, Model, Provider, Selection},
+    config::{CompactionConfig, Model},
     session::{Message, Session},
 };
 use anyhow::{Result, ensure};
@@ -15,7 +15,6 @@ pub const SUMMARY_PROMPT: &str = include_str!("../../assets/compact-prompt.md");
 pub const SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 pub const SUMMARY_SUFFIX: &str = "\n</summary>";
 pub const LOCAL_USER_TOKENS: u64 = 20_000;
-pub const REMOTE_USER_TOKENS: u64 = 64_000;
 
 /// Read-only file lists retained in session metadata.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -29,7 +28,6 @@ pub struct CompactionDetails {
 #[serde(rename_all = "lowercase")]
 pub enum Strategy {
     Local,
-    Remote,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -97,10 +95,9 @@ impl ContextCheckpoint {
             !self.replacement.is_empty(),
             "Empty checkpoint replacement history"
         );
-        for (index, message) in self.replacement.iter().enumerate() {
+        for message in &self.replacement {
             ensure!(
-                message.role == "user"
-                    || (self.strategy == Strategy::Remote && message.role == "assistant"),
+                message.role == "user",
                 "Invalid checkpoint replacement role"
             );
             ensure!(
@@ -108,38 +105,19 @@ impl ContextCheckpoint {
                 "Checkpoint contains executable calls"
             );
             ensure!(
-                (message.provider_state.is_none() && message.role == "user")
-                    || (self.strategy == Strategy::Remote
-                        && index + 1 == self.replacement.len()
-                        && message.role == "assistant"),
+                message.provider_state.is_none(),
                 "Unexpected native item in checkpoint"
             );
             ensure!(
-                self.strategy != Strategy::Local || message.images.is_empty(),
+                message.images.is_empty(),
                 "Unexpected media in local checkpoint"
             );
         }
         let last = self.replacement.last().expect("Nonempty replacement");
-        match self.strategy {
-            Strategy::Local => ensure!(
-                last.role == "user" && !last.text.trim().is_empty(),
-                "Empty compaction summary"
-            ),
-            Strategy::Remote => {
-                let state = last
-                    .provider_state
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Missing native compaction item"))?;
-                ensure!(
-                    state.format_version == 1
-                        && state.protocol == self.source.protocol
-                        && state.model == self.source.model
-                        && state.source == self.source.fingerprint,
-                    "Incompatible native compaction source"
-                );
-                super::model::validate_compaction_state(state)?;
-            }
-        }
+        ensure!(
+            last.role == "user" && !last.text.trim().is_empty(),
+            "Empty compaction summary"
+        );
         Ok(())
     }
 }
@@ -235,26 +213,8 @@ pub fn decide_with_previous_window(
     }
 }
 
-/// The capability is an explicit model opt-in AND a tested Rig dialect extension,
-/// never inferred from a provider label or a URL containing "OpenAI".
-pub fn strategy(
-    config: &CompactionConfig,
-    selection: &Selection,
-    provider: &Provider,
-) -> Result<Strategy> {
-    let supported = provider.api == "openai-codex-responses"
-        && selection.model.remote_compaction.as_deref() == Some("codex-v2");
-    match config.mode {
-        CompactionMode::Local => Ok(Strategy::Local),
-        CompactionMode::Auto if !supported => Ok(Strategy::Local),
-        CompactionMode::Auto | CompactionMode::Remote if supported => Ok(Strategy::Remote),
-        _ => anyhow::bail!("Remote compaction is not enabled for this model/adapter"),
-    }
-}
-
-/// Keep recent user text (20K local, 64K remote), not assistant/tool suffixes.
-/// Remote V2's default image retention preserves user images outside the text budget.
-pub fn retained_users(messages: &[Message], budget: u64, remote: bool) -> Vec<Message> {
+/// Keep recent user text up to the budget, not assistant/tool suffixes.
+pub fn retained_users(messages: &[Message], budget: u64) -> Vec<Message> {
     let mut remaining = budget;
     let mut retained = Vec::new();
     for message in messages
@@ -266,14 +226,10 @@ pub fn retained_users(messages: &[Message], budget: u64, remote: bool) -> Vec<Me
             break;
         }
         let tokens = (message.text.len() as u64).div_ceil(4);
-        let charged = if remote { tokens.max(1) } else { tokens };
         let mut copy = Message::user(truncate_text(&message.text, remaining));
         copy.id.clone_from(&message.id);
-        if remote {
-            copy.images.clone_from(&message.images);
-        }
         retained.push(copy);
-        remaining = remaining.saturating_sub(charged);
+        remaining = remaining.saturating_sub(tokens);
     }
     retained.reverse();
     retained
@@ -367,7 +323,7 @@ mod tests {
             Message::user("middle1234".into()),
             Message::user("new".into()),
         ];
-        let kept = retained_users(&messages, 3, false);
+        let kept = retained_users(&messages, 3);
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].text, "midd…1 tokens truncated…1234");
         assert_eq!(kept[1].text, "new");
@@ -378,15 +334,7 @@ mod tests {
         message
             .images
             .push(serde_json::json!({"image_url":{"url":"secret"}}));
-        assert!(
-            retained_users(&[message.clone()], 1, false)[0]
-                .images
-                .is_empty()
-        );
-        assert_eq!(
-            retained_users(&[message.clone()], 1, true)[0].images,
-            message.images
-        );
+        assert!(retained_users(&[message.clone()], 1)[0].images.is_empty());
         assert!(!message.images.is_empty());
     }
 }

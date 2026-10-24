@@ -24,6 +24,24 @@ fn truncation_never_executes_tools_even_with_valid_arguments() {
     assert!(!is_network_error(&error));
 }
 #[test]
+fn native_remote_compaction_output_is_rejected() {
+    let response = CompletionResponse::new(
+        vec![AssistantContent::Opaque(rig_core::message::Opaque {
+            item: json!({"type":"compaction", "encrypted_content":"private-native-checkpoint"}),
+            replay: true,
+        })],
+        Default::default(),
+        rig_core::message::Origin::new("openai.responses", "chatgpt", "test"),
+        json!({}),
+    )
+    .with_finish_reason(RigFinish::Stop);
+    let error = rig_backend::validate_response(&response).unwrap_err();
+    assert!(error.to_string().contains("no longer supported"));
+    assert!(!format!("{error:#}").contains("private-native-checkpoint"));
+    assert!(!is_network_error(&error));
+}
+
+#[test]
 fn partial_arguments_never_execute() {
     assert!(rig_backend::validate_response(&response("{\"path\":", RigFinish::ToolCalls)).is_err());
 }

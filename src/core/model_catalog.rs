@@ -39,7 +39,6 @@ fn normalize(value: &Value) -> Result<Model> {
         "maxTokens",
         "autoCompactTokenLimit",
         "effectiveContextWindowPercent",
-        "remoteCompaction",
     ] {
         if let Some(value) = value.get(key) {
             model[key] = value.clone();
@@ -188,15 +187,8 @@ pub fn compose(overrides: &Value) -> Result<Models> {
                 if let Some(previous) = models.iter_mut().find(|previous| previous["id"] == id) {
                     merge_object(previous, user);
                 } else {
-                    let mut model = user.clone();
-                    // New models on the built-in Codex adapter inherit its default;
-                    // explicit null still disables remote compaction for a model.
-                    model
-                        .as_object_mut()
-                        .context("Invalid Codex model")?
-                        .entry("remoteCompaction")
-                        .or_insert_with(|| json!("codex-v2"));
-                    models.push(model);
+                    ensure!(user.is_object(), "Invalid Codex model");
+                    models.push(user.clone());
                 }
             }
         }

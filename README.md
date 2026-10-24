@@ -370,38 +370,29 @@ default) is a separate local-summary budget. Legacy `keepRecentTokens` is accept
 but no longer controls retention. `/compact` bypasses automatic limits and
 `enabled`, including for short conversations.
 
-Local compaction sends native history through Rig, makes one handoff summary, and
-keeps up to 20K tokens of recent user text rather than assistant/tool suffixes.
-The complete transcript and original attachments remain saved. Both backends
-install a versioned checkpoint only after an atomic save succeeds; new checkpoint
-snapshots use session format 2, which older Sparrow binaries cannot resume.
-Legacy sessions remain readable without a model call.
+Compaction uses a single local-summary implementation for every provider,
+including OpenAI Codex. "Local" means Sparrow sends a normal summarization
+request through Rig to the **currently selected model**; it does not require an
+offline model. The result is a plaintext handoff plus up to 20K tokens of recent
+user text, rather than an assistant/tool suffix. The complete transcript and
+original attachments remain saved. A versioned checkpoint is installed only
+after validation and an atomic save succeed.
 
-**OpenAI Codex remote V2 compaction:** Rig's ChatGPT adapter carries native
-`compaction_trigger` and opaque compaction items without a separate HTTP/SSE/OAuth
-stack. It is enabled by default for the built-in `openai-codex` provider,
-including newly added models using its Codex protocol. No model override is needed.
-To disable it for one model, set `remoteCompaction` to `null` in `models.json`:
+There is no native remote-compaction endpoint, trigger, opaque checkpoint replay,
+or compression-type selector. The removed `compaction.mode`, model
+`remoteCompaction`, and `compHash` fields are ignored like other unknown config
+fields and are not emitted in new templates. HTTP 429 is reported immediately
+without automatic retries or a model fallback.
 
-```json
-{
-  "providers": {
-    "openai-codex": {
-      "models": [{"id": "gpt-5.5", "remoteCompaction": null}]
-    }
-  }
-}
-```
+Plaintext checkpoints can be reused when switching models, providers or accounts;
+switching alone does not trigger compaction or restore archived history. If the
+new model reaches its own context limit, it creates the next summary itself.
+Ordinary native model replies and encrypted reasoning still require their
+original model/backend for native replay. Old remote-compaction checkpoints are
+not converted to plaintext and are no longer supported; start a new session.
 
-`compaction.mode` defaults to `auto` (remote for Codex by default, otherwise based
-on the model capability). Use `local` to force local summaries, or
-`remote` (strict: requires the capability and never silently falls back). Remote
-V2 retains recent user messages/images with a 64K text budget. Only an explicit
-unsupported-capability response permits `auto` to fall back; authentication,
-network, malformed and incomplete responses do not. Native checkpoints are bound
-to the model, endpoint and account; switch back or rewind before the checkpoint
-when changing sources. Adapter/protocol tests use mocks; live account/model
-availability has not been verified. See [model integration](docs/rig-migration.md) and
+Adapter/protocol tests use mocks; live account/model availability has not been
+verified. See [model integration](docs/rig-migration.md) and
 [session storage](docs/session-storage.md) for implementation details and limitations.
 
 ### Prompt cache hit rate

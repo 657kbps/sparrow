@@ -69,25 +69,6 @@ fn project_with_source(
     let mut names = HashMap::new();
     for input in &request.inputs {
         match input {
-            Input::CompactionTrigger => {
-                ensure!(
-                    provider.api == "openai-codex-responses",
-                    "Unsupported native compaction adapter"
-                );
-                messages.push(RigMessage::Assistant(
-                    AssistantMessage::new(vec![AssistantContent::Opaque(
-                        rig_core::message::Opaque {
-                            item: json!({"type": "compaction_trigger"}),
-                            replay: true,
-                        },
-                    )])
-                    .with_origin(rig_core::message::Origin::new(
-                        "openai.responses",
-                        "chatgpt",
-                        request.model.clone(),
-                    )),
-                ));
-            }
             Input::Instructions { .. } => {}
             Input::User(content) => {
                 let content = content
@@ -119,8 +100,8 @@ fn project_with_source(
                     });
                     let opaque_checkpoint = head.as_ref().is_some_and(|head| head.content.iter().any(|part| matches!(part, AssistantContent::Opaque(item) if item.kind() == Some("compaction"))));
                     ensure!(
-                        !opaque_checkpoint || replay.is_some(),
-                        "Native compaction checkpoint is incompatible with this model or account; switch back or rewind before compaction"
+                        !opaque_checkpoint,
+                        "Native remote compaction is no longer supported; rewind before compaction or start a new session"
                     );
                 }
                 let head = if let Some(state) = replay {
@@ -372,59 +353,11 @@ where
     Ok(response)
 }
 
-/// Rig's supported opaque extension preserves the exact native item and origin.
-/// No Sparrow HTTP/SSE/OAuth implementation is involved.
-pub(super) fn compaction_item(state: &ProviderState) -> Result<serde_json::Value> {
-    ensure!(
-        state.format_version == 1 && state.items.len() == 1,
-        "Unsupported native compaction payload version"
-    );
-    let head: AssistantMessage = serde_json::from_value(state.items[0].clone())
-        .context("Invalid native compaction payload")?;
-    ensure!(
-        matches!(head.stop, Some(rig_core::message::StopReason::Stop)),
-        "Native compaction response did not complete normally"
-    );
-    let items = head
-        .content
-        .iter()
-        .filter_map(|part| match part {
-            AssistantContent::Opaque(item) if item.replay && item.kind() == Some("compaction") => {
-                Some(&item.item)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    ensure!(
-        items.len() == 1,
-        "Remote compaction expected exactly one compaction output item"
-    );
-    ensure!(
-        items[0]["encrypted_content"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty()),
-        "Remote compaction returned empty encrypted content"
-    );
-    ensure!(
-        head.origin
-            .as_ref()
-            .is_some_and(|origin| origin.api.as_str() == "openai.responses"
-                && origin.provider == "chatgpt"
-                && origin.model == state.model),
-        "Invalid native compaction origin"
-    );
-    Ok(items[0].clone())
-}
-
-pub(super) fn compaction_only_state(mut state: ProviderState) -> Result<ProviderState> {
-    compaction_item(&state)?;
-    let head: AssistantMessage = serde_json::from_value(state.items[0].clone())?;
-    let content = head.content.iter().filter(|part| matches!(part, AssistantContent::Opaque(item) if item.kind() == Some("compaction"))).cloned().collect();
-    state.items = vec![serde_json::to_value(head.with_content(content))?];
-    Ok(state)
-}
-
 pub(super) fn validate_response(response: &CompletionResponse) -> Result<()> {
+    ensure!(
+        !response.choice.iter().any(|part| matches!(part, AssistantContent::Opaque(item) if item.kind() == Some("compaction"))),
+        "Native remote compaction is no longer supported"
+    );
     // Rig allows complete tool calls at a token-limit finish. Sparrow deliberately
     // uses a stricter side-effect policy, before feeding any turn to AgentRun.
     match response.finish_reason() {
@@ -473,12 +406,6 @@ fn safe_error(error: rig_core::error::ProviderError) -> anyhow::Error {
     let report = error.report();
     if report.code.as_deref() == Some("context_length_exceeded") {
         return anyhow::Error::new(super::InputContextLimit);
-    }
-    if matches!(
-        report.code.as_deref(),
-        Some("compaction_not_supported" | "unsupported_compaction")
-    ) {
-        return anyhow::Error::new(super::CompactionUnsupported);
     }
     let message = format!(
         "Rig model request failed ({}, status={:?})",

@@ -148,7 +148,6 @@ pub struct CompactionConfig {
     pub keep_recent_tokens: u64,
     pub auto_compact_token_limit: Option<u64>,
     pub summary_max_tokens: u64,
-    pub mode: CompactionMode,
 }
 impl Default for CompactionConfig {
     fn default() -> Self {
@@ -158,17 +157,8 @@ impl Default for CompactionConfig {
             keep_recent_tokens: 20000,
             auto_compact_token_limit: None,
             summary_max_tokens: 8192,
-            mode: CompactionMode::Auto,
         }
     }
-}
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum CompactionMode {
-    #[default]
-    Auto,
-    Local,
-    Remote,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -224,9 +214,6 @@ pub struct Model {
     pub auto_compact_token_limit: Option<u64>,
     #[serde(default = "effective_context_percent")]
     pub effective_context_window_percent: u64,
-    /// Explicit opt-in to the adapter's Codex V2 opaque-item extension.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_compaction: Option<String>,
     pub max_tokens: u64,
     #[serde(default = "text_input")]
     pub input: Vec<String>,
@@ -444,11 +431,7 @@ impl Model {
         );
         ensure!(
             (1..=100).contains(&self.effective_context_window_percent)
-                && self.auto_compact_token_limit != Some(0)
-                && self
-                    .remote_compaction
-                    .as_deref()
-                    .is_none_or(|value| value == "codex-v2"),
+                && self.auto_compact_token_limit != Some(0),
             "Invalid model compaction policy"
         );
         ensure!(
@@ -908,6 +891,14 @@ mod tests {
             assert!(load(home.path()).await.is_err());
             assert_eq!(tokio::fs::read(&file).await.unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn compaction_mode_is_no_longer_a_config_field() {
+        let config: CompactionConfig =
+            serde_json::from_value(json!({"mode":"remote", "summaryMaxTokens":4096})).unwrap();
+        assert_eq!(config.summary_max_tokens, 4096);
+        assert!(serde_json::to_value(config).unwrap().get("mode").is_none());
     }
 
     #[tokio::test]

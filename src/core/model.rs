@@ -264,31 +264,26 @@ pub fn compaction_request(
     selection: &Selection,
     provider: &Provider,
     max_tokens: u64,
-    remote: bool,
 ) -> CompletionRequest {
     let mut request = projection(session, selection, provider, max_tokens);
-    if remote {
-        request.inputs.push(Input::CompactionTrigger);
-    } else {
-        request.tools.clear();
-        for input in &mut request.inputs {
-            if let Input::Instructions {
-                text,
-                added,
-                removed,
-            } = input
-            {
-                text.push_str(
-                    "\n\nSummarize this history only. Do not continue the task or execute tools.",
-                );
-                added.clear();
-                removed.clear();
-            }
+    request.tools.clear();
+    for input in &mut request.inputs {
+        if let Input::Instructions {
+            text,
+            added,
+            removed,
+        } = input
+        {
+            text.push_str(
+                "\n\nSummarize this history only. Do not continue the task or execute tools.",
+            );
+            added.clear();
+            removed.clear();
         }
-        request
-            .inputs
-            .push(Input::user(super::compaction::SUMMARY_PROMPT.into()));
     }
+    request
+        .inputs
+        .push(Input::user(super::compaction::SUMMARY_PROMPT.into()));
     request
 }
 
@@ -305,46 +300,6 @@ fn source_for_model(name: &str, model: &str, provider: &Provider) -> super::comp
     }
 }
 
-pub fn validate_compaction_state(state: &ProviderState) -> Result<()> {
-    rig_backend::compaction_item(state)?;
-    let head: rig_core::message::AssistantMessage = serde_json::from_value(state.items[0].clone())?;
-    ensure!(
-        head.content.len() == 1,
-        "Checkpoint contains unexpected native output items"
-    );
-    Ok(())
-}
-
-pub async fn remote_compact(
-    client: &reqwest::Client,
-    provider: &Provider,
-    request: CompletionRequest,
-    timeouts: Timeouts,
-    cancel: &CancellationToken,
-) -> Result<ProviderState> {
-    let result = Arc::new(Mutex::new(None));
-    let response = stream_response(client, provider, request, timeouts, cancel, |event| {
-        let result = result.clone();
-        async move {
-            if let StreamEvent::State(state) = event {
-                *result.lock().await = Some(state);
-            }
-            Ok(())
-        }
-    })
-    .await?;
-    ensure!(
-        response.tool_calls().next().is_none(),
-        "Remote compaction returned tool calls"
-    );
-    ensure!(!cancel.is_cancelled(), "Compaction cancelled");
-    let state = result
-        .lock()
-        .await
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Missing remote compaction output"))?;
-    rig_backend::compaction_only_state(state)
-}
 pub async fn stream<F, Fut>(
     client: &reqwest::Client,
     provider: &Provider,
@@ -399,15 +354,6 @@ impl std::fmt::Display for InputContextLimit {
     }
 }
 impl std::error::Error for InputContextLimit {}
-#[derive(Debug)]
-pub(super) struct CompactionUnsupported;
-impl std::fmt::Display for CompactionUnsupported {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Provider does not support native compaction")
-    }
-}
-impl std::error::Error for CompactionUnsupported {}
-
 #[derive(Debug)]
 pub(super) struct OutputTokenLimit;
 
@@ -477,7 +423,7 @@ pub fn apply_event(message: &mut Message, event: &StreamEvent) -> Result<()> {
     Ok(())
 }
 /// Remove one oldest complete group from the temporary auxiliary input only.
-/// Never remove the latest real user task, current instructions or native checkpoint.
+/// Never remove the latest real user task or current instructions.
 pub(super) fn trim_compaction_input(request: &mut CompletionRequest) -> Result<usize> {
     let last_user = request.inputs.iter().enumerate().rev().find_map(|(index, input)| {
         matches!(input, Input::User(parts) if !parts.iter().any(|part| matches!(part, Content::Text(text) if text == super::compaction::SUMMARY_PROMPT || text.starts_with(super::compaction::SUMMARY_PREFIX)))).then_some(index)
@@ -485,7 +431,7 @@ pub(super) fn trim_compaction_input(request: &mut CompletionRequest) -> Result<u
     let index = request.inputs.iter().enumerate().find_map(|(index, input)| {
         let removable = match input {
             Input::User(parts) => !parts.iter().any(|part| matches!(part, Content::Text(text) if text == super::compaction::SUMMARY_PROMPT)),
-            Input::Assistant { state, .. } => state.as_ref().is_none_or(|state| validate_compaction_state(state).is_err()),
+            Input::Assistant { .. } => true,
             _ => false,
         };
         (Some(index) != last_user && removable).then_some(index)

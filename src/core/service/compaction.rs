@@ -1,9 +1,6 @@
 //! Prepare immutable snapshots, run a Rig backend without the session lock,
 //! then validate and persist before installing the authoritative checkpoint.
 #[cfg(test)]
-#[path = "remote_compaction_test.rs"]
-mod remote_tests;
-#[cfg(test)]
 #[path = "compaction_test.rs"]
 mod tests;
 
@@ -11,7 +8,7 @@ use super::Service;
 use crate::{
     core::{
         compaction::{self, ContextCheckpoint, Strategy},
-        config::{self, CompactionMode, Config, Selection},
+        config::{self, Config, Selection},
         model,
         session::{Message, item, now},
     },
@@ -28,9 +25,7 @@ struct PreparedCompaction {
     source: compaction::Source,
     covers: String,
     history: Vec<Message>,
-    local: model::CompletionRequest,
-    remote: model::CompletionRequest,
-    strategy: Strategy,
+    request: model::CompletionRequest,
     notice_index: usize,
     at: usize,
 }
@@ -50,10 +45,6 @@ impl Service {
             let source = model::context_source(selection, provider);
             if let Some(checkpoint) = active.session.active_checkpoint() {
                 checkpoint.validate(&active.session)?;
-                ensure!(
-                    checkpoint.strategy != Strategy::Remote || checkpoint.source == source,
-                    "Native compaction checkpoint is incompatible with this model or account; switch back or rewind before compaction"
-                );
             }
             let estimate = model::ContextEstimate::new(&active.session, selection, provider);
             let decision = compaction::decide_with_previous_window(
@@ -81,28 +72,13 @@ impl Service {
                 estimate.usage_source() != model::UsageSource::Unknown,
                 "Cannot estimate unsupported native context items"
             );
-            let mut strategy = compaction::strategy(&config.compaction, selection, provider)?;
-            if strategy == Strategy::Remote
-                && self
-                    .shared
-                    .remote_compaction_unavailable
-                    .lock()
-                    .await
-                    .contains(&source)
-            {
-                ensure!(
-                    config.compaction.mode != CompactionMode::Remote,
-                    "Provider does not support native compaction"
-                );
-                strategy = Strategy::Local;
-            }
             let mut pending = active.session.clone();
             pending.ensure_message_ids();
             let mut history = pending
                 .active_checkpoint()
                 .map_or_else(Vec::new, |checkpoint| checkpoint.replacement.clone());
             history.extend_from_slice(&pending.messages[pending.first_kept..]);
-            let local = model::compaction_request(
+            let request = model::compaction_request(
                 &pending,
                 selection,
                 provider,
@@ -110,14 +86,6 @@ impl Service {
                     .compaction
                     .summary_max_tokens
                     .min(selection.model.max_tokens),
-                false,
-            );
-            let remote = model::compaction_request(
-                &pending,
-                selection,
-                provider,
-                selection.model.max_tokens,
-                true,
             );
             let mut notice = item(ItemKind::Notice, "Compacting context".into());
             notice.status = Some("compacting".into());
@@ -136,7 +104,7 @@ impl Service {
                 "Compaction started",
                 json!({
                     "sessionId": active.session.id, "contextGeneration": active.session.context_generation,
-                    "strategy": strategy, "triggerReason": reason, "phase": phase, "activeTokens": usage,
+                    "triggerReason": reason, "phase": phase, "activeTokens": usage,
                     "usageSource": estimate.usage_source(), "usage": estimate.diagnostics(), "threshold": limit,
                     "effectiveContextWindow": selection.model.effective_context_window(),
                     "thresholdSource": if config.compaction.auto_compact_token_limit.is_some() { "config" } else if config.compaction.reserve_tokens.is_some() { "legacyReserve" } else { "model" }
@@ -155,54 +123,29 @@ impl Service {
                     .id
                     .clone(),
                 history,
-                local,
-                remote,
-                strategy,
+                request,
                 revision: estimate,
                 at,
                 notice_index: active.session.notices.len() - 1,
             }
         };
         // Includes transport retries and input/output recovery; never holds data lock.
-        let result = tokio::time::timeout(std::time::Duration::from_secs(180), async {
-            let mut strategy = plan.strategy;
-            let mut native = None;
-            if strategy == Strategy::Remote {
-                let remote = self.retry_model(plan.at, cancel, || async {
-                    let mut request = plan.remote.clone();
-                    for attempt in 0..=8 {
-                        match model::remote_compact(&self.shared.client, provider, request.clone(), config.agent.timeouts(), cancel).await {
-                            Err(error) if error.is::<model::InputContextLimit>() && attempt < 8 && !cancel.is_cancelled() => {
-                                let before = plan.revision.input_tokens(&request);
-                                let trimmed = model::trim_compaction_input(&mut request)?;
-                                let trimmed_tokens = before.zip(plan.revision.input_tokens(&request)).map(|(before, after)| before.saturating_sub(after));
-                                crate::logging::log(crate::logging::Level::Warn, "Reducing oversized remote compaction input", json!({"attempt": attempt + 1, "trimmedItemCount": trimmed, "estimatedTrimmedTokens": trimmed_tokens}));
-                            }
-                            result => return result,
-                        }
-                    }
-                    unreachable!("Bounded compaction attempts return")
-                }).await;
-                match remote {
-                    Ok(state) => native = Some(state),
-                    Err(error) if error.is::<model::CompactionUnsupported>() && config.compaction.mode == CompactionMode::Auto => {
-                        strategy = Strategy::Local;
-                        self.shared.remote_compaction_unavailable.lock().await.insert(plan.source.clone());
-                        crate::logging::log(crate::logging::Level::Warn, "Remote compaction unavailable; using local summary", json!({"fallbackReason": "capabilityUnsupported", "provider": selection.provider, "model": selection.model.id}));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            let mut replacement = compaction::retained_users(&plan.history, if strategy == Strategy::Remote { compaction::REMOTE_USER_TOKENS } else { compaction::LOCAL_USER_TOKENS }, strategy == Strategy::Remote);
-            match native {
-                Some(state) => replacement.push(Message { provider_state: Some(state), finished_at: Some(now()), ..Message::assistant() }),
-                None => {
-                    let summary = self.retry_model(plan.at, cancel, || model::summarize(&self.shared.client, provider, plan.local.clone(), |request| plan.revision.output_limit(request, selection), config.agent.timeouts(), cancel)).await?;
-                    replacement.push(Message::user(format!("{}{}{}", compaction::SUMMARY_PREFIX, summary, compaction::SUMMARY_SUFFIX)));
-                }
-            }
-            Ok((strategy, replacement))
-        }).await.context("Compaction exceeded its total time limit").and_then(|result| result);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(180),
+            self.retry_model(plan.at, cancel, || {
+                model::summarize(
+                    &self.shared.client,
+                    provider,
+                    plan.request.clone(),
+                    |request| plan.revision.output_limit(request, selection),
+                    config.agent.timeouts(),
+                    cancel,
+                )
+            }),
+        )
+        .await
+        .context("Compaction exceeded its total time limit")
+        .and_then(|result| result);
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Agent unavailable")?;
         // A late response cannot even mark a notice in a different session.
@@ -218,7 +161,7 @@ impl Service {
         let current =
             model::ContextEstimate::new(&active.session, selection, provider).measurement();
         let prepared = plan.revision.measurement();
-        let result = result.and_then(|candidate| {
+        let result = result.and_then(|summary| {
             ensure!(!cancel.is_cancelled(), "Compaction cancelled");
             ensure!(
                 current_source == plan.source
@@ -231,15 +174,17 @@ impl Service {
                         .is_some_and(|message| message.id == plan.covers),
                 "Compaction snapshot is stale"
             );
-            Ok(candidate)
+            Ok(summary)
         });
         let commit: Result<()> = async {
-            let (strategy, replacement) = result?;
+            let summary = result?;
+            let mut replacement = compaction::retained_users(&plan.history, compaction::LOCAL_USER_TOKENS);
+            replacement.push(Message::user(format!("{}{}{}", compaction::SUMMARY_PREFIX, summary, compaction::SUMMARY_SUFFIX)));
             let mut snapshot = active.session.clone();
             snapshot.context_generation = snapshot.context_generation.saturating_add(1);
             let checkpoint = ContextCheckpoint {
                 format_version: 1, id: uuid::Uuid::new_v4().to_string(), generation: snapshot.context_generation,
-                created_at: now(), strategy, source: plan.source, covers_through_message_id: plan.covers,
+                created_at: now(), strategy: Strategy::Local, source: plan.source, covers_through_message_id: plan.covers,
                 replacement, estimated_context_tokens: 0, reference_context_revision: current.key,
                 reference_commit: compaction::REFERENCE_COMMIT.into(),
             };
@@ -264,7 +209,7 @@ impl Service {
             // Persisting is the commit point, using existing private atomic storage.
             active.store.save_cancellable(&snapshot, cancel).await.context("Cannot save compacted context")?;
             active.session = snapshot;
-            crate::logging::log(crate::logging::Level::Info, "Compaction completed", json!({"sessionId": plan.session_id, "contextGeneration": active.session.context_generation, "estimatedTokens": tokens, "strategy": strategy}));
+            crate::logging::log(crate::logging::Level::Info, "Compaction completed", json!({"sessionId": plan.session_id, "contextGeneration": active.session.context_generation, "estimatedTokens": tokens}));
             self.changed();
             Ok(())
         }.await;

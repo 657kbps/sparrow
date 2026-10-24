@@ -460,7 +460,7 @@ fn checkpoints_reference_history_and_keep_truncation_views_and_rewind_versions()
     user.images = vec![json!({"image_url":{"url":"data:image/png;base64,retained-image"}})];
     session.messages.push(user);
     for generation in 1..=2 {
-        let mut retained = compaction::retained_users(&session.messages, 10000, false);
+        let mut retained = compaction::retained_users(&session.messages, 10000);
         retained.push(Message::user(format!(
             "{}summary-{generation}{}",
             compaction::SUMMARY_PREFIX,
@@ -470,7 +470,7 @@ fn checkpoints_reference_history_and_keep_truncation_views_and_rewind_versions()
             .checkpoints
             .push(checkpoint(&session, generation, retained));
     }
-    let mut truncated = compaction::retained_users(&session.messages, 20, false);
+    let mut truncated = compaction::retained_users(&session.messages, 20);
     truncated.push(Message::user(format!(
         "{}truncated-summary{}",
         compaction::SUMMARY_PREFIX,
@@ -570,28 +570,17 @@ fn foreground_projection_is_identical_after_storage_round_trip() {
 }
 
 #[test]
-fn remote_compaction_opaque_content_is_preserved_without_a_second_body() {
+fn remote_checkpoint_legacy_strategy_is_rejected_on_deserialization() {
     let mut session = fixture();
-    session.messages.push(Message::user("user input".into()));
-    let mut message = native_message("");
-    let head = AssistantMessage::new(vec![AssistantContent::Opaque(rig_core::message::Opaque {
-        item: json!({"type":"compaction","encrypted_content":"unique-remote-ciphertext"}),
-        replay: true,
-    })])
-    .with_origin(Origin::new("openai.responses", "chatgpt", "model"))
-    .with_stop(StopReason::Stop);
-    message.provider_state.as_mut().unwrap().items = vec![serde_json::to_value(head).unwrap()];
-    message.provider_state.as_mut().unwrap().protocol = "openai-codex-responses".into();
-    message.text.clear();
-    message.reasoning.clear();
-    message.calls.clear();
-    let mut checkpoint = checkpoint(&session, 1, vec![session.messages[0].clone(), message]);
-    checkpoint.strategy = Strategy::Remote;
-    checkpoint.source.protocol = "openai-codex-responses".into();
-    checkpoint.source.fingerprint = "account".into();
-    checkpoint.validate(&session).unwrap();
-    session.checkpoints.push(checkpoint);
-    let (json, restored) = round_trip(&session);
-    assert_eq!(json.matches("unique-remote-ciphertext").count(), 1);
-    restored.checkpoints[0].validate(&restored).unwrap();
+    session.messages.push(Message::user("hello".into()));
+    session.checkpoints.push(checkpoint(
+        &session,
+        1,
+        vec![Message::user("summary".into())],
+    ));
+    let (json, _) = round_trip(&session);
+    let remote_json = json.replace("\"strategy\":\"local\"", "\"strategy\":\"remote\"");
+    assert_ne!(json, remote_json);
+    let err = serde_json::from_str::<StoredSession>(&remote_json).unwrap_err();
+    assert!(err.to_string().contains("unknown variant `remote`"));
 }

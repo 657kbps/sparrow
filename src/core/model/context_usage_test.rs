@@ -27,14 +27,14 @@ fn state(content: Vec<AssistantContent>) -> ProviderState {
     }
 }
 #[test]
-fn encrypted_reasoning_and_compaction_use_specialized_estimates_not_json_size() {
+fn encrypted_reasoning_uses_specialized_estimates_and_native_compaction_is_unsupported() {
     let reasoning = AssistantContent::Reasoning(Reasoning::new("plaintext reasoning is not replayed")).with_native(json!({"type":"reasoning", "id":"a-signature-is-not-text".repeat(100), "encrypted_content":"x".repeat(4000)}));
     assert_eq!(native_bytes(&state(vec![reasoning])), Some(2350));
     let compaction = AssistantContent::Opaque(Opaque {
         item: json!({"type":"compaction", "id":"a-signature-is-not-text".repeat(100), "encrypted_content":"x".repeat(1200)}),
         replay: true,
     });
-    assert_eq!(native_bytes(&state(vec![compaction])), Some(400));
+    assert_eq!(native_bytes(&state(vec![compaction])), None);
     let unsupported = AssistantContent::Opaque(Opaque {
         item: json!({"type":"unrecognized", "payload":"secret"}),
         replay: true,
