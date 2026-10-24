@@ -369,6 +369,8 @@ async fn mock(
     }
     if summary
         && (state.mode == "worktree-http-error"
+            || (state.mode == "worktree-transport-transient" && count == 0)
+            || (state.mode == "worktree-invalid-then-transport" && count == 1)
             || (state.mode == "summary-error-after-checkpoint" && count == 2))
     {
         return (
@@ -526,29 +528,35 @@ async fn mock(
     };
     if summary && state.mode.starts_with("worktree") {
         let delay = match (state.mode, count) {
-            ("worktree-retry-floor", 0) => 800,
-            ("worktree-retry-floor", 1) => 350,
-            ("worktree-retry-budget", 0) => 300,
-            ("worktree-retry-budget", 1) => 900,
+            ("worktree-retry-floor", 0) => 700,
+            ("worktree-retry-floor", 1) => 700,
+            ("worktree-retry-budget", _) => 1500,
             _ => 0,
         };
         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-        let empty =
-            state.mode == "worktree-empty" || (state.mode == "worktree-empty-retry" && count == 0);
+        let empty = state.mode == "worktree-empty"
+            || (matches!(
+                state.mode,
+                "worktree-empty-retry" | "worktree-rejection-update"
+            ) && count == 0);
         let invalid = match state.mode {
             "worktree-invalid" => true,
             "worktree-retry-floor" | "worktree-retry-budget" | "worktree-retry-cancel" => {
                 count == 0
             }
             // The guided retry after a rejected name succeeds.
-            "worktree-retry" => count == 0,
-            // Both names of the first attempt are rejected; the next attempt succeeds.
-            "worktree-fail-then-create" => count < 2,
-            "worktree-fail-twice-then-create" => count < 4,
+            "worktree-retry" | "worktree-invalid-then-transport" => count == 0,
+            "worktree-retry-fifth" => count < 5,
+            "worktree-rejection-update" => count < 2,
+            // All 6 attempts (initial + 5 retries) are rejected; the next attempt succeeds.
+            "worktree-fail-then-create" => count < 6,
+            "worktree-fail-twice-then-create" => count < 12,
             _ => false,
         };
         data["choices"][0]["delta"]["content"] = json!(if empty {
             " \n\t"
+        } else if state.mode == "worktree-rejection-update" && count == 1 {
+            "Second invalid explanation without branch"
         } else if invalid {
             "Here is a branch name that describes your requirement"
         } else {

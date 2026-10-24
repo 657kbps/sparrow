@@ -432,48 +432,63 @@ pub(super) async fn generate(
     timeouts: Timeouts,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let total = timeouts.response.min(Duration::from_secs(60));
-    let started = tokio::time::Instant::now();
-    let output = branch_name(
-        client,
-        provider,
-        selection,
-        requirement,
-        None,
-        Timeouts {
-            response: total,
-            ..timeouts
-        },
-        cancel,
-    )
-    .await?;
-    match normalize(&output) {
-        Ok(name) => Ok(name),
-        Err(error) => {
-            // Give the model the rejection and its previous answer once before
-            // failing the whole creation on a formatting slip.
-            let output = branch_name(
+    const TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+    const MAX_RETRIES: usize = 5;
+    let deadline = tokio::time::Instant::now() + TOTAL_TIMEOUT;
+
+    let generation = async {
+        let mut rejection: Option<(String, String)> = None;
+        let mut retries = 0;
+        loop {
+            ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "Branch name generation timed out after 3 minutes"
+            );
+            let error = match branch_name(
                 client,
                 provider,
                 selection,
                 requirement,
-                Some((&output, &format!("{error:#}"))),
+                rejection
+                    .as_ref()
+                    .map(|(output, error)| (output.as_str(), error.as_str())),
                 Timeouts {
-                    response: retry_budget(total, started.elapsed()),
+                    response: timeouts.response.min(remaining),
                     ..timeouts
                 },
                 cancel,
             )
-            .await?;
-            normalize(&output)
+            .await
+            {
+                Ok(output) => match normalize(&output) {
+                    Ok(name) => return Ok(name),
+                    Err(error) => {
+                        // Keep the most recent rejection, including across transport
+                        // failures, so the next request can correct the invalid answer.
+                        rejection = Some((output, format!("{error:#}")));
+                        error
+                    }
+                },
+                Err(error) => error,
+            };
+            ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
+            if retries == MAX_RETRIES {
+                return Err(error);
+            }
+            retries += 1;
+        }
+    };
+    // All attempts share one hard deadline; neither a guided correction nor a
+    // transport retry may extend it. Per-request and idle timeouts still apply.
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!("Worktree creation cancelled"),
+        result = tokio::time::timeout_at(deadline, generation) => {
+            result.context("Branch name generation timed out after 3 minutes")?
         }
     }
-}
-
-// Share the original deadline, but give a guided correction at least half of
-// the total budget even when the first response consumed most of it.
-fn retry_budget(total: Duration, elapsed: Duration) -> Duration {
-    total.saturating_sub(elapsed).max(total / 2)
 }
 
 async fn branch_name(
@@ -502,6 +517,10 @@ async fn branch_name(
     .context("Branch name generation timed out")?
     .context("Branch name generation failed")
 }
+
+#[cfg(test)]
+#[path = "worktree_generation_test.rs"]
+mod generation_tests;
 
 #[cfg(all(test, windows))]
 #[test]
@@ -579,22 +598,5 @@ mod process_tests {
         std::fs::write(root.path().join("release"), "go").unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!root.path().join("late").exists());
-    }
-}
-
-#[cfg(test)]
-mod budget_tests {
-    use super::*;
-
-    #[test]
-    fn correction_uses_remaining_budget_with_a_half_budget_floor() {
-        let total = Duration::from_secs(60);
-        for (elapsed, expected) in [(0, 60), (10, 50), (30, 30), (50, 30), (60, 30), (70, 30)] {
-            assert_eq!(
-                retry_budget(total, Duration::from_secs(elapsed)),
-                Duration::from_secs(expected)
-            );
-        }
-        assert_eq!(retry_budget(Duration::ZERO, Duration::ZERO), Duration::ZERO);
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::core::{
+    config::{Provider, Selection, Timeouts},
     session::{Session, Store},
     worktree,
 };
@@ -60,6 +61,26 @@ async fn repo_fixture(
     let service = Service::new(home.path().into(), repo.clone()).unwrap();
     initialize(&service).await;
     (home, repo, service, mock, server)
+}
+async fn generate_fixture(
+    mode: &'static str,
+) -> (
+    tempfile::TempDir,
+    Provider,
+    Selection,
+    Timeouts,
+    reqwest::Client,
+    std::sync::Arc<MockState>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (home, unused, mock, server) = fixture(mode, json!({"*":"allow"})).await;
+    unused.close().await.unwrap();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let provider = models.providers.get("test").unwrap().clone();
+    let selection = models.fallback_selection(&config, None).unwrap();
+    let client = reqwest::Client::new();
+    let timeouts = config.agent.timeouts();
+    (home, provider, selection, timeouts, client, mock, server)
 }
 async fn prompt(service: &Service, text: &str) {
     service
@@ -649,7 +670,7 @@ async fn invalid_name_and_main_model_failure_have_distinct_commit_boundaries() {
         prompt(&service, "/worktree title task").await;
         let snapshot = saved(home.path(), &repo).await;
         if mode == "worktree-invalid" {
-            // The rejected name is retried once with the error; a second rejection
+            // The rejected name is retried up to 5 times with the error; exhaustion
             // fails the creation without duplicating the error as a transient one.
             assert_eq!(state(&service).await.error, None);
             assert_eq!(snapshot.cwd, repo.to_string_lossy());
@@ -658,7 +679,7 @@ async fn invalid_name_and_main_model_failure_have_distinct_commit_boundaries() {
                 snapshot.notices[0].1.status.as_deref(),
                 Some("worktreeError")
             );
-            assert_eq!(mock.count.load(Ordering::Relaxed), 2);
+            assert_eq!(mock.count.load(Ordering::Relaxed), 6);
         } else {
             assert!(state(&service).await.error.is_some());
             assert_ne!(snapshot.cwd, repo.to_string_lossy());
@@ -723,7 +744,7 @@ async fn a_successful_creation_drops_superseded_failure_notices() {
     assert_eq!(failed.items.len(), 1);
     assert_eq!(failed.items[0].status.as_deref(), Some("worktreeError"));
     assert_eq!(failed.restored_input.as_deref(), Some(input));
-    assert_eq!(mock.count.load(Ordering::Relaxed), 2);
+    assert_eq!(mock.count.load(Ordering::Relaxed), 6);
     app.update(crate::ui::Update::Applied(
         crate::ui::Action::Prompt,
         failed.clone(),
@@ -741,7 +762,7 @@ async fn a_successful_creation_drops_superseded_failure_notices() {
     prompt(&service, input).await;
     let failed_again = state(&service).await;
     assert_eq!(failed_again.items.len(), 2);
-    assert_eq!(mock.count.load(Ordering::Relaxed), 4);
+    assert_eq!(mock.count.load(Ordering::Relaxed), 12);
     app.update(crate::ui::Update::Applied(
         crate::ui::Action::Prompt,
         failed_again,
@@ -804,7 +825,7 @@ async fn a_successful_creation_drops_superseded_failure_notices() {
 }
 
 #[tokio::test]
-async fn empty_branch_outputs_are_corrected_once_with_an_accurate_error() {
+async fn empty_branch_outputs_are_retried_with_an_accurate_error() {
     let _git_slot = git_test_slot().await;
     for mode in ["worktree-empty-retry", "worktree-empty"] {
         let (home, repo, service, mock, server) = repo_fixture(mode).await;
@@ -815,7 +836,7 @@ async fn empty_branch_outputs_are_corrected_once_with_an_accurate_error() {
         assert_eq!(current.error, None);
         assert_eq!(
             mock.count.load(Ordering::Relaxed),
-            if succeeded { 3 } else { 2 }
+            if succeeded { 3 } else { 6 }
         );
         let requests = mock.requests.lock().await;
         let retry = requests[1].to_string();
@@ -850,14 +871,21 @@ async fn branch_transport_failures_are_not_guided_retries() {
     let current = state(&service).await;
     assert_eq!(current.cwd, repo.to_string_lossy());
     assert_eq!(current.items[0].status.as_deref(), Some("worktreeError"));
-    assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+    assert_eq!(mock.count.load(Ordering::Relaxed), 6);
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 6);
+    for request in requests.iter() {
+        assert!(!request.to_string().contains("<previous_output>"));
+        assert!(!request.to_string().contains("<rejection>"));
+    }
+    drop(requests);
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;
 }
 
 #[tokio::test]
-async fn correction_shares_the_deadline_but_gets_at_least_half_the_budget() {
+async fn retry_attempts_use_configured_per_attempt_timeout_independent_of_elapsed_time() {
     let _git_slot = git_test_slot().await;
     for (mode, succeeds) in [
         ("worktree-retry-floor", true),
@@ -874,7 +902,7 @@ async fn correction_shares_the_deadline_but_gets_at_least_half_the_budget() {
         assert_eq!(current.cwd != repo.to_string_lossy(), succeeds);
         assert_eq!(
             mock.count.load(Ordering::Relaxed),
-            if succeeds { 3 } else { 2 }
+            if succeeds { 3 } else { 6 }
         );
         if !succeeds {
             assert!(
@@ -1515,7 +1543,7 @@ async fn auxiliary_branch_model_does_not_change_main_selection_and_timeout_is_a_
             state(&service).await.items[0].text,
             "Worktree creation failed"
         );
-        assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+        assert_eq!(mock.count.load(Ordering::Relaxed), 6);
         assert!(saved(home.path(), &repo).await.messages.is_empty());
         service.close().await.unwrap();
         server.abort();
@@ -1909,6 +1937,173 @@ async fn branch_request_truncates_long_input_and_includes_trailing_prompt() {
     drop(requests);
 
     service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn branch_generation_succeeds_on_fifth_retry() {
+    let (_home, provider, selection, timeouts, client, mock, server) =
+        generate_fixture("worktree-retry-fifth").await;
+    let cancel = CancellationToken::new();
+    let name = worktree::generate(
+        &client,
+        &provider,
+        &selection,
+        "title task",
+        timeouts,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(name, "modify-title-style");
+    assert_eq!(mock.count.load(Ordering::Relaxed), 6);
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 6);
+    assert!(!requests[0].to_string().contains("<previous_output>"));
+    for request in &requests[1..] {
+        assert!(request.to_string().contains("<previous_output>"));
+    }
+    drop(requests);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn branch_generation_recovers_from_transient_transport_error() {
+    let (_home, provider, selection, timeouts, client, mock, server) =
+        generate_fixture("worktree-transport-transient").await;
+    let cancel = CancellationToken::new();
+    let name = worktree::generate(
+        &client,
+        &provider,
+        &selection,
+        "title task",
+        timeouts,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(name, "modify-title-style");
+    assert_eq!(mock.count.load(Ordering::Relaxed), 2);
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[0].to_string().contains("<previous_output>"));
+    assert!(!requests[1].to_string().contains("<previous_output>"));
+    drop(requests);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn branch_generation_exhausts_after_six_attempts() {
+    for mode in ["worktree-invalid", "worktree-http-error"] {
+        let (_home, provider, selection, timeouts, client, mock, server) =
+            generate_fixture(mode).await;
+        let cancel = CancellationToken::new();
+        let result = worktree::generate(
+            &client,
+            &provider,
+            &selection,
+            "title task",
+            timeouts,
+            &cancel,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(mock.count.load(Ordering::Relaxed), 6);
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn branch_generation_updates_to_latest_rejection_across_invalid_attempts() {
+    let (_home, provider, selection, timeouts, client, mock, server) =
+        generate_fixture("worktree-rejection-update").await;
+    let cancel = CancellationToken::new();
+    let name = worktree::generate(
+        &client,
+        &provider,
+        &selection,
+        "title task",
+        timeouts,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(name, "modify-title-style");
+    assert_eq!(mock.count.load(Ordering::Relaxed), 3);
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[0].to_string().contains("<previous_output>"));
+    let first_retry = requests[1].to_string();
+    assert!(first_retry.contains("<previous_output>"));
+    assert!(first_retry.contains("Branch model returned an empty branch name"));
+    assert!(!first_retry.contains("Second invalid explanation without branch"));
+    let second_retry = requests[2].to_string();
+    assert!(second_retry.contains("<previous_output>"));
+    assert!(second_retry.contains("Second invalid explanation without branch"));
+    assert!(
+        second_retry.contains("Branch model must return 2–3 English words, at most 64 characters")
+    );
+    assert!(!second_retry.contains("Branch model returned an empty branch name"));
+    assert!(second_retry.contains("^[a-z]+-[a-z]+(-[a-z]+)?$"));
+    drop(requests);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn branch_generation_retains_rejection_across_transport_errors() {
+    let (_home, provider, selection, timeouts, client, mock, server) =
+        generate_fixture("worktree-invalid-then-transport").await;
+    let cancel = CancellationToken::new();
+    let name = worktree::generate(
+        &client,
+        &provider,
+        &selection,
+        "title task",
+        timeouts,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(name, "modify-title-style");
+    assert_eq!(mock.count.load(Ordering::Relaxed), 3);
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[0].to_string().contains("<previous_output>"));
+    let failed_transport = requests[1].to_string();
+    assert!(failed_transport.contains("<previous_output>"));
+    assert!(failed_transport.contains("Here is a branch name that describes your requirement"));
+    assert!(failed_transport.contains("<rejection>"));
+    let recovered_retry = requests[2].to_string();
+    assert!(recovered_retry.contains("<previous_output>"));
+    assert!(recovered_retry.contains("Here is a branch name that describes your requirement"));
+    assert!(recovered_retry.contains("<rejection>"));
+    drop(requests);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn branch_generation_cancellation_aborts_immediately_without_retries() {
+    let (_home, provider, selection, timeouts, client, mock, server) =
+        generate_fixture("worktree-gated").await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let result = worktree::generate(
+        &client,
+        &provider,
+        &selection,
+        "title task",
+        timeouts,
+        &cancel,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(mock.count.load(Ordering::Relaxed), 0);
     server.abort();
     let _ = server.await;
 }

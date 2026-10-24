@@ -61,6 +61,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 [dev-dependencies]
 axum = "0.8"
 rig-http = { version = "=0.44.0", features = ["test-utils"] }
+tokio = { version = "1.53.1", features = ["test-util"] }
 
 [profile.release]
 strip = true
