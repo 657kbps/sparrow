@@ -1,6 +1,6 @@
 //! Turning a tool call into the ordered gate decisions the service runs.
 //!
-//! Tool inputs project onto cross-cutting `path` and `external_directory`
+//! Tool inputs project onto cross-cutting `path` and `external`
 //! gates, bash command/path gates, and per-tool surface gates. Denials are
 //! ordered first before the service asks for any approvals.
 
@@ -114,7 +114,7 @@ impl Policy {
         if tool == "bash" {
             let command = args["command"].as_str().context("Missing command")?;
             let program = BashProgram::parse(command, &self.cwd, &self.home)?;
-            if let Some(check) = self.bash_external_directory_gate(&program) {
+            if let Some(check) = self.bash_external_gate(&program) {
                 gates.push(check);
             }
             if let Some(check) = self.bash_path_gate(&program) {
@@ -147,7 +147,7 @@ impl Policy {
             if let Some(check) = self.path_gate(tool, &path, &access) {
                 gates.push(check);
             }
-            if let Some(check) = self.external_directory_gate(tool, &path, &access) {
+            if let Some(check) = self.external_gate(tool, &path, &access) {
                 gates.push(check);
             }
             let mut check = self.resolve(tool, tool, access.values(), access.is_directory());
@@ -182,14 +182,14 @@ impl Policy {
         Some(check)
     }
 
-    /// The `external_directory` boundary gate for a tool's path argument.
-    fn external_directory_gate(&self, tool: &str, raw: &str, access: &AccessPath) -> Option<Check> {
+    /// The `external` boundary gate for a tool's path argument.
+    fn external_gate(&self, tool: &str, raw: &str, access: &AccessPath) -> Option<Check> {
         if access.boundary().is_empty()
             || !outside_working_directory(access.boundary(), &self.canonical_cwd)
         {
             return None;
         }
-        let surface = surface_for_tool("external_directory", tool);
+        let surface = surface_for_tool("external", tool);
         // The user skills directory holds the instructions the product itself
         // tells the model to load: a proven read of it is not external access.
         if self.user_skill_read(&surface, access.boundary()) {
@@ -205,9 +205,9 @@ impl Policy {
         is_read_surface(surface) && inside(boundary, &self.canonical_skills)
     }
 
-    /// The bash external-directory gate: only paths resolving outside the
+    /// The bash external gate: only paths resolving outside the
     /// working directory, each on the narrowest surface its own effect names.
-    fn bash_external_directory_gate(&self, program: &BashProgram) -> Option<Check> {
+    fn bash_external_gate(&self, program: &BashProgram) -> Option<Check> {
         let accesses = program.external_paths();
         if accesses.is_empty() {
             return None;
@@ -215,7 +215,7 @@ impl Policy {
         let uncovered: Vec<(Check, String)> = accesses
             .iter()
             .filter_map(|access| {
-                let surface = surface_for_effect("external_directory", access.effect.effect);
+                let surface = surface_for_effect("external", access.effect.effect);
                 if self.user_skill_read(&surface, access.path.boundary()) {
                     return None;
                 }
@@ -538,8 +538,8 @@ mod tests {
     }
 
     #[test]
-    fn user_skills_reads_never_cross_the_external_directory_boundary() {
-        let fixture = skills_fixture(json!({"*": "allow", "external_directory": "ask"}));
+    fn user_skills_reads_never_cross_the_external_boundary() {
+        let fixture = skills_fixture(json!({"*": "allow", "external": "ask"}));
         let gates = fixture
             .policy
             .gates("read", &json!({"path": fixture.skill.to_string_lossy()}))
@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn writing_to_the_user_skills_directory_still_crosses_the_boundary() {
-        let fixture = skills_fixture(json!({"*": "allow", "external_directory": "ask"}));
+        let fixture = skills_fixture(json!({"*": "allow", "external": "ask"}));
         let gates = fixture
             .policy
             .gates("write", &json!({"path": fixture.skill.to_string_lossy()}))
@@ -622,7 +622,7 @@ mod tests {
     #[test]
     fn bash_reads_of_the_user_skills_directory_stay_inside_the_boundary() {
         let fixture = skills_fixture(json!(
-            {"*": "allow", "external_directory": "ask", "bash": "allow"}
+            {"*": "allow", "external": "ask", "bash": "allow"}
         ));
         let command = format!("cat {}", fixture.skill.display());
         let gates = fixture
@@ -638,7 +638,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn user_skills_symlinks_cannot_smuggle_external_reads() {
-        let fixture = skills_fixture(json!({"*": "allow", "external_directory": "ask"}));
+        let fixture = skills_fixture(json!({"*": "allow", "external": "ask"}));
         let outside = tempfile::tempdir().unwrap();
         let secret = outside.path().join("secret.txt");
         std::fs::write(&secret, "private").unwrap();
@@ -676,7 +676,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn user_skills_symlinks_do_not_bypass_reads_when_external_access_is_allowed() {
-        let fixture = skills_fixture(json!({"*": "ask", "external_directory": "allow"}));
+        let fixture = skills_fixture(json!({"*": "ask", "external": "allow"}));
         let outside = tempfile::tempdir().unwrap();
         let secret = outside.path().join("secret.txt");
         std::fs::write(&secret, "private").unwrap();
@@ -752,10 +752,7 @@ mod tests {
     fn external_paths_prompt_only_outside_the_working_directory() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        let policy = policy(
-            json!({"*": "allow", "external_directory": "ask"}),
-            root.path(),
-        );
+        let policy = policy(json!({"*": "allow", "external": "ask"}), root.path());
         assert!(
             policy
                 .gates("read", &json!({"path": "inside.txt"}))
@@ -1404,7 +1401,7 @@ mod tests {
         }
 
         // Without a PowerShell path analyzer, file reads and other execution
-        // remain ask-by-default rather than bypassing path/external-directory rules.
+        // remain ask-by-default rather than bypassing path/external rules.
         for cmd in [
             "Get-Content .env",
             "cat .env",

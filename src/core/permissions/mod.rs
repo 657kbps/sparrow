@@ -3,7 +3,7 @@
 //!
 //! Every config entry, session approval, and synthesized default normalizes
 //! into a `Rule`. The last matching rule decides, and a bare `path` /
-//! `external_directory` query folds over its two directions most-restrictive.
+//! `external` query folds over its two directions most-restrictive.
 
 pub mod bash;
 mod intent;

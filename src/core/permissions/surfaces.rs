@@ -1,12 +1,12 @@
 //! The surface vocabulary: path-bearing tools, the directional capability
 //! axis, and the family/member relation that lets a bare `path` or
-//! `external_directory` query fold over its two directions.
+//! `external` query fold over its two directions.
 
 /// File tools that only read - never write - the filesystem.
 pub const READ_ONLY_PATH_BEARING_TOOLS: [&str; 1] = ["read"];
 
-/// The two surface families that carry the read/write capability axis.
-const DIRECTIONAL_FAMILIES: [&str; 2] = ["path", "external_directory"];
+/// The surface families that carry the read/write capability axis.
+const DIRECTIONAL_FAMILIES: [&str; 3] = ["path", "external", "external_directory"];
 
 /// The capability suffixes, in read/write order.
 pub const CAPABILITY_SUFFIXES: [&str; 2] = ["_read", "_write"];
@@ -83,6 +83,9 @@ mod tests {
         assert_eq!(surface_for_tool("path", "read"), "path_read");
         assert_eq!(surface_for_tool("path", "write"), "path_write");
         assert_eq!(surface_for_tool("path", "edit"), "path");
+        assert_eq!(surface_for_tool("external", "read"), "external_read");
+        assert_eq!(surface_for_tool("external", "write"), "external_write");
+        assert_eq!(surface_for_tool("external", "mcp"), "external");
         assert_eq!(
             surface_for_tool("external_directory", "read"),
             "external_read"
@@ -104,6 +107,10 @@ mod tests {
             Some(("path_read".to_string(), "path_write".to_string()))
         );
         assert_eq!(
+            family_members("external"),
+            Some(("external_read".to_string(), "external_write".to_string()))
+        );
+        assert_eq!(
             family_members("external_directory"),
             Some(("external_read".to_string(), "external_write".to_string()))
         );
@@ -116,6 +123,7 @@ mod tests {
     fn read_members_are_recognized() {
         assert!(is_read_surface("external_read"));
         assert!(is_read_surface("path_read"));
+        assert!(!is_read_surface("external"));
         assert!(!is_read_surface("external_directory"));
         assert!(!is_read_surface("external_write"));
         assert!(!is_read_surface("read"));

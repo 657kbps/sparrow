@@ -97,7 +97,7 @@
     "path_write": {
       "*.env.example": "ask"
     },
-    "external_directory": "ask",
+    "external": "ask",
     "external_read": {
       "~/Documents/reference/*": "allow"
     },

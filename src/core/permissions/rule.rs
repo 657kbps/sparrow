@@ -334,7 +334,7 @@ pub fn strip_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
 pub fn is_path_surface(surface: &str) -> bool {
     matches!(
         surface,
-        "read" | "write" | "edit" | "path" | "external_directory"
+        "read" | "write" | "edit" | "path" | "external" | "external_directory"
     ) || surface.starts_with("path_")
         || surface.starts_with("external_")
 }

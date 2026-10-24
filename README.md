@@ -1083,7 +1083,7 @@ Path-qualified and module-qualified commands do not inherit allows for bare
 command names; allowing them requires a matching qualified rule. Deny checks
 also consider the unqualified command name and its known aliases.
 Unlike Bash, PowerShell arguments are not projected onto `path` or
-`external_directory` permission gates. File-reading commands therefore require
+`external` permission gates. File-reading commands therefore require
 confirmation by default; explicit `pwsh` allows must not be treated as a path
 sandbox. Use the built-in file tools when path-level permissions are needed.
 
@@ -1116,9 +1116,9 @@ can still require approval or deny them. Lookup targets do not inherit the
 queried command's execution rules. Normal path checks, redirects, chained
 commands, and commands inside substitutions remain independently gated.
 
-Reading `~/.config/sparrow/skills/` is allowed by default: it is Sparrow's own instruction root, so it never crosses the `external_directory` boundary and never prompts. Symbolic links only inherit this allowance when their resolved target remains inside that root. A rule naming the directory explicitly can still restrict it, and writes there follow the normal rules.
+Reading `~/.config/sparrow/skills/` is allowed by default: it is Sparrow's own instruction root, so it never crosses the `external` boundary and never prompts. Symbolic links only inherit this allowance when their resolved target remains inside that root. A rule naming the directory explicitly can still restrict it, and writes there follow the normal rules.
 
-Cross-cutting path boundaries use `path` (directional members: `path_read`, `path_write`) and `external_directory` (directional members: `external_read`, `external_write`). A path allow pattern ending in `/*` (such as `this/is/example/path/*`) also allows reading the directory root itself (`this/is/example/path`), but only when the resolved target is an existing directory. Regular files and unresolved paths receive no extra allowance. Sibling paths remain denied or subject to rule ordering, and write grants are not expanded.
+Cross-cutting path boundaries use `path` (directional members: `path_read`, `path_write`) and `external` (directional members: `external_read`, `external_write`). A path allow pattern ending in `/*` (such as `this/is/example/path/*`) also allows reading the directory root itself (`this/is/example/path`), but only when the resolved target is an existing directory. Regular files and unresolved paths receive no extra allowance. Sibling paths remain denied or subject to rule ordering, and write grants are not expanded.
 
 The rule engine and shell-command analysis pipeline use these rules:
 the last matching rule decides, the most restrictive rule wins across surfaces (`deny` > `ask` > `allow`), every command in a shell chain is evaluated on its own, and anything the analyzer cannot prove — an unparseable command, or an indirection wrapper such as `sudo` or `bash -c` — fails closed to `ask` rather than running ungated.

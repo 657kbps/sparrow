@@ -1,5 +1,5 @@
 //! Flat-config normalization: turn the `permission` document into a flat
-//! `Ruleset`, expanding the bare `path` / `external_directory` sugar keys into
+//! `Ruleset`, expanding the bare `path` / `external` sugar keys into
 //! their directional members.
 
 use anyhow::{Context, Result, ensure};
@@ -76,7 +76,7 @@ pub fn rules_from_config(policy: &Value) -> Result<Ruleset> {
 }
 
 /// Rewrite one scope's flat permission object so the bare `path` and
-/// `external_directory` sugar keys are replaced by their directional members.
+/// `external` sugar keys are replaced by their directional members.
 ///
 /// The intra-surface merge order is normative: sugar-derived entries come first
 /// and explicit directional entries append after them, whatever the keys'
@@ -228,7 +228,40 @@ mod tests {
     }
 
     #[test]
-    fn external_directory_sugar_expands_to_external_read_and_external_write() {
+    fn external_sugar_expands_to_external_read_and_external_write() {
+        let policy = json!({
+            "external": "ask",
+            "external_read": {
+                "~/Documents/reference/*": "allow"
+            },
+            "external_write": {
+                "~/.ssh/*": "deny"
+            }
+        });
+        let rules = rules_from_config(&policy).unwrap();
+        let read_rules: Vec<_> = rules
+            .iter()
+            .filter(|r| r.surface == "external_read")
+            .collect();
+        assert_eq!(read_rules.len(), 2);
+        assert_eq!(read_rules[0].pattern, "*");
+        assert_eq!(read_rules[0].state, State::Ask);
+        assert_eq!(read_rules[1].pattern, "~/Documents/reference/*");
+        assert_eq!(read_rules[1].state, State::Allow);
+
+        let write_rules: Vec<_> = rules
+            .iter()
+            .filter(|r| r.surface == "external_write")
+            .collect();
+        assert_eq!(write_rules.len(), 2);
+        assert_eq!(write_rules[0].pattern, "*");
+        assert_eq!(write_rules[0].state, State::Ask);
+        assert_eq!(write_rules[1].pattern, "~/.ssh/*");
+        assert_eq!(write_rules[1].state, State::Deny);
+    }
+
+    #[test]
+    fn legacy_external_directory_sugar_expands_to_external_read_and_external_write() {
         let policy = json!({
             "external_directory": "ask",
             "external_read": {

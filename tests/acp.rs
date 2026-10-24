@@ -343,7 +343,7 @@ async fn user_skill_reads_run_unprompted_under_a_strict_policy() {
     let relative = ".config/sparrow/skills/pdf-tools/SKILL.md";
     let fixture = Fixture::skill_with(
         "~/.config/sparrow/skills/pdf-tools/SKILL.md",
-        json!({"*": "ask", "external_directory": "ask"}),
+        json!({"*": "ask", "external": "ask"}),
     )
     .await;
     let skill = fixture.home.path().join(relative);
