@@ -960,6 +960,7 @@ impl Manager {
                         }
                     }
                     Ok(ToolOutput {
+                        file_preview: None,
                         structured: result.structured_content,
                         line_ranges: vec![],
                         text: super::tools::truncate(text),

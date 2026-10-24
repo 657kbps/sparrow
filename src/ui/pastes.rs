@@ -610,6 +610,7 @@ mod tests {
             tool_name: None,
             command: None,
             output: None,
+            file_preview: None,
             status: None,
             started_at: None,
             finished_at: None,

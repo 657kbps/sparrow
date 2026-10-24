@@ -52,6 +52,9 @@ pub struct Message {
     /// Read ranges or edited ranges in the original file, for transcript headings.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_line_ranges: Vec<(usize, usize)>,
+    /// Presentation-only snapshots, excluded from provider tool results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_file_preview: Option<crate::protocol::FilePreview>,
     pub is_error: bool,
     pub images: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -474,6 +477,35 @@ impl Session {
                         tool.started_at = result.map(|m| m.started_at);
                         tool.finished_at = result.and_then(|m| m.finished_at);
                         tool.output = result.map(Message::result_text);
+                        tool.file_preview = result
+                            .filter(|message| !message.is_error)
+                            .and_then(|message| message.tool_file_preview.clone())
+                            .or_else(|| {
+                                let result = result.filter(|message| {
+                                    !message.is_error && message.finished_at.is_some()
+                                })?;
+                                match call.name.as_str() {
+                                    "write" => Some(crate::protocol::FilePreview::Content {
+                                        text: args["content"].as_str()?.to_owned(),
+                                        start_line: 1,
+                                    }),
+                                    "read" if !result.tool_line_ranges.is_empty() => {
+                                        Some(crate::protocol::FilePreview::Content {
+                                            text: result
+                                                .text
+                                                .split_inclusive('\n')
+                                                .take(
+                                                    result.tool_line_ranges[0].1.saturating_sub(
+                                                        result.tool_line_ranges[0].0,
+                                                    ) + 1,
+                                                )
+                                                .collect(),
+                                            start_line: result.tool_line_ranges[0].0,
+                                        })
+                                    }
+                                    _ => None,
+                                }
+                            });
                         items.push(tool);
                     }
                 }
@@ -552,6 +584,7 @@ pub fn item(kind: ItemKind, text: String) -> ConversationItem {
         status: None,
         started_at: None,
         finished_at: None,
+        file_preview: None,
     }
 }
 pub fn tool_command(name: &str, args: &Value) -> String {

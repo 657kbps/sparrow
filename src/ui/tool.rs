@@ -1,9 +1,14 @@
-use super::{markdown, theme::Theme, thinking};
+use super::{
+    markdown,
+    message_layout::MessageLayout,
+    theme::{Role, Theme},
+    thinking,
+};
 use crate::core::skills::loaded_skill;
-use crate::protocol::{ConversationItem, ItemKind};
+use crate::protocol::{ConversationItem, FilePreview, ItemKind};
 use ratatui::{
     style::Style,
-    text::{Line, Span},
+    text::{Line, Span, Text},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -158,6 +163,29 @@ pub(super) fn ellipsize(line: Line<'static>, width: u16) -> Line<'static> {
 }
 
 pub fn output(item: &ConversationItem) -> String {
+    if let Some(preview) = &item.file_preview {
+        return match preview {
+            FilePreview::Content { text, .. } => {
+                let mut visible = markdown::sanitize(text);
+                // Read pagination is a tool notice, not another line of the file.
+                if item.tool_name.as_deref() == Some("read")
+                    && let Some(output) = item.output.as_deref()
+                {
+                    if let Some(notice) = output.strip_prefix(text)
+                        && notice.trim_start().starts_with("[Output truncated.")
+                    {
+                        visible.push_str(&markdown::sanitize(notice));
+                    } else if output != text && output.ends_with("\n[Output truncated]") {
+                        // The generic result bound may replace read's pagination footer.
+                        visible.push_str("\n[Output truncated]");
+                    }
+                }
+                visible
+            }
+            FilePreview::Diff { text } if text.is_empty() => "(no changes)".into(),
+            FilePreview::Diff { text } => markdown::sanitize(text),
+        };
+    }
     let trimmed = trim_blank_edges(&markdown::sanitize(item.output.as_deref().unwrap_or_else(
         || {
             if item.kind == ItemKind::ToolResult || item.tool_name.is_none() {
@@ -172,6 +200,169 @@ pub fn output(item: &ConversationItem) -> String {
     } else {
         trimmed
     }
+}
+
+/// Number columns are separate from the body: wrapping and copying only see file text.
+pub(super) struct FileLayout {
+    pub body: MessageLayout,
+    pub gutter: Vec<Line<'static>>,
+}
+
+pub(super) fn body_inset(item: &ConversationItem) -> u16 {
+    match gutter_width(item) {
+        Some(width) => 2 + width,
+        None => BODY_INSET,
+    }
+}
+
+fn gutter_width(item: &ConversationItem) -> Option<u16> {
+    let preview = item.file_preview.as_ref()?;
+    let width = match preview {
+        FilePreview::Content { text, start_line } => {
+            let last = start_line.saturating_add(text.lines().count().max(1) - 1);
+            last.to_string().len() + 1
+        }
+        FilePreview::Diff { text } => {
+            let rows = diff_rows(text);
+            let last = rows
+                .iter()
+                .flat_map(|row| [row.old, row.new])
+                .flatten()
+                .max()
+                .unwrap_or(1);
+            last.to_string().len() * 2 + 2
+        }
+    };
+    Some(width as u16)
+}
+
+pub(super) fn file_layout(item: &ConversationItem, width: u16) -> Option<FileLayout> {
+    let preview = item.file_preview.as_ref()?;
+    let text = output(item);
+    let gutter_width = usize::from(gutter_width(item)?);
+    let mut body = MessageLayout::default();
+    let mut gutter = Vec::new();
+    let rows = match preview {
+        FilePreview::Content {
+            text: source,
+            start_line,
+        } => {
+            let source_lines = source.lines().count().max(1);
+            let mut rows = text
+                .lines()
+                .enumerate()
+                .map(|(index, text)| PreviewRow {
+                    text,
+                    old: None,
+                    new: (index < source_lines).then(|| start_line.saturating_add(index)),
+                    style: Theme::tool(),
+                })
+                .collect::<Vec<_>>();
+            // An empty file is still one (empty) logical line, not a status message.
+            if rows.is_empty() {
+                rows.push(PreviewRow {
+                    text: "",
+                    old: None,
+                    new: Some(*start_line),
+                    style: Theme::tool(),
+                });
+            }
+            rows
+        }
+        FilePreview::Diff { .. } => diff_rows(&text),
+    };
+    for row in rows {
+        let label = match preview {
+            FilePreview::Content { .. } => {
+                let digits = gutter_width - 1;
+                let number = row.new.map(|n| n.to_string()).unwrap_or_default();
+                format!("{number:>digits$} ")
+            }
+            FilePreview::Diff { .. } => {
+                let digits = (gutter_width - 2) / 2;
+                let old = row.old.map(|n| n.to_string()).unwrap_or_default();
+                let new = row.new.map(|n| n.to_string()).unwrap_or_default();
+                format!("{old:>digits$} {new:>digits$} ")
+            }
+        };
+        let wrapped = MessageLayout::new(
+            Text::from(Line::styled(row.text.to_owned(), row.style)),
+            width,
+        );
+        for (index, (line, join)) in wrapped.lines.into_iter().zip(wrapped.joins).enumerate() {
+            body.lines.push(line);
+            body.joins.push(join);
+            gutter.push(Line::styled(
+                if index == 0 {
+                    label.clone()
+                } else {
+                    " ".repeat(gutter_width)
+                },
+                Theme::tool_command(),
+            ));
+        }
+    }
+    Some(FileLayout { body, gutter })
+}
+
+struct PreviewRow<'a> {
+    text: &'a str,
+    old: Option<usize>,
+    new: Option<usize>,
+    style: Style,
+}
+
+/// Unified diff headers establish real file positions. Metadata and the
+/// no-final-newline marker never consume a line number.
+fn diff_rows(text: &str) -> Vec<PreviewRow<'_>> {
+    let mut old = 0usize;
+    let mut new = 0usize;
+    let mut in_hunk = false;
+    text.lines()
+        .map(|text| {
+            let mut row = PreviewRow {
+                text,
+                old: None,
+                new: None,
+                style: Theme::tool_command(),
+            };
+            if let Some(header) = text.strip_prefix("@@ ") {
+                let mut ranges = header.split_whitespace();
+                let position =
+                    |range: &str| range.get(1..)?.split(',').next()?.parse::<usize>().ok();
+                if let (Some(from), Some(to)) = (
+                    ranges.next().and_then(position),
+                    ranges.next().and_then(position),
+                ) {
+                    old = from;
+                    new = to;
+                    in_hunk = true;
+                }
+            } else if in_hunk {
+                match text.as_bytes().first() {
+                    Some(b'-') => {
+                        row.old = Some(old);
+                        old = old.saturating_add(1);
+                        row.style = Theme::style(Role::TaskFailed);
+                    }
+                    Some(b'+') => {
+                        row.new = Some(new);
+                        new = new.saturating_add(1);
+                        row.style = Theme::style(Role::TaskCompleted);
+                    }
+                    Some(b' ') => {
+                        row.old = Some(old);
+                        row.new = Some(new);
+                        old = old.saturating_add(1);
+                        new = new.saturating_add(1);
+                        row.style = Theme::tool();
+                    }
+                    _ => {}
+                }
+            }
+            row
+        })
+        .collect()
 }
 
 /// The border already keeps a padding row above and below the body, so blank edge lines in

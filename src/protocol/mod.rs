@@ -118,6 +118,19 @@ pub enum PermissionDecision {
     Deny,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum FilePreview {
+    Content {
+        text: String,
+        #[serde(rename = "startLine")]
+        start_line: usize,
+    },
+    Diff {
+        text: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct ConversationItem {
     pub kind: ItemKind,
@@ -134,6 +147,12 @@ pub struct ConversationItem {
     pub started_at: Option<u64>,
     #[serde(default, rename = "finishedAt")]
     pub finished_at: Option<u64>,
+    #[serde(
+        default,
+        rename = "filePreview",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub file_preview: Option<FilePreview>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

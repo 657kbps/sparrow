@@ -18,6 +18,7 @@ fn user_item(text: &str) -> ConversationItem {
     ConversationItem {
         kind: ItemKind::User,
         text: text.into(),
+        file_preview: None,
         status: None,
         tool_name: None,
         command: None,
@@ -286,6 +287,7 @@ fn pending_message_theme_style_uses_muted_foreground() {
     let pending_item = ConversationItem {
         kind: ItemKind::User,
         text: "pending test".into(),
+        file_preview: None,
         status: Some("pending".into()),
         tool_name: None,
         command: None,

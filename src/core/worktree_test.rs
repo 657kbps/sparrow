@@ -949,6 +949,7 @@ async fn successful_creation_clears_preparation_notices_but_keeps_conversation_h
             tool_name: None,
             command: None,
             output: None,
+            file_preview: None,
         };
         if established {
             historical.text = "HISTORICAL_NOTICE".into();

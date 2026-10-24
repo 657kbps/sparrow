@@ -34,6 +34,8 @@ pub struct ToolOutput {
     pub text: String,
     pub images: Vec<Value>,
     pub is_error: bool,
+    /// Presentation-only data; never included in model-facing tool results.
+    pub file_preview: Option<crate::protocol::FilePreview>,
 }
 impl ToolOutput {
     /// Keep small results typed, but never persist or replay an unbounded JSON
@@ -254,13 +256,12 @@ async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> 
         use base64::Engine;
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         return Ok(ToolOutput {
-            structured: None,
             line_ranges: vec![],
             text: format!("Image: {}", path.display()),
             images: vec![
                 json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{data}",kind.mime_type())}}),
             ],
-            is_error: false,
+            ..ToolOutput::default()
         });
     }
     drop(file);
@@ -312,6 +313,10 @@ async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> 
         }
         line_number += 1;
     }
+    let file_preview = (lines > 0).then(|| crate::protocol::FilePreview::Content {
+        text: output.clone(),
+        start_line: offset,
+    });
     if truncated {
         output.push_str(&format!(
             "\n[Output truncated. Continue with offset={}.]",
@@ -328,6 +333,7 @@ async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> 
         } else {
             vec![]
         },
+        file_preview,
         ..ToolOutput::default()
     })
 }
@@ -395,11 +401,16 @@ async fn write(
 ) -> Result<ToolOutput> {
     let path = resolve(&args.path, cwd, home);
     let bytes = args.content.len();
-    replace_file(path, args.content, cancel.clone()).await?;
-    Ok(ToolOutput::text(format!(
-        "Wrote {} bytes to {}",
-        bytes, args.path
-    )))
+    let content = args.content;
+    replace_file(path, content.clone(), cancel.clone()).await?;
+    Ok(ToolOutput {
+        text: format!("Wrote {} bytes to {}", bytes, args.path),
+        file_preview: Some(crate::protocol::FilePreview::Content {
+            text: content,
+            start_line: 1,
+        }),
+        ..ToolOutput::default()
+    })
 }
 async fn edit(
     args: EditArgs,
@@ -466,7 +477,20 @@ async fn edit(
         cursor = *end;
     }
     output.push_str(&original[cursor..]);
-    replace_file(path, output, cancel.clone()).await?;
+    replace_file(path, output.clone(), cancel.clone()).await?;
+    let clean_path = args
+        .path
+        .strip_prefix("./")
+        .unwrap_or(&args.path)
+        .trim_start_matches('/');
+    let diff_text = if original == output {
+        String::new()
+    } else {
+        similar::TextDiff::from_lines(&original, &output)
+            .unified_diff()
+            .header(&format!("a/{clean_path}"), &format!("b/{clean_path}"))
+            .to_string()
+    };
     Ok(ToolOutput {
         text: format!(
             "Successfully replaced {} block(s) in {}",
@@ -474,6 +498,7 @@ async fn edit(
             args.path
         ),
         line_ranges,
+        file_preview: Some(crate::protocol::FilePreview::Diff { text: diff_text }),
         ..ToolOutput::default()
     })
 }
@@ -701,11 +726,9 @@ async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<
         text.push_str(&format!("\nCommand exited with {status}"));
     }
     Ok(ToolOutput {
-        structured: None,
-        line_ranges: vec![],
         text,
         is_error: stopped.is_some() || !status.success(),
-        images: vec![],
+        ..ToolOutput::default()
     })
 }
 pub fn truncate(mut text: String) -> String {
@@ -727,6 +750,9 @@ pub fn truncate(mut text: String) -> String {
 #[cfg(test)]
 #[path = "file_tools_test.rs"]
 mod file_tests;
+#[cfg(test)]
+#[path = "file_preview_test.rs"]
+mod preview_tests;
 
 #[cfg(test)]
 #[path = "tools_regression_test.rs"]

@@ -373,6 +373,7 @@ impl Service {
             // Validation and permission failures become model-visible results.
             // The coordinator handles cancellation and persistence failures.
             Err(error) => PreparedToolCall::Rejected(ToolOutput {
+                file_preview: None,
                 structured: None,
                 line_ranges: vec![],
                 text: logging::redact(&error.to_string()),
@@ -525,6 +526,7 @@ impl Service {
         match result {
             Ok(output) => output,
             Err(error) => ToolOutput {
+                file_preview: None,
                 structured: None,
                 line_ranges: vec![],
                 text: logging::redact(&error.to_string()),
@@ -579,6 +581,7 @@ impl Service {
         message.images = if images { output.images } else { vec![] };
         message.structured = output.structured;
         message.tool_line_ranges = output.line_ranges;
+        message.tool_file_preview = output.file_preview;
         message.is_error = output.is_error;
         message.finished_at = Some(now());
         active.session.select(&active.selection);

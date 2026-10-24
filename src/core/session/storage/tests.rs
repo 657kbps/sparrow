@@ -349,6 +349,77 @@ fn file_tool_ranges_round_trip_without_changing_result_text() {
 }
 
 #[test]
+fn file_previews_round_trip_separately_from_model_results_and_support_old_snapshots() {
+    use crate::protocol::FilePreview;
+    for (name, args, preview) in [
+        (
+            "read",
+            json!({"path":"file","offset":10}),
+            FilePreview::Content {
+                text: "\n  read  \n".into(),
+                start_line: 10,
+            },
+        ),
+        (
+            "write",
+            json!({"path":"file","content":"\nwritten\n\n"}),
+            FilePreview::Content {
+                text: "\nwritten\n\n".into(),
+                start_line: 1,
+            },
+        ),
+        (
+            "edit",
+            json!({"path":"file","edits":[{"oldText":"old","newText":"new"}]}),
+            FilePreview::Diff {
+                text: "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n".into(),
+            },
+        ),
+    ] {
+        let mut session = fixture();
+        session.messages.push(Message {
+            calls: vec![ToolCall {
+                id: "file_call".into(),
+                name: name.into(),
+                arguments: args.to_string(),
+            }],
+            ..Message::assistant()
+        });
+        session.messages.push(Message {
+            role: "tool".into(),
+            tool_call_id: "file_call".into(),
+            tool_name: name.into(),
+            text: "model-facing result".into(),
+            tool_file_preview: Some(preview.clone()),
+            finished_at: Some(3),
+            ..Message::default()
+        });
+        let (_, restored) = round_trip(&session);
+        assert_eq!(restored.items()[0].file_preview, Some(preview));
+        assert_eq!(restored.messages[1].result_text(), "model-facing result");
+
+        // A pre-preview snapshot remains readable. Writes can use their stored input;
+        // edits must never invent a diff without the original snapshot.
+        session.messages[1].tool_file_preview = None;
+        let (json, restored) = round_trip(&session);
+        assert!(!json.contains("file_preview"));
+        if name == "write" {
+            assert_eq!(
+                restored.items()[0].file_preview,
+                Some(FilePreview::Content {
+                    text: "\nwritten\n\n".into(),
+                    start_line: 1
+                })
+            );
+        } else {
+            assert!(restored.items()[0].file_preview.is_none());
+        }
+        session.messages[1].is_error = true;
+        assert!(session.items()[0].file_preview.is_none());
+    }
+}
+
+#[test]
 fn user_display_images_and_typed_tool_results_share_exact_payloads() {
     let mut session = fixture();
     let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,unique-image","detail":"auto"}});

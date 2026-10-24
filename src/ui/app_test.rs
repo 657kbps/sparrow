@@ -89,6 +89,7 @@ fn worktree_creation_keeps_cancel_and_exit_but_disables_hidden_controls() {
         tool_name: None,
         command: None,
         output: None,
+        file_preview: None,
     });
     app.editor.insert_str("/");
     app.handle(
@@ -154,6 +155,7 @@ fn failed_worktree_creation_is_not_announced_as_completion() {
         tool_name: None,
         command: None,
         output: Some("Branch model must return 2–3 English words".into()),
+        file_preview: None,
     });
     app.update(Update::State(failed));
     assert!(!app.state.busy);

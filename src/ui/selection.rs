@@ -23,7 +23,11 @@ struct Snapshot {
 impl Snapshot {
     /// Whether the position is one the selection paints and copies.
     fn allows(&self, position: Position) -> bool {
-        self.selectable_at(position) && !self.heading(position.y)
+        self.selectable_at(position)
+            && !self.heading(position.y)
+            && !self.blocks.iter().any(|block| {
+                block.body.contains(&position.y) && block.content_x.is_some_and(|x| position.x < x)
+            })
     }
 
     /// Whether a drag may open at the position. A drag that opens on the heading of a card
@@ -484,6 +488,7 @@ mod tests {
             block: rows.0..rows.1,
             body: rows.0..rows.1,
             first: 0,
+            content_x: None,
             source: Some(BlockSource::new(Arc::from(text), body)),
         }]
     }
@@ -678,6 +683,7 @@ mod tests {
             block: 0..3,
             body: 2..3,
             first: 0,
+            content_x: None,
             source: Some(BlockSource::new(Arc::from("one\ntwo"), &body(&["one"]))),
         }];
         // The heading is the card the block draws: a drag over it copies nothing at all.

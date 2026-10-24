@@ -12,7 +12,10 @@ use std::sync::Arc;
 pub(super) struct MessageBlock {
     pub item: ConversationItem,
     pub width: u16,
+    pub body_inset: u16,
     pub body: MessageLayout,
+    /// Fixed-width file line numbers, aligned with the body's visual rows.
+    pub gutter: Vec<Line<'static>>,
     pub padding: usize,
     pub body_padding: usize,
     pub expanded: bool,
@@ -38,15 +41,23 @@ impl MessageBlock {
         let expanded = expanded
             && (item.kind == ItemKind::Thinking || (tool::is_tool(item) && tool::finished(item)));
         let heading = heading(item, expanded, width, now);
-        let body_width = width.saturating_sub(body_inset(item)).max(1);
-        // A collapsed block shows its heading alone, so its hidden body must not be
-        // copied either.
+        // A collapsed block shows its heading alone: do not parse its file preview
+        // just to measure a gutter that is hidden, or offer its body for copying.
         let hidden = heading.is_some() && !expanded;
-        let body = if hidden {
-            MessageLayout::default()
+        let body_inset = if hidden { 0 } else { body_inset(item) };
+        let body_width = width.saturating_sub(body_inset).max(1);
+        let (body, gutter) = if hidden {
+            (MessageLayout::default(), Vec::new())
+        } else if tool::is_tool(item)
+            && let Some(layout) = tool::file_layout(item, body_width)
+        {
+            (layout.body, layout.gutter)
         } else {
             let (content, joins) = message_content(item, body_width, expanded, now);
-            MessageLayout::joined(content, body_width, &joins)
+            (
+                MessageLayout::joined(content, body_width, &joins),
+                Vec::new(),
+            )
         };
         let source = (!hidden)
             .then(|| block_source(item))
@@ -55,7 +66,9 @@ impl MessageBlock {
         Self {
             item: item.clone(),
             width,
+            body_inset,
             body,
+            gutter,
             padding: usize::from(item.kind == ItemKind::User),
             body_padding: usize::from(heading.is_some() && expanded),
             expanded,
@@ -105,7 +118,7 @@ pub(super) fn body_inset(item: &ConversationItem) -> u16 {
     if item.kind == ItemKind::Thinking {
         thinking::BODY_INSET
     } else if tool::is_tool(item) {
-        tool::BODY_INSET
+        tool::body_inset(item)
     } else {
         0
     }
@@ -161,7 +174,11 @@ fn block_source(item: &ConversationItem) -> Option<Arc<str>> {
         ItemKind::ToolCall | ItemKind::ToolResult => tool::output(item),
         _ => markdown::sanitize(&item.text),
     };
-    let text = text.trim_end();
+    let text = if item.file_preview.is_some() {
+        text.as_str()
+    } else {
+        text.trim_end()
+    };
     (!text.is_empty()).then(|| Arc::from(text))
 }
 

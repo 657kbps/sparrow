@@ -349,6 +349,8 @@ impl TranscriptCache {
                     block: region.y..region.y.saturating_add(region.height),
                     body: area.y + (first - start) as u16..area.y + (last - start) as u16,
                     first: first - body,
+                    content_x: (!block.gutter.is_empty())
+                        .then(|| area.x.saturating_add(HORIZONTAL_PADDING + block.body_inset)),
                     source: block.source.clone(),
                 });
             }

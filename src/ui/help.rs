@@ -48,6 +48,7 @@ pub(super) fn item() -> ConversationItem {
         tool_name: None,
         command: None,
         output: None,
+        file_preview: None,
         status: Some(STATUS.into()),
         started_at: None,
         finished_at: None,

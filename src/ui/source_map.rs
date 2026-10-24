@@ -20,6 +20,8 @@ pub(super) struct BlockRows {
     pub body: Range<u16>,
     /// The body row the first row of `body` is: the viewport may cut the body short.
     pub first: usize,
+    /// File previews draw line numbers before this column; those are not source text.
+    pub content_x: Option<u16>,
     /// The text the body was rendered from, when it has one to copy back.
     pub source: Option<BlockSource>,
 }

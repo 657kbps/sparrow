@@ -29,6 +29,7 @@ fn oversized_structured_output_keeps_useful_text_images_and_error_status() {
     let output = ToolOutput {
         line_ranges: vec![],
         text: "useful text".into(),
+        file_preview: None,
         structured: Some(json!({"large":"中文".repeat(OUTPUT_LIMIT)})),
         images: images.clone(),
         is_error: true,
