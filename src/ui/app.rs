@@ -71,6 +71,8 @@ pub struct App {
     /// Double-Esc gesture state and the abort it defers.
     pub(super) esc: super::rewind::EscTap,
     pub(super) git_branch: Option<String>,
+    /// Visible branch label (including parentheses), copied without its decoration.
+    pub(super) branch_area: Rect,
     /// Columns of the path label hidden on the right; zero keeps the leaf visible.
     pub(super) path_scroll: usize,
     /// Largest `path_scroll` the last drawn path row allowed.
@@ -136,6 +138,7 @@ impl App {
             rewind: None,
             esc: super::rewind::EscTap::default(),
             git_branch: None,
+            branch_area: Rect::default(),
             path_scroll: 0,
             path_limit: 0,
             path_area: Rect::default(),

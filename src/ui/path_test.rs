@@ -31,6 +31,56 @@ fn directory_row(terminal: &Terminal<TestBackend>, row: u16) -> String {
 }
 
 #[test]
+fn branch_clicks_copy_only_the_full_branch_even_with_a_scrolled_path() {
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    for (path, branch, width) in [
+        ("/core/project".to_owned(), "feature/menu", 60),
+        (format!("/{}", "x".repeat(120)), "功能/菜单", 30),
+        ("/project".to_owned(), "very-long-branch-name", 12),
+    ] {
+        let mut app = app();
+        app.state.cwd = path.clone();
+        app.git_branch = Some(branch.into());
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        for scrolled in [false, true] {
+            if scrolled {
+                app.path_scroll = app.path_limit;
+            }
+            terminal
+                .draw(|frame| render::render(frame, &mut app))
+                .unwrap();
+            let target = app.branch_area;
+            assert!(!target.is_empty());
+            for x in target.x..target.right() {
+                app.clipboard = None;
+                app.handle(
+                    mouse(MouseEventKind::Down(MouseButton::Left), x, target.y),
+                    &commands,
+                );
+                app.handle(
+                    mouse(MouseEventKind::Up(MouseButton::Left), x, target.y),
+                    &commands,
+                );
+                assert_eq!(app.clipboard.as_deref(), Some(branch));
+            }
+            if target.x > app.path_area.x + 1 {
+                app.clipboard = None;
+                let x = app.path_area.x;
+                app.handle(
+                    mouse(MouseEventKind::Down(MouseButton::Left), x, target.y),
+                    &commands,
+                );
+                app.handle(
+                    mouse(MouseEventKind::Up(MouseButton::Left), x, target.y),
+                    &commands,
+                );
+                assert_eq!(app.clipboard.as_deref(), Some(path.as_str()));
+            }
+        }
+    }
+}
+
+#[test]
 fn path_keeps_the_leaf_visible_and_reserves_the_branch_width() {
     let mut app = app();
     app.state.cwd = format!("/{}", "x".repeat(120));

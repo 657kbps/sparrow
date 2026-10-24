@@ -102,6 +102,7 @@ impl InputLayout {
     }
 
     pub(super) fn draw_directory(&self, frame: &mut Frame, app: &mut App) {
+        app.branch_area = Rect::default();
         let path = markdown::sanitize(&display::home_path(
             &app.state.cwd,
             crate::paths::home().ok().as_deref(),
@@ -118,6 +119,23 @@ impl InputLayout {
         app.path_scroll = app.path_scroll.min(app.path_limit);
         app.path_area = self.directory;
         let visible = display::path_window(&path, width, app.path_scroll);
+        if !branch.is_empty() {
+            // The separating space is not part of the branch target. Clip the
+            // decorated label to the row, including wide Unicode cell widths.
+            let offset = display::text_width(&visible).saturating_add(1);
+            let offset = u16::try_from(offset)
+                .unwrap_or(u16::MAX)
+                .min(self.directory.width);
+            app.branch_area = Rect::new(
+                self.directory.x.saturating_add(offset),
+                self.directory.y,
+                self.directory.width.saturating_sub(offset).min(
+                    u16::try_from(display::text_width(&branch).saturating_sub(1))
+                        .unwrap_or(u16::MAX),
+                ),
+                self.directory.height,
+            );
+        }
         let label = format!("{visible}{branch}");
         // A click only copies from the columns the label covers; the blank tail of
         // the row is not text. Graphemes are measured like the renderer does.

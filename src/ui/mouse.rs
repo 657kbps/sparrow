@@ -93,8 +93,13 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
                 if app.path_area.contains(position)
                     && position.x < app.path_area.x.saturating_add(app.path_text_width)
                 {
-                    // A plain click copies the whole path, not only its visible window.
-                    app.clipboard = Some(app.full_path());
+                    // Each label copies its full value, not its visible window
+                    // or the branch's surrounding parentheses.
+                    app.clipboard = if app.branch_area.contains(position) {
+                        app.git_branch.clone()
+                    } else {
+                        Some(app.full_path())
+                    };
                 } else {
                     app.cache.toggle_expansion(position);
                 }
