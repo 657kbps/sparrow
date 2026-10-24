@@ -70,12 +70,7 @@ fn entries(state: &AgentState, tab: Tab, inactive: bool) -> Vec<&BackgroundTask>
     state
         .background_tasks
         .iter()
-        .filter(|task| {
-            tab.matches_kind(&task.kind)
-                && (inactive
-                    || task.status == "running"
-                    || (tab == Tab::Subagents && task.status == "closed"))
-        })
+        .filter(|task| tab.matches_kind(&task.kind) && (inactive || task.status == "running"))
         .collect()
 }
 impl Menu {
@@ -158,7 +153,8 @@ pub(super) fn open_background(app: &mut App) {
     } else {
         Tab::Queued
     };
-    let inactive = !tasks.iter().any(|task| task.status == "running");
+    let inactive =
+        app.tasks.tab == Tab::Shell && !tasks.iter().any(|task| task.status == "running");
     app.tasks.set_inactive(&app.state, inactive);
     app.slash = super::slash::Menu::default();
     app.mention = super::mention::Menu::default();
@@ -700,8 +696,8 @@ mod tests {
         for kind in ["agent", "bash", "pwsh"] {
             let mut app = render_test::app();
             app.state.background_tasks = vec![
-                task("first", kind, "completed"),
-                task("second", kind, "completed"),
+                task("first", kind, "running"),
+                task("second", kind, "running"),
             ];
             let (tx, mut rx) = mpsc::channel(8);
             open_background(&mut app);
@@ -890,6 +886,7 @@ mod tests {
                     app.state.background_tasks =
                         vec![task("first", kind, status), task("second", kind, status)];
                     open_background(&mut app);
+                    app.tasks.set_inactive(&app.state, true);
                     let index = app.tasks.tab.index();
                     let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
                     for selected in [0, 1] {
@@ -1003,6 +1000,11 @@ mod tests {
         open_background(&mut app);
         // A finished shell job still belongs to the shell tab.
         assert!(app.tasks.tab == Tab::Shell);
+        app.state.background_tasks = vec![task("agent", "agent", "closed")];
+        open_background(&mut app);
+        // A closed subagent opens on subagents tab but inactive is not automatically shown.
+        assert_eq!(app.tasks.tab, Tab::Subagents);
+        assert!(!app.tasks.show_inactive);
     }
 
     #[test]
@@ -1615,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_subagents_remain_visible_alongside_running_under_active_filter() {
+    fn closed_subagents_are_inactive_and_hidden_by_default() {
         let mut app = render_test::app();
         app.state.background_tasks = vec![
             task("run-agent", "agent", "running"),
@@ -1630,11 +1632,10 @@ mod tests {
         ];
 
         // Default active-only filter: show_inactive is false.
-        // Closed subagent remains visible alongside running agent,
-        // while completed/failed/cancelled agents are hidden.
+        // Closed subagent is inactive and hidden alongside completed/failed/cancelled.
         let active_agents = entries(&app.state, Tab::Subagents, false);
         let ids: Vec<&str> = active_agents.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["run-agent", "closed-agent"]);
+        assert_eq!(ids, vec!["run-agent"]);
 
         // Shell tab preserves existing active-only behavior (only "running" is visible for shell tasks).
         let active_shell = entries(&app.state, Tab::Shell, false);
@@ -1663,6 +1664,13 @@ mod tests {
         ];
         open_background(&mut app);
         assert_eq!(app.tasks.tab, Tab::Subagents);
+        let (tx, _rx) = mpsc::channel(8);
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(app.tasks.show_inactive);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| render::render(frame, &mut app))
@@ -1684,6 +1692,14 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         open_background(&mut app);
         assert_eq!(app.tasks.tab, Tab::Subagents);
+
+        // Explicitly toggle inactive to ensure inactive subagents stay visible across transitions
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(app.tasks.show_inactive);
 
         // Select the second subagent (agent-2)
         keyboard::handle(
@@ -1712,7 +1728,7 @@ mod tests {
         assert_eq!(app.viewed_task.as_deref(), Some("agent-2"));
         assert_eq!(app.tasks.selected[subagent_index], 1);
 
-        // The task remains visible in the active menu entries
+        // The task remains visible in the menu entries under inactive view
         let subagent_entries = entries(&app.state, Tab::Subagents, app.tasks.show_inactive);
         assert_eq!(subagent_entries.len(), 2);
         assert_eq!(subagent_entries[1].id, "agent-2");
@@ -1729,8 +1745,30 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         open_background(&mut app);
         assert_eq!(app.tasks.tab, Tab::Subagents);
-        // Default active-only filter is kept because running-agent exists
+        // Default active-only filter hides closed-agent; only running-agent is visible
         assert!(!app.tasks.show_inactive);
+        assert_eq!(entries(&app.state, Tab::Subagents, false).len(), 1);
+        assert_eq!(
+            entries(&app.state, Tab::Subagents, false)[0].id,
+            "running-agent"
+        );
+
+        // Explicitly toggle inactive with Ctrl+A to reveal closed-agent
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(app.tasks.show_inactive);
+        assert_eq!(entries(&app.state, Tab::Subagents, true).len(), 2);
+        // Toggling preserves the running task's identity; select the newly
+        // revealed closed task explicitly before inspecting it.
+        assert_eq!(app.tasks.selected[Tab::Subagents.index()], 1);
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            &tx,
+        );
         assert_eq!(app.tasks.selected[Tab::Subagents.index()], 0);
 
         // Enter on closed agent opens/inspects transcript
@@ -1775,6 +1813,61 @@ mod tests {
         );
         assert!(matches!(rx.try_recv().unwrap(), Command::CancelTask(id) if id == "running-agent"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn closed_only_subagents_do_not_automatically_show_inactive_until_ctrl_a() {
+        let mut app = render_test::app();
+        app.state.background_tasks = vec![
+            task("closed-1", "agent", "closed"),
+            task("closed-2", "agent", "closed"),
+        ];
+        let (tx, mut rx) = mpsc::channel(8);
+        open_background(&mut app);
+        // Tab lands on Subagents because subagent tasks exist
+        assert_eq!(app.tasks.tab, Tab::Subagents);
+        // Inactive subagents are NOT automatically enabled even when closed-only
+        assert!(!app.tasks.show_inactive);
+        // List is empty by default under active filter
+        assert!(entries(&app.state, Tab::Subagents, app.tasks.show_inactive).is_empty());
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // UI renders "No entries" placeholder
+        let list_row = row(buffer, app.tasks.list.y);
+        assert!(list_row.contains("No entries"), "{list_row}");
+
+        // Explicit Ctrl+A toggles inactive to true
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(app.tasks.show_inactive);
+        assert_eq!(
+            entries(&app.state, Tab::Subagents, app.tasks.show_inactive).len(),
+            2
+        );
+
+        // Enter opens the selected closed subagent
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+        );
+        assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(id)) if id == "closed-1"));
+
+        // Pressing Ctrl+A again toggles inactive back to false
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(!app.tasks.show_inactive);
+        assert!(entries(&app.state, Tab::Subagents, app.tasks.show_inactive).is_empty());
     }
 
     #[test]
