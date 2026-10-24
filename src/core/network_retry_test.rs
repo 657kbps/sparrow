@@ -405,9 +405,11 @@ async fn permanent_errors_are_not_retried_even_after_a_network_failure() {
 #[tokio::test]
 async fn connection_failures_get_exactly_three_retries() {
     let (home, service, mock, server) = fixture("retry-success", json!({"*":"allow"})).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    // Reserve the port without listening so parallel test servers cannot take
+    // it while requests fail with connection refused throughout the retries.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
     let path = home.path().join(".config/sparrow/models.json");
     let mut models: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     models["providers"]["test"]["baseUrl"] = json!(format!("http://{address}/private-endpoint"));
@@ -428,6 +430,7 @@ async fn connection_failures_get_exactly_three_retries() {
     assert!(error.contains("(http,"), "{error}");
     assert!(!error.contains("private-endpoint"), "{error}");
     assert_eq!(mock.count.load(Ordering::Relaxed), 0);
+    drop(socket);
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;
