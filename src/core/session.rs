@@ -637,6 +637,7 @@ pub fn tool_command(name: &str, args: &Value) -> String {
                 .unwrap_or_default();
             match ids.as_slice() {
                 [] => "wait::?".into(),
+                [id] => format!("wait::{id}"),
                 ids => format!("wait::[{}]", ids.join(", ")),
             }
         }
@@ -1509,7 +1510,7 @@ mod tests {
         );
         assert_eq!(
             title("wait_agent", json!({"ids":["0e6a1c1e"],"timeout_ms":10000})),
-            "wait::[0e6a1c1e]"
+            "wait::0e6a1c1e"
         );
         assert_eq!(title("wait_agent", json!({"ids":[]})), "wait::?");
         assert_eq!(title("wait_background", json!({"id":"3b1f"})), "wait::3b1f");
