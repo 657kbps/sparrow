@@ -220,7 +220,7 @@ fn gutter_width(item: &ConversationItem) -> Option<u16> {
     let width = match preview {
         FilePreview::Content { text, start_line } => {
             let last = start_line.saturating_add(text.lines().count().max(1) - 1);
-            last.to_string().len() + 1
+            last.to_string().len() + 2
         }
         FilePreview::Diff { text } => {
             let rows = diff_rows(text);
@@ -230,7 +230,7 @@ fn gutter_width(item: &ConversationItem) -> Option<u16> {
                 .flatten()
                 .max()
                 .unwrap_or(1);
-            last.to_string().len() * 2 + 2
+            last.to_string().len() * 2 + 3
         }
     };
     Some(width as u16)
@@ -274,15 +274,15 @@ pub(super) fn file_layout(item: &ConversationItem, width: u16) -> Option<FileLay
     for row in rows {
         let label = match preview {
             FilePreview::Content { .. } => {
-                let digits = gutter_width - 1;
+                let digits = gutter_width - 2;
                 let number = row.new.map(|n| n.to_string()).unwrap_or_default();
-                format!("{number:>digits$} ")
+                format!("{number:>digits$}  ")
             }
             FilePreview::Diff { .. } => {
-                let digits = (gutter_width - 2) / 2;
+                let digits = (gutter_width - 3) / 2;
                 let old = row.old.map(|n| n.to_string()).unwrap_or_default();
                 let new = row.new.map(|n| n.to_string()).unwrap_or_default();
-                format!("{old:>digits$} {new:>digits$} ")
+                format!("{old:>digits$} {new:>digits$}  ")
             }
         };
         let wrapped = MessageLayout::new(
@@ -303,6 +303,15 @@ pub(super) fn file_layout(item: &ConversationItem, width: u16) -> Option<FileLay
         }
     }
     Some(FileLayout { body, gutter })
+}
+
+/// Copy the file text shown by a diff, not its hidden change markers.
+pub(super) fn diff_source(text: &str) -> String {
+    diff_rows(text)
+        .into_iter()
+        .map(|row| row.text)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 struct PreviewRow<'a> {
@@ -343,18 +352,21 @@ fn diff_rows(text: &str) -> Vec<PreviewRow<'_>> {
                     Some(b'-') => {
                         row.old = Some(old);
                         old = old.saturating_add(1);
-                        row.style = Theme::style(Role::TaskFailed);
+                        row.text = &text[1..];
+                        row.style = Theme::overlay(Role::DiffRemoved);
                     }
                     Some(b'+') => {
                         row.new = Some(new);
                         new = new.saturating_add(1);
-                        row.style = Theme::style(Role::TaskCompleted);
+                        row.text = &text[1..];
+                        row.style = Theme::overlay(Role::DiffAdded);
                     }
                     Some(b' ') => {
                         row.old = Some(old);
                         row.new = Some(new);
                         old = old.saturating_add(1);
                         new = new.saturating_add(1);
+                        row.text = &text[1..];
                         row.style = Theme::tool();
                     }
                     _ => {}

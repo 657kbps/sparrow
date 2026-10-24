@@ -206,6 +206,7 @@ and extended Markdown colors are configurable too:
 | --- | --- |
 | Activity summary and completed-turn notice | `taskSummary`, `worked` |
 | Text selected inside an editor (including permission reasons) | `inputSelection` |
+| Added and removed text in edit previews (no change-marker prefixes or background bands) | `diffAdded`, `diffRemoved` |
 | Subagent and shell task status text | `taskRunning`, `taskCompleted`, `taskFailed`, `taskCancelled` |
 | Status text on a selected task row | `taskRunningSelected`, `taskCompletedSelected`, `taskFailedSelected`, `taskCancelledSelected` |
 | Markdown heading metadata, YAML metadata and HTML | `markdownHeadingMeta`, `markdownMetadata`, `markdownHtml` |

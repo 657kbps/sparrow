@@ -638,3 +638,115 @@ fn load_theme_defaults_overrides_and_error_context() {
     }
     assert!(Recipes::load(directory.path()).is_err());
 }
+
+#[test]
+fn diff_roles_defaults_and_user_overrides_work_independently_from_task_roles() {
+    let recipes = Recipes::default();
+
+    // Default hierarchy and channels
+    assert_eq!(Role::DiffAdded.parent(), Role::Tool);
+    assert_eq!(Role::DiffRemoved.parent(), Role::Tool);
+    assert_ne!(Role::DiffAdded.parent(), Role::TaskCompleted.parent());
+    assert_ne!(Role::DiffRemoved.parent(), Role::TaskFailed.parent());
+
+    let added_fg = recipes.recipe(Role::DiffAdded, true);
+    assert_eq!(added_fg.base, Base::Ansi(2));
+    assert_eq!(added_fg.contrast, 4.5);
+    assert_eq!(recipes.recipe(Role::DiffAdded, false).base, Base::Inherit);
+
+    let removed_fg = recipes.recipe(Role::DiffRemoved, true);
+    assert_eq!(removed_fg.base, Base::Ansi(1));
+    assert_eq!(removed_fg.contrast, 4.5);
+    assert_eq!(recipes.recipe(Role::DiffRemoved, false).base, Base::Inherit);
+
+    // Readability across diverse palettes and transparent fragment background
+    for (fg, bg) in [
+        ([229; 3], [0; 3]),
+        ([0; 3], [255; 3]),
+        ([40, 35, 30], [250, 240, 220]),
+    ] {
+        let palette = palette(fg, bg, true, 256);
+        assert_readable(Role::DiffAdded, &palette, &recipes);
+        assert_readable(Role::DiffRemoved, &palette, &recipes);
+
+        let added_frag = fragment(Role::DiffAdded, &palette, &recipes);
+        let removed_frag = fragment(Role::DiffRemoved, &palette, &recipes);
+        assert_eq!(added_frag.bg, None);
+        assert_eq!(removed_frag.bg, None);
+        assert!(added_frag.fg.is_some());
+        assert!(removed_frag.fg.is_some());
+    }
+
+    // Overriding diff roles does not affect task roles
+    let diff_override = merged(
+        r##"{"colors":{"diffAdded":{"foreground":"#00aa22"},"diffRemoved":{"foreground":"#ee1122"}}}"##,
+    );
+    let palette = palette([229; 3], [0; 3], true, 256);
+    assert_eq!(
+        color(Role::DiffAdded, true, &palette, &diff_override),
+        Color::Rgb(0, 170, 34)
+    );
+    assert_eq!(
+        color(Role::DiffRemoved, true, &palette, &diff_override),
+        Color::Rgb(238, 17, 34)
+    );
+    assert_eq!(
+        diff_override.recipe(Role::TaskCompleted, true),
+        recipes.recipe(Role::TaskCompleted, true)
+    );
+    assert_eq!(
+        diff_override.recipe(Role::TaskFailed, true),
+        recipes.recipe(Role::TaskFailed, true)
+    );
+
+    // Overriding task roles does not affect diff roles
+    let task_override = merged(
+        r##"{"colors":{"taskCompleted":{"foreground":"#336699"},"taskFailed":{"foreground":"#996633"}}}"##,
+    );
+    assert_eq!(
+        color(Role::TaskCompleted, true, &palette, &task_override),
+        Color::Rgb(51, 102, 153)
+    );
+    assert_eq!(
+        color(Role::TaskFailed, true, &palette, &task_override),
+        Color::Rgb(153, 102, 51)
+    );
+    assert_eq!(
+        task_override.recipe(Role::DiffAdded, true),
+        recipes.recipe(Role::DiffAdded, true)
+    );
+    assert_eq!(
+        task_override.recipe(Role::DiffRemoved, true),
+        recipes.recipe(Role::DiffRemoved, true)
+    );
+
+    // Tool parent background inheritance
+    let tool_bg_override = merged(r##"{"colors":{"tool":{"background":"#223344"}}}"##);
+    assert_eq!(
+        color(Role::DiffAdded, false, &palette, &tool_bg_override),
+        Color::Rgb(34, 51, 68)
+    );
+    assert_eq!(
+        color(Role::DiffRemoved, false, &palette, &tool_bg_override),
+        Color::Rgb(34, 51, 68)
+    );
+    assert_eq!(
+        fragment(Role::DiffAdded, &palette, &tool_bg_override).bg,
+        None
+    );
+    assert_eq!(
+        fragment(Role::DiffRemoved, &palette, &tool_bg_override).bg,
+        None
+    );
+    assert_ne!(
+        color(Role::TaskCompleted, false, &palette, &tool_bg_override),
+        Color::Rgb(34, 51, 68)
+    );
+
+    // Explicit background override on diffAdded is honored by fragment
+    let explicit_bg = merged(r##"{"colors":{"diffAdded":{"background":"#112211"}}}"##);
+    assert_eq!(
+        fragment(Role::DiffAdded, &palette, &explicit_bg).bg,
+        Some(Color::Rgb(17, 34, 17))
+    );
+}

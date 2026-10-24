@@ -4,8 +4,10 @@ use crate::ui::{
     render,
     render_test::{app, screen},
 };
-use ratatui::{Terminal, backend::TestBackend};
+use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 use serde_json::json;
+use tokio::sync::mpsc;
 
 fn item(kind: &str, text: &str) -> ConversationItem {
     serde_json::from_value(json!({"kind": kind, "text": text})).unwrap()
@@ -757,4 +759,168 @@ fn menu_open_and_close_preserves_scroll_anchor() {
     cache.update_with_local_messages(&state, &[], None, Viewport::new(full, 2, 0), &mut scroll);
     assert_eq!(cache.start(scroll, 18), top_before);
     assert_eq!(scroll, 10);
+}
+
+fn mouse(app: &mut crate::ui::App, kind: MouseEventKind, x: u16, y: u16) {
+    let (commands, _) = mpsc::channel(8);
+    app.handle(
+        Event::Mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }),
+        &commands,
+    );
+}
+
+#[test]
+fn generic_expanded_tools_exclude_border_from_selection_and_highlight() {
+    let mut app = app();
+    app.state.items = vec![
+        serde_json::from_value(json!({
+            "kind": "toolCall",
+            "text": "",
+            "toolName": "bash",
+            "command": "echo test",
+            "output": "first line\nsecond line",
+            "status": "success",
+        }))
+        .unwrap(),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+    // Expand bash tool
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 4, 0);
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+    let text = screen(&terminal);
+    assert!(text.contains("- Shell echo test"));
+    assert!(text.contains("first line"));
+
+    // Multi-line selection starting at the decorative border (col 2).
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 2, 2);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 30, 3);
+    // Draw while dragging to verify highlight
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+    let buf = terminal.backend().buffer();
+    // Decorative border columns must NOT be highlighted.
+    assert!(!buf[(2, 2)].modifier.contains(Modifier::REVERSED));
+    assert!(!buf[(2, 3)].modifier.contains(Modifier::REVERSED));
+    // Actual text content columns MUST be highlighted.
+    assert!(buf[(5, 2)].modifier.contains(Modifier::REVERSED));
+    assert!(buf[(5, 3)].modifier.contains(Modifier::REVERSED));
+
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 30, 3);
+    // Copied text must not include decorative border
+    assert_eq!(
+        app.clipboard.take().as_deref(),
+        Some("first line\nsecond line")
+    );
+
+    // Partial selection starting at decorative border (col 2) and ending at col 9 ("first").
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 2, 2);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 9, 2);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 9, 2);
+    assert_eq!(app.clipboard.take().as_deref(), Some("first"));
+}
+
+#[test]
+fn generic_expanded_tool_partial_selection_preserves_source_pipe_and_excludes_border() {
+    let mut app = app();
+    app.state.items = vec![
+        serde_json::from_value(json!({
+            "kind": "toolCall",
+            "text": "",
+            "toolName": "bash",
+            "command": "cat foo",
+            "output": "first │ line\nsecond │ line",
+            "status": "success",
+        }))
+        .unwrap(),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 4, 0);
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+
+    // Partial drag covering the source content pipe symbol on row 2: from col 8 ("st │ l") to col 13.
+    // Content starts at col 5: "first │ line" has 'f'=5, 'i'=6, 'r'=7, 's'=8, 't'=9, ' '=10, '│'=11, ' '=12, 'l'=13.
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 8, 2);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 13, 2);
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+    let buf = terminal.backend().buffer();
+    assert!(!buf[(2, 2)].modifier.contains(Modifier::REVERSED)); // border
+    assert!(buf[(11, 2)].modifier.contains(Modifier::REVERSED)); // source pipe
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 13, 2);
+    assert_eq!(app.clipboard.take().as_deref(), Some("st │ l"));
+
+    // Partial multi-line selection covering source pipes on both rows.
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 11, 2);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 13, 3);
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+    let buf = terminal.backend().buffer();
+    assert!(!buf[(2, 2)].modifier.contains(Modifier::REVERSED)); // border row 2
+    assert!(!buf[(2, 3)].modifier.contains(Modifier::REVERSED)); // border row 3
+    assert!(buf[(11, 2)].modifier.contains(Modifier::REVERSED)); // source pipe row 2
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 13, 3);
+    assert_eq!(app.clipboard.take().as_deref(), Some("│ line\nsecond │"));
+}
+
+#[test]
+fn read_without_file_preview_and_mcp_exclude_border_from_selection() {
+    // Read tool without file preview (e.g. non-file output)
+    let mut app_read = app();
+    app_read.state.items = vec![
+        serde_json::from_value(json!({
+            "kind": "toolCall",
+            "text": "",
+            "toolName": "read",
+            "command": "instruction",
+            "output": "read content 1\nread content 2",
+            "status": "success",
+        }))
+        .unwrap(),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| render::render(f, &mut app_read)).unwrap();
+    mouse(&mut app_read, MouseEventKind::Up(MouseButton::Left), 4, 0);
+    terminal.draw(|f| render::render(f, &mut app_read)).unwrap();
+    mouse(&mut app_read, MouseEventKind::Down(MouseButton::Left), 2, 2);
+    mouse(
+        &mut app_read,
+        MouseEventKind::Drag(MouseButton::Left),
+        30,
+        3,
+    );
+    mouse(&mut app_read, MouseEventKind::Up(MouseButton::Left), 30, 3);
+    assert_eq!(
+        app_read.clipboard.take().as_deref(),
+        Some("read content 1\nread content 2")
+    );
+
+    // MCP tool call
+    let mut app_mcp = app();
+    app_mcp.state.items = vec![
+        serde_json::from_value(json!({
+            "kind": "toolCall",
+            "text": "",
+            "toolName": "mcp",
+            "command": "query server",
+            "output": "mcp result 1\nmcp result 2",
+            "status": "success",
+        }))
+        .unwrap(),
+    ];
+    terminal.draw(|f| render::render(f, &mut app_mcp)).unwrap();
+    mouse(&mut app_mcp, MouseEventKind::Up(MouseButton::Left), 4, 0);
+    terminal.draw(|f| render::render(f, &mut app_mcp)).unwrap();
+    mouse(&mut app_mcp, MouseEventKind::Down(MouseButton::Left), 2, 2);
+    mouse(&mut app_mcp, MouseEventKind::Drag(MouseButton::Left), 30, 3);
+    mouse(&mut app_mcp, MouseEventKind::Up(MouseButton::Left), 30, 3);
+    assert_eq!(
+        app_mcp.clipboard.take().as_deref(),
+        Some("mcp result 1\nmcp result 2")
+    );
 }

@@ -5,7 +5,7 @@ use super::{
     theme::{Role, Theme},
     thinking, tool,
 };
-use crate::protocol::{ConversationItem, ItemKind};
+use crate::protocol::{ConversationItem, FilePreview, ItemKind};
 use ratatui::text::{Line, Text};
 use std::sync::Arc;
 
@@ -171,7 +171,14 @@ fn block_source(item: &ConversationItem) -> Option<Arc<str>> {
             markdown::sanitize(item.output.as_deref().unwrap_or(""))
         }
         ItemKind::Thinking => thinking::body(item),
-        ItemKind::ToolCall | ItemKind::ToolResult => tool::output(item),
+        ItemKind::ToolCall | ItemKind::ToolResult => {
+            let text = tool::output(item);
+            if matches!(item.file_preview, Some(FilePreview::Diff { .. })) {
+                tool::diff_source(&text)
+            } else {
+                text
+            }
+        }
         _ => markdown::sanitize(&item.text),
     };
     let text = if item.file_preview.is_some() {

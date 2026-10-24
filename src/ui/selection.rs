@@ -755,4 +755,147 @@ mod tests {
         let wraps = vec![(1, Join::Space)];
         assert_eq!(select(&buffer, wraps, (2, 1), (8, 1)).unwrap(), "second");
     }
+
+    fn inset_block(text: &str, body: &MessageLayout, rows: (u16, u16), content_x: u16) -> Blocks {
+        vec![BlockRows {
+            block: rows.0..rows.1,
+            body: rows.0..rows.1,
+            first: 0,
+            content_x: Some(content_x),
+            source: Some(BlockSource::new(Arc::from(text), body)),
+        }]
+    }
+
+    #[test]
+    fn partial_and_multiline_selection_exclude_border_and_gutter_before_content_x() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 25, 2));
+        buffer.set_string(2, 0, "│", ratatui::style::Style::default());
+        buffer.set_string(5, 0, "first line", ratatui::style::Style::default());
+        buffer.set_string(2, 1, "│", ratatui::style::Style::default());
+        buffer.set_string(5, 1, "second line", ratatui::style::Style::default());
+        let blocks = inset_block(
+            "first line\nsecond line",
+            &body(&["first line", "second line"]),
+            (0, 2),
+            5,
+        );
+
+        // Whole multiline selection starting at the border column.
+        let text = select_blocks(&buffer, Vec::new(), blocks.clone(), (2, 0), (20, 1));
+        assert_eq!(text.unwrap(), "first line\nsecond line");
+
+        // Partial selection on row 0 starting at border column (x=2) up to "first" (x=9).
+        // Cells before content_x (x < 5) must be excluded.
+        let text = select_blocks(&buffer, Vec::new(), blocks.clone(), (2, 0), (9, 0));
+        assert_eq!(text.unwrap(), "first");
+
+        // Partial selection across multiple lines: row 0 from x=8 ("st line"),
+        // row 1 to x=10 ("second"). Decorative border on row 1 must not be included.
+        let text = select_blocks(&buffer, Vec::new(), blocks, (8, 0), (10, 1));
+        assert_eq!(text.unwrap(), "st line\nsecond");
+    }
+
+    #[test]
+    fn highlight_excludes_decorative_border_and_line_numbers_before_content_x() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 25, 2));
+        buffer.set_string(2, 0, "│", ratatui::style::Style::default());
+        buffer.set_string(4, 0, "10", ratatui::style::Style::default());
+        buffer.set_string(8, 0, "some text", ratatui::style::Style::default());
+        buffer.set_string(2, 1, "│", ratatui::style::Style::default());
+        buffer.set_string(4, 1, "11", ratatui::style::Style::default());
+        buffer.set_string(8, 1, "more text", ratatui::style::Style::default());
+        let blocks = inset_block(
+            "some text\nmore text",
+            &body(&["some text", "more text"]),
+            (0, 2),
+            8,
+        );
+        let mut selection = Selection::default();
+        selection.capture(&buffer, vec![buffer.area], Vec::new(), blocks);
+        selection.start((0, 0).into());
+        selection.drag((24, 1).into());
+        let mut painted = buffer.clone();
+        selection.highlight(&mut painted);
+
+        // Border and line numbers before content_x=8 must not be highlighted.
+        assert!(!painted[(2, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!painted[(2, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(!painted[(4, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!painted[(5, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!painted[(4, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(!painted[(5, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(!painted[(7, 0)].modifier.contains(Modifier::REVERSED));
+
+        // Actual content starting at content_x=8 must be highlighted.
+        assert!(painted[(8, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(painted[(16, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(painted[(8, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(painted[(16, 1)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn source_content_with_pipe_symbol_is_preserved_in_selection_and_highlight() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 30, 2));
+        buffer.set_string(2, 0, "│", ratatui::style::Style::default());
+        buffer.set_string(5, 0, "cmd │ arg │ pipe", ratatui::style::Style::default());
+        buffer.set_string(2, 1, "│", ratatui::style::Style::default());
+        buffer.set_string(5, 1, "data │ value", ratatui::style::Style::default());
+        let blocks = inset_block(
+            "cmd │ arg │ pipe\ndata │ value",
+            &body(&["cmd │ arg │ pipe", "data │ value"]),
+            (0, 2),
+            5,
+        );
+
+        // Multiline selection preserves source content pipe symbols.
+        let text = select_blocks(&buffer, Vec::new(), blocks.clone(), (0, 0), (25, 1));
+        assert_eq!(text.unwrap(), "cmd │ arg │ pipe\ndata │ value");
+
+        // Partial selection covering a source pipe, without taking the whole line.
+        let text = select_blocks(&buffer, Vec::new(), blocks.clone(), (7, 0), (11, 0));
+        assert_eq!(text.unwrap(), "d │ a");
+
+        // Partial multiline selection: row 0 from x=13 ("g │ pipe"), row 1 to x=11 ("data │ ").
+        let text = select_blocks(&buffer, Vec::new(), blocks.clone(), (13, 0), (11, 1));
+        assert_eq!(text.unwrap(), "g │ pipe\ndata │");
+
+        // Highlighting partial selection covering source pipe preserves highlight on source pipe
+        // while excluding decorative border.
+        let mut selection = Selection::default();
+        selection.capture(&buffer, vec![buffer.area], Vec::new(), blocks);
+        selection.start((2, 0).into());
+        selection.drag((12, 0).into());
+        let mut painted = buffer.clone();
+        selection.highlight(&mut painted);
+        assert!(!painted[(2, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(painted[(5, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(painted[(9, 0)].modifier.contains(Modifier::REVERSED)); // source pipe
+    }
+
+    #[test]
+    fn drag_strictly_inside_gutter_or_border_copies_nothing_and_paints_nothing() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 2));
+        buffer.set_string(2, 0, "│", ratatui::style::Style::default());
+        buffer.set_string(5, 0, "hello", ratatui::style::Style::default());
+        buffer.set_string(2, 1, "│", ratatui::style::Style::default());
+        buffer.set_string(5, 1, "world", ratatui::style::Style::default());
+        let blocks = inset_block("hello\nworld", &body(&["hello", "world"]), (0, 2), 5);
+
+        // Drag strictly within border and gutter margin columns (x=2..4).
+        let text = select_blocks(&buffer, Vec::new(), blocks.clone(), (2, 0), (4, 0));
+        assert!(text.is_none());
+
+        // Highlight within border and gutter margin paints nothing.
+        let mut selection = Selection::default();
+        selection.capture(&buffer, vec![buffer.area], Vec::new(), blocks);
+        selection.start((2, 0).into());
+        selection.drag((4, 0).into());
+        let mut painted = buffer.clone();
+        selection.highlight(&mut painted);
+        for y in 0..2 {
+            for x in 0..20 {
+                assert!(!painted[(x, y)].modifier.contains(Modifier::REVERSED));
+            }
+        }
+    }
 }

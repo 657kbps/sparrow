@@ -30,6 +30,14 @@
       "foreground": { "base": "terminal.foreground", "mix": 0.6, "contrast": 2.0 },
       "background": { "base": "inherit" }
     },
+    "diffAdded": {
+      "foreground": { "base": "ansi.2", "contrast": 4.5 },
+      "background": { "base": "inherit" }
+    },
+    "diffRemoved": {
+      "foreground": { "base": "ansi.1", "contrast": 4.5 },
+      "background": { "base": "inherit" }
+    },
     "input": {
       "foreground": { "base": "inherit" },
       "background": { "base": "terminal.background", "mix": 0.1 }

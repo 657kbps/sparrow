@@ -357,13 +357,14 @@ impl TranscriptCache {
             let first = body.max(start);
             let last = (body + block.rows()).min(start + height);
             // A block a card shows closed has no body rows to take: the rows of its card
-            // are still reported, so a copy leaves them out.
+            // are still reported, so a copy leaves them out. Inset bodies keep gutters
+            // and decorative borders out of the selection via content_x.
             if first <= last {
                 blocks.push(BlockRows {
                     block: region.y..region.y.saturating_add(region.height),
                     body: area.y + (first - start) as u16..area.y + (last - start) as u16,
                     first: first - body,
-                    content_x: (!block.gutter.is_empty())
+                    content_x: (block.body_inset > 0)
                         .then(|| area.x.saturating_add(HORIZONTAL_PADDING + block.body_inset)),
                     source: block.source.clone(),
                 });

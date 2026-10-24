@@ -12,6 +12,8 @@ pub enum Role {
     Tool,
     ToolName,
     ToolCommand,
+    DiffAdded,
+    DiffRemoved,
     Input,
     Context,
     ContextDetail,
@@ -270,7 +272,7 @@ impl Recipes {
 impl Role {
     pub fn parent(self) -> Self {
         match self {
-            Self::ToolName | Self::ToolCommand => Self::Tool,
+            Self::ToolName | Self::ToolCommand | Self::DiffAdded | Self::DiffRemoved => Self::Tool,
             Self::Context
             | Self::ContextDetail
             | Self::Model
