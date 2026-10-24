@@ -182,7 +182,8 @@ impl Fixture {
     }
     async fn finished_turn(&self) {
         let mut changes = self.service.subscribe();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        // Retryable provider responses can spend 3.5s in bounded backoff.
+        tokio::time::timeout(Duration::from_secs(10), async {
             while self.service.state().await.unwrap().busy {
                 changes.changed().await.unwrap();
             }
@@ -712,6 +713,7 @@ async fn failed_first_reply_still_titles_the_session_from_the_first_message() {
     f.mock.fail_main.store(true, Ordering::Relaxed);
     f.prompt("failed first user").await;
     assert!(f.service.state().await.unwrap().error.is_some());
+    assert_eq!(f.mock.main_calls.load(Ordering::Relaxed), 4);
     f.wait_count(&f.mock.waiting, 1).await;
     let requests = f.mock.requests.lock().await;
     let body = &requests

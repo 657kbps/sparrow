@@ -92,6 +92,42 @@ fn cache(path: &Path, account: &str) {
 }
 
 #[tokio::test]
+async fn http_429_is_terminal_even_with_a_compaction_recovery_error_code() {
+    for code in [
+        "rate_limit_exceeded",
+        "compaction_not_supported",
+        "context_length_exceeded",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let app = Router::new().route(
+            "/responses",
+            post(move || async move {
+                (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(json!({"error":{"code":code,"message":"PRIVATE_PROVIDER_CONTENT"}})),
+                )
+            }),
+        );
+        let fixture = fixture(home.path(), app, false).await;
+        let session = Session::new(home.path(), &fixture.selection, String::new());
+        let error = stream_response(
+            &reqwest::Client::new(),
+            &fixture.provider,
+            request(&session, &fixture.selection, &fixture.provider),
+            timeouts(5_000, None),
+            &CancellationToken::new(),
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("429"), "{code}: {error:#}");
+        assert!(!error.is::<InputContextLimit>());
+        assert!(!is_network_error(&error));
+        assert!(!format!("{error:#}").contains("PRIVATE_PROVIDER_CONTENT"));
+    }
+}
+
+#[tokio::test]
 async fn cache_switch_during_generation_cannot_relabel_or_replay_another_accounts_state() {
     let home = tempfile::tempdir().unwrap();
     config::load(home.path()).await.unwrap();

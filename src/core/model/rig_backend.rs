@@ -404,17 +404,20 @@ fn safe_error(error: rig_core::error::ProviderError) -> anyhow::Error {
     }
     // Provider errors can contain arbitrary response bodies. Do not expose them.
     let report = error.report();
-    if report.code.as_deref() == Some("context_length_exceeded") {
-        return anyhow::Error::new(super::InputContextLimit);
-    }
     let message = format!(
         "Rig model request failed ({}, status={:?})",
         error.kind().code(),
-        error.report().http_status
+        report.http_status
     );
-    if matches!(error, rig_core::error::ProviderError::Truncated)
-        || (error.kind() == rig_core::error::ErrorKind::Http && error.is_retryable())
-    {
+    // HTTP status takes precedence over provider-supplied error codes.
+    if report.http_status == Some(429) {
+        return anyhow::anyhow!(message);
+    }
+    if report.code.as_deref() == Some("context_length_exceeded") {
+        return anyhow::Error::new(super::InputContextLimit);
+    }
+    // Keep retrying other transient failures such as 503.
+    if matches!(error, rig_core::error::ProviderError::Truncated) || error.is_retryable() {
         anyhow::Error::new(NetworkFailure(message))
     } else {
         anyhow::anyhow!(message)
