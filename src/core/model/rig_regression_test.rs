@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::{auth, config, session::Store};
+use crate::core::{auth, config, session::Store, test_support::configured_home};
 use axum::{Router, body::Body, http::HeaderMap, routing::post};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
@@ -98,7 +98,7 @@ async fn http_429_is_terminal_even_with_a_compaction_recovery_error_code() {
         "compaction_not_supported",
         "context_length_exceeded",
     ] {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let app = Router::new().route(
             "/responses",
             post(move || async move {
@@ -129,7 +129,7 @@ async fn http_429_is_terminal_even_with_a_compaction_recovery_error_code() {
 
 #[tokio::test]
 async fn cache_switch_during_generation_cannot_relabel_or_replay_another_accounts_state() {
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     config::load(home.path()).await.unwrap();
     let path = auth::path(home.path());
     cache(&path, "account-b");
@@ -204,7 +204,7 @@ async fn cache_switch_during_generation_cannot_relabel_or_replay_another_account
 #[tokio::test]
 async fn final_restatements_and_part_order_replace_provisional_text_everywhere() {
     for reorder in [false, true] {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (events, expected_text, expected_reasoning) = if reorder {
             (
                 vec![
@@ -297,7 +297,7 @@ async fn final_restatements_and_part_order_replace_provisional_text_everywhere()
 #[tokio::test]
 async fn lifecycle_frames_and_sse_comments_reset_raw_body_idle_timeouts() {
     for idle in [Some(250), None] {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let app = Router::new().route(
             "/responses",
             post(|| async {
@@ -345,7 +345,7 @@ async fn lifecycle_frames_and_sse_comments_reset_raw_body_idle_timeouts() {
 #[tokio::test]
 async fn headers_and_stalled_raw_bodies_time_out_as_retryable_network_failures() {
     for stalled_body in [false, true] {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let app = Router::new().route(
             "/responses",
             post(move || async move {
@@ -384,7 +384,7 @@ async fn headers_and_stalled_raw_bodies_time_out_as_retryable_network_failures()
 
 #[tokio::test]
 async fn disabled_idle_timeout_still_allows_cancelling_a_stalled_stream() {
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let app = Router::new().route(
         "/responses",
         post(|| async {
@@ -421,7 +421,7 @@ async fn disabled_idle_timeout_still_allows_cancelling_a_stalled_stream() {
 
 #[tokio::test]
 async fn authentication_timeout_and_cancellation_leave_locked_cache_unchanged() {
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     config::load(home.path()).await.unwrap();
     let path = auth::path(home.path());
     cache(&path, "account-a");
@@ -473,7 +473,7 @@ async fn authentication_timeout_and_cancellation_leave_locked_cache_unchanged() 
 /// `session-id` and `x-client-request-id` as well as Rig's `session_id`.
 #[tokio::test]
 async fn chatgpt_requests_pin_one_prompt_cache_scope_per_conversation() {
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     config::load(home.path()).await.unwrap();
     cache(&auth::path(home.path()), "account-a");
     let requests = Arc::new(Mutex::new(Vec::<(HeaderMap, Value)>::new()));
@@ -545,7 +545,7 @@ async fn chatgpt_requests_pin_one_prompt_cache_scope_per_conversation() {
 /// none of their own.
 #[tokio::test]
 async fn responses_requests_besides_chatgpt_carry_no_session_header() {
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let headers = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
     let captured = headers.clone();
     let app = Router::new().route(

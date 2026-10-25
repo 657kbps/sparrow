@@ -15,13 +15,14 @@ mod operation;
 pub(crate) mod permissions;
 mod process;
 pub(crate) mod prompts;
+pub(crate) mod provider_registry;
 pub(crate) mod registry;
 mod service;
 pub(crate) mod session;
 mod settings;
 pub(crate) mod skills;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod title;

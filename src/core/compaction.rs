@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn policy_uses_pinned_model_limits_and_distinguishes_explicit_legacy_config() {
         let models: super::super::config::Models =
-            serde_json::from_str(include_str!("../../assets/models.example.json")).unwrap();
+            serde_json::from_str(include_str!("../../tests/fixtures/models.json")).unwrap();
         let mut model = models.providers["deepseek"].models[0].clone();
         model.context_window = 100_000;
         let omitted: CompactionConfig = serde_json::from_str("{}").unwrap();

@@ -1373,7 +1373,7 @@ mod tests {
     fn pwsh_template_permissions_safe_denied_floored_and_session_approvals() {
         let root = tempfile::tempdir().unwrap();
         let example: serde_json::Value =
-            serde_json::from_str(include_str!("../../../assets/config.example.json")).unwrap();
+            serde_json::from_str(include_str!("../../../tests/fixtures/config.json")).unwrap();
         let policy = crate::core::permissions::Policy::new(
             &example["permission"],
             root.path(),

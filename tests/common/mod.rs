@@ -161,12 +161,12 @@ pub fn configure(home: &Path) {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
         config.join("config.json"),
-        include_bytes!("../../assets/config.example.json"),
+        include_bytes!("../fixtures/config.json"),
     )
     .unwrap();
     std::fs::write(
         config.join("models.json"),
-        include_bytes!("../../assets/models.example.json"),
+        include_bytes!("../fixtures/models.json"),
     )
     .unwrap();
 }

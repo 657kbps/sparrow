@@ -35,7 +35,7 @@ async fn mcp(
 #[tokio::test]
 async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_removal() {
     for action in ["approve", "deny", "disable", "redefine"] {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::core::test_support::configured_home();
         config::load(home.path()).await.unwrap();
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let calls = Arc::new(Mutex::new(Vec::<Value>::new()));

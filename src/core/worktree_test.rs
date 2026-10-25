@@ -1465,7 +1465,7 @@ async fn changed_worktree_identity_remains_read_only_even_when_started_from_that
 #[tokio::test]
 async fn cancelled_snapshot_commit_does_not_replace_the_original_session() {
     let _git_slot = git_test_slot().await;
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::core::test_support::configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();
     let mut original = Session::new(
         home.path(),

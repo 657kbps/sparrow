@@ -240,7 +240,7 @@ mod tests {
         // indirect command and denied outright, or asked about twice.
         let root = tempfile::tempdir().unwrap();
         let example: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../assets/config.example.json")).unwrap();
+            serde_json::from_str(include_str!("../../../../tests/fixtures/config.json")).unwrap();
         let policy = crate::core::permissions::Policy::new(
             &example["permission"],
             root.path(),

@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::{config, session::Store};
+use crate::core::{config, session::Store, test_support::configured_home};
 use axum::{Json, Router, routing::post};
 use serde_json::Value;
 
@@ -18,7 +18,7 @@ async fn tool_images_survive_reload_and_follow_each_protocols_tool_group_rules()
         ("openai-completions", "xiaomimimo", "mimo-v2.6-pro"),
         ("openai-completions", "xiaomimimo", "mimo-v2.6-flash"),
     ] {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (_, models) = config::load(home.path()).await.unwrap();
         let mut selection = models
             .select(
@@ -173,7 +173,7 @@ async fn tool_images_survive_reload_and_follow_each_protocols_tool_group_rules()
 
 #[tokio::test]
 async fn tool_image_estimates_do_not_count_base64_twice() {
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (_, models) = config::load(home.path()).await.unwrap();
     let selection = models
         .select(

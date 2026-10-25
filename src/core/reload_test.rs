@@ -360,13 +360,12 @@ async fn dropping_reload_caller_does_not_cancel_the_owned_reload_operation() {
 }
 
 #[tokio::test]
-async fn reload_missing_files_uses_defaults_without_recreating_files_and_auxiliary_thinking_falls_back_off()
+async fn reload_missing_models_errors_without_recreating_files_and_auxiliary_thinking_falls_back_off()
  {
-    let home = tempfile::tempdir().unwrap();
-    let (cfg, _) = config::reload(home.path()).await.unwrap();
-    assert!(cfg.default_model.starts_with("deepseek/"));
-    assert!(!home.path().join(".config").exists());
-    config::load(home.path()).await.unwrap();
+    let empty_home = tempfile::tempdir().unwrap();
+    assert!(config::reload(empty_home.path()).await.is_err());
+    assert!(!empty_home.path().join(".config").exists());
+    let home = crate::core::test_support::configured_home();
     let mut models = read(home.path(), "models.json").await;
     models["providers"]["deepseek"]["models"][0]["reasoning"] = json!(false);
     write(home.path(), "models.json", &models).await;

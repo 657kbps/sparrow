@@ -87,6 +87,84 @@ fn user_theme_follows_the_explicit_windows_profile() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn reinitialization_preserves_probed_palette_until_fresh_replies_arrive() {
+    const MARKER: &str = "SPARROW_THEME_HANDOFF_TEST";
+    if std::env::var_os(MARKER).is_some() {
+        load_user_theme().unwrap();
+        initialize().unwrap();
+        let mut setup_probe = ColorProbe::default();
+        assert!(setup_probe.apply("10;#223344"));
+        assert!(setup_probe.apply("11;#ddeeff"));
+        for index in 0..16 {
+            setup_probe.apply(&format!("4;{index};#{:02x}5577", index * 13));
+        }
+        let before = STATE.read().unwrap().palette.clone();
+        assert!(before.foreground_known && before.background_known && before.ansi_known);
+        let before_styles = roles().into_iter().map(Theme::style).collect::<Vec<_>>();
+        let before_panel = Theme::panel();
+        assert_ne!(before_panel.bg, Some(Color::Reset));
+
+        // Setup has already learned the real terminal palette. The session UI
+        // initializes a second input owner, but its replies may be delayed or
+        // absent: every role must keep its previous color in the meantime.
+        initialize().unwrap();
+        let after = STATE.read().unwrap().palette.clone();
+        assert!(after.foreground_known && after.background_known && after.ansi_known);
+        assert_eq!(after.foreground, before.foreground);
+        assert_eq!(after.background, before.background);
+        assert_eq!(after.colors, before.colors);
+        assert_eq!(after.truecolor, before.truecolor);
+        assert_eq!(after.limit, before.limit);
+        assert_eq!(
+            roles().into_iter().map(Theme::style).collect::<Vec<_>>(),
+            before_styles
+        );
+
+        // Retaining the old palette must not suppress real changes from fresh
+        // session/focus replies when they eventually arrive.
+        let mut session_probe = ColorProbe::default();
+        assert!(session_probe.apply("11;#101112"));
+        assert_ne!(Theme::panel(), before_panel);
+        assert_eq!(STATE.read().unwrap().palette.background, [16, 17, 18]);
+        return;
+    }
+
+    // Theme state and terminal capabilities are process-global; do not mutate
+    // them in parallel with the regular renderer/theme tests.
+    let home = tempfile::tempdir().unwrap();
+    let test = concat!(
+        module_path!(),
+        "::reinitialization_preserves_probed_palette_until_fresh_replies_arrive"
+    );
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor")
+        .env_remove("TMUX")
+        .env(MARKER, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+        "Theme handoff regression failed ({}):\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .matches("\x1b]10;?")
+            .count(),
+        2,
+        "Both initial setup and session startup must still request fresh colors"
+    );
+}
+
 #[test]
 fn every_default_role_resolves_and_has_a_valid_parent() {
     let recipes = Recipes::default();

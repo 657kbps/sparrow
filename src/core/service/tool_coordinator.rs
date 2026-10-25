@@ -677,7 +677,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_results_preserve_long_pages_and_their_continuation_metadata() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::core::test_support::configured_home();
         let service = Service::new(root.path().into(), root.path().into()).unwrap();
         service
             .call("agent.initialize", json!({"resume":false}))
@@ -743,7 +743,7 @@ mod tests {
 
     #[tokio::test]
     async fn results_use_exact_slots_and_invalid_slots_never_append_messages() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::core::test_support::configured_home();
         let service = Service::new(root.path().into(), root.path().into()).unwrap();
         service
             .call("agent.initialize", json!({"resume":false}))

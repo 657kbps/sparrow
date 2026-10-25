@@ -67,6 +67,7 @@ mod rewind;
 #[cfg(test)]
 mod rewind_test;
 mod selection;
+pub(crate) mod setup;
 mod slash;
 #[cfg(test)]
 mod slash_test;
@@ -76,6 +77,7 @@ mod terminal;
 mod terminal_integration;
 #[cfg(test)]
 mod terminal_integration_test;
+mod terminal_responses;
 #[cfg(test)]
 mod terminal_test;
 mod theme;

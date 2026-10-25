@@ -1194,7 +1194,7 @@ mod worker_tests {
 
     #[tokio::test]
     async fn web_tools_follow_search_configuration_and_session_catalog_changes() {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::core::test_support::configured_home();
         let service = Service::new(home.path().into(), home.path().into()).unwrap();
         service.call("agent.initialize", json!({})).await.unwrap();
         {
@@ -1301,7 +1301,7 @@ mod worker_tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::core::test_support::configured_home();
         let service = Service::new(home.path().into(), home.path().into()).unwrap();
         service.call("agent.initialize", json!({})).await.unwrap();
         for (enabled, name, args, expected, is_error) in [
@@ -1428,7 +1428,7 @@ mod worker_tests {
 
     #[tokio::test]
     async fn ui_exit_keeps_the_last_checkpoint_without_saving_unsaved_changes() {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::core::test_support::configured_home();
         let service = Service::new(home.path().into(), home.path().into()).unwrap();
         service.call("agent.initialize", json!({})).await.unwrap();
         let store = {
@@ -1463,7 +1463,7 @@ mod worker_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn exit_deadline_kills_mcp_descendants_even_while_session_lock_is_held() {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::core::test_support::configured_home();
         std::fs::create_dir_all(home.path().join(".config/sparrow")).unwrap();
         let script = r#"
 printf '%s' "$$" > mcp.pid
@@ -1543,7 +1543,7 @@ wait
 
     #[tokio::test]
     async fn ui_disconnect_cancels_pending_request_and_bounds_cleanup_without_saving() {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::core::test_support::configured_home();
         let service = Service::new(home.path().into(), home.path().into()).unwrap();
         service.call("agent.initialize", json!({})).await.unwrap();
 

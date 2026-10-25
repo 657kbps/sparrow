@@ -657,18 +657,38 @@ pub async fn reload(home: &Path) -> Result<(Config, Models)> {
 
 async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
     let directory = home.join(".config/sparrow");
-    if !reload {
-        let mut builder = tokio::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.create(&directory).await?;
+    let models_path = directory.join("models.json");
+    // Provider configuration is explicit product state, not a bundled example.
+    // Check it before creating even config.json so failed initialization is read-only.
+    let bytes = match tokio::fs::read(&models_path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!(
+                "Missing model configuration in {}. Run sparrow in an interactive terminal to complete setup, or create models.json manually",
+                models_path.display()
+            );
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let overrides: Value = decode_document(&models_path, &bytes)?;
+    if let Some(pending) = overrides.get("setupPendingProvider") {
+        let completed = pending
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .is_some_and(|name| {
+                overrides["providers"][name]["models"]
+                    .as_array()
+                    .is_some_and(|models| !models.is_empty())
+            });
+        ensure!(
+            completed,
+            "Provider setup is incomplete. Open {} and complete the provider's models array before starting a session",
+            models_path.display()
+        );
     }
-    let mut config: Config =
-        document(&directory.join("config.json"), &Config::default(), !reload).await?;
-    let defaults: Value = serde_json::from_str(include_str!("../../assets/models.example.json"))?;
-    let overrides: Value = document(&directory.join("models.json"), &defaults, !reload).await?;
     let models = catalog_models(home, &overrides)?;
+    let config_path = directory.join("config.json");
+    let mut config: Config = document(&config_path, &Config::default(), false).await?;
     ensure!(
         (1..=600_000).contains(&config.agent.request_timeout_ms),
         "Invalid requestTimeoutMs"
@@ -705,6 +725,20 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
     if let Some(search) = &config.search {
         search.validate()?;
     }
+    // A completed manual setup chooses the user's first model, even when its
+    // provider overlays a built-in catalog. Do not pick an inherited model or
+    // overwrite a user's existing global selection.
+    if !tokio::fs::try_exists(&config_path).await?
+        && let Some(name) = overrides
+            .get("setupPendingProvider")
+            .and_then(Value::as_str)
+    {
+        let id = overrides["providers"][name]["models"][0]["id"]
+            .as_str()
+            .context("Pending setup model is missing an ID")?;
+        let selected = models.select(&config, name, id, None)?;
+        config.default_model = format_model_reference(name, id, Some(&selected.thinking));
+    }
     // Resolve references consistently at startup and reload, without rewriting
     // files. Otherwise a successful reload could leave the next resume unusable.
     // Malformed documents, syntax and limits still fail rather than falling back.
@@ -732,6 +766,16 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
             };
         }
     }
+    if !reload && !tokio::fs::try_exists(&config_path).await? {
+        // A manually supplied models.json may omit global settings. Persist the
+        // resolved default rather than a reference to an unrelated provider.
+        let mut builder = tokio::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&directory).await?;
+        let _: Config = document(&config_path, &config, true).await?;
+    }
     Ok((config, models))
 }
 pub(crate) fn catalog_models(home: &Path, overrides: &Value) -> Result<Models> {
@@ -740,36 +784,7 @@ pub(crate) fn catalog_models(home: &Path, overrides: &Value) -> Result<Models> {
         if provider.api == "openai-codex-responses" && provider.auth_path.is_none() {
             provider.auth_path = Some(super::auth::path(home));
         }
-        ensure!(
-            provider.rig_provider.as_deref().is_none_or(|kind| [
-                "openai",
-                "deepseek",
-                "xiaomimimo",
-                "chatgpt"
-            ]
-            .contains(&kind)),
-            "Unsupported Rig provider"
-        );
-        ensure!(
-            provider.rig_provider.as_deref() != Some("chatgpt")
-                || provider.api == "openai-codex-responses",
-            "ChatGPT requires openai-codex-responses"
-        );
-        ensure!(
-            provider.api != "openai-codex-responses"
-                || provider
-                    .rig_provider
-                    .as_deref()
-                    .is_none_or(|kind| kind == "chatgpt"),
-            "Subscription API requires Rig ChatGPT"
-        );
-        ensure!(
-            !matches!(
-                provider.rig_provider.as_deref(),
-                Some("deepseek" | "xiaomimimo")
-            ) || provider.api == "openai-completions",
-            "Selected Rig provider requires openai-completions"
-        );
+        super::provider_registry::validate(provider.rig_provider.as_deref(), &provider.api)?;
         ensure!(
             provider
                 .auth_path
@@ -822,7 +837,11 @@ async fn document<T: serde::de::DeserializeOwned + Serialize>(
         }
         Err(e) => return Err(e.into()),
     };
-    let value: Value = serde_json::from_slice(&bytes)
+    decode_document(path, &bytes)
+}
+
+fn decode_document<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
+    let value: Value = serde_json::from_slice(bytes)
         .with_context(|| format!("Invalid JSON in {}", path.display()))?;
     ensure!(
         value.is_object(),
@@ -837,6 +856,152 @@ async fn document<T: serde::de::DeserializeOwned + Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_manual_setup_never_falls_back_to_builtin_codex() {
+        let home = super::super::test_support::configured_home();
+        let path = home.path().join(".config/sparrow/models.json");
+        let original: Value =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        let mut pending = json!({
+            "setupPendingProvider": "z-custom",
+            "providers": {"z-custom": original["providers"]["deepseek"].clone()}
+        });
+        pending["providers"]["z-custom"]["models"] = json!([]);
+        tokio::fs::write(&path, serde_json::to_vec(&pending).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            load(home.path())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("setup is incomplete")
+        );
+        assert!(reload(home.path()).await.is_err());
+        assert!(!home.path().join(".config/sparrow/config.json").exists());
+        pending["providers"]["z-custom"]["models"] =
+            original["providers"]["deepseek"]["models"].clone();
+        let bytes = serde_json::to_vec(&pending).unwrap();
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let (config, _) = load(home.path()).await.unwrap();
+        assert!(config.default_model.starts_with("z-custom/"));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn completed_manual_codex_overlay_selects_user_model_not_inherited_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(".config/sparrow");
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let mut provider = super::super::model_catalog::builtin();
+        provider.models.truncate(1);
+        provider.models[0].id = "my-custom-model".into();
+        let name = super::super::auth::PROVIDER;
+        let document = json!({"setupPendingProvider": name, "providers": {name: provider}});
+        tokio::fs::write(
+            directory.join("models.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .await
+        .unwrap();
+        let (config, _) = load(home.path()).await.unwrap();
+        assert!(
+            config
+                .default_model
+                .starts_with(&format!("{name}/my-custom-model/"))
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_models_requires_setup_without_creating_or_rewriting_configuration() {
+        let home = tempfile::tempdir().unwrap();
+        for result in [load(home.path()).await, reload(home.path()).await] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("Missing model configuration"), "{error}");
+            assert!(error.contains("complete setup"), "{error}");
+            assert!(!home.path().join(".config").exists());
+        }
+
+        let directory = home.path().join(".config/sparrow");
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        let bytes = br#"{ "permission": {"*":"deny"}, "defaultModel":"custom/model/off" }"#;
+        tokio::fs::write(directory.join("config.json"), bytes)
+            .await
+            .unwrap();
+        for result in [load(home.path()).await, reload(home.path()).await] {
+            assert!(result.unwrap_err().to_string().contains("complete setup"));
+            assert_eq!(
+                tokio::fs::read(directory.join("config.json"))
+                    .await
+                    .unwrap(),
+                bytes
+            );
+            assert!(!directory.join("models.json").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_or_malformed_models_never_fall_back_to_an_example() {
+        let home = super::super::test_support::configured_home();
+        load(home.path()).await.unwrap();
+        let directory = home.path().join(".config/sparrow");
+        let config = tokio::fs::read(directory.join("config.json"))
+            .await
+            .unwrap();
+        tokio::fs::remove_file(directory.join("models.json"))
+            .await
+            .unwrap();
+        assert!(load(home.path()).await.is_err());
+        assert!(reload(home.path()).await.is_err());
+        assert!(!directory.join("models.json").exists());
+        tokio::fs::write(directory.join("models.json"), b"{")
+            .await
+            .unwrap();
+        assert!(load(home.path()).await.is_err());
+        assert!(reload(home.path()).await.is_err());
+        assert_eq!(
+            tokio::fs::read(directory.join("models.json"))
+                .await
+                .unwrap(),
+            b"{"
+        );
+        assert_eq!(
+            tokio::fs::read(directory.join("config.json"))
+                .await
+                .unwrap(),
+            config
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_global_config_uses_the_explicit_catalog_and_reload_stays_read_only() {
+        let home = super::super::test_support::configured_home();
+        let directory = home.path().join(".config/sparrow");
+        let models_bytes = serde_json::to_vec(&responses_models()).unwrap();
+        tokio::fs::write(directory.join("models.json"), &models_bytes)
+            .await
+            .unwrap();
+        let (reloaded, _) = reload(home.path()).await.unwrap();
+        assert_eq!(reloaded.default_model, "openai-responses/gpt-5/minimal");
+        assert!(!directory.join("config.json").exists());
+        let (loaded, models) = load(home.path()).await.unwrap();
+        assert!(!models.providers.contains_key("deepseek"));
+        let persisted: Config = serde_json::from_slice(
+            &tokio::fs::read(directory.join("config.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(loaded.default_model, reloaded.default_model);
+        assert_eq!(persisted.default_model, loaded.default_model);
+        assert_eq!(
+            tokio::fs::read(directory.join("models.json"))
+                .await
+                .unwrap(),
+            models_bytes
+        );
+    }
 
     fn responses_models() -> Value {
         json!({
@@ -877,7 +1042,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unsupported_or_conflicting_rig_dialects_without_rewriting() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let file = home.path().join(".config/sparrow/models.json");
         for (kind, api) in [
@@ -885,12 +1050,38 @@ mod tests {
             ("chatgpt", "openai-completions"),
             ("deepseek", "openai-responses"),
             ("openai", "openai-codex-responses"),
+            ("anthropic", "openai-completions"),
+            ("gemini", "openai-completions"),
         ] {
             let bytes = serde_json::to_vec(&serde_json::json!({"providers":{"example":{"rigProvider":kind,"api":api,"baseUrl":"http://localhost/v1","models":[]}}})).unwrap();
             tokio::fs::write(&file, &bytes).await.unwrap();
             assert!(load(home.path()).await.is_err());
             assert_eq!(tokio::fs::read(&file).await.unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn accepts_registered_sdk_openai_dialect() {
+        let home = tempfile::tempdir().unwrap();
+        let overrides = json!({
+            "providers": {
+                "groq-provider": {
+                    "rigProvider": "groq",
+                    "api": "openai-completions",
+                    "baseUrl": "https://api.groq.com/openai/v1",
+                    "apiKey": "$GROQ_API_KEY",
+                    "models": [{
+                        "id": "llama-3.3-70b",
+                        "name": "Llama 3.3 70B",
+                        "reasoning": false,
+                        "contextWindow": 128000,
+                        "maxTokens": 8192
+                    }]
+                }
+            }
+        });
+        let models = catalog_models(home.path(), &overrides).unwrap();
+        assert!(models.providers.contains_key("groq-provider"));
     }
 
     #[test]
@@ -902,8 +1093,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn creates_templates_and_validates_selection() {
-        let home = tempfile::tempdir().unwrap();
+    async fn loads_explicit_models_and_validates_selection() {
+        let home = super::super::test_support::configured_home();
         let (config, models) = load(home.path()).await.unwrap();
         assert_eq!(
             models
@@ -957,7 +1148,7 @@ mod tests {
     }
     #[tokio::test]
     async fn gpt5_template_selects_and_encodes_only_supported_reasoning_efforts() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         tokio::fs::write(
             home.path().join(".config/sparrow/models.json"),
@@ -999,7 +1190,7 @@ mod tests {
     }
     #[tokio::test]
     async fn reads_configuration_directly_without_rewriting_existing_files() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
         let bytes = br#"{ "agent": {"requestTimeoutMs": 1000}, "permissionTimeoutMs": 75 }"#;
@@ -1027,7 +1218,7 @@ mod tests {
     }
     #[tokio::test]
     async fn unknown_configuration_fields_are_ignored_without_rewriting() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
         let bytes = serde_json::to_vec(&json!({
@@ -1059,7 +1250,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_model_fields_are_ignored_without_rewriting() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/models.json");
         let mut document = responses_models();
@@ -1100,7 +1291,7 @@ mod tests {
 
     #[tokio::test]
     async fn auxiliary_selection_is_optional_strict_and_independent_of_main_thinking() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         let (mut config, mut models) = load(home.path()).await.unwrap();
         config.default_model = "deepseek/deepseek-flash/high".into();
         config
@@ -1169,7 +1360,7 @@ mod tests {
 
     #[tokio::test]
     async fn subagent_selection_is_optional_strict_and_independent_of_main_thinking() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         let (mut config, mut models) = load(home.path()).await.unwrap();
         config.default_model = "deepseek/deepseek-flash/high".into();
         config
@@ -1225,7 +1416,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_subagent_model_is_optional_and_validated_on_load_and_reload() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
         for (value, expected) in [
@@ -1401,7 +1592,7 @@ mod tests {
 
     #[tokio::test]
     async fn optional_effort_suffix_load_and_reload_preserve_values_and_normalize_labels_off() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let directory = home.path().join(".config/sparrow");
         let path = directory.join("config.json");
@@ -1479,7 +1670,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_optional_references_are_disabled_or_fall_back_off_without_rewriting() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
         for field in ["auxiliaryModel", "defaultSubagentModel"] {
@@ -1522,7 +1713,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_optional_thinking_on_non_reasoning_models_falls_back_off_without_rewriting() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         let (_, mut models) = load(home.path()).await.unwrap();
         models.providers.get_mut("deepseek").unwrap().models[0].reasoning = false;
         let models_path = home.path().join(".config/sparrow/models.json");
@@ -1555,7 +1746,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_provider_apis_fail_load_and_reload() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/models.json");
         for api in ["unknown", "unsupported"] {
@@ -1582,7 +1773,7 @@ mod tests {
     }
     #[tokio::test]
     async fn responses_configuration_merges_capabilities_and_validates_image_limits() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/models.json");
         tokio::fs::write(&path, serde_json::to_vec(&responses_models()).unwrap())
@@ -1650,7 +1841,7 @@ mod tests {
 
     #[tokio::test]
     async fn image_switch_is_validated_at_load_and_reload() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
         let valid = json!({"images":{"autoResize":false}});
@@ -1673,7 +1864,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_configuration_is_optional_validated_and_not_rewritten() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         let (config, _) = load(home.path()).await.unwrap();
         assert!(config.search.is_none());
         let path = home.path().join(".config/sparrow/config.json");
@@ -1856,7 +2047,7 @@ mod tests {
 
     #[tokio::test]
     async fn bracketed_model_identities_load_reload_without_rewriting_documents() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let directory = home.path().join(".config/sparrow");
         let models_bytes = serde_json::to_vec(&json!({"providers":{
@@ -1948,7 +2139,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_merged_reference_serialization_omits_old_fields() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         let (config, _) = load(home.path()).await.unwrap();
         let serialized = serde_json::to_value(&config).unwrap();
         assert!(serialized.get("defaultProvider").is_none());
@@ -1962,7 +2153,7 @@ mod tests {
 
     #[tokio::test]
     async fn escaped_slash_model_references_load_reload_and_round_trip() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let models_path = home.path().join(".config/sparrow/models.json");
         let config_path = home.path().join(".config/sparrow/config.json");
@@ -2024,7 +2215,7 @@ mod tests {
 
     #[tokio::test]
     async fn slash_provider_references_load_reload_and_normalize_scoped_defaults() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let directory = home.path().join(".config/sparrow");
         let mut provider = responses_models()["providers"]["openai-responses"].clone();
@@ -2081,7 +2272,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_bracket_references_and_default_model_rejected() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let path = home.path().join(".config/sparrow/config.json");
 
@@ -2138,7 +2329,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_thinking_levels_canonical_selection_and_validation() {
-        let home = tempfile::tempdir().unwrap();
+        let home = super::super::test_support::configured_home();
         load(home.path()).await.unwrap();
         let config_path = home.path().join(".config/sparrow/config.json");
 

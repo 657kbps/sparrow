@@ -82,8 +82,22 @@ async fn wait_idle(service: &Service) {
     .unwrap();
 }
 #[tokio::test]
-async fn lazy_credentials_and_session_lifecycle() {
+async fn initialization_requires_explicit_models_without_installing_examples() {
     let home = tempfile::tempdir().unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    let error = match service.call("agent.initialize", json!({})).await {
+        Err(error) => error,
+        Ok(_) => panic!("initialization must require model configuration"),
+    };
+    assert!(error.to_string().contains("complete setup"), "{error:#}");
+    assert!(!home.path().join(".config/sparrow").exists());
+    assert!(service.state().await.is_err());
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lazy_credentials_and_session_lifecycle() {
+    let home = super::test_support::configured_home();
     let (_, mut models) = super::config::load(home.path()).await.unwrap();
     for provider in models
         .providers
@@ -135,7 +149,7 @@ async fn lazy_credentials_and_session_lifecycle() {
 }
 #[tokio::test]
 async fn deleting_sessions_removes_snapshots_and_replaces_the_active_one() {
-    let home = tempfile::tempdir().unwrap();
+    let home = super::test_support::configured_home();
     let (_, mut models) = super::config::load(home.path()).await.unwrap();
     for provider in models
         .providers

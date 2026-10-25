@@ -15,7 +15,7 @@ async fn responses_tool_loop_resizes_new_images_and_never_executes_incomplete_ca
         (false, true, true),
         (true, true, true),
     ] {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::core::test_support::configured_home();
         config::load(home.path()).await.unwrap();
         let mut image = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(80, 40)

@@ -6,7 +6,7 @@ Sparrow — a terminal-native AI coding assistant in Rust.
 
 - Single binary: core engine, TUI (Ratatui + Crossterm), and optional ACP v1 stdio adapter (official agent-client-protocol SDK) run in one Tokio process. Core operations and events are transport-independent; TUI stays in-process. Axum is only a test dependency.
 - Model protocols and agent decisions: Rig Core/Agent 0.44.0 with rig-reqwest; ChatGPT OAuth via Rig Authenticator. Sparrow retains product lifecycle and tool coordination. MCP via rmcp.
-- Config templates in `assets/` are embedded at build time; update them alongside the code that reads them.
+- Runtime assets in `assets/` (including the built-in model catalog and prompts) are embedded at build time; update them alongside the code that reads them. `config.example.json` and `models.example.json` are manual examples only, not runtime defaults. Fixed test configuration lives in `tests/fixtures/`.
 
 ## Conventions
 

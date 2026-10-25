@@ -9,7 +9,7 @@ use rig_core::{
         AssistantContent, AssistantMessage, Message as RigMessage, ToolFunction, ToolName,
         UserContent,
     },
-    providers::{chatgpt, openai::OpenAIConfig},
+    providers::openai::OpenAIConfig,
     streaming::{Item, StreamEvent as RigEvent},
 };
 use std::collections::HashMap;
@@ -207,29 +207,34 @@ async fn client(
 ) -> Result<(OpenAIConfig, String)> {
     let mut identity = super::super::config::credential(provider.api_key.as_deref())?;
     let key = identity.clone().unwrap_or_default();
-    let dialect = provider.rig_provider.as_deref().unwrap_or(match name {
-        "deepseek" => "deepseek",
-        "xiaomi" | "xiaomimimo" => "xiaomimimo",
-        _ => "openai",
-    });
-    let config = if provider.api == "openai-codex-responses" {
-        OpenAIConfig::with_key(&chatgpt::DIALECT, key)
+    let dialect = if let Some(kind) = provider.rig_provider.as_deref() {
+        kind
+    } else if provider.api == "openai-codex-responses" {
+        "chatgpt"
     } else {
-        match dialect {
-            "deepseek" => OpenAIConfig::with_key(&rig_core::providers::openai::wire::DEEPSEEK, key),
-            "xiaomimimo" => {
-                OpenAIConfig::with_key(&rig_core::providers::openai::wire::XIAOMIMIMO, key)
-            }
-            _ => OpenAIConfig::new(key),
+        match name {
+            "deepseek" => "deepseek",
+            "xiaomi" | "xiaomimimo" => "xiaomimimo",
+            _ => "openai",
         }
     };
-    let mut config = config.with_base_url(&provider.base_url).with_route(
-        if provider.api == "openai-completions" {
+    let config = super::super::provider_registry::config(dialect, &key)?;
+    let mut config = config.with_base_url(&provider.base_url);
+    // Some dialects (Copilot) choose Chat vs Responses from the model ID.
+    // Preserve that SDK default for their completions preset instead of forcing
+    // every discovered model onto Chat; an explicit Responses selection wins.
+    let model_routing = config
+        .dialect
+        .quirks
+        .hooks
+        .is_some_and(|hooks| hooks.model_route.is_some());
+    if !model_routing || provider.api != "openai-completions" {
+        config = config.with_route(if provider.api == "openai-completions" {
             rig_core::providers::openai::Route::Chat
         } else {
             rig_core::providers::openai::Route::Responses
-        },
-    );
+        });
+    }
     if provider.api == "openai-codex-responses" && provider.api_key.is_none() {
         let credential = super::super::auth::resolve(
             client,
@@ -432,3 +437,39 @@ impl std::fmt::Display for NetworkFailure {
     }
 }
 impl std::error::Error for NetworkFailure {}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use rig_core::providers::openai::Route;
+
+    #[tokio::test]
+    async fn registry_client_preserves_model_routing_and_explicit_routes() {
+        let http = reqwest::Client::new();
+        for (kind, api, route) in [
+            ("copilot", "openai-completions", None),
+            ("copilot", "openai-responses", Some(Route::Responses)),
+            ("openai", "openai-completions", Some(Route::Chat)),
+            ("groq", "openai-completions", Some(Route::Chat)),
+            ("xai", "openai-responses", Some(Route::Responses)),
+        ] {
+            let provider = Provider {
+                rig_provider: Some(kind.into()),
+                api: api.into(),
+                base_url: "https://example.com/prefix".into(),
+                api_key: Some("test-key".into()),
+                auth_path: None,
+                models: vec![],
+            };
+            let (config, _) = client(&http, &provider, "custom-label").await.unwrap();
+            assert_eq!(config.dialect.name, kind);
+            assert_eq!(config.base_url, provider.base_url);
+            assert_eq!(config.route, route);
+            if kind == "copilot" {
+                let route = config.dialect.quirks.hooks.unwrap().model_route.unwrap();
+                assert_eq!(route("gpt-4o"), Route::Chat);
+                assert_eq!(route("gpt-5.3-codex"), Route::Responses);
+            }
+        }
+    }
+}

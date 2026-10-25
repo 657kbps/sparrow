@@ -273,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn session_grants_are_recorded_before_the_confirmation_waiter_resumes() {
         for request_only in [false, true] {
-            let root = tempfile::tempdir().unwrap();
+            let root = crate::core::test_support::configured_home();
             let service = Service::new(root.path().into(), root.path().into()).unwrap();
             service
                 .call("agent.initialize", json!({"resume":false}))
@@ -339,7 +339,7 @@ mod tests {
 
     #[tokio::test]
     async fn interrupted_confirmations_do_not_create_session_grants() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::core::test_support::configured_home();
         let service = Service::new(root.path().into(), root.path().into()).unwrap();
         service
             .call("agent.initialize", json!({"resume":false}))
@@ -388,7 +388,7 @@ mod tests {
             ("deny", false),
             ("allow_session", true),
         ] {
-            let root = tempfile::tempdir().unwrap();
+            let root = crate::core::test_support::configured_home();
             let service = Service::new(root.path().into(), root.path().into()).unwrap();
             service
                 .call("agent.initialize", json!({"resume":false}))
@@ -441,7 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn timed_out_confirmation_clears_request_without_granting_rules() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::core::test_support::configured_home();
         let service = Service::new(root.path().into(), root.path().into()).unwrap();
         service.call("agent.initialize", json!({})).await.unwrap();
         service

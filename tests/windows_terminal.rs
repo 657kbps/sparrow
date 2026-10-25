@@ -428,12 +428,12 @@ fn exercise(osc: bool) {
 
     std::fs::write(
         config_dir.join("config.json"),
-        include_bytes!("../assets/config.example.json"),
+        include_bytes!("fixtures/config.json"),
     )
     .expect("write default config.json");
     std::fs::write(
         config_dir.join("models.json"),
-        include_bytes!("../assets/models.example.json"),
+        include_bytes!("fixtures/models.json"),
     )
     .expect("write default models.json");
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::test_support::configured_home;
 use rig_core::{
     completion::{CompletionResponse, FinishReason as RigFinish},
     message::{AssistantContent, ToolFunction, ToolName},
@@ -49,7 +50,7 @@ fn partial_arguments_never_execute() {
 #[tokio::test]
 async fn summaries_preserve_the_selected_thinking_level() {
     use crate::core::config;
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (config, models) = config::load(home.path()).await.unwrap();
     let mut selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
@@ -75,7 +76,7 @@ async fn summaries_preserve_the_selected_thinking_level() {
 
 #[tokio::test]
 async fn thinking_display_labels_never_change_foreground_or_summary_effort() {
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();
     let mut selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
@@ -104,7 +105,7 @@ async fn thinking_display_labels_never_change_foreground_or_summary_effort() {
 
 #[tokio::test]
 async fn input_recovery_removes_call_result_groups_and_never_the_current_task() {
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();
     let selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
@@ -146,7 +147,7 @@ async fn input_recovery_removes_call_result_groups_and_never_the_current_task() 
 
 #[tokio::test]
 async fn covered_input_mutations_and_account_changes_invalidate_measurement() {
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();
     let selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
@@ -186,7 +187,7 @@ async fn covered_input_mutations_and_account_changes_invalidate_measurement() {
 #[tokio::test]
 async fn summary_output_ceiling_reserves_context_slack_and_respects_the_model_limit() {
     use crate::core::config;
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (config, models) = config::load(home.path()).await.unwrap();
     let mut selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
@@ -220,7 +221,7 @@ async fn summary_output_ceiling_reserves_context_slack_and_respects_the_model_li
 async fn encrypted_reasoning_survives_save_and_is_isolated_by_model_and_provider() {
     use crate::core::{config, session::Store};
     use std::sync::Arc;
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (_, models) = config::load(home.path()).await.unwrap();
     let mut selection = models
         .select(
@@ -365,7 +366,7 @@ fn rig_rejects_calls_outside_the_actual_advertised_directory() {
 #[tokio::test]
 async fn thinking_level_changes_keep_the_measured_context_calibration() {
     use crate::core::config;
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (_, models) = config::load(home.path()).await.unwrap();
     let config = config::Config::default();
     let low = models
@@ -402,7 +403,7 @@ async fn thinking_level_changes_keep_the_measured_context_calibration() {
 #[tokio::test]
 async fn context_usage_anchors_to_server_total_not_encrypted_replay_bytes() {
     use crate::core::config;
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (config, models) = config::load(home.path()).await.unwrap();
     let selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
@@ -464,7 +465,7 @@ async fn context_usage_anchors_to_server_total_not_encrypted_replay_bytes() {
 #[tokio::test]
 async fn context_usage_counts_unmeasured_tail_and_does_not_cross_compaction() {
     use crate::core::config;
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (config, models) = config::load(home.path()).await.unwrap();
     let selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
@@ -564,7 +565,7 @@ fn fold_only_thinking_records_no_thinking_clock() {
 
 #[tokio::test]
 async fn system_prompt_environment_survives_instruction_updates_and_projection() {
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();
     let selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
@@ -601,7 +602,7 @@ async fn system_prompt_environment_survives_instruction_updates_and_projection()
 
 #[tokio::test]
 async fn system_prompt_and_projection_include_subagent_delegation_guidelines() {
-    let home = tempfile::tempdir().unwrap();
+    let home = configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();
     let selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];

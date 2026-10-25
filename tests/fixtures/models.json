@@ -1,0 +1,22 @@
+{
+  "providers": {
+    "deepseek": {
+      "rigProvider": "deepseek",
+      "api": "openai-completions",
+      "baseUrl": "https://api.deepseek.com",
+      "apiKey": "$SPARROW_API_KEY",
+      "models": [
+        {
+          "id": "deepseek-flash",
+          "name": "deepseek-flash",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 384000,
+          "effectiveContextWindowPercent": 95,
+          "autoCompactTokenLimit": null,
+          "maxTokens": 384000
+        }
+      ]
+    }
+  }
+}

@@ -10,7 +10,7 @@ use std::path::Path;
 
 fn fixture() -> Session {
     let models: Models =
-        serde_json::from_str(include_str!("../../../../assets/models.example.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../tests/fixtures/models.json")).unwrap();
     Session::new(
         Path::new("/test"),
         &models.default_selection(&Config::default()).unwrap(),
@@ -627,7 +627,7 @@ fn foreground_projection_is_identical_after_storage_round_trip() {
     session.messages.push(message);
     let (_, restored) = round_trip(&session);
     let models: Models =
-        serde_json::from_str(include_str!("../../../../assets/models.example.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../tests/fixtures/models.json")).unwrap();
     let selection = models.default_selection(&Config::default()).unwrap();
     let provider = &models.providers[&selection.provider];
     let before = model::request(&session, &selection, provider);

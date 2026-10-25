@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit() {
     for mode in ["approve", "deny", "repeat"] {
         let correction_turn = if mode == "repeat" { 6 } else { 2 };
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::core::test_support::configured_home();
         config::load(home.path()).await.unwrap();
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let calls = Arc::new(Mutex::new(Vec::<Value>::new()));

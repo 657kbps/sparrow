@@ -36,8 +36,7 @@ use job_control::JobControl;
 mod output;
 use output::Terminal as UiTerminal;
 
-#[path = "terminal_responses.rs"]
-mod responses;
+use super::terminal_responses as responses;
 use responses::{ColorResponses, Input};
 
 #[cfg(all(test, unix))]

@@ -3,7 +3,7 @@ use serde_json::json;
 
 #[tokio::test]
 async fn automatic_noops_leave_session_and_revision_unchanged() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::core::test_support::configured_home();
     let service = Service::new(root.path().into(), root.path().into()).unwrap();
     service.call("agent.initialize", json!({})).await.unwrap();
     let (mut selection, provider, mut config, before) = {
@@ -41,7 +41,7 @@ async fn automatic_noops_leave_session_and_revision_unchanged() {
 
 #[tokio::test]
 async fn manual_compaction_bypasses_disabled_setting_but_requires_a_cut() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::core::test_support::configured_home();
     let service = Service::new(root.path().into(), root.path().into()).unwrap();
     service.call("agent.initialize", json!({})).await.unwrap();
     let (selection, provider, mut config) = {

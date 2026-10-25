@@ -194,7 +194,7 @@ fn startup_uses_scope_order_and_saved_default_but_reload_keeps_live_selection() 
 #[tokio::test]
 async fn service_cycles_only_scoped_models_in_order_and_reload_keeps_live_selection() {
     use crate::core::Service;
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::core::test_support::configured_home();
     super::super::config::load(home.path()).await.unwrap();
     let directory = home.path().join(".config/sparrow");
     let mut config = cfg_with_levels(
@@ -279,7 +279,7 @@ async fn service_exposes_the_last_usable_cache_rate_and_restores_it_from_session
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::core::test_support::configured_home();
     super::super::config::load(home.path()).await.unwrap();
     let directory = home.path().join(".config/sparrow");
     let config = cfg(&["a/gpt-5"]);
@@ -341,7 +341,7 @@ async fn service_exposes_the_last_usable_cache_rate_and_restores_it_from_session
 }
 #[tokio::test]
 async fn scoped_startup_and_reload_do_not_rewrite_user_files_and_reject_invalid_types() {
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::core::test_support::configured_home();
     super::super::config::load(home.path()).await.unwrap();
     let path = home.path().join(".config/sparrow/config.json");
     let bytes = br#"{"enabledModels":["openai-codex/gpt-5.3-codex-spark"],"defaultThinkingLevels":{"openai-codex/gpt-5.3-codex-spark":"high"}}"#;

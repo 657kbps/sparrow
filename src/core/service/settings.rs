@@ -325,7 +325,7 @@ mod tests {
         use crate::core::auth;
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::core::test_support::configured_home();
         config::load(home.path()).await.unwrap();
         tokio::fs::write(
             home.path().join(".config/sparrow/models.json"),

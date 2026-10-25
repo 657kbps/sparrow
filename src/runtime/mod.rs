@@ -1,5 +1,8 @@
 mod login;
 mod options;
+mod setup;
+mod setup_config;
+mod setup_presets;
 pub(crate) mod signals;
 mod worker;
 use crate::{
@@ -14,18 +17,58 @@ pub(crate) use worker::run_worker;
 
 pub(crate) async fn run() -> Result<()> {
     let options = Options::try_parse()?;
-    if options.acp {
-        return crate::acp::run(config::home()?).await;
-    }
-    // Tools run in their own sessions and will not receive the terminal's
-    // SIGHUP. Intercept it (and external termination) before any can start.
+    let home = config::home()?;
+    // Subscribe before filesystem I/O: configuration reads can block (for
+    // example on a FIFO or disconnected mount), just like service initialization.
     let mut signals = signals::ShutdownSignals::new()?;
-    let service = Service::new(config::home()?, std::env::current_dir()?)?;
+    let (needs_setup, pending) = tokio::select! {
+        biased;
+        _ = signals.recv() => return Ok(()),
+        result = async {
+            let needed = setup_config::needed(&home).await?;
+            let pending = setup_config::pending_manual(&home).await?;
+            Ok::<_, anyhow::Error>((needed, pending))
+        } => result?,
+    };
+    if let Some(provider) = pending {
+        anyhow::bail!(
+            "Provider {provider:?} needs model configuration. Open {}, complete providers[{provider:?}].models, then restart Sparrow",
+            home.join(".config/sparrow/models.json").display()
+        );
+    }
+    if options.acp {
+        anyhow::ensure!(
+            !needs_setup,
+            "Sparrow is not configured. Run sparrow in an interactive terminal first, or create ~/.config/sparrow/models.json before using --acp"
+        );
+        return crate::acp::run(home).await;
+    }
+    if needs_setup {
+        let outcome = tokio::select! {
+            biased;
+            _ = signals.recv() => setup::Outcome::Cancelled,
+            result = setup::run(&home) => result?,
+        };
+        match outcome {
+            setup::Outcome::Ready => {}
+            setup::Outcome::Cancelled => return Ok(()),
+            setup::Outcome::Manual { path, provider } => {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Provider settings saved. Open {} and complete providers[{provider:?}].models.\nAdd a model object such as:\n  {{\"id\":\"YOUR_MODEL_ID\",\"name\":\"YOUR_MODEL_ID\",\"reasoning\":false,\"contextWindow\":32768,\"maxTokens\":4096}}\nAdjust the token limits and reasoning flag for your model.\nRestart Sparrow after editing; no session has been started.",
+                    path.display()
+                );
+                return Ok(());
+            }
+        }
+    }
+    let service = Service::new(home, std::env::current_dir()?)?;
     let initialized = tokio::select! {
         biased;
         _ = signals.recv() => None,
         result = service.execute(Operation::Initialize {
-            resume: options.resume_session(),
+            resume: !needs_setup && options.resume_session(),
         }) => Some(result),
     };
     let initial = match initialized {

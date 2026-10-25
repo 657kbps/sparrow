@@ -1462,6 +1462,7 @@ fn is_missing_file(error: &anyhow::Error) -> bool {
 mod tests {
     use super::*;
     use crate::core::config;
+    use crate::core::test_support::configured_home;
 
     #[test]
     fn shell_tool_titles_use_the_command() {
@@ -1542,7 +1543,7 @@ mod tests {
     #[tokio::test]
     async fn cache_rate_keeps_the_latest_usable_assistant_usage_and_survives_persistence() {
         use crate::core::model::Usage;
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let mut session = Session::new(
             home.path(),
@@ -1744,7 +1745,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn abandoned_store_writers_cannot_overwrite_newer_snapshots_or_latest_pointers() {
         for pointer in [false, true] {
-            let home = tempfile::tempdir().unwrap();
+            let home = configured_home();
             let (store, mut older) = store_fixture(home.path()).await;
             older
                 .messages
@@ -1787,7 +1788,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn title_update_reads_history_after_an_abandoned_writer_finishes() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (store, mut older) = store_fixture(home.path()).await;
         let mut latest = older.clone();
         latest.id = uuid::Uuid::new_v4().to_string();
@@ -1814,7 +1815,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn exit_cancels_waiting_writers_without_waiting_for_the_order_permit() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (store, mut older) = store_fixture(home.path()).await;
         let shutdown = CancellationToken::new();
         let store = store.with_shutdown(shutdown.clone());
@@ -1985,7 +1986,7 @@ mod tests {
 
     #[tokio::test]
     async fn saves_only_nonempty_sessions_and_skips_corruption() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let mut session = Session::new(
             home.path(),
@@ -2011,7 +2012,7 @@ mod tests {
     }
     #[tokio::test]
     async fn listing_reads_only_the_summary_line() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (store, mut session) = store_fixture(home.path()).await;
         session.messages.push(Message::user("second".into()));
         session.title = Some("summarized".into());
@@ -2029,7 +2030,7 @@ mod tests {
     }
     #[tokio::test]
     async fn a_pointer_without_its_snapshot_has_nothing_to_resume() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (store, session) = store_fixture(home.path()).await;
         // A session stored in a retired format leaves its latest pointer behind.
         tokio::fs::remove_file(store.directory.join(format!("{}.jsonl", session.id)))
@@ -2040,7 +2041,7 @@ mod tests {
     }
     #[tokio::test]
     async fn catalog_summarizes_every_store_from_its_headers() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let selection = models.default_selection(&config).unwrap();
         let first = home.path().join("first");
@@ -2074,7 +2075,7 @@ mod tests {
     }
     #[tokio::test]
     async fn delete_removes_the_snapshot_and_the_matching_latest_pointer() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let selection = models.default_selection(&config).unwrap();
         let store = Store::new(home.path(), home.path());
@@ -2119,7 +2120,7 @@ mod tests {
     }
     #[tokio::test]
     async fn delete_preserves_the_snapshot_when_the_latest_pointer_cannot_be_read() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (store, session) = store_fixture(home.path()).await;
         let snapshot = store.directory.join(format!("{}.jsonl", session.id));
         let before = tokio::fs::read(&snapshot).await.unwrap();
@@ -2145,7 +2146,7 @@ mod tests {
     }
     #[tokio::test]
     async fn delete_removes_the_snapshot_when_the_latest_pointer_is_missing() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (store, session) = store_fixture(home.path()).await;
         tokio::fs::remove_file(store.directory.join("latest.json"))
             .await
@@ -2158,7 +2159,7 @@ mod tests {
     }
     #[tokio::test]
     async fn invalid_provider_state_is_rejected_without_overwriting_history() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (store, mut session) = store_fixture(home.path()).await;
         let path = store.directory.join(format!("{}.jsonl", session.id));
         let before = tokio::fs::read(&path).await.unwrap();
@@ -2185,7 +2186,7 @@ mod tests {
 
     #[tokio::test]
     async fn round_trips_messages_summary_and_notices_with_a_summary_header() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let store = Store::new(home.path(), home.path());
         let mut session = Session::new(
@@ -2228,7 +2229,7 @@ mod tests {
 
     #[tokio::test]
     async fn thinking_items_time_thinking_from_the_first_returned_content() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let mut session = Session::new(
             home.path(),
@@ -2283,7 +2284,7 @@ mod tests {
     }
     #[tokio::test]
     async fn context_usage_ignores_retained_pre_compaction_replies_until_successful_new_usage() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let mut session = Session::new(
             home.path(),
@@ -2344,7 +2345,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_both_retired_jsonl_versions_without_listing_or_rewriting_them() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (store, session) = store_fixture(home.path()).await;
         let path = store.directory.join(format!("{}.jsonl", session.id));
         for version in [1, 2] {
@@ -2385,7 +2386,7 @@ mod tests {
     }
     #[tokio::test]
     async fn session_dates_and_order_use_recorded_activity_not_file_mtime_or_reopening() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let selection = models.default_selection(&config).unwrap();
         let store = Store::new(home.path(), home.path());
@@ -2455,7 +2456,7 @@ mod tests {
 
     #[tokio::test]
     async fn listing_and_repairing_interrupted_sessions_do_not_invent_new_activity_times() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let store = Store::new(home.path(), home.path());
         let mut session = Session::new(
@@ -2504,7 +2505,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_keeps_compaction_boundaries_and_notices_attached_to_original_messages() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let store = Store::new(home.path(), home.path());
         let mut session = Session::new(
@@ -2554,7 +2555,7 @@ mod tests {
 
     #[tokio::test]
     async fn repairs_interrupted_tool_calls() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let mut session = Session::new(
             home.path(),
@@ -2614,7 +2615,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_plain_and_canonical_prefixed_stores_share_identity_and_ownership() {
-        let home = tempfile::tempdir().unwrap();
+        let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
         let selection = models.default_selection(&config).unwrap();
         let plain_cwd = home.path();

@@ -4,7 +4,7 @@ use crate::protocol::ItemKind;
 
 fn session() -> Session {
     let models: crate::core::config::Models =
-        serde_json::from_str(include_str!("../../assets/models.example.json")).unwrap();
+        serde_json::from_str(include_str!("../../tests/fixtures/models.json")).unwrap();
     let provider = models.providers["deepseek"].clone();
     let selection = crate::core::config::Selection {
         provider: "deepseek".into(),

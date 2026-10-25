@@ -353,7 +353,7 @@ mod tests {
 
     #[tokio::test]
     async fn stops_when_ui_disconnects_without_exit_command() {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::core::test_support::configured_home();
         let service = Service::new(home.path().to_path_buf(), home.path().to_path_buf()).unwrap();
         service
             .execute(Operation::Initialize { resume: false })

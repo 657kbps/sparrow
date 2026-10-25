@@ -28,6 +28,7 @@ struct CachedStyle {
 /// Color correction/quantization belongs on palette changes, not every frame.
 #[derive(Default)]
 struct ThemeState {
+    initialized: bool,
     palette: Palette,
     #[cfg(windows)]
     console: windows::Probe,
@@ -74,8 +75,16 @@ pub(super) fn load_user_theme() -> std::io::Result<()> {
     result
 }
 
+/// Seed fallback colors once per process. Setup and the session UI own separate
+/// event streams, but share the terminal palette: a handoff must not discard
+/// colors already learned while waiting for a new round of asynchronous replies.
 pub(super) fn initialize() -> std::io::Result<()> {
     let mut state = STATE.write().expect("theme lock poisoned");
+    if state.initialized {
+        drop(state);
+        return refresh().map(|_| ());
+    }
+    state.initialized = true;
     state.palette = Palette::environment();
     #[cfg(windows)]
     let probe_result = {
