@@ -277,7 +277,10 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
     }
 }
 
-fn jump(app: &mut App, code: KeyCode) -> bool {
+/// Jump through the transcript: `Alt+Down` returns to the bottom, `Alt+Up`
+/// walks back to the previous message. Shared with the activity menu, which
+/// keeps every other key for its own lists.
+pub(super) fn jump(app: &mut App, code: KeyCode) -> bool {
     match code {
         KeyCode::Down => {
             app.scroll_from_bottom = 0;

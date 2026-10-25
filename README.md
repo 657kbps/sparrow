@@ -700,7 +700,8 @@ hidden and parked in the corner, so terminal input methods do not compose
 pinyin or pop their candidate window over the picker or the input. Closing the picker returns to the main conversation, whose
 draft and scroll position were kept untouched while the child was on screen. Enter on a shell task opens its output in
 the same transcript area (read-only). PageUp/PageDown scrolls the inspected
-conversation/output. While a viewer is shown, the status row under the input
+conversation/output, and Alt+↑ / Alt+↓ jump to the previous message / the bottom
+there as in the main conversation. While a viewer is shown, the status row under the input
 names the task (for example `Reviewer`) where the model and thinking level sit in
 the main conversation.
 

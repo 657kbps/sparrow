@@ -165,6 +165,12 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
     if !app.queue.expanded || app.queue.editing.is_some() {
         return false;
     }
+    // Alt+Up / Alt+Down never move the list selection: they jump through the
+    // transcript the menu is showing (the inspected task, or the main
+    // conversation), exactly like they do with the menu closed.
+    if key.modifiers == KeyModifiers::ALT && super::keyboard::jump(app, key.code) {
+        return true;
+    }
     let ctrl = key.modifiers == KeyModifiers::CONTROL;
     match key.code {
         KeyCode::Esc => app.close_menu(commands),
@@ -618,6 +624,9 @@ mod tests {
             .map(|x| buffer[(x, y)].symbol())
             .collect()
     }
+    fn item(kind: &str, text: &str) -> crate::protocol::ConversationItem {
+        serde_json::from_value(serde_json::json!({"kind":kind,"text":text})).unwrap()
+    }
     fn task(id: &str, kind: &str, status: &str) -> BackgroundTask {
         BackgroundTask {
             id: id.into(),
@@ -744,6 +753,100 @@ mod tests {
             assert_eq!(app.tasks.selected[index], 1);
             assert_eq!(app.scroll_from_bottom, 0);
         }
+    }
+
+    #[test]
+    fn viewer_alt_up_and_down_jump_between_child_messages() {
+        for kind in ["agent", "bash", "pwsh"] {
+            let mut app = render_test::app();
+            app.state.background_tasks = vec![task("viewed", kind, "running")];
+            let (tx, mut rx) = mpsc::channel(8);
+            open_background(&mut app);
+            if kind != "agent" {
+                app.tasks.tab = Tab::Shell;
+            }
+            app.open_task("viewed".into(), &tx);
+            rx.try_recv().unwrap();
+            let mut child = app.state.clone();
+            child.session_id = "viewed".into();
+            child.items = vec![
+                item("user", "first user\nline\nline\nline"),
+                item("assistant", "first reply\n\nline\n\nline\n\nline\n\nline"),
+                item("user", "second user\nline\nline\nline"),
+                item("assistant", "second reply\n\nline\n\nline\n\nline\n\nline"),
+            ];
+            app.update(Update::TaskView {
+                id: "viewed".into(),
+                state: Some(Box::new(child)),
+            });
+            let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+            terminal
+                .draw(|frame| render::render(frame, &mut app))
+                .unwrap();
+            let index = app.tasks.tab.index();
+            let selected = app.tasks.selected[index];
+            // Alt+Up walks the child's own messages, starting from the bottom.
+            let mut scrolls = vec![app.scroll_from_bottom];
+            for _ in 0..6 {
+                keyboard::handle(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), &tx);
+                terminal
+                    .draw(|frame| render::render(frame, &mut app))
+                    .unwrap();
+                scrolls.push(app.scroll_from_bottom);
+            }
+            assert!(scrolls[1] > 0, "{kind}: {scrolls:?}");
+            for pair in scrolls.windows(2) {
+                assert!(pair[1] >= pair[0], "{kind}: {scrolls:?}");
+            }
+            // One landing point per user message and per turn-final agent
+            // message: the two user messages and the last reply.
+            let landed: std::collections::BTreeSet<usize> = scrolls
+                .iter()
+                .copied()
+                .filter(|scroll| *scroll > 0)
+                .collect();
+            assert_eq!(landed.len(), 3, "{kind}: {scrolls:?}");
+            // Alt+Down returns to the bottom from anywhere.
+            keyboard::handle(
+                &mut app,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
+                &tx,
+            );
+            assert_eq!(app.scroll_from_bottom, 0, "{kind}");
+            // The jumps move the transcript only: the menu keeps its own state
+            // and no command reaches the child or the main session.
+            assert_eq!(app.tasks.selected[index], selected, "{kind}");
+            assert!(app.queue.expanded);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn viewer_alt_jump_keys_stay_with_the_main_conversation_without_a_viewer() {
+        let mut app = render_test::app();
+        app.state.items = vec![
+            item("user", "first user\nline\nline\nline"),
+            item("assistant", "first reply\n\nline\n\nline\n\nline\n\nline"),
+        ];
+        app.state.background_tasks = vec![task("agent", "agent", "running")];
+        let (tx, mut rx) = mpsc::channel(8);
+        open_background(&mut app);
+        let index = app.tasks.tab.index();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        keyboard::handle(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), &tx);
+        assert!(app.scroll_from_bottom > 0);
+        assert_eq!(app.tasks.selected[index], 0);
+        keyboard::handle(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
+            &tx,
+        );
+        assert_eq!(app.scroll_from_bottom, 0);
+        assert_eq!(app.tasks.selected[index], 0);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
