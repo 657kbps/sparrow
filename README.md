@@ -516,12 +516,19 @@ rather than silently losing encrypted reasoning.
 # Launch the terminal UI (new session by default)
 sparrow
 
-# Resume the previous session
+# Resume the latest session for this directory
 sparrow --resume
+
+# Resume a specific session
+sparrow --resume <session-id>
 
 # Serve Agent Client Protocol v1 over stdin/stdout
 sparrow --acp
 ```
+
+On exit, Sparrow prints `Resume this session with: sparrow --resume <session-id>`
+in the terminal, using the active session's ID. A new session with no sent
+messages does not print this hint.
 
 ACP clients initialize the connection, create or load a session, and send `session/prompt` requests. Sparrow streams `session/update` notifications and asks clients for tool permissions. Multiple sessions are independent; each session accepts one active turn. The old HTTP `/rpc` endpoint, `--rpc`, and `--port` have been removed. See [ACP integration](docs/acp.md) for capabilities, authentication, extensions, and migration details.
 

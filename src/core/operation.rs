@@ -7,6 +7,7 @@ pub enum Operation {
     Initialize {
         resume: bool,
     },
+    InitializeSession(String),
     State,
     Prompt(String),
     Steer(String),
@@ -51,7 +52,8 @@ impl Operation {
                     return Err(super::InvalidSetting("Invalid selection value").into());
                 }
             }
-            Self::ResumeSession(id)
+            Self::InitializeSession(id)
+            | Self::ResumeSession(id)
             | Self::DeleteSession(id)
             | Self::CancelTask(id)
             | Self::CloseAgent(id)
@@ -101,6 +103,16 @@ mod tests {
             }
             .validate()
             .is_err()
+        );
+        assert!(
+            Operation::InitializeSession("invalid".into())
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Operation::InitializeSession(uuid::Uuid::new_v4().to_string())
+                .validate()
+                .is_ok()
         );
         assert!(Operation::CloseAgent("invalid".into()).validate().is_err());
         assert!(

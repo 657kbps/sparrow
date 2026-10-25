@@ -301,6 +301,9 @@ fn test_shutdown(close_terminal: bool) {
         "Sparrow did not exit within its cleanup deadline",
     );
     let status = status.unwrap();
+    if let Some(master) = &mut master {
+        drain(master, &mut output);
+    }
     let diagnostics = diagnostics(home.path(), &output);
     if close_terminal {
         // PTY I/O may report EIO before the signal future is polled. Either
@@ -314,6 +317,11 @@ fn test_shutdown(close_terminal: bool) {
             status.success(),
             "Sparrow failed on SIGTERM: {status}\n{diagnostics}"
         );
+        let output = String::from_utf8_lossy(&output);
+        let hint = output
+            .find("Resume this session with: sparrow --resume ")
+            .unwrap_or_else(|| panic!("Missing exit hint on SIGTERM: {diagnostics}"));
+        assert!(hint > output.rfind("\x1b[?1049l").unwrap());
     }
     assert!(
         !diagnostics.contains("Sparrow panic"),
@@ -328,6 +336,139 @@ fn test_shutdown(close_terminal: bool) {
         unrelated.0.try_wait().unwrap().is_none(),
         "Unrelated process was killed"
     );
+}
+
+struct SessionUi {
+    child: OwnedChild,
+    master: File,
+    output: Vec<u8>,
+}
+
+impl SessionUi {
+    fn start(home: &Path, args: &[&str]) -> Self {
+        use std::os::unix::process::CommandExt;
+
+        let (master, slave) = pty();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sparrow"));
+        command
+            .args(args)
+            .env("HOME", home)
+            .env("SPARROW_LOG_DIR", home.join("logs"))
+            .env("TERM", "xterm-256color")
+            .env("WT_SESSION", "resume-hint-test")
+            .env_remove("TMUX")
+            .env_remove("TERM_PROGRAM")
+            .current_dir(home)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        // SAFETY: only async-signal-safe syscalls; the child owns a private PTY.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = OwnedChild(command.spawn().unwrap());
+        drop(command);
+        let mut ui = Self {
+            child,
+            master,
+            output: Vec::new(),
+        };
+        ui.wait_for(b"\x1b[>3u");
+        ui
+    }
+
+    fn wait_for(&mut self, needle: &[u8]) {
+        until(
+            || {
+                drain(&mut self.master, &mut self.output);
+                assert!(
+                    self.child.0.try_wait().unwrap().is_none(),
+                    "Sparrow exited unexpectedly: {}",
+                    String::from_utf8_lossy(&self.output)
+                );
+                self.output
+                    .windows(needle.len())
+                    .any(|bytes| bytes == needle)
+            },
+            &format!("Missing PTY output: {}", String::from_utf8_lossy(needle)),
+        );
+    }
+
+    fn wait_title(&mut self, title: &str) {
+        self.wait_for(format!("\x1b]0;Sparrow - {title}\x07").as_bytes());
+    }
+
+    fn exit(mut self) -> Option<String> {
+        const HINT: &str = "Resume this session with: sparrow --resume ";
+        assert!(!String::from_utf8_lossy(&self.output).contains(HINT));
+        self.master.write_all(b"\x04\x04").unwrap();
+        let mut status = None;
+        until(
+            || {
+                drain(&mut self.master, &mut self.output);
+                status = self.child.0.try_wait().unwrap();
+                status.is_some()
+            },
+            "Sparrow did not exit",
+        );
+        drain(&mut self.master, &mut self.output);
+        let output = String::from_utf8_lossy(&self.output);
+        assert!(status.unwrap().success(), "Sparrow failed: {output}");
+        let hint = output.find(HINT)?;
+        let restored = output.rfind("\x1b[?1049l").expect("Terminal not restored");
+        assert!(
+            hint > restored,
+            "Hint was printed inside the alternate screen"
+        );
+        let id = output[hint + HINT.len()..].lines().next().unwrap().trim();
+        uuid::Uuid::parse_str(id).expect("Hint must contain a valid session ID");
+        assert_eq!(output.matches(HINT).count(), 1);
+        Some(id.to_owned())
+    }
+}
+
+#[test]
+fn exit_hint_resumes_the_exact_session_and_skips_unused_new_sessions() {
+    let _serial = SHUTDOWN_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let server = ModelServer::start();
+    configure(home.path(), &server.url);
+
+    let ui = SessionUi::start(home.path(), &[]);
+    assert_eq!(ui.exit(), None);
+
+    let mut ui = SessionUi::start(home.path(), &[]);
+    ui.master.write_all(b"first conversation\r").unwrap();
+    ui.wait_title("first conversation");
+    let first = ui.exit().expect("A sent message must produce a hint");
+
+    let mut ui = SessionUi::start(home.path(), &[]);
+    ui.master.write_all(b"second conversation\r").unwrap();
+    ui.wait_title("second conversation");
+    let second = ui.exit().unwrap();
+    assert_ne!(first, second);
+
+    // The requested ID must win over the latest pointer (the second session).
+    let mut ui = SessionUi::start(home.path(), &["--resume", &first]);
+    ui.wait_title("first conversation");
+    assert_eq!(ui.exit().as_deref(), Some(first.as_str()));
+
+    let mut ui = SessionUi::start(home.path(), &["--resume"]);
+    ui.wait_title("first conversation");
+    assert_eq!(ui.exit().as_deref(), Some(first.as_str()));
+
+    let mut ui = SessionUi::start(home.path(), &["--resume", &first]);
+    ui.wait_title("first conversation");
+    ui.master.write_all(b"/new\r").unwrap();
+    ui.wait_title("New session");
+    assert_eq!(ui.exit(), None);
 }
 
 #[test]

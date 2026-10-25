@@ -1,3 +1,4 @@
+mod exit_hint;
 mod login;
 mod options;
 mod setup;
@@ -64,12 +65,16 @@ pub(crate) async fn run() -> Result<()> {
         }
     }
     let service = Service::new(home, std::env::current_dir()?)?;
+    let operation = match options.resume_id().filter(|_| !needs_setup) {
+        Some(id) => Operation::InitializeSession(id.to_owned()),
+        None => Operation::Initialize {
+            resume: !needs_setup && options.resume_session(),
+        },
+    };
     let initialized = tokio::select! {
         biased;
         _ = signals.recv() => None,
-        result = service.execute(Operation::Initialize {
-            resume: !needs_setup && options.resume_session(),
-        }) => Some(result),
+        result = service.execute(operation) => Some(result),
     };
     let initial = match initialized {
         Some(Ok(Response::State(state))) => *state,
@@ -86,7 +91,7 @@ pub(crate) async fn run() -> Result<()> {
     let (commands, command_rx) = mpsc::channel(8);
     // Only one pending snapshot; slow rendering cannot accumulate copies of the transcript.
     let (updates_tx, mut updates) = mpsc::channel(1);
-    let worker = tokio::spawn(run_worker(service, command_rx, updates_tx));
+    let worker = tokio::spawn(run_worker(service.clone(), command_rx, updates_tx));
     let mut app = App::new(initial);
     let result = tokio::select! {
         biased;
@@ -98,6 +103,16 @@ pub(crate) async fn run() -> Result<()> {
     drop(updates);
     let _ = commands.try_send(Command::Exit);
     drop(commands);
-    worker.await.context("Core worker failed")?;
+    let worker_result = worker.await.context("Core worker failed");
+    // The UI future (including its terminal guard) has been dropped. Write to
+    // the normal screen, and tolerate a terminal that was closed on exit.
+    let session_id = service.try_resume_session_id().unwrap_or_else(|_| {
+        // A pending session switch can make the UI's old snapshot stale.
+        exit_hint::session_id(&app.state)
+            .filter(|_| !app.busy())
+            .map(str::to_owned)
+    });
+    let _ = exit_hint::write(&mut std::io::stdout().lock(), session_id.as_deref());
+    worker_result?;
     result
 }

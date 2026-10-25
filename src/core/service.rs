@@ -184,6 +184,21 @@ impl Service {
             .messages
             .clone())
     }
+    /// Exit must not wait for a session lock held by stalled I/O. The caller
+    /// can fall back to its last state snapshot when the lock is unavailable.
+    pub(crate) fn try_resume_session_id(
+        &self,
+    ) -> Result<Option<String>, tokio::sync::TryLockError> {
+        let data = self.shared.data.try_lock()?;
+        Ok(data.as_ref().and_then(|active| {
+            active
+                .session
+                .messages
+                .iter()
+                .any(|message| message.role == "user")
+                .then(|| active.session.id.clone())
+        }))
+    }
     pub(crate) fn auth_home(&self) -> &Path {
         &self.shared.home
     }
@@ -330,7 +345,8 @@ impl Service {
             .context("Wait for the active operation to finish")?;
         let steering = matches!(operation, Operation::Steer(_));
         match operation {
-            Operation::Initialize { resume } => self.initialize(resume).await?,
+            Operation::Initialize { resume } => self.initialize(resume, None).await?,
+            Operation::InitializeSession(id) => self.initialize(true, Some(&id)).await?,
             Operation::Prompt(text) | Operation::Steer(text) => {
                 if steering {
                     // Hold the operation lock across cancellation and restart. The old
@@ -413,7 +429,7 @@ impl Service {
         }
         Ok(Response::State(Box::new(self.state().await?)))
     }
-    async fn initialize(&self, resume: bool) -> Result<()> {
+    async fn initialize(&self, resume: bool, id: Option<&str>) -> Result<()> {
         ensure!(
             self.shared.data.lock().await.is_none(),
             "Agent is already initialized"
@@ -423,12 +439,8 @@ impl Service {
         let mut selection = models.default_selection(&config)?;
         let owner = worktree::owner(&self.shared.home, &self.shared.cwd).await?;
         let store = Store::new(&self.shared.home, &owner).with_shutdown(self.shared.exit.clone());
-        let mut session = if resume {
-            store.load(None).await?
-        } else {
-            None
-        }
-        .unwrap_or_else(|| Session::new(&self.shared.cwd, &selection, String::new()));
+        let mut session = if resume { store.load(id).await? } else { None }
+            .unwrap_or_else(|| Session::new(&self.shared.cwd, &selection, String::new()));
         session.owner = owner.to_string_lossy().into_owned();
         selection = restored_selection(&config, &models, &session)?;
         session.select(&selection);
@@ -1424,6 +1436,26 @@ mod worker_tests {
             events.recv().await,
             Err(broadcast::error::RecvError::Lagged(1))
         ));
+    }
+
+    #[tokio::test]
+    async fn resume_hint_uses_current_session_without_waiting_for_its_lock() {
+        let home = crate::core::test_support::configured_home();
+        let service = Service::new(home.path().into(), home.path().into()).unwrap();
+        assert_eq!(service.try_resume_session_id().unwrap(), None);
+        service.call("agent.initialize", json!({})).await.unwrap();
+        assert_eq!(service.try_resume_session_id().unwrap(), None);
+        let id = {
+            let mut data = service.shared.data.lock().await;
+            assert!(service.try_resume_session_id().is_err());
+            let active = data.as_mut().unwrap();
+            active.session.messages.push(Message::user("hello".into()));
+            active.session.id.clone()
+        };
+        assert_eq!(service.try_resume_session_id().unwrap(), Some(id));
+        service.execute(Operation::NewSession).await.unwrap();
+        assert_eq!(service.try_resume_session_id().unwrap(), None);
+        service.close().await.unwrap();
     }
 
     #[tokio::test]
