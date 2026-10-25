@@ -74,7 +74,7 @@ fn help_has_aligned_columns_neutral_colors_and_includes_queue_shortcuts() {
         "Session list",
         "MCP servers",
         "Scroll messages",
-        "Press twice within 1s to exit",
+        "Press twice to exit",
     ] {
         let (y, line) = screen
             .lines()

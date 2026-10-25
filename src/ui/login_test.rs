@@ -63,7 +63,7 @@ fn login_exit_needs_two_presses_and_shows_the_confirmation() {
     let key = Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
     assert!(!app.handle(key.clone(), &commands));
     let terminal = drawn(&mut app, 80, 24);
-    assert!(screen(&terminal).contains("Press Ctrl+D again within 1s to exit"));
+    assert!(screen(&terminal).contains("Press Ctrl+D again to exit"));
     assert!(app.handle(key, &commands));
 }
 

@@ -162,7 +162,7 @@ pub(super) fn draw_exit_hint(frame: &mut Frame, app: &mut App) -> bool {
     app.branch_area = Rect::default();
     frame.render_widget(Block::default().style(Theme::text()), directory);
     frame.render_widget(
-        Paragraph::new("Press Ctrl+D again within 1s to exit").style(Theme::style(Role::Path)),
+        Paragraph::new("Press Ctrl+D again to exit").style(Theme::style(Role::Path)),
         directory,
     );
     true

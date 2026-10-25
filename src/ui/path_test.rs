@@ -99,7 +99,7 @@ fn exit_confirmation_replaces_the_path_and_expires_without_copy_targets() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(directory_row(&terminal, 23).contains("Press Ctrl+D again within 1s to exit"));
+    assert!(directory_row(&terminal, 23).contains("Press Ctrl+D again to exit"));
     assert_eq!(app.path_text_width, 0);
     assert!(app.branch_area.is_empty());
     app.handle(

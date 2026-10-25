@@ -534,7 +534,7 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 | `Esc Esc`                 | Rewind to an earlier message      |
 | `PageUp` / `PageDown`     | Scroll messages                   |
 | `Alt+↓` / `Alt+↑`        | Jump to bottom / previous message |
-| `Ctrl+D`                  | Press twice within 1s to exit      |
+| `Ctrl+D`                  | Press twice to exit                |
 
 Mouse drags copy the selected text, rejoining lines split by terminal wrapping.
 Original Markdown is preserved only for logical lines selected completely,

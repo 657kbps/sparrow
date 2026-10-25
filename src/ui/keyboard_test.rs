@@ -129,9 +129,7 @@ fn session_and_queue_screens_require_double_ctrl_d_too() {
         terminal
             .draw(|frame| render::render(frame, &mut app))
             .unwrap();
-        assert!(
-            super::render_test::screen(&terminal).contains("Press Ctrl+D again within 1s to exit")
-        );
+        assert!(super::render_test::screen(&terminal).contains("Press Ctrl+D again to exit"));
         assert!(app.handle(key, &tx));
     }
 }

@@ -1437,8 +1437,7 @@ mod tests {
                     .draw(|frame| render::render(frame, &mut app))
                     .unwrap();
                 assert!(
-                    row(terminal.backend().buffer(), 23)
-                        .contains("Press Ctrl+D again within 1s to exit")
+                    row(terminal.backend().buffer(), 23).contains("Press Ctrl+D again to exit")
                 );
                 assert!(keyboard::handle(&mut app, key, &tx));
                 assert!(rx.try_recv().is_err());

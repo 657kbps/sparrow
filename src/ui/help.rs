@@ -35,7 +35,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Esc Esc", "Rewind to an earlier message"),
     ("PageUp / PageDown", "Scroll messages"),
     ("Alt+↓ / Alt+↑", "Jump to bottom / previous message"),
-    ("Ctrl+D", "Press twice within 1s to exit"),
+    ("Ctrl+D", "Press twice to exit"),
 ];
 
 pub(super) fn item() -> ConversationItem {
