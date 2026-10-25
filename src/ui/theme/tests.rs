@@ -718,6 +718,38 @@ fn load_theme_defaults_overrides_and_error_context() {
 }
 
 #[test]
+fn diff_colors_are_subdued_but_readable_on_dark_and_light_backgrounds() {
+    let recipes = Recipes::default();
+    for (fg, bg) in [
+        ([229; 3], [0; 3]),
+        ([229; 3], [24, 24, 28]),
+        ([0; 3], [255; 3]),
+        ([40, 35, 30], [250, 240, 220]),
+    ] {
+        for truecolor in [true, false] {
+            let palette = palette(fg, bg, truecolor, 256);
+            for (diff, task) in [
+                (Role::DiffAdded, Role::TaskCompleted),
+                (Role::DiffRemoved, Role::TaskFailed),
+            ] {
+                assert_readable(diff, &palette, &recipes);
+                let diff_rgb = palette
+                    .rgb(color(diff, true, &palette, &recipes), true)
+                    .unwrap();
+                let task_rgb = palette
+                    .rgb(color(task, true, &palette, &recipes), true)
+                    .unwrap();
+                assert!(
+                    contrast(diff_rgb, bg) < contrast(task_rgb, bg),
+                    "{diff:?} should be subtler than {task:?} on {bg:?}: {diff_rgb:?} vs {task_rgb:?}"
+                );
+                assert_eq!(fragment(diff, &palette, &recipes).bg, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn diff_roles_defaults_and_user_overrides_work_independently_from_task_roles() {
     let recipes = Recipes::default();
 
@@ -729,12 +761,14 @@ fn diff_roles_defaults_and_user_overrides_work_independently_from_task_roles() {
 
     let added_fg = recipes.recipe(Role::DiffAdded, true);
     assert_eq!(added_fg.base, Base::Ansi(2));
-    assert_eq!(added_fg.contrast, 4.5);
+    assert_eq!(added_fg.mix, 0.3);
+    assert_eq!(added_fg.contrast, 3.0);
     assert_eq!(recipes.recipe(Role::DiffAdded, false).base, Base::Inherit);
 
     let removed_fg = recipes.recipe(Role::DiffRemoved, true);
     assert_eq!(removed_fg.base, Base::Ansi(1));
-    assert_eq!(removed_fg.contrast, 4.5);
+    assert_eq!(removed_fg.mix, 0.3);
+    assert_eq!(removed_fg.contrast, 3.0);
     assert_eq!(recipes.recipe(Role::DiffRemoved, false).base, Base::Inherit);
 
     // Readability across diverse palettes and transparent fragment background

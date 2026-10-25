@@ -31,11 +31,11 @@
       "background": { "base": "inherit" }
     },
     "diffAdded": {
-      "foreground": { "base": "ansi.2", "contrast": 4.5 },
+      "foreground": { "base": "ansi.2", "mix": 0.3, "contrast": 3.0 },
       "background": { "base": "inherit" }
     },
     "diffRemoved": {
-      "foreground": { "base": "ansi.1", "contrast": 4.5 },
+      "foreground": { "base": "ansi.1", "mix": 0.3, "contrast": 3.0 },
       "background": { "base": "inherit" }
     },
     "input": {
