@@ -46,6 +46,8 @@ pub(crate) struct Definition {
     #[serde(rename = "type")]
     pub transport: Option<String>,
     pub headers: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<super::mcp_auth::OAuthConfig>,
     pub disabled: bool,
 }
 impl Default for Definition {
@@ -60,6 +62,7 @@ impl Default for Definition {
             url: None,
             transport: None,
             headers: BTreeMap::new(),
+            oauth: None,
             disabled: false,
         }
     }
@@ -132,6 +135,8 @@ struct DefinitionPatch {
     #[serde(rename = "type", deserialize_with = "double_option")]
     transport: Option<Option<String>>,
     headers: Option<BTreeMap<String, String>>,
+    #[serde(deserialize_with = "double_option")]
+    oauth: Option<Option<super::mcp_auth::OAuthConfig>>,
     disabled: Option<bool>,
 }
 impl DefinitionPatch {
@@ -162,6 +167,9 @@ impl DefinitionPatch {
         }
         if let Some(headers) = self.headers {
             definition.headers = headers;
+        }
+        if let Some(oauth) = self.oauth {
+            definition.oauth = oauth;
         }
         if let Some(disabled) = self.disabled {
             definition.disabled = disabled;
@@ -262,6 +270,7 @@ pub struct PromptServer {
 pub struct Manager {
     entries: BTreeMap<String, Arc<Entry>>,
     cwd: PathBuf,
+    home: PathBuf,
     timeout: Duration,
     idle: Duration,
     changes: watch::Sender<u64>,
@@ -343,6 +352,7 @@ impl Manager {
                     "Invalid MCP URL scheme"
                 );
             }
+            super::mcp_auth::validate(&definition)?;
             // The maintained Rust SDK implements Streamable HTTP, not deprecated SSE.
             ensure!(
                 definition.transport.as_deref() != Some("sse") || definition.disabled,
@@ -393,6 +403,7 @@ impl Manager {
         Ok(Arc::new(Self {
             entries,
             cwd: cwd.to_owned(),
+            home: home.to_owned(),
             timeout: Duration::from_millis(config.settings.timeout_ms),
             idle: Duration::from_millis(config.settings.idle_timeout_ms),
             changes,
@@ -417,6 +428,7 @@ impl Manager {
         Ok(Arc::new(Self {
             entries,
             cwd: self.cwd.clone(),
+            home: self.home.clone(),
             timeout: self.timeout,
             idle: self.idle,
             changes: self.changes.clone(),
@@ -647,6 +659,21 @@ impl Manager {
         });
         Ok(())
     }
+    /// Explicit human login only; never called by the model-facing gateway.
+    pub(crate) async fn login(&self, name: &str, notify: impl Fn(&str)) -> Result<()> {
+        let entry = self.entry(name)?;
+        tokio::time::timeout(
+            Duration::from_secs(300),
+            super::mcp_auth::login(&self.home, name, &entry.definition, notify),
+        )
+        .await
+        .context("MCP OAuth login timed out after five minutes")?
+        .with_context(|| format!("Cannot log in to MCP server {name:?}"))
+    }
+    pub(crate) async fn logout(&self, name: &str) -> Result<()> {
+        let entry = self.entries.get(name).context("Unknown MCP server")?;
+        super::mcp_auth::logout(&self.home, name, &entry.definition).await
+    }
     async fn connect(&self, entry: &Entry) -> Result<RunningService<RoleClient, ()>> {
         let definition = &entry.definition;
         if let Some(command) = &definition.command {
@@ -691,11 +718,23 @@ impl Manager {
             .max_concurrent_requests(1)
             .reinit_on_expired_session(false)
             .max_sse_event_size(2 * 1024 * 1024);
-            let transport = StreamableHttpClientTransport::with_client(
-                reqwest::Client::builder().no_proxy().build()?,
-                config,
-            );
-            Ok(().serve(transport).await?)
+            let name = entry.snapshot.lock().unwrap().name.clone();
+            if let Some(auth) = super::mcp_auth::cached(&self.home, &name, definition).await? {
+                // Do not apply the OAuth endpoint timeout to long-lived SSE streams.
+                let http = reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?;
+                let client = rmcp::transport::auth::AuthClient::new(http, auth);
+                let transport = StreamableHttpClientTransport::with_client(client, config);
+                Ok(().serve(transport).await?)
+            } else {
+                let transport = StreamableHttpClientTransport::with_client(
+                    reqwest::Client::builder().no_proxy().build()?,
+                    config,
+                );
+                Ok(().serve(transport).await?)
+            }
         }
     }
     async fn ensure_connected(
@@ -789,7 +828,9 @@ impl Manager {
             }
             Err(_) => {
                 self.status(entry, McpStatus::Failed);
-                bail!("MCP connection or discovery failed");
+                bail!(
+                    "MCP connection or discovery failed; for OAuth servers run sparrow mcp login <server>"
+                );
             }
         }
     }
@@ -1092,6 +1133,45 @@ mod tests {
         };
         axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
     }
+    #[test]
+    fn oauth_project_patch_replaces_inherits_and_clears() {
+        let mut config: Config = serde_json::from_value(json!({"mcpServers":{"remote":{
+            "url":"https://example.com/mcp", "oauth":{"clientId":"global", "scopes":["global"]}
+        }}}))
+        .unwrap();
+        let patch: Patch =
+            serde_json::from_value(json!({"mcpServers":{"remote":{"description":"new"}}})).unwrap();
+        patch.apply(&mut config);
+        assert_eq!(
+            config.mcp_servers["remote"]
+                .oauth
+                .as_ref()
+                .unwrap()
+                .client_id
+                .as_deref(),
+            Some("global")
+        );
+        let patch: Patch = serde_json::from_value(
+            json!({"mcpServers":{"remote":{"oauth":{"scopes":["project"]}}}}),
+        )
+        .unwrap();
+        patch.apply(&mut config);
+        let oauth = config.mcp_servers["remote"].oauth.as_ref().unwrap();
+        assert!(oauth.client_id.is_none());
+        assert_eq!(oauth.scopes, ["project"]);
+        let patch: Patch =
+            serde_json::from_value(json!({"mcpServers":{"remote":{"oauth":null}}})).unwrap();
+        patch.apply(&mut config);
+        assert!(config.mcp_servers["remote"].oauth.is_none());
+        // Adding OAuth must not invalidate restored aliases for old, non-OAuth definitions.
+        assert!(
+            serde_json::to_value(&config.mcp_servers["remote"])
+                .unwrap()
+                .get("oauth")
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn streamable_http_discovery_call_and_idle_disconnect() {
         let home = tempfile::tempdir().unwrap();

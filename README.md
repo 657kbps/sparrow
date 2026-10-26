@@ -8,7 +8,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 - **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and OpenAI Codex Responses, connecting to DeepSeek, OpenAI (including ChatGPT subscriptions), Xiaomi MiMo, and other providers.
 - **Built-in tools** — File operations (`read`, `write`, `edit`), shell execution (`bash` on Unix, `pwsh` on Windows), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned subagent/background-task management.
 - **Subagents and background jobs** — Delegate independent work to agents with separate conversations, or run shell commands in the background. Inspect results and cancel work with `/tasks`.
-- **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), dynamically discovering and invoking third-party tools.
+- **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), with OAuth login, automatic token refresh, and dynamic tool discovery.
 - **Permission control** — Configurable permission system with allow / ask / deny policies for file access, command execution, and MCP calls, with glob pattern matching.
 - **Session management** — Automatically persists conversation history. Resume the last session with `--resume` or start a new one.
 - **Context compaction** — Automatically compacts context in long conversations, retaining recent content within the token budget.
@@ -1089,9 +1089,61 @@ Configure MCP servers in `~/.config/sparrow/mcp.json`:
 }
 ```
 
+### OAuth login
+
+For HTTP servers requiring OAuth, run these commands from the same working directory as Sparrow (so the same project overrides apply):
+
+```bash
+sparrow mcp login remote
+sparrow mcp login remote --no-browser  # print the URL instead of opening it
+sparrow mcp logout remote             # remove local credentials
+```
+
+These commands do not require model-provider setup and never launch stdio servers. Login opens the authorization URL and waits up to five minutes for a loopback callback (`127.0.0.1` by default); Ctrl+C cancels. With `--no-browser`, open the printed URL in a browser that can reach that loopback listener (including the Windows host when using WSL localhost forwarding). Failed or cancelled authorization preserves previous credentials.
+
+Sparrow uses the rmcp SDK's OAuth authorization-code flow with PKCE S256, protected-resource/authorization-server metadata discovery, state and issuer validation, and resource indicators. OAuth requires HTTPS for resources and authorization endpoints; HTTP is allowed only on loopback for local development. Dynamic client registration is used when supported. If the server requires a pre-registered client, configure its client ID and, if necessary, client secret and registered loopback address. Servers supporting Client ID Metadata Documents can instead use `clientMetadataUrl` pointing to a hosted HTTPS document describing your client:
+
+```json
+{
+  "mcpServers": {
+    "remote": {
+      "url": "https://example.com/mcp",
+      "oauth": {
+        "clientId": "your-client-id",
+        "clientSecret": "$MCP_OAUTH_CLIENT_SECRET",
+        "scopes": ["tools:read"],
+        "redirectUri": "http://127.0.0.1:8765/callback"
+      }
+    }
+  }
+}
+```
+
+All `oauth` fields are optional. Omit `clientId` for dynamic registration and omit `scopes` for SDK scope discovery. Omit `clientSecret` for a public client. Do not embed a shared confidential-client secret in a distributed CLI; use this option only when the provider's client registration requires it and you can supply the secret securely.
+
+| OAuth field | Behavior |
+|---|---|
+| `clientName` | Display name sent during dynamic registration; defaults to `Sparrow`. Use the actual identity of your client/distribution. |
+| `clientUri`, `logoUri` | Optional client homepage and logo URLs sent during dynamic registration. HTTPS is required except for loopback development URLs. |
+| `clientId` | Pre-registered client ID; skips dynamic registration and takes precedence over `clientMetadataUrl`. |
+| `clientSecret` | Secret for a pre-registered `clientId`. Accepts a literal, `$ENV_VAR`, or `${ENV_VAR}`; shell commands are not supported. Prefer an environment reference. It is resolved again on reconnect and not copied into the OAuth cache. |
+| `clientMetadataUrl` | Operator-hosted HTTPS Client ID Metadata Document; used when the authorization server advertises support, otherwise registration falls back to DCR. |
+| `scopes` | Array of requested scope tokens. `scope` is also accepted as a space-delimited string; do not configure both. |
+| `redirectUri` | HTTP loopback callback on `localhost`, `127.0.0.1`, or `[::1]`, with a configurable path. Use an exact registered port, or `{port}` for an OS-assigned port, e.g. `http://localhost:{port}/oauth/callback`. No query, fragment or user info is allowed. |
+| `callbackPort` | Backwards-compatible port for the default `http://127.0.0.1:<port>/callback`. Omit it or use `0` for an OS-assigned port; do not combine a nonzero value with `redirectUri`. |
+| `authorizationParams` | Extra browser-authorization parameters, e.g. `{"access_type":"offline","prompt":"consent"}`. Cannot override SDK flow parameters, credential parameters, or parameters already supplied by the authorization server. |
+
+Dynamic registration uses the SDK's native PKCE flow and can retain a returned `client_secret` and its expiry alongside the registered client ID, redirect URIs and issuer. These credentials are restored after restart for both `client_secret_basic` and `client_secret_post` token authentication. Refresh-token rotation preserves the registration; if a refresh response omits a new refresh token, the existing one is kept. An expired dynamic client secret requires a fresh login. Servers may still require their own client approval; changing metadata does not grant official provider approval, and Sparrow has no provider-specific identity overrides.
+
+OAuth for stdio is not supported; stdio servers manage their own authentication through their process/environment.
+
+Tokens and dynamically issued client registration secrets are stored separately from configuration in `~/.config/sparrow/mcp-auth/`, keyed by server name, exact resource URL, headers, and OAuth settings. On Unix, cache files are mode `600` and newly created directories mode `700`; on Windows they inherit your user-profile ACLs. Keep this directory private and out of version control. Existing public-client caches remain readable; newly added optional settings do not change their identity when omitted. Changing authentication identity requires a new login; log out **before** changing it to remove the old cache. Logout deletes local credentials only, not remote grants; revoke access at the provider to revoke issued tokens. Existing in-flight requests may still finish.
+
+Connections silently reuse cached tokens and persist refreshed tokens, coordinating refresh/login/logout across processes. Normal MCP tools never open a browser or start interactive authorization. After login, reconnect the server (or restart Sparrow); after logout, reconnect/disconnect existing sessions as needed. If no cache exists, public servers and manually configured `headers.Authorization` still work as before. An explicit `oauth` object requires login; it cannot be combined with an Authorization header. Expired/revoked credentials or additional required scopes may require running login again. Registration failures report the endpoint, HTTP status, and a safe server-error summary, distinguishing server denial from missing dynamic-registration support. Endpoint credentials/query strings and arbitrary response bodies are omitted to avoid leaking secrets.
+
 ### Project overrides
 
-A project can patch the global configuration with `.sparrow/mcp.json` in the working directory. It shares the `mcpServers` / `settings` shape with the global file, but its entries are field-level patches: every field present in a project entry replaces the corresponding global value and absent fields inherit it, so a project only lists what it changes. A project entry may also define a server that does not exist globally. Explicit `null` clears the nullable `command`, `description`, `cwd`, `url`, and `type` fields, which lets a project switch a server between stdio and HTTP:
+A project can patch the global configuration with `.sparrow/mcp.json` in the working directory. It shares the `mcpServers` / `settings` shape with the global file, but its entries are field-level patches: every field present in a project entry replaces the corresponding global value and absent fields inherit it, so a project only lists what it changes. A project entry may also define a server that does not exist globally. Explicit `null` clears the nullable `command`, `description`, `cwd`, `url`, `type`, and `oauth` fields, which lets a project switch a server between stdio and HTTP:
 
 ```json
 {
@@ -1103,7 +1155,7 @@ A project can patch the global configuration with `.sparrow/mcp.json` in the wor
 }
 ```
 
-The collection fields `args`, `env`, and `headers` are replaced as whole values when present; `settings` merges per field. Precedence is global < project < ACP client configuration: client-supplied `mcpServers` replace whole entries. Project files are untrusted project content like `AGENTS.md` — enabling a server and connecting to it runs its command — while `mcp` connects and calls still go through the permission system.
+The collection fields `args`, `env`, and `headers`, and the `oauth` object are replaced as whole values when present; `settings` merges per field. Precedence is global < project < ACP client configuration: client-supplied `mcpServers` replace whole entries. Project files are untrusted project content like `AGENTS.md` — enabling a server and connecting to it runs its command — while `mcp` connects and calls still go through the permission system.
 
 Enabled server names and optional `description` metadata are included in the system prompt before the first model request. Descriptions are normalized and limited to 200 characters. Disabled servers, connection settings, credentials, live status, and full tool schemas are not included in this directory. Listing a server does not verify its connection or grant permission to call it.
 

@@ -84,7 +84,7 @@ pub fn available(provider: &super::config::Provider) -> bool {
         super::config::credential(provider.api_key.as_deref()).is_ok()
     }
 }
-async fn lock(path: &Path) -> Result<std::fs::File> {
+pub(super) async fn lock(path: &Path) -> Result<std::fs::File> {
     let directory = path.parent().context("Missing OAuth directory")?;
     let mut builder = tokio::fs::DirBuilder::new();
     builder.recursive(true);

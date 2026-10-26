@@ -16,12 +16,52 @@ pub(crate) use options::Options;
 use tokio::sync::mpsc;
 pub(crate) use worker::run_worker;
 
+async fn run_mcp_auth(home: &std::path::Path, action: &options::McpAction) -> Result<()> {
+    use std::io::Write;
+    let manager = crate::core::mcp::Manager::load_with_servers(
+        home,
+        &std::env::current_dir()?,
+        tokio::sync::watch::channel(0).0,
+        &std::collections::BTreeMap::new(),
+    )
+    .await?;
+    match action {
+        options::McpAction::Login { server, no_browser } => {
+            manager.login(server, |url| {
+                let _ = writeln!(std::io::stderr().lock(), "Open this URL to authorize Sparrow for MCP server {server}:\n{url}\nWaiting for the browser callback (five-minute timeout; Ctrl+C cancels).");
+                if !no_browser && open::that_detached(url).is_err() {
+                    let _ = writeln!(std::io::stderr().lock(), "Cannot open browser; open the URL above manually.");
+                }
+            }).await?;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "MCP login successful for {server}. Reconnect the server in Sparrow to use the new credentials."
+            );
+        }
+        options::McpAction::Logout { server } => {
+            manager.logout(server).await?;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Local MCP credentials removed for {server}. Remote tokens were not revoked."
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn run() -> Result<()> {
     let options = Options::try_parse()?;
     let home = config::home()?;
     // Subscribe before filesystem I/O: configuration reads can block (for
     // example on a FIFO or disconnected mount), just like service initialization.
     let mut signals = signals::ShutdownSignals::new()?;
+    if let Some(options::Subcommands::Mcp { action }) = &options.command {
+        return tokio::select! {
+            biased;
+            _ = signals.recv() => Ok(()),
+            result = run_mcp_auth(&home, action) => result,
+        };
+    }
     let (needs_setup, pending) = tokio::select! {
         biased;
         _ = signals.recv() => return Ok(()),

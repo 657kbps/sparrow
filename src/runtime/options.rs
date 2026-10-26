@@ -1,8 +1,14 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(version, about = "Sparrow — a native Rust coding agent")]
+#[command(
+    version,
+    about = "Sparrow — a native Rust coding agent",
+    args_conflicts_with_subcommands = true
+)]
 pub(crate) struct Options {
+    #[command(subcommand)]
+    pub(crate) command: Option<Subcommands>,
     /// Serve Agent Client Protocol v1 over stdin/stdout, without the terminal UI.
     #[arg(long, conflicts_with_all = ["resume", "new_session"])]
     pub(crate) acp: bool,
@@ -12,6 +18,26 @@ pub(crate) struct Options {
     /// Explicitly start a new session (also the default).
     #[arg(long = "new", conflicts_with = "resume")]
     new_session: bool,
+}
+#[derive(Subcommand)]
+pub(crate) enum Subcommands {
+    /// Manage authentication for configured MCP servers (no model setup needed).
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+}
+#[derive(Subcommand)]
+pub(crate) enum McpAction {
+    /// Log in using OAuth authorization code + PKCE and a loopback callback.
+    Login {
+        server: String,
+        /// Print the authorization URL without opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Delete locally cached OAuth credentials (does not revoke remote tokens).
+    Logout { server: String },
 }
 impl Options {
     pub(crate) fn resume_session(&self) -> bool {
@@ -40,6 +66,32 @@ mod tests {
         assert!(Options::try_parse_from(["sparrow", "--new", "--resume"]).is_err());
         assert!(Options::try_parse_from(["sparrow", "--acp", "--resume"]).is_err());
         assert!(Options::try_parse_from(["sparrow", "--port", "1234"]).is_err());
+    }
+
+    #[test]
+    fn mcp_auth_commands_are_explicit_and_exclude_session_modes() {
+        let options =
+            Options::try_parse_from(["sparrow", "mcp", "login", "remote", "--no-browser"]).unwrap();
+        assert!(
+            matches!(options.command, Some(Subcommands::Mcp { action: McpAction::Login { server, no_browser: true } }) if server == "remote")
+        );
+        assert!(matches!(
+            Options::try_parse_from(["sparrow", "mcp", "logout", "remote"])
+                .unwrap()
+                .command,
+            Some(Subcommands::Mcp {
+                action: McpAction::Logout { .. }
+            })
+        ));
+        for args in [
+            vec!["sparrow", "mcp", "login"],
+            vec!["sparrow", "--acp", "mcp", "login", "remote"],
+            vec!["sparrow", "--resume", "mcp", "logout", "remote"],
+            vec!["sparrow", "--new", "mcp", "logout", "remote"],
+            vec!["sparrow", "mcp", "logout", "remote", "--no-browser"],
+        ] {
+            assert!(Options::try_parse_from(args).is_err());
+        }
     }
 
     #[test]

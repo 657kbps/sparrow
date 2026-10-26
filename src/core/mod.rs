@@ -8,6 +8,8 @@ mod file_identity;
 pub(crate) use events::Event;
 mod images;
 pub(crate) mod mcp;
+mod mcp_auth;
+mod mcp_oauth_http;
 pub(crate) mod model;
 pub(crate) mod model_catalog;
 mod model_scope;

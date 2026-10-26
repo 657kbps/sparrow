@@ -17,6 +17,56 @@ fn help_advertises_acp_and_removes_http_rpc() {
     assert!(text.contains("--acp"));
     assert!(!text.contains("--rpc") && !text.contains("--port") && !text.contains("--core-dir"));
 }
+#[test]
+fn mcp_logout_needs_no_model_setup_and_does_not_start_stdio_servers() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join(".config/sparrow");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("mcp.json"),
+        serde_json::to_vec(&json!({
+            "mcpServers": {
+                "remote": { "url": "https://example.invalid/mcp" },
+                "local": { "command": "sparrow-this-command-must-never-start" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sparrow"));
+    common::isolate_std_cmd(&mut cmd, home.path());
+    let output = cmd
+        .current_dir(home.path())
+        .args(["mcp", "logout", "remote"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Local MCP credentials removed"));
+    assert!(!directory.join("models.json").exists());
+    for (server, expected) in [
+        ("unknown", "Unknown MCP server"),
+        ("local", "requires an HTTP server"),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sparrow"));
+        common::isolate_std_cmd(&mut cmd, home.path());
+        let output = cmd
+            .current_dir(home.path())
+            .args(["mcp", "login", server, "--no-browser"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn default_logs_follow_the_explicit_windows_profile() {
