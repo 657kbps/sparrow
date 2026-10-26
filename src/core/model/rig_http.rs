@@ -15,7 +15,7 @@ use std::{future::Future, time::Duration};
 /// and each trait method unpacks it once, at the boundary Rig dictates.
 type Boxed<T> = std::result::Result<T, Box<Error>>;
 
-/// Only this fixed, local message may escape provider-error sanitization.
+/// Local timeout diagnostic, classified separately from upstream error replies.
 #[derive(Debug)]
 pub(super) struct DeadlineExceeded(&'static str);
 impl std::fmt::Display for DeadlineExceeded {

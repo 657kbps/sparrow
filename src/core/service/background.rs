@@ -199,7 +199,12 @@ impl Task {
                     "completed"
                 };
                 let mut snapshot = agent_snapshot(&active.session, &active.store, status);
-                snapshot["error"] = json!(active.error);
+                // This snapshot becomes a model-facing tool result. Detailed
+                // runtime diagnostics (including verbatim provider replies) are
+                // exclusively for the user via AgentState, never the parent model.
+                snapshot["error"] = json!(active.error.as_ref().map(
+                    |_| "Agent execution failed; details are available in the user interface"
+                ));
                 Ok(snapshot)
             }
             Kind::ClosedAgent(agent) => Ok(agent.snapshot.clone()),

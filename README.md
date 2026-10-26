@@ -437,6 +437,12 @@ user text, rather than an assistant/tool suffix. The complete transcript and
 original attachments remain saved. A versioned checkpoint is installed only
 after validation and an atomic save succeed.
 
+Each complete compaction attempt has a 600-second deadline, including transport
+retries and input/output recovery. A total timeout retries the summary once from
+the same snapshot with a fresh deadline (at most two attempts, or 1,200 seconds).
+Cancellation stops either attempt immediately; other errors do not trigger this
+extra retry. A failed attempt never installs a partial checkpoint.
+
 There is no native remote-compaction endpoint, trigger, opaque checkpoint replay,
 or compression-type selector. The removed `compaction.mode`, model
 `remoteCompaction`, and `compHash` fields are ignored like other unknown config
@@ -477,16 +483,26 @@ headers do not guarantee a hit: cache availability and prefix eligibility still
 depend on the backend. A measured zero remains `0.0%`; it is never replaced by
 an earlier nonzero rate.
 
-Rig content telemetry is disabled. Sparrow reports sanitized error classifications
-and HTTP status only, not provider error bodies or request contents. Usage is
-committed only after the response has completed successfully. Final text and
-reasoning replace provisional deltas, including provider restatements and reordered
-parts; auxiliary generation uses the same completed content.
+Rig content telemetry is disabled. Provider failures show their upstream error
+body verbatim to the user, without redaction or truncation, together with the
+error classification and available HTTP status. These diagnostics stay in
+runtime-only error/retry state: they are not conversation messages, tool feedback,
+compaction input, or model-facing task summaries. General file logging retains
+its existing redaction policy. Usage is committed only after the response has
+completed successfully. Final text and reasoning replace provisional deltas,
+including provider restatements and reordered parts; auxiliary generation uses
+the same completed content.
 
 `agent.requestTimeoutMs` separately bounds credential resolution and waiting for
 model response headers. `agent.streamIdleTimeoutMs` measures raw response bytes,
 so SSE comments and lifecycle frames count as activity; `0` disables the body idle
 timeout without disabling cancellation.
+
+File reads and shell output use smaller 500-line/16 KiB budgets to avoid flooding
+the model context. Prefer focused file ranges and targeted shell queries. Reads
+return a continuation offset; truncated shell output retains its tail and saves
+the complete output to a private log that can be read in pages. These smaller
+budgets do not change the limits for structured or explicitly paged tool results.
 
 Small MCP structured results remain JSON. Text plus serialized JSON has a 50 KiB
 budget; oversized JSON is omitted with a visible notice while retaining useful
@@ -497,9 +513,11 @@ call. Historical directories and context changes remain in session metadata;
 compaction or tool-catalog changes may reduce prefix-cache reuse.
 
 Interrupted streams retry the identical request up to three times with backoff,
-discarding provisional output. No tool runs until the response has ended normally,
-arguments are complete, Rig validates the advertised tool names, and Sparrow has
-saved all intentions. Unknown or unadvertised tool names return tool error
+discarding provisional output. Upstream errors without an HTTP status also use
+this retry flow; errors with a status keep their existing retry classification,
+and HTTP 429 is never automatically retried. No tool runs until the response has
+ended normally, arguments are complete, Rig validates the advertised tool names,
+and Sparrow has saved all intentions. Unknown or unadvertised tool names return tool error
 results with the exact allowed names, and generation continues without an
 invalid-tool retry limit. No tools from that turn execute; other calls receive
 not-executed results. Truncation, filtering, unknown finish reasons and
@@ -753,8 +771,8 @@ Both tool groups provide distinct waiting and instant-view tools:
     summary list in the `backgrounds` array of background commands in the live session (at most 64
     entries per response, with top-level entry `offset`, `total_count`, and `next_offset`, following
     the same summary pagination rules as `view_agent`). When querying a single `id`,
-    `view: "output"` with `offset` and `limit` pages the retained shell output (typically up to 2000
-    lines/50 KiB; zero-based Unicode-character offset/limit; follow `page.next_offset`).
+    `view: "output"` with `offset` and `limit` pages the retained shell output (typically up to 500
+    lines/16 KiB; zero-based Unicode-character offset/limit; follow `page.next_offset`).
     If shell output was truncated, `full_output_path` points to the complete private log.
   - `stop_background`: `{"id":"…"}` terminates the process group, waits for cleanup, and
     removes the shell task from the registry.

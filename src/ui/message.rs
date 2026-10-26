@@ -43,7 +43,8 @@ impl MessageBlock {
         let heading = heading(item, expanded, width, now);
         // A collapsed block shows its heading alone: do not parse its file preview
         // just to measure a gutter that is hidden, or offer its body for copying.
-        let hidden = heading.is_some() && !expanded;
+        let retry_details = tool::is_retry(item) && item.output.is_some();
+        let hidden = heading.is_some() && !expanded && !retry_details;
         let body_inset = if hidden { 0 } else { body_inset(item) };
         let body_width = width.saturating_sub(body_inset).max(1);
         let (body, gutter) = if hidden {
@@ -167,7 +168,9 @@ fn block_source(item: &ConversationItem) -> Option<Arc<str>> {
         return None;
     }
     let text = match item.kind {
-        ItemKind::Notice if item.status.as_deref() == Some("worktreeError") => {
+        ItemKind::Notice
+            if item.status.as_deref() == Some("worktreeError") || tool::is_retry(item) =>
+        {
             markdown::sanitize(item.output.as_deref().unwrap_or(""))
         }
         ItemKind::Thinking => thinking::body(item),
@@ -209,7 +212,9 @@ fn message_content(
                 .unwrap_or_default();
             Text::from(format!("Worked for {duration}{completed}"))
         }
-        ItemKind::Notice if item.status.as_deref() == Some("worktreeError") => {
+        ItemKind::Notice
+            if item.status.as_deref() == Some("worktreeError") || tool::is_retry(item) =>
+        {
             Text::from(markdown::sanitize(item.output.as_deref().unwrap_or("")))
         }
         ItemKind::Notice if help::is_help(item) => help::content(width),
@@ -282,6 +287,40 @@ mod tests {
             None
         );
         assert_eq!(source_of(json!({"kind":"notice","text":"   \n"})), None);
+    }
+
+    #[test]
+    fn provider_retry_details_are_visible_and_copyable_without_expanding() {
+        let body = "{\n  \"error\": \"apiKey=secret-key; prompt=原始请求\"\n}";
+        for status in ["retrying", "retryError"] {
+            let item: ConversationItem = serde_json::from_value(json!({
+                "kind":"notice", "status":status,
+                "text":"Provider error, retrying automatically (1/3)...",
+                "output":body, "startedAt":100
+            }))
+            .unwrap();
+            let mut block = MessageBlock::new(&item, 80, false, 150);
+            assert!(block.rows() > 0);
+            assert!(!block.toggleable());
+            assert_eq!(block_source(&item).as_deref(), Some(body));
+            assert!(
+                block
+                    .heading
+                    .as_ref()
+                    .unwrap()
+                    .to_string()
+                    .contains("Provider error")
+            );
+            let rows = block.rows();
+            block.update_clock(900);
+            assert_eq!(block.rows(), rows);
+            assert!(
+                block
+                    .line(1)
+                    .to_string()
+                    .contains("apiKey=secret-key; prompt=原始请求")
+            );
+        }
     }
 
     #[test]

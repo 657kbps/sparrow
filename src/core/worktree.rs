@@ -474,7 +474,9 @@ pub(super) async fn generate(
                 Err(error) => error,
             };
             ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
-            if retries == MAX_RETRIES {
+            // This loop also retries rejected branch names, independently of
+            // the foreground retry driver. Never let it retry HTTP 429 either.
+            if super::model::is_rate_limit_error(&error) || retries == MAX_RETRIES {
                 return Err(error);
             }
             retries += 1;

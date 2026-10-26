@@ -49,7 +49,7 @@ struct Server {
     setup: Mutex<()>,
 }
 fn domain_error(error: anyhow::Error) -> Error {
-    Error::new(-32000, crate::logging::redact(&error.to_string()))
+    Error::new(-32000, crate::core::model::error_for_user(&error))
 }
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid_params().data(message.into())

@@ -452,6 +452,36 @@ async fn foreground_cancel_preserves_idle_agents_and_interrupted_agents_can_cont
 }
 
 #[tokio::test]
+async fn user_only_runtime_errors_are_not_exposed_in_model_facing_task_snapshots() {
+    let (_home, service, _, server) = fixture(json!({"*":"allow"})).await;
+    let body = "Rig model request failed (provider_response, status=None)\napiKey=secret-key; prompt=原始请求";
+    {
+        let mut data = service.shared.data.lock().await;
+        data.as_mut().unwrap().error = Some(body.into());
+    }
+    assert_eq!(service.state().await.unwrap().error.as_deref(), Some(body));
+    // Construct a task wrapper only; no child agent or model request is launched.
+    let task = Task {
+        name: "Test".into(),
+        description: "User-only error boundary".into(),
+        kind: Kind::Agent(service.clone()),
+    };
+    let snapshot = task.snapshot("test").await.unwrap();
+    assert_eq!(snapshot["status"], "failed");
+    assert!(
+        snapshot["error"]
+            .as_str()
+            .unwrap()
+            .contains("details are available in the user interface")
+    );
+    assert!(!snapshot.to_string().contains("secret-key"));
+    assert!(!snapshot.to_string().contains("原始请求"));
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn shell_summary_keeps_full_log_path_and_viewer_keeps_retained_output() {
     let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
     let command = if cfg!(windows) {
@@ -480,7 +510,8 @@ async fn shell_summary_keeps_full_log_path_and_viewer_keeps_retained_output() {
     assert_eq!(tokio::fs::read(path).await.unwrap().len(), 60000);
     let retained = read_pages(&service, id, "output").await;
     assert!(retained.contains(path));
-    assert!(retained.len() > 40_000);
+    assert!(retained.len() > tools::TEXT_OUTPUT_LIMIT - 1024);
+    assert!(retained.len() <= tools::TEXT_OUTPUT_LIMIT);
     assert_eq!(
         service.task_state(id).await.unwrap().items[0]
             .output

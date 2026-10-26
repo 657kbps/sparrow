@@ -129,6 +129,176 @@ async fn read_paginates_unicode_and_skips_long_lines_without_splitting_them() {
 }
 
 #[tokio::test]
+async fn read_defaults_and_explicit_large_limits_preserve_line_pagination() {
+    assert_eq!(TEXT_LINE_LIMIT, 500);
+    let root = tempfile::tempdir().unwrap();
+    let first_page = "line\n".repeat(TEXT_LINE_LIMIT);
+    tokio::fs::write(root.path().join("file"), format!("{first_page}last\n"))
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    for limit in [None, Some(usize::MAX)] {
+        let result = execute(
+            "read",
+            json!({"path":"file","limit":limit}),
+            root.path(),
+            root.path(),
+            &cancel,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.line_ranges, vec![(1, 500)]);
+        assert_eq!(
+            result.text,
+            format!("{first_page}\n[Output truncated. Continue with offset=501.]")
+        );
+        assert_eq!(truncate(result.text.clone()), result.text);
+    }
+    let next = execute(
+        "read",
+        json!({"path":"file","offset":501}),
+        root.path(),
+        root.path(),
+        &cancel,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(next.text, "last\n");
+    assert_eq!(next.line_ranges, vec![(501, 501)]);
+}
+
+#[tokio::test]
+async fn read_small_byte_budget_preserves_unicode_and_the_exact_next_offset() {
+    assert_eq!(TEXT_OUTPUT_LIMIT, 16 * 1024);
+    let root = tempfile::tempdir().unwrap();
+    let first_line = format!("{}\n", "中".repeat((TEXT_OUTPUT_LIMIT - 1) / 3));
+    assert_eq!(first_line.len(), TEXT_OUTPUT_LIMIT);
+    tokio::fs::write(root.path().join("file"), format!("{first_line}🦀\nlast\n"))
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let result = execute(
+        "read",
+        json!({"path":"file"}),
+        root.path(),
+        root.path(),
+        &cancel,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.line_ranges, vec![(1, 1)]);
+    assert_eq!(
+        result.text,
+        format!("{first_line}\n[Output truncated. Continue with offset=2.]")
+    );
+    assert_eq!(truncate(result.text.clone()), result.text);
+    let next = execute(
+        "read",
+        json!({"path":"file","offset":2}),
+        root.path(),
+        root.path(),
+        &cancel,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(next.text, "🦀\nlast\n");
+    assert_eq!(next.line_ranges, vec![(2, 3)]);
+}
+
+#[tokio::test]
+async fn read_bounds_lossy_utf8_after_decoding_without_losing_the_next_line() {
+    let root = tempfile::tempdir().unwrap();
+    let mut line = vec![0xff; 3000];
+    line.push(b'\n');
+    tokio::fs::write(root.path().join("file"), line.repeat(2))
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let first = execute(
+        "read",
+        json!({"path":"file"}),
+        root.path(),
+        root.path(),
+        &cancel,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(first.text.len() < TEXT_OUTPUT_LIMIT);
+    assert_eq!(first.line_ranges, vec![(1, 1)]);
+    assert!(
+        first
+            .text
+            .ends_with("[Output truncated. Continue with offset=2.]")
+    );
+    let next = execute(
+        "read",
+        json!({"path":"file","offset":2}),
+        root.path(),
+        root.path(),
+        &cancel,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(next.text, String::from_utf8_lossy(&line));
+    assert_eq!(next.line_ranges, vec![(2, 2)]);
+}
+
+#[tokio::test]
+async fn shell_retention_uses_small_byte_and_line_budgets_and_keeps_full_logs() {
+    let unicode_output = "中文🦀".repeat(TEXT_OUTPUT_LIMIT);
+    let line_output: String = (0..700).map(|line| format!("line {line}\n")).collect();
+    for full in [
+        unicode_output.into_bytes(),
+        line_output.into_bytes(),
+        vec![0xff; TEXT_OUTPUT_LIMIT],
+    ] {
+        let mut buffer = OutputBuffer::new().unwrap();
+        // Exercise incremental collection, not only a single oversized chunk.
+        for chunk in full.chunks(4096) {
+            buffer.append(chunk).await.unwrap();
+        }
+        let retained = buffer.finish().await.unwrap();
+        assert!(retained.len() <= TEXT_OUTPUT_LIMIT);
+        let (tail, path) = retained
+            .rsplit_once("\n[Output truncated. Full output: ")
+            .unwrap();
+        assert!(tail.lines().count() <= TEXT_LINE_LIMIT);
+        if full.starts_with(b"line 0\n") {
+            assert_eq!(
+                tail,
+                String::from_utf8_lossy(&full)
+                    .split_once("line 199\n")
+                    .unwrap()
+                    .1
+            );
+        }
+        let path = path.strip_suffix(']').unwrap();
+        assert_eq!(tokio::fs::read(path).await.unwrap(), full);
+        tokio::fs::remove_file(path).await.unwrap();
+    }
+}
+
+#[test]
+fn read_and_shell_descriptions_advertise_small_output_and_targeted_queries() {
+    let definitions = definitions();
+    for name in ["read", SHELL_TOOL] {
+        let description = &definitions
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap()
+            .description;
+        assert!(description.contains("500 lines/16 KiB"));
+        assert!(!description.contains("2000 lines/50 KiB"));
+    }
+}
+
+#[tokio::test]
 async fn edit_preserves_bom_crlf_and_rejects_ambiguous_unicode_without_mutation() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("file");

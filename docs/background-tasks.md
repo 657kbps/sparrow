@@ -82,7 +82,7 @@ Sparrow 将长时间运行的工作划分为两个独立的公开工具组，外
   - 等待超时**不会**取消后台命令。
 - **`view_background`**：**仅限即时读取**（不接受 `wait_ms`、`until_done`、`mode` 等等待参数）。
   - 摘要列表：默认 `view: "summary"`，传入 `{}`（或可选 `id` / `ids`）返回当前会话中的后台命令列表（`backgrounds` 数组）。最多返回 64 项，提供顶层条目 `offset`、`total_count` 与 `next_offset`，同样通过 `offset=next_offset` 继续；`limit` 不控制摘要条数；列表为实时状态，增删命令时偏移不稳定。
-  - 单项内容分页：传入单个 `id`，指定 `view: "output"`，配合 `offset` 和 `limit`（基于 Unicode 字符，遵循 `page.next_offset`）分页读取保留的 bash 输出（通常最多 2000 行/50 KiB）。
+  - 单项内容分页：传入单个 `id`，指定 `view: "output"`，配合 `offset` 和 `limit`（基于 Unicode 字符，遵循 `page.next_offset`）分页读取保留的 bash 输出（通常最多 500 行/16 KiB）。
   - 若 bash 输出发生截断，`full_output_path` 指向私有完整日志文件，可用内置 `read` 读取。
 - **`stop_background`**：`{"id": "<command-id>"}` 终止后台 shell 进程组，等待清理，并从任务列表中彻底移除。
 
@@ -136,7 +136,7 @@ Sparrow 将长时间运行的工作划分为两个独立的公开工具组，外
 {"id":"<background-id>","view":"output","offset":0,"limit":4096}
 ```
 
-`view: "output"` 返回 bash 保留的输出（通常为尾部最多 2000 行/50 KiB），不是完整日志。若 bash 截断，`full_output_path` 指向完整私有日志，可用 `read` 分页读取。TUI shell 查看器仍显示完整的保留输出，不受短预览限制。
+`view: "output"` 返回 bash 保留的输出（通常为尾部最多 500 行/16 KiB），不是完整日志。若 bash 截断，`full_output_path` 指向完整私有日志，可用 `read` 分页读取。TUI shell 查看器仍显示完整的保留输出，不受短预览限制。
 
 ## 生命周期、中断与清理
 

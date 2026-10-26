@@ -1,4 +1,6 @@
-//! Session-visible retries live in Active, never in persisted model context.
+//! Session-visible retries and upstream diagnostics live in Active, never in
+//! persisted model context. Provider replies without a status join the existing
+//! network retry flow; HTTP status policies (including terminal 429) are unchanged.
 use super::*;
 use crate::protocol::ConversationItem;
 use std::future::Future;
@@ -81,7 +83,7 @@ impl Service {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
-            if cancel.is_cancelled() || !model::is_network_error(&error) {
+            if cancel.is_cancelled() || !model::is_retryable_error(&error) {
                 return Err(error);
             }
             if attempt == MAX_RETRIES {
@@ -96,10 +98,19 @@ impl Service {
                 active.session.messages[at] = message;
             }
             let delay = retry_delay(attempt);
+            let provider_error = model::is_provider_error(&error);
+            let reason = if provider_error {
+                "Provider error"
+            } else {
+                "Network error"
+            };
             let mut notice = item(
                 ItemKind::Notice,
-                format!("Network error, retrying automatically ({attempt}/{MAX_RETRIES})..."),
+                format!("{reason}, retrying automatically ({attempt}/{MAX_RETRIES})..."),
             );
+            if provider_error {
+                notice.output = Some(model::error_for_user(&error));
+            }
             notice.status = Some("retrying".into());
             notice.started_at = Some(now());
             notices.push(notice.clone());

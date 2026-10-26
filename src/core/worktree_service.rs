@@ -59,7 +59,19 @@ impl Service {
         let reason = result
             .as_ref()
             .err()
-            .map(|e| logging::redact(&format!("{e:#}")))
+            .map(|error| {
+                if model::is_provider_error(error) {
+                    // Notices are saved/exported and can later be read by a
+                    // model. Keep the verbatim provider reply in user-only state.
+                    if !cancelled {
+                        active.error = Some(model::error_for_user(error));
+                    }
+                    "Branch model request failed; details are available in the user interface"
+                        .into()
+                } else {
+                    logging::error(error)
+                }
+            })
             .unwrap_or_default();
         let details = format!("{reason}\n{}", attempt.residuals());
         let notice = &mut active.session.notices[attempt.notice_index].1;

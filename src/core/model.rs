@@ -387,6 +387,33 @@ pub(super) fn is_network_error(error: &anyhow::Error) -> bool {
     error.is::<rig_backend::NetworkFailure>()
 }
 
+pub(super) fn is_provider_error(error: &anyhow::Error) -> bool {
+    error.is::<rig_backend::ProviderFailure>()
+}
+
+pub(super) fn is_rate_limit_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rig_backend::ProviderFailure>()
+        .is_some_and(|failure| failure.http_status == Some(429))
+}
+
+pub(super) fn is_retryable_error(error: &anyhow::Error) -> bool {
+    is_network_error(error)
+        || error
+            .downcast_ref::<rig_backend::ProviderFailure>()
+            .is_some_and(|failure| failure.retryable)
+}
+
+/// Provider replies are shown verbatim to the user, never fed back to a model.
+/// Keep the existing redaction policy for unrelated local/transport failures.
+pub(crate) fn error_for_user(error: &anyhow::Error) -> String {
+    if is_provider_error(error) {
+        format!("{error:#}")
+    } else {
+        crate::logging::error(error)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct InputContextLimit;
 impl std::fmt::Display for InputContextLimit {
@@ -501,6 +528,7 @@ pub async fn summarize(
     request.max_output_tokens = initial_output_tokens.max(1).min(output_limit);
     let mut input_retries = 0;
     let mut input_reductions = 0;
+    let mut last_input_error = None;
     loop {
         ensure!(!cancel.is_cancelled(), "Compaction cancelled");
         let recovery_reason;
@@ -524,6 +552,7 @@ pub async fn summarize(
                         && !cancel.is_cancelled() =>
                 {
                     input_retries += 1;
+                    last_input_error = Some(error);
                     recovery_reason = "providerInputLimit";
                 }
                 Err(error)
@@ -560,7 +589,14 @@ pub async fn summarize(
         // inputs. Only provider errors consume the eight-retry limit above.
         ensure!(!cancel.is_cancelled(), "Compaction cancelled");
         let before = context_usage::request_tokens(&request, &source);
-        let trimmed = trim_compaction_input(&mut request)?;
+        let trimmed = trim_compaction_input(&mut request).map_err(|error| {
+            // Recovery failure must not discard the upstream diagnostic that
+            // prompted it. The diagnostic remains user-only, like other errors.
+            match last_input_error.take() {
+                Some(upstream) => upstream.context(error),
+                None => error,
+            }
+        })?;
         let trimmed_tokens = before
             .zip(context_usage::request_tokens(&request, &source))
             .map(|(before, after)| before.saturating_sub(after));

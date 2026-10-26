@@ -16,7 +16,54 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
+use std::{future::Future, time::Duration};
 use tokio_util::sync::CancellationToken;
+
+const COMPACTION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_COMPACTION_ATTEMPTS: usize = 2;
+
+/// A fresh summary attempt gets its own deadline, including transport retries
+/// and input/output recovery. Only a total deadline expiry retries the attempt.
+async fn summarize_with_timeout<F, Fut>(
+    session_id: &str,
+    cancel: &CancellationToken,
+    mut summarize: F,
+) -> Result<String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    let mut attempt = 1;
+    loop {
+        ensure!(!cancel.is_cancelled(), "Compaction cancelled");
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Compaction cancelled"),
+            result = tokio::time::timeout(COMPACTION_ATTEMPT_TIMEOUT, summarize()) => result,
+        };
+        match result {
+            Ok(result) => return result,
+            Err(error) if attempt == MAX_COMPACTION_ATTEMPTS => {
+                return Err(error).context(format!(
+                    "Compaction exceeded its total time limit after {attempt} attempts ({} seconds each)",
+                    COMPACTION_ATTEMPT_TIMEOUT.as_secs()
+                ));
+            }
+            Err(_) => {
+                crate::logging::log(
+                    crate::logging::Level::Warn,
+                    "Compaction exceeded its total time limit; retrying once",
+                    json!({
+                        "sessionId": session_id, "attempt": attempt,
+                        "maxAttempts": MAX_COMPACTION_ATTEMPTS,
+                        "timeoutSeconds": COMPACTION_ATTEMPT_TIMEOUT.as_secs(),
+                    }),
+                );
+                attempt += 1;
+            }
+        }
+    }
+}
 
 struct PreparedCompaction {
     session_id: String,
@@ -129,9 +176,9 @@ impl Service {
                 notice_index: active.session.notices.len() - 1,
             }
         };
-        // Includes transport retries and input/output recovery; never holds data lock.
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(180),
+        // Never holds the data lock. Each timeout retry starts from the same
+        // immutable snapshot with fresh summary and transport-retry state.
+        let result = summarize_with_timeout(&plan.session_id, cancel, || {
             self.retry_model(plan.at, cancel, || {
                 model::summarize(
                     &self.shared.client,
@@ -141,11 +188,9 @@ impl Service {
                     config.agent.timeouts(),
                     cancel,
                 )
-            }),
-        )
-        .await
-        .context("Compaction exceeded its total time limit")
-        .and_then(|result| result);
+            })
+        })
+        .await;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Agent unavailable")?;
         // A late response cannot even mark a notice in a different session.
@@ -154,6 +199,11 @@ impl Service {
                 && active.session.context_generation == plan.generation,
             "Compaction snapshot is stale"
         );
+        // A total timeout can drop retry_model before it clears its notices.
+        // Success on a fresh attempt must also clear the abandoned attempt's UI.
+        if result.is_ok() {
+            active.retry_notices.retain(|(index, _)| *index != plan.at);
+        }
         let current_source = model::context_source(
             &active.selection,
             &active.models.providers[&active.selection.provider],

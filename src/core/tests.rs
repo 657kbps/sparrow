@@ -381,6 +381,12 @@ async fn mock(
     {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error":{"code":"context_length_exceeded", "message":"mock input overflow"}}))).into_response();
     }
+    if summary && state.mode == "worktree-rate-limit" {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(json!({"error":{"code":"rate_limit_exceeded","message":"original branch rate limit"}})),
+        ).into_response();
+    }
     if summary
         && (state.mode == "worktree-http-error"
             || (state.mode == "worktree-transport-transient" && count == 0)
@@ -412,6 +418,35 @@ async fn mock(
     }
     if !summary && mode == "retry-http-error" {
         return (axum::http::StatusCode::UNAUTHORIZED, "private-server-error").into_response();
+    }
+    let provider_failure = match mode {
+        "rate-limit-once" => count == 0,
+        "retry-http-error-success" | "retry-provider-error-success" => count < 2,
+        "retry-provider-error-exhausted" | "retry-provider-error-invalid-key" => count < 4,
+        _ => false,
+    };
+    if !summary && provider_failure {
+        if mode == "rate-limit-once" {
+            return (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "  {\"error\": {\"code\": \"context_length_exceeded\", \"message\": \"private-upstream-error apiKey=test-key prompt=原始请求\"}}\n",
+            ).into_response();
+        }
+        if mode == "retry-http-error-success" {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "  {\"error\": {\"code\": \"server_error\", \"message\": \"private-upstream-error apiKey=test-key prompt=原始请求\"}}\n",
+            ).into_response();
+        }
+        let code = if mode == "retry-provider-error-invalid-key" {
+            "invalid_api_key"
+        } else {
+            "server_error"
+        };
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            format!("data: {{\"error\":{{\"code\":\"{code}\",\"message\":\"private-upstream-error apiKey=test-key prompt=原始请求\"}}}}\n\n"),
+        ).into_response();
     }
     if !summary && mode == "retry-eof-success" && count < 2 {
         return (
@@ -524,7 +559,7 @@ async fn mock(
         // summary; fail the second compaction's first summary call.
         json!({"error":{"message":"mock summary failure"}})
     } else if !summary
-        && ((state.mode == "error-after-compaction" && count == 2)
+        && ((state.mode == "error-after-compaction" && (2..=5).contains(&count))
             || state.mode == "worktree-main-error")
     {
         json!({"error":{"message":"mock ordinary request failure"}})
@@ -1844,17 +1879,40 @@ async fn failed_manual_compaction_keeps_the_previous_summary_and_boundary() {
     wait_idle(&service).await;
     let snapshot = state(&service).await;
     assert!(snapshot.error.is_some());
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .any(|item| item.status.as_deref() == Some("compactionError"))
+    );
     assert_eq!(
-        snapshot.items.last().unwrap().status.as_deref(),
-        Some("compactionError")
+        snapshot
+            .items
+            .iter()
+            .filter(|item| item.status.as_deref() == Some("retryError"))
+            .count(),
+        3
+    );
+    assert!(
+        snapshot
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("mock summary failure")
     );
     let after = store.load(None).await.unwrap().unwrap();
+    assert!(
+        !serde_json::to_string(&after)
+            .unwrap()
+            .contains("mock summary failure")
+    );
     assert_eq!(after.summary, before.summary);
     assert_eq!(after.first_kept, before.first_kept);
     assert_eq!(after.messages.len(), before.messages.len());
     assert_eq!(snapshot.context_tokens, Some(40));
-    // prompt, prompt, one handoff summary, prompt, failed handoff summary.
-    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 5);
+    // Four successful requests, then a failed summary plus three retries for
+    // the missing-status provider error. No failed summary becomes history.
+    assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 8);
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;

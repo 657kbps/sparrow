@@ -92,7 +92,7 @@ fn cache(path: &Path, account: &str) {
 }
 
 #[tokio::test]
-async fn http_429_is_terminal_even_with_a_compaction_recovery_error_code() {
+async fn http_429_preserves_body_without_retry_even_with_a_compaction_recovery_code() {
     for code in [
         "rate_limit_exceeded",
         "compaction_not_supported",
@@ -123,7 +123,9 @@ async fn http_429_is_terminal_even_with_a_compaction_recovery_error_code() {
         assert!(error.to_string().contains("429"), "{code}: {error:#}");
         assert!(!error.is::<InputContextLimit>());
         assert!(!is_network_error(&error));
-        assert!(!format!("{error:#}").contains("PRIVATE_PROVIDER_CONTENT"));
+        assert!(is_provider_error(&error));
+        assert!(!is_retryable_error(&error));
+        assert!(error_for_user(&error).contains("PRIVATE_PROVIDER_CONTENT"));
     }
 }
 

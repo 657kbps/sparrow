@@ -693,13 +693,12 @@ impl Service {
                     && !cancel.is_cancelled()
                     && !worktree_failed
                 {
-                    let error = logging::error(error);
                     log(
                         Level::Warn,
                         "Generation failed",
-                        json!({"sessionId":active.session.id,"error":error}),
+                        json!({"sessionId":active.session.id,"error":logging::error(error)}),
                     );
-                    active.error = Some(error);
+                    active.error = Some(model::error_for_user(error));
                 }
                 if active.permissions.pending.as_ref().is_some_and(|pending| pending.request.agent_id.is_none()) {
                     active.permissions.pending = None;

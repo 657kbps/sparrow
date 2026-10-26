@@ -107,7 +107,7 @@ impl PollState {
             Err(error) => self.failure(
                 &operation,
                 request.action,
-                crate::logging::redact(&error.to_string()),
+                crate::core::model::error_for_user(&error),
             ),
         }
     }

@@ -294,7 +294,7 @@ where
     let model = rig_core::driver::Model::new(wire, timed);
     // Rig owns framing; TimedClient bounds headers and raw bytes, not the
     // decoded content events (which may omit lifecycle frames and keepalives).
-    let mut stream = model.stream(body).map_err(safe_error)?;
+    let mut stream = model.stream(body).map_err(request_error)?;
     loop {
         let item = tokio::select! {
             biased;
@@ -302,7 +302,7 @@ where
             result = stream.next() => result,
         };
         let Some(item) = item else { break };
-        if let Item::Event(event) = item.map_err(safe_error)? {
+        if let Item::Event(event) = item.map_err(request_error)? {
             match event {
                 RigEvent::Text { text, .. } => on_event(StreamEvent::Text(text)).await?,
                 RigEvent::Reasoning { text, .. } => on_event(StreamEvent::Reasoning(text)).await?,
@@ -310,7 +310,7 @@ where
             }
         }
     }
-    let response = stream.finish().await.map_err(safe_error)?;
+    let response = stream.finish().await.map_err(request_error)?;
     validate_response(&response)?;
     // Deltas are provisional: a provider can restate a part at its end or
     // finalize parts in a different order. Use Rig's authoritative fold rather
@@ -400,34 +400,66 @@ pub(super) fn validate_response(response: &CompletionResponse) -> Result<()> {
     Ok(())
 }
 
-fn safe_error(error: rig_core::error::ProviderError) -> anyhow::Error {
+fn request_error(error: rig_core::error::ProviderError) -> anyhow::Error {
     if let rig_core::error::ProviderError::Http(http) = &error
         && let rig_core::http_client::Error::Instance(source) = http.as_ref()
         && let Some(timeout) = source.downcast_ref::<super::rig_http::DeadlineExceeded>()
     {
         return anyhow::Error::new(NetworkFailure(timeout.to_string()));
     }
-    // Provider errors can contain arbitrary response bodies. Do not expose them.
     let report = error.report();
-    let message = format!(
+    let mut message = format!(
         "Rig model request failed ({}, status={:?})",
         error.kind().code(),
         report.http_status
     );
-    // HTTP status takes precedence over provider-supplied error codes.
-    if report.http_status == Some(429) {
-        return anyhow::anyhow!(message);
+    if matches!(
+        error.kind(),
+        rig_core::error::ErrorKind::Provider | rig_core::error::ErrorKind::ProviderResponse
+    ) {
+        // Keep the exact upstream body for the user, not just its classification.
+        // This typed error must never be turned into model-facing tool feedback.
+        message.push('\n');
+        message.push_str(error.provider_response_body().unwrap_or(&report.message));
+        let input_limit = report.http_status != Some(429)
+            && report.code.as_deref() == Some("context_length_exceeded");
+        let failure = ProviderFailure {
+            message,
+            http_status: report.http_status,
+            // Only missing-status provider errors gain retries. Keep existing
+            // HTTP and input-recovery policies, including terminal HTTP 429.
+            retryable: report.http_status.is_none()
+                || (!input_limit && report.http_status != Some(429) && error.is_retryable()),
+        };
+        // HTTP 429 remains terminal, not oversized-input recovery, even when
+        // its body misleadingly names context_length_exceeded.
+        return if input_limit {
+            anyhow::Error::new(super::InputContextLimit).context(failure)
+        } else {
+            anyhow::Error::new(failure)
+        };
     }
-    if report.code.as_deref() == Some("context_length_exceeded") {
-        return anyhow::Error::new(super::InputContextLimit);
-    }
-    // Keep retrying other transient failures such as 503.
     if matches!(error, rig_core::error::ProviderError::Truncated) || error.is_retryable() {
         anyhow::Error::new(NetworkFailure(message))
     } else {
         anyhow::anyhow!(message)
     }
 }
+
+/// User-only upstream diagnostic. Its body is deliberately not redacted or
+/// truncated; model-facing summaries must not include this diagnostic.
+#[derive(Debug)]
+pub(super) struct ProviderFailure {
+    message: String,
+    pub(super) http_status: Option<u16>,
+    pub(super) retryable: bool,
+}
+impl std::fmt::Display for ProviderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ProviderFailure {}
 
 #[derive(Debug)]
 pub(super) struct NetworkFailure(pub String);
@@ -442,6 +474,54 @@ impl std::error::Error for NetworkFailure {}
 mod registry_tests {
     use super::*;
     use rig_core::providers::openai::Route;
+
+    #[test]
+    fn provider_error_bodies_are_verbatim_and_only_missing_status_adds_retries() {
+        let body = format!(
+            "  {{\n  \"error\": {{\"message\": \"apiKey=secret-key; prompt=原始请求 {}\"}}\n}}  ",
+            "x".repeat(6000)
+        );
+        for (status, retryable) in [
+            (None, true),
+            (Some(reqwest::StatusCode::OK), false),
+            (Some(reqwest::StatusCode::BAD_REQUEST), false),
+            (Some(reqwest::StatusCode::UNAUTHORIZED), false),
+            (Some(reqwest::StatusCode::TOO_MANY_REQUESTS), false),
+            (Some(reqwest::StatusCode::SERVICE_UNAVAILABLE), true),
+        ] {
+            let error = match status {
+                Some(status) => {
+                    rig_core::error::ProviderError::from_http_response(status, body.clone())
+                }
+                None => rig_core::error::ProviderError::from_provider_body(body.clone()),
+            };
+            let error = request_error(error);
+            assert!(super::super::is_provider_error(&error));
+            assert_eq!(super::super::is_retryable_error(&error), retryable);
+            assert!(super::super::error_for_user(&error).ends_with(&body));
+        }
+    }
+
+    #[test]
+    fn context_limit_recovery_keeps_the_original_provider_diagnostic() {
+        let body =
+            r#"{"error":{"code":"context_length_exceeded","message":"original input diagnostic"}}"#;
+        for status in [
+            None,
+            Some(reqwest::StatusCode::BAD_REQUEST),
+            Some(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let error = match status {
+                Some(status) => rig_core::error::ProviderError::from_http_response(status, body),
+                None => rig_core::error::ProviderError::from_provider_body(body),
+            };
+            let error = request_error(error);
+            assert!(error.is::<super::super::InputContextLimit>());
+            assert!(super::super::is_provider_error(&error));
+            assert_eq!(super::super::is_retryable_error(&error), status.is_none());
+            assert!(super::super::error_for_user(&error).contains(body));
+        }
+    }
 
     #[tokio::test]
     async fn registry_client_preserves_model_routing_and_explicit_routes() {

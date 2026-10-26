@@ -22,8 +22,12 @@ use tokio_util::sync::CancellationToken;
 #[cfg(windows)]
 mod windows;
 
+/// Shared safety budget for structured and explicitly paged tool results.
 pub const OUTPUT_LIMIT: usize = 50 * 1024;
 const LINE_LIMIT: usize = 2000;
+/// File reads and shell output use a smaller budget to avoid flooding context.
+pub const TEXT_OUTPUT_LIMIT: usize = 16 * 1024;
+const TEXT_LINE_LIMIT: usize = 500;
 /// Only the native shell is advertised and accepted on each platform.
 pub const SHELL_TOOL: &str = if cfg!(windows) { "pwsh" } else { "bash" };
 #[derive(Default)]
@@ -126,12 +130,12 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
 }
 pub fn declarations() -> Value {
     let shell_description = if cfg!(windows) {
-        "Run PowerShell (pwsh.exe) in the project directory, without profiles or interactive prompts. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 2000 lines/50 KiB; full truncated output saved on disk. Set background=true to return a background id immediately; use wait_background, view_background, and stop_background to manage it. Cancellation stops the shell. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit."
+        "Run PowerShell (pwsh.exe) in the project directory, without profiles or interactive prompts. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Set background=true to return a background id immediately; use wait_background, view_background, and stop_background to manage it. Cancellation stops the shell. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit."
     } else {
-        "Run bash in the project directory. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 2000 lines/50 KiB; full truncated output saved on disk. Cancellation terminates the process group. Set background=true to return a background id immediately; use wait_background with id to wait for completion, view_background for immediate status or paged results, and stop_background to stop it. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit."
+        "Run bash in the project directory. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation terminates the process group. Set background=true to return a background id immediately; use wait_background with id to wait for completion, view_background for immediate status or paged results, and stop_background to stop it. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit."
     };
     let mut declarations = json!([
-        {"type":"function","function":{"name":"read","description":"Read text (first 2000 lines/50 KiB) or an image. Use offset (1-based) and limit to continue large files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"read","description":"Read text (first 500 lines/16 KiB) or an image. Prefer a focused range using offset (1-based) and limit; continue from the returned offset for large files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically. Use a single edits array for multiple changes.","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}}},
         {"type":"function","function":{"name":SHELL_TOOL,"description":shell_description,"parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","default":false},"timeout":{"type":"number","exclusiveMinimum":0,"default":60}},"required":["command"],"additionalProperties":false}}},
@@ -274,7 +278,7 @@ async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> 
     drop(file);
     let mut reader = BufReader::new(tokio::fs::File::open(&path).await?);
     let offset = args.offset.unwrap_or(1);
-    let limit = args.limit.unwrap_or(LINE_LIMIT).min(LINE_LIMIT);
+    let limit = args.limit.unwrap_or(TEXT_LINE_LIMIT).min(TEXT_LINE_LIMIT);
     let mut line_number = 1;
     let mut lines = 0;
     let mut output = String::new();
@@ -284,7 +288,7 @@ async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> 
         // Limit a single line too: read_until alone can allocate gigabytes for a binary/one-line file.
         buffer.clear();
         let read = (&mut reader)
-            .take((OUTPUT_LIMIT + 1) as u64)
+            .take((TEXT_OUTPUT_LIMIT + 1) as u64)
             .read_until(b'\n', &mut buffer)
             .await?;
         if read == 0 {
@@ -292,23 +296,26 @@ async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> 
         }
         ensure!(!buffer.contains(&0), "Cannot read binary file as text");
         if line_number >= offset {
-            if buffer.len() > OUTPUT_LIMIT && output.is_empty() {
+            // Lossy decoding can expand invalid UTF-8; bound the text the model
+            // actually receives, not just the raw bytes read from disk.
+            let text = String::from_utf8_lossy(&buffer);
+            if text.len() > TEXT_OUTPUT_LIMIT && output.is_empty() {
                 return Ok(ToolOutput::text(format!(
-                    "Line {line_number} exceeds 50 KiB. Use {SHELL_TOOL} to inspect this long line in smaller chunks."
+                    "Line {line_number} exceeds 16 KiB. Use {SHELL_TOOL} to inspect this long line in smaller chunks."
                 )));
             }
-            if lines >= limit || output.len() + buffer.len() > OUTPUT_LIMIT {
+            if lines >= limit || output.len() + text.len() > TEXT_OUTPUT_LIMIT {
                 truncated = true;
                 break;
             }
-            output.push_str(&String::from_utf8_lossy(&buffer));
+            output.push_str(&text);
             lines += 1;
-        } else if buffer.len() > OUTPUT_LIMIT && !buffer.ends_with(b"\n") {
+        } else if buffer.len() > TEXT_OUTPUT_LIMIT && !buffer.ends_with(b"\n") {
             // Skip long lines in bounded chunks.
             loop {
                 buffer.clear();
                 if (&mut reader)
-                    .take((OUTPUT_LIMIT + 1) as u64)
+                    .take((TEXT_OUTPUT_LIMIT + 1) as u64)
                     .read_until(b'\n', &mut buffer)
                     .await?
                     == 0
@@ -621,7 +628,7 @@ impl OutputBuffer {
             .tempfile()?;
         let (file, path) = temporary.into_parts();
         Ok(Self {
-            tail: VecDeque::with_capacity(OUTPUT_LIMIT),
+            tail: VecDeque::with_capacity(TEXT_OUTPUT_LIMIT),
             bytes: 0,
             lines: 0,
             file: tokio::fs::File::from_std(file),
@@ -633,11 +640,11 @@ impl OutputBuffer {
         self.bytes += bytes.len();
         self.lines += bytes.iter().filter(|b| **b == b'\n').count();
         self.tail.extend(bytes);
-        while self.tail.len() > OUTPUT_LIMIT {
+        while self.tail.len() > TEXT_OUTPUT_LIMIT {
             self.tail.pop_front();
         }
         let mut lines = self.tail.iter().filter(|b| **b == b'\n').count();
-        while lines > LINE_LIMIT {
+        while lines > TEXT_LINE_LIMIT {
             if self.tail.pop_front() == Some(b'\n') {
                 lines -= 1;
             }
@@ -647,13 +654,15 @@ impl OutputBuffer {
     async fn finish(mut self) -> Result<String> {
         self.file.flush().await?;
         let original_tail = self.tail.len();
-        if self.bytes > original_tail {
-            while self.tail.len() > OUTPUT_LIMIT - 512 {
-                self.tail.pop_front();
-            }
-        }
         let mut output = String::from_utf8_lossy(&self.tail.make_contiguous()[..]).into_owned();
-        if self.bytes > original_tail {
+        if self.bytes > original_tail || output.len() > TEXT_OUTPUT_LIMIT {
+            // Reserve room for the log path after decoding: invalid UTF-8 can
+            // expand, and a byte-limited raw tail may start inside a character.
+            let mut start = output.len().saturating_sub(TEXT_OUTPUT_LIMIT - 512);
+            while !output.is_char_boundary(start) {
+                start += 1;
+            }
+            output.replace_range(..start, "");
             let path = self.path.keep()?;
             output.push_str(&format!(
                 "\n[Output truncated. Full output: {}]",
@@ -1122,9 +1131,15 @@ mod tests {
         }
         for (text, expected) in [
             (String::new(), vec![]),
-            ("x\n".repeat(LINE_LIMIT + 1), vec![(1, LINE_LIMIT)]),
-            (format!("short\n{}", "x".repeat(OUTPUT_LIMIT)), vec![(1, 1)]),
-            ("x".repeat(OUTPUT_LIMIT + 1), vec![]),
+            (
+                "x\n".repeat(TEXT_LINE_LIMIT + 1),
+                vec![(1, TEXT_LINE_LIMIT)],
+            ),
+            (
+                format!("short\n{}", "x".repeat(TEXT_OUTPUT_LIMIT)),
+                vec![(1, 1)],
+            ),
+            ("x".repeat(TEXT_OUTPUT_LIMIT + 1), vec![]),
         ] {
             tokio::fs::write(&path, text).await.unwrap();
             let output = execute(
@@ -1347,8 +1362,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(result.text.len() < OUTPUT_LIMIT + 200);
-        assert!(result.text.contains("exceeds 50 KiB"));
+        assert!(result.text.len() < TEXT_OUTPUT_LIMIT + 200);
+        assert!(result.text.contains("exceeds 16 KiB"));
     }
     #[tokio::test]
     async fn truncated_shell_output_keeps_private_full_log_path() {
@@ -1370,7 +1385,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!result.is_error);
-        assert!(result.text.len() < OUTPUT_LIMIT);
+        assert!(result.text.len() < TEXT_OUTPUT_LIMIT);
         let path = result
             .text
             .split("Full output: ")

@@ -1,6 +1,7 @@
 use super::*;
 use crate::core::{
     config::{Provider, Selection, Timeouts},
+    model,
     session::{Session, Store},
     worktree,
 };
@@ -871,6 +872,19 @@ async fn branch_transport_failures_are_not_guided_retries() {
     let current = state(&service).await;
     assert_eq!(current.cwd, repo.to_string_lossy());
     assert_eq!(current.items[0].status.as_deref(), Some("worktreeError"));
+    assert!(
+        current
+            .error
+            .as_deref()
+            .unwrap()
+            .contains(r#"{"error":{"message":"invalid credentials"}}"#)
+    );
+    // Persisted notices and exported transcripts must not replay provider errors.
+    assert!(
+        !serde_json::to_string(&saved(_home.path(), &repo).await)
+            .unwrap()
+            .contains("invalid credentials")
+    );
     assert_eq!(mock.count.load(Ordering::Relaxed), 6);
     let requests = mock.requests.lock().await;
     assert_eq!(requests.len(), 6);
@@ -1937,6 +1951,28 @@ async fn branch_request_truncates_long_input_and_includes_trailing_prompt() {
     drop(requests);
 
     service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn branch_generation_does_not_retry_http_429() {
+    let (_home, provider, selection, timeouts, client, mock, server) =
+        generate_fixture("worktree-rate-limit").await;
+    let error = worktree::generate(
+        &client,
+        &provider,
+        &selection,
+        "title task",
+        timeouts,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+    assert!(model::error_for_user(&error).contains("original branch rate limit"));
+    assert!(model::is_rate_limit_error(&error));
+    assert!(!model::is_retryable_error(&error));
     server.abort();
     let _ = server.await;
 }

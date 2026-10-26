@@ -379,7 +379,7 @@ async fn cancellation_during_backoff_or_a_retry_stops_immediately() {
 }
 
 #[tokio::test]
-async fn permanent_errors_are_not_retried_even_after_a_network_failure() {
+async fn http_errors_and_malformed_responses_keep_their_existing_retry_policy() {
     for mode in ["retry-http-error", "invalid-stream-json", "retry-invalid"] {
         let (_home, service, mock, server) = fixture(mode, json!({"*":"allow"})).await;
         service
@@ -395,11 +395,190 @@ async fn permanent_errors_are_not_retried_even_after_a_network_failure() {
             if after_network { 2 } else { 1 }
         );
         assert_eq!(retries(&state).len(), usize::from(after_network));
-        assert!(!state.error.as_deref().unwrap().contains("private-"));
+        if mode == "retry-http-error" {
+            assert!(
+                state
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("private-server-error")
+            );
+        } else {
+            assert!(!state.error.as_deref().unwrap().contains("private-"));
+        }
         service.close().await.unwrap();
         server.abort();
         let _ = server.await;
     }
+}
+
+#[tokio::test]
+async fn provider_errors_retry_identical_requests_without_feeding_diagnostics_to_the_model() {
+    for mode in ["retry-http-error-success", "retry-provider-error-success"] {
+        let (home, service, mock, server) = fixture(mode, json!({"*":"allow"})).await;
+        service
+            .call("agent.prompt", json!({"text":"hello"}))
+            .await
+            .unwrap();
+        let snapshot = wait_retry(&service, 1).await;
+        let notices = retries(&snapshot);
+        assert!(
+            notices[0]
+                .text
+                .starts_with("Provider error, retrying automatically")
+        );
+        let detail = notices[0].output.as_deref().unwrap();
+        assert!(
+            detail.contains("private-upstream-error apiKey=test-key prompt=原始请求"),
+            "{detail}"
+        );
+        if mode == "retry-http-error-success" {
+            // Existing HTTP 503 retry behavior is preserved.
+            assert!(detail.contains("status=Some(503)"));
+            assert!(detail.ends_with("  {\"error\": {\"code\": \"server_error\", \"message\": \"private-upstream-error apiKey=test-key prompt=原始请求\"}}\n"));
+        } else {
+            // This is the newly retryable case, not a new HTTP-status policy.
+            assert!(detail.contains("status=None"));
+        }
+        wait_idle(&service).await;
+        let snapshot = state(&service).await;
+        assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+        assert!(retries(&snapshot).is_empty());
+        assert_eq!(mock.count.load(Ordering::Relaxed), 3);
+        {
+            let requests = mock.requests.lock().await;
+            assert!(requests.windows(2).all(|pair| pair[0] == pair[1]));
+            assert!(
+                !requests
+                    .iter()
+                    .any(|request| request.to_string().contains("private-upstream-error"))
+            );
+        }
+        let saved = super::super::session::Store::new(home.path(), home.path())
+            .load(None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&saved)
+                .unwrap()
+                .contains("private-upstream-error")
+        );
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn exhausted_provider_errors_remain_verbatim_only_in_user_state_not_later_requests() {
+    for mode in [
+        "retry-provider-error-exhausted",
+        "retry-provider-error-invalid-key",
+    ] {
+        let (home, service, mock, server) = fixture(mode, json!({"*":"allow"})).await;
+        service
+            .call("agent.prompt", json!({"text":"hello"}))
+            .await
+            .unwrap();
+        wait_idle(&service).await;
+        let snapshot = state(&service).await;
+        assert_eq!(mock.count.load(Ordering::Relaxed), 4);
+        let marker = "private-upstream-error apiKey=test-key prompt=原始请求";
+        let error = snapshot.error.as_deref().unwrap();
+        assert!(
+            error.contains("failed after 3 automatic retries"),
+            "{error}"
+        );
+        assert!(error.contains(marker), "{error}");
+        assert!(error.contains("status=None"), "{error}");
+        let notices = retries(&snapshot);
+        assert_eq!(notices.len(), 3);
+        assert!(
+            notices
+                .iter()
+                .all(|notice| notice.status.as_deref() == Some("retryError")
+                    && notice.output.as_deref().unwrap().contains(marker))
+        );
+        let store = super::super::session::Store::new(home.path(), home.path());
+        let saved = store.load(None).await.unwrap().unwrap();
+        assert!(!serde_json::to_string(&saved).unwrap().contains(marker));
+        prompt_and_wait(&service, "continue").await;
+        assert!(state(&service).await.error.is_none());
+        service.call("agent.compact", json!({})).await.unwrap();
+        wait_idle(&service).await;
+        assert!(state(&service).await.error.is_none());
+        assert!(
+            !mock
+                .requests
+                .lock()
+                .await
+                .iter()
+                .any(|request| request.to_string().contains(marker))
+        );
+        assert!(
+            !serde_json::to_string(&store.load(None).await.unwrap().unwrap())
+                .unwrap()
+                .contains(marker)
+        );
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn rate_limits_are_shown_verbatim_without_retry_and_never_replayed_to_the_model() {
+    let (home, service, mock, server) = fixture("rate-limit-once", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"hello"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    let error = snapshot.error.as_deref().unwrap();
+    assert!(error.contains("status=Some(429)"), "{error}");
+    assert!(error.ends_with("  {\"error\": {\"code\": \"context_length_exceeded\", \"message\": \"private-upstream-error apiKey=test-key prompt=原始请求\"}}\n"));
+    assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+    assert!(retries(&snapshot).is_empty());
+    let store = super::super::session::Store::new(home.path(), home.path());
+    assert!(
+        !serde_json::to_string(&store.load(None).await.unwrap().unwrap())
+            .unwrap()
+            .contains("private-upstream-error")
+    );
+    prompt_and_wait(&service, "continue").await;
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    assert!(state(&service).await.error.is_none());
+    assert!(
+        !mock
+            .requests
+            .lock()
+            .await
+            .iter()
+            .any(|request| request.to_string().contains("private-upstream-error"))
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cancelling_a_provider_error_retry_does_not_start_another_request() {
+    let (_home, service, mock, server) =
+        fixture("retry-provider-error-exhausted", json!({"*":"allow"})).await;
+    service
+        .call("agent.prompt", json!({"text":"hello"}))
+        .await
+        .unwrap();
+    wait_retry(&service, 1).await;
+    service.call("agent.cancel", json!({})).await.unwrap();
+    assert!(state(&service).await.error.is_none());
+    assert_eq!(mock.count.load(Ordering::Relaxed), 1);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]
