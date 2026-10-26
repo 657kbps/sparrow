@@ -624,13 +624,15 @@ async fn system_prompt_and_projection_include_subagent_delegation_guidelines() {
     for requirement in [
         "Default to doing the work yourself",
         "never use subagents when prohibited by the user",
-        "Small changes affect local behavior without changing shared contracts or safety boundaries",
-        "Simple problems have a known cause and a standard fix",
-        "Large changes alter shared contracts/data flows, behavior across subsystems, or critical security/concurrency boundaries",
-        "Complex problems involve uncertain causes or interacting constraints requiring substantial investigation",
+        "independent code review",
+        "independent research",
+        "parallel execution of genuinely independent tasks",
+        "parallelism is not a prerequisite",
+        "Do not assume the subagent is as capable as you",
+        "handoff, repeated exploration, validation, integration, and likely rework",
         "Judge semantic impact, risk, and uncertainty, not file or line counts alone",
-        "parallelism offers a clear benefit over coordination costs",
-        "use a read-only reviewer for large changes",
+        "codebase exploration",
+        "Permit zero findings",
         "Small changes do not need routine subagent review unless explicitly requested",
         "Keep the main work with the parent; do not offload the whole task or duplicate work",
     ] {
@@ -653,7 +655,7 @@ async fn system_prompt_and_projection_include_subagent_delegation_guidelines() {
             assert!(text.contains("## Subagent delegation guidelines"));
             assert!(text.contains("least privilege"));
             assert!(text.contains("Default to doing the work yourself"));
-            assert!(text.contains("use a read-only reviewer for large changes"));
+            assert!(text.contains("independent code review"));
             assert!(text.contains("Custom base instructions"));
         }
         other => panic!("Expected Input::Instructions, got: {other:?}"),

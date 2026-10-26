@@ -127,6 +127,17 @@ impl Tasks {
         }
     }
 
+    pub(super) fn agent_services(&self) -> Vec<Service> {
+        self.0
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|task| match &task.kind {
+                Kind::Agent(agent) => Some(agent.clone()),
+                _ => None,
+            })
+            .collect()
+    }
     fn agents(&self) -> Vec<Arc<Task>> {
         self.0
             .lock()
@@ -218,7 +229,8 @@ impl Task {
 pub(crate) fn is_tool(name: &str) -> bool {
     matches!(
         name,
-        "spawn_agent"
+        "agent_collab"
+            | "spawn_agent"
             | "prompt_agent"
             | "wait_agent"
             | "view_agent"
@@ -236,6 +248,7 @@ struct SpawnArgs {
     tools: Option<Vec<String>>,
     writable_paths: Option<Vec<String>>,
     mcp_servers: Option<Vec<String>>,
+    task_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -267,6 +280,8 @@ enum WaitMode {
 #[serde(deny_unknown_fields)]
 struct WaitArgs {
     ids: Vec<String>,
+    /// Opt in to returning on parent-directed questions/blockers after this cursor.
+    collaboration_since: Option<u64>,
     #[serde(default = "default_wait")]
     timeout_ms: u64,
     #[serde(default)]
@@ -276,6 +291,12 @@ struct WaitArgs {
 }
 fn default_wait() -> u64 {
     10_000
+}
+struct WaitOptions {
+    wait_ms: u64,
+    mode: WaitMode,
+    until_done: bool,
+    collaboration_since: Option<u64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -331,8 +352,7 @@ fn bounded_preview(text: &str, max_bytes: usize) -> String {
     result
 }
 fn reply(session: &Session) -> &str {
-    session
-        .messages
+    session.messages[session.agent_turn_start()..]
         .iter()
         .rev()
         .take_while(|m| m.role != "user")
@@ -341,12 +361,8 @@ fn reply(session: &Session) -> &str {
         .unwrap_or_default()
 }
 fn agent_snapshot(session: &Session, store: &crate::core::session::Store, status: &str) -> Value {
-    let turn = session.messages.iter().filter(|m| m.role == "user").count();
-    let start = session
-        .messages
-        .iter()
-        .rposition(|m| m.role == "user")
-        .unwrap_or(0);
+    let turn = session.agent_turn();
+    let start = session.agent_turn_start();
     let mut counts = BTreeMap::<String, usize>::new();
     for call in session.messages.iter().flat_map(|m| &m.calls) {
         let name = if call.name == "mcp" {
@@ -383,7 +399,7 @@ fn agent_snapshot(session: &Session, store: &crate::core::session::Store, status
         .collect();
     let (reply_path, transcript_path) = store.subagent_artifacts(&session.id, turn);
     let text = reply(session);
-    json!({"id":session.id,"kind":"agent",
+    json!({"id":session.id,"kind":"agent","collaboration_task":session.collaboration_task,
         "status":status,"turn":turn,"output":preview(text),"output_chars":text.chars().count(),
         "output_truncated":preview(text) != text,
         "reply_path":(status != "running").then(|| reply_path.to_string_lossy().into_owned()),
@@ -417,9 +433,21 @@ fn valid_message(message: &str) -> Result<()> {
 }
 pub(crate) fn validate(name: &str, args: &Value) -> Result<()> {
     match name {
+        "agent_collab" => {
+            crate::core::collaboration::Command::parse(args.clone())?;
+        }
         "spawn_agent" => {
             let args: SpawnArgs = serde_json::from_value(args.clone())?;
             valid_message(&args.message)?;
+            if let Some(id) = &args.task_id {
+                valid_id(id)?;
+                ensure!(
+                    args.tools.as_ref().is_none_or(|tools| tools
+                        .iter()
+                        .any(|tool| tool == crate::core::collaboration::TOOL)),
+                    "Task-bound workers must include agent_collab in an explicit tool allowlist"
+                );
+            }
             for (field, values) in [
                 ("tools", &args.tools),
                 ("writable_paths", &args.writable_paths),
@@ -534,8 +562,8 @@ pub(crate) fn declarations() -> Vec<Value> {
     let specs = [
         (
             "spawn_agent",
-            "Start a subagent and immediately return its id (not a background-command id). Default to doing the work yourself. Delegate substantial independent work when parallelism offers a clear benefit over coordination costs, or use a read-only reviewer for large changes: shared contracts/data flows, cross-subsystem behavior, or critical security/concurrency boundaries. Handle small local changes and simple known-cause fixes directly; no routine subagent review unless explicitly requested. Keep the main work with the parent; never use subagents when prohibited by the user. Uses the configured defaultSubagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in defaultSubagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Optional tools is a built-in tool allowlist (mcp also permits loaded MCP aliases); writable_paths limits built-in write/edit to the listed files or directory trees; mcp_servers limits MCP discovery and calls to listed server names. Omitted lists inherit; empty lists deny all. These restrictions never grant permissions and persist across prompt_agent. Writable paths are not a sandbox for shell or MCP side effects; exclude those tools for file-only work. Give a self-contained task with explicit least-privilege restrictions and disjoint file ownership; the parent owns synthesis, integration, conflict resolution and final validation. At most six agents; nesting is disabled. Use wait_agent for results rather than polling; continue useful independent work while it runs. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait_agent/view_agent returns a short preview and artifact paths. Use view_agent view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
-            json!({"message":{"type":"string"},"agent_type":{"type":"string"},
+            "Start a subagent and immediately return its id (not a background-command id). Default to doing the work yourself; never use subagents when prohibited by the user. Use independent review, independent research/context isolation, or genuinely independent parallel execution only when their value exceeds handoff, validation, integration and rework costs. Large code searches, logs and independent diff reviews are strong candidates even without parallelism. Do not assume a worker is as capable as the parent; prefer bounded evidence gathering over high-risk implementation. Handle small local changes and known-cause fixes directly; no routine subagent review unless explicitly requested. Keep the main work with the parent. Optional task_id binds a pending agent_collab task: accepted dependencies are required, the brief/contract and bounded relevant context are delivered automatically, and agent_collab must be allowed in tools. Ownership metadata never grants write permissions. Uses the configured defaultSubagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in defaultSubagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Optional tools is a built-in tool allowlist (mcp also permits loaded MCP aliases); writable_paths limits built-in write/edit to the listed files or directory trees; mcp_servers limits MCP discovery and calls to listed server names. Omitted lists inherit; empty lists deny all. These restrictions never grant permissions and persist across prompt_agent. Writable paths are not a sandbox for shell or MCP side effects; exclude those tools for file-only work. Give a self-contained task with explicit least-privilege restrictions and disjoint file ownership; the parent owns synthesis, integration, conflict resolution and final validation. At most six agents; nesting is disabled. Use wait_agent for results rather than polling; continue useful independent work while it runs. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait_agent/view_agent returns a short preview and artifact paths. Use view_agent view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
+            json!({"message":{"type":"string"},"agent_type":{"type":"string"},"task_id":{"type":"string"},
                 "tools":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
                 "writable_paths":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
                 "mcp_servers":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256}}),
@@ -549,8 +577,8 @@ pub(crate) fn declarations() -> Vec<Value> {
         ),
         (
             "wait_agent",
-            "Wait only for subagent ids from spawn_agent, never background-command ids. Wait for any (default) or all with mode=all. Returns compact previews, artifact paths, progress and tool-call counts, never full reports. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline, with a status heartbeat each second to session observers. Tool results are delivered only when waiting ends. Cancelling the wait does not cancel work.",
-            json!({"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":6},"timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":false}}),
+            "Wait only for subagent ids from spawn_agent, never background-command ids. Wait for any (default) or all with mode=all. Returns compact previews, artifact paths, progress and tool-call counts, never full reports. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline, with a status heartbeat each second to session observers. Tool results are delivered only when waiting ends. Cancelling the wait does not cancel work. Optional collaboration_since explicitly opts in to returning early on parent-directed questions or blockers after that durable history cursor; coordination does not imply completion.",
+            json!({"collaboration_since":{"type":"integer","minimum":0},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":6},"timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":false}}),
             vec!["ids"],
         ),
         (
@@ -597,6 +625,7 @@ pub(crate) fn declarations() -> Vec<Value> {
             declaration
         })
         .collect();
+    declarations.push(crate::core::collaboration::declaration());
     declarations
 }
 fn output(mut value: Value) -> ToolOutput {
@@ -810,6 +839,7 @@ impl Service {
                 tools,
                 writable_paths,
                 mcp_servers,
+                task_id,
             } = args;
             ensure!(
                 self.shared.permission_parent.is_none(),
@@ -849,9 +879,9 @@ impl Service {
                     json!({"tools":&tools,"writable_paths":&writable_paths,"mcp_servers":&mcp_servers})
                 ));
             }
-            let instructions = format!(
-                "{instructions}\n\nSubagent reporting: Begin your final reply with a concise summary of findings and blockers, then include any detailed report and evidence references. Sparrow automatically exports the complete reply and transcript per turn; the parent sees only a short preview and can read the artifacts. Do not rely on self-reported tool usage as evidence; actual calls are recorded in the transcript."
-            );
+            // Worker safety/reporting rules are supplied by model::system_prompt,
+            // after choosing the profile, including replace_prompt profiles.
+            let collaboration = parent.collaboration.clone();
             let label = profile
                 .map(|agent| agent.display_name.as_str())
                 .unwrap_or("General")
@@ -877,6 +907,15 @@ impl Service {
             // and background task UI refresh even when the foreground is idle.
             shared.changes = self.shared.changes.clone();
             let mut session = Session::new(cwd, &selection, instructions);
+            // Advertise collaboration before binding, but do all fallible model/
+            // tool preparation before granting a durable execution capability.
+            session.collaboration_task =
+                task_id
+                    .as_ref()
+                    .map(|id| crate::core::collaboration::Binding {
+                        task_id: id.clone(),
+                        attempt_id: String::new(),
+                    });
             session.parent_session_id = Some(parent.session.id.clone());
             session.owner = parent.session.owner.clone();
             session.worktree_identity = parent.session.worktree_identity.clone();
@@ -888,6 +927,20 @@ impl Service {
                 &[],
                 &shared.tool_scope,
             )?;
+            if let Some(task_id) = task_id {
+                let binding = collaboration
+                    .bind(task_id, session.id.clone(), session.cwd.clone())
+                    .await?;
+                shared.collaboration_worker = Some(super::collaboration::Worker {
+                    paused: std::sync::atomic::AtomicBool::new(false),
+                    hub: collaboration.clone(),
+                    actor: crate::core::collaboration::Actor {
+                        id: session.id.clone(),
+                        binding: Some(binding.clone()),
+                    },
+                });
+                session.collaboration_task = Some(binding);
+            }
             let id = session.id.clone();
             let store = parent
                 .store
@@ -903,6 +956,7 @@ impl Service {
                 selection,
                 session,
                 store,
+                collaboration,
                 mcp: manager,
                 busy: false,
                 error: None,
@@ -917,21 +971,32 @@ impl Service {
                 directory_error: None,
             });
             drop(data);
-            ensure!(
-                !self
-                    .shared
-                    .closing
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                "Core is shutting down"
-            );
+            if self
+                .shared
+                .closing
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                child
+                    .revoke_collaboration("Parent closed before launch")
+                    .await?;
+                bail!("Core is shutting down");
+            }
             let task = Arc::new(Task {
                 name: label.clone(),
                 description: format!("{label}: {}", message.chars().take(200).collect::<String>()),
                 kind: Kind::Agent(child.clone()),
             });
-            self.shared.background.insert(id.clone(), task)?;
+            if let Err(error) = self.shared.background.insert(id.clone(), task) {
+                child
+                    .revoke_collaboration("Subagent registry rejected launch")
+                    .await?;
+                return Err(error);
+            }
             if let Err(error) = child.start_job(Job::Prompt(message)).await {
                 self.shared.background.0.lock().unwrap().remove(&id);
+                child
+                    .revoke_collaboration("Subagent launch failed before execution")
+                    .await?;
                 return Err(error);
             }
             self.changed();
@@ -955,6 +1020,13 @@ impl Service {
         }
         task.cancel(false);
         let mut cleanup_error = None;
+        if let Kind::Agent(agent) = &task.kind
+            && let Err(error) = agent
+                .revoke_collaboration("Worker permanently closed")
+                .await
+        {
+            cleanup_error.get_or_insert(error);
+        }
         if let Err(error) = task.join().await {
             cleanup_error.get_or_insert(error);
         }
@@ -1026,6 +1098,7 @@ impl Service {
             validate(name, &args)?;
             // Child tools may inspect/cancel their own shell jobs, never siblings.
             match name {
+                "agent_collab" => self.collaboration_tool(args, cancel).await,
                 "spawn_agent" => {
                     let args: SpawnArgs = serde_json::from_value(args)?;
                     self.spawn_subagent(args).await
@@ -1123,9 +1196,12 @@ impl Service {
                     self.wait_activity(
                         tasks,
                         Group::Agent,
-                        args.timeout_ms,
-                        args.mode,
-                        args.until_done,
+                        WaitOptions {
+                            wait_ms: args.timeout_ms,
+                            mode: args.mode,
+                            until_done: args.until_done,
+                            collaboration_since: args.collaboration_since,
+                        },
                         cancel,
                     )
                     .await
@@ -1143,9 +1219,12 @@ impl Service {
                     self.wait_activity(
                         tasks,
                         Group::Background,
-                        args.timeout_ms,
-                        args.mode,
-                        args.until_done,
+                        WaitOptions {
+                            wait_ms: args.timeout_ms,
+                            mode: args.mode,
+                            until_done: args.until_done,
+                            collaboration_since: None,
+                        },
                         cancel,
                     )
                     .await
@@ -1304,11 +1383,15 @@ impl Service {
         &self,
         tasks: Vec<(String, Arc<Task>)>,
         group: Group,
-        wait_ms: u64,
-        mode: WaitMode,
-        until_done: bool,
+        options: WaitOptions,
         cancel: &CancellationToken,
     ) -> Result<ToolOutput> {
+        let WaitOptions {
+            wait_ms,
+            mode,
+            until_done,
+            collaboration_since,
+        } = options;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
         let mut heartbeat = tokio::time::Instant::now() + Duration::from_secs(1);
         loop {
@@ -1317,6 +1400,26 @@ impl Service {
                 "Wait cancelled; selected work continues"
             );
             let snapshots = self.activity_snapshots(&tasks).await?;
+            if let Some(since) = collaboration_since {
+                let hub = self
+                    .shared
+                    .data
+                    .lock()
+                    .await
+                    .as_ref()
+                    .context("Agent unavailable")?
+                    .collaboration
+                    .clone();
+                let signals = hub.signals(since).await?;
+                if signals["events"]
+                    .as_array()
+                    .is_some_and(|events| !events.is_empty())
+                {
+                    return Ok(output(
+                        json!({"agents":snapshots,"timed_out":false,"reason":"collaboration_event","collaboration":signals}),
+                    ));
+                }
+            }
             let finished = match mode {
                 WaitMode::Any => snapshots.iter().any(|s| s["status"] != "running"),
                 WaitMode::All => snapshots.iter().all(|s| s["status"] != "running"),
@@ -1338,24 +1441,32 @@ impl Service {
             }
         }
     }
-    /// Interrupt the current turn of every running session-owned subagent.
-    /// Idle conversations and the parent's detached shell jobs are unchanged.
-    /// Unlike close_agent, interruption keeps agents available for follow-up.
+    /// Interrupt running subagents. Task-bound workers are revoked even while
+    /// idle, and their detached work is drained so messages cannot revive them.
+    /// Unbound idle conversations and the parent's detached shell jobs remain.
     pub(super) fn stop_agents(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move {
             let mut running = Vec::new();
+            let mut error = None;
             for task in self.shared.background.agents() {
                 let Kind::Agent(agent) = &task.kind else {
                     unreachable!()
                 };
+                if let Err(failure) = agent
+                    .revoke_collaboration("Parent explicitly stopped subagent work")
+                    .await
+                {
+                    error.get_or_insert(failure);
+                }
                 let data = agent.shared.data.lock().await;
-                if data.as_ref().is_some_and(|active| active.busy) {
+                if data.as_ref().is_some_and(|active| active.busy)
+                    || agent.shared.collaboration_worker.is_some()
+                {
                     agent.shared.job_cancel.lock().unwrap().cancel();
                     agent.shared.background.cancel_all(false);
                     running.push(task.clone());
                 }
             }
-            let mut error = None;
             for task in running {
                 if let Err(failure) = task.join().await {
                     error.get_or_insert(failure);
@@ -1387,6 +1498,13 @@ impl Service {
                 .collect();
             let mut error = None;
             for task in tasks {
+                if let Kind::Agent(agent) = &task.kind
+                    && let Err(failure) = agent
+                        .revoke_collaboration("Parent session stopped or replaced")
+                        .await
+                {
+                    error.get_or_insert(failure);
+                }
                 if let Err(failure) = task.join().await {
                     error.get_or_insert(failure);
                 }

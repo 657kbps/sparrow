@@ -102,20 +102,27 @@ impl BashArgs {
     }
 }
 pub fn definitions() -> Vec<super::registry::Declaration> {
-    declarations()
-        .as_array()
-        .expect("Built-in tools are an array")
-        .iter()
-        .map(|tool| {
-            let function = &tool["function"];
-            super::registry::Declaration {
-                name: function["name"].as_str().unwrap().into(),
-                description: function["description"].as_str().unwrap().into(),
-                parameters: function["parameters"].clone(),
-                target: super::registry::Target::Builtin,
-            }
-        })
-        .collect()
+    // Built-in schemas are immutable. In particular the collaboration union is
+    // too large to rebuild for every projection/token estimate. Return deep
+    // clones so per-session catalogs and worker filters remain isolated.
+    static DEFINITIONS: std::sync::LazyLock<Vec<super::registry::Declaration>> =
+        std::sync::LazyLock::new(|| {
+            declarations()
+                .as_array()
+                .expect("Built-in tools are an array")
+                .iter()
+                .map(|tool| {
+                    let function = &tool["function"];
+                    super::registry::Declaration {
+                        name: function["name"].as_str().unwrap().into(),
+                        description: function["description"].as_str().unwrap().into(),
+                        parameters: function["parameters"].clone(),
+                        target: super::registry::Target::Builtin,
+                    }
+                })
+                .collect()
+        });
+    DEFINITIONS.clone()
 }
 pub fn declarations() -> Value {
     let shell_description = if cfg!(windows) {
@@ -766,6 +773,21 @@ mod tty_tests;
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn cached_catalogs_are_deeply_isolated_between_sessions() {
+        let original = definitions();
+        let mut worker = definitions();
+        let collab = worker
+            .iter_mut()
+            .find(|tool| tool.name == "agent_collab")
+            .unwrap();
+        collab.description = "worker-only description".into();
+        collab.parameters["oneOf"] = json!([]);
+        assert_ne!(worker, original);
+        assert_eq!(definitions(), original);
+    }
+
     #[tokio::test]
     async fn file_mutations_serialize_one_path() {
         let root = tempfile::tempdir().unwrap();

@@ -103,7 +103,13 @@ pub(super) fn summary(app: &App) -> Option<String> {
         .iter()
         .filter(|task| task.status == "running")
         .count();
-    if queued > 0 && background == 0 {
+    let collaboration = app
+        .state
+        .collaboration
+        .as_ref()
+        .and_then(|board| board["tasks"].as_array())
+        .filter(|tasks| !tasks.is_empty());
+    if queued > 0 && background == 0 && collaboration.is_none() {
         return Some(app.queue.heading());
     }
     let mut parts = Vec::new();
@@ -117,6 +123,30 @@ pub(super) fn summary(app: &App) -> Option<String> {
         parts.push(format!(
             "{background} background task{}",
             if background == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(tasks) = collaboration {
+        let accepted = tasks
+            .iter()
+            .filter(|task| task["status"] == "accepted")
+            .count();
+        let blocked = tasks
+            .iter()
+            .filter(|task| {
+                matches!(
+                    task["status"].as_str(),
+                    Some("blocked" | "failed" | "interrupted")
+                )
+            })
+            .count();
+        parts.push(format!(
+            "{accepted}/{} accepted{}",
+            tasks.len(),
+            if blocked > 0 {
+                format!(", {blocked} blocked")
+            } else {
+                String::new()
+            }
         ));
     }
     (!parts.is_empty()).then(|| {
@@ -1994,6 +2024,27 @@ mod tests {
         );
         assert!(!app.tasks.show_inactive);
         assert!(entries(&app.state, Tab::Subagents, app.tasks.show_inactive).is_empty());
+    }
+
+    #[test]
+    fn collaboration_summary_distinguishes_acceptance_from_worker_completion() {
+        let mut app = render_test::app();
+        assert_eq!(summary(&app), None);
+        app.state.collaboration = Some(serde_json::json!({"tasks":[
+            {"status":"accepted"}, {"status":"submitted"}, {"status":"running"},
+            {"status":"blocked"}, {"status":"failed"}, {"status":"interrupted"}
+        ]}));
+        assert_eq!(
+            summary(&app).as_deref(),
+            Some("[+] 1/6 accepted, 3 blocked")
+        );
+        app.state.background_tasks = vec![task("worker", "agent", "running")];
+        assert_eq!(
+            summary(&app).as_deref(),
+            Some("[+] 1 background task | 1/6 accepted, 3 blocked")
+        );
+        app.queue.expanded = true;
+        assert!(summary(&app).unwrap().starts_with("[-]"));
     }
 
     #[test]

@@ -396,6 +396,27 @@ impl Service {
         self.shared
             .tool_scope
             .check(&call.name, args, cwd, &self.shared.home)?;
+        if let Some(worker) = &self.shared.collaboration_worker {
+            ensure!(
+                !worker.paused.load(std::sync::atomic::Ordering::Relaxed),
+                "Collaboration attempt was stopped"
+            );
+            worker
+                .hub
+                .check_worker(
+                    &worker.actor,
+                    !matches!(
+                        call.name.as_str(),
+                        "agent_collab"
+                            | "read"
+                            | "web_search"
+                            | "web_fetch"
+                            | "view_background"
+                            | "wait_background"
+                    ),
+                )
+                .await?;
+        }
         let target = args["path"]
             .as_str()
             .or_else(|| args["args"]["path"].as_str())

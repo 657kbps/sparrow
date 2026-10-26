@@ -684,7 +684,9 @@ async fn summary_output_retries_stop_at_remaining_context_and_preserve_the_check
     let (mut config, mut models) = config::load(home.path()).await.unwrap();
     config.compaction.keep_recent_tokens = 1;
     config.compaction.summary_max_tokens = 512;
-    models.providers.get_mut("test").unwrap().models[0].context_window = 6000;
+    // Leave room for the expanded delegation policy while keeping the summary
+    // retry ceiling below max_tokens. Production token accounting stays unchanged.
+    models.providers.get_mut("test").unwrap().models[0].context_window = 7500;
     for (file, value) in [
         ("config.json", serde_json::to_value(&config).unwrap()),
         ("models.json", serde_json::to_value(&models).unwrap()),
@@ -902,10 +904,12 @@ async fn automatic_compaction_ignores_the_legacy_all_role_retention_budget() {
     let mut saved = Session::new(home.path(), &selection, String::new());
     saved.messages.push(Message::user("x".repeat(16_000)));
     let mut usage = ContextEstimate::new(&saved, &selection, provider).measurement();
-    usage.prompt_tokens = 11_000;
+    // Stay at the effective-window trigger regardless of reserve/catalog changes.
+    let measured = selection.model.effective_context_window();
+    usage.prompt_tokens = measured;
     saved.messages.push(Message {
         text: "ok".into(),
-        tokens: Some(11_000),
+        tokens: Some(measured),
         context_usage: Some(usage),
         finished_at: Some(now()),
         ..Message::assistant()

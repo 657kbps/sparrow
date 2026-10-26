@@ -92,6 +92,14 @@ impl Service {
             match run.next_step()? {
                 AgentRunStep::Done(_) => return Ok(()),
                 AgentRunStep::CallModel { turn, .. } => {
+                    if let Some(worker) = &self.shared.collaboration_worker {
+                        ensure!(
+                            !worker.paused.load(std::sync::atomic::Ordering::Relaxed),
+                            "Collaboration attempt was stopped"
+                        );
+                        worker.hub.check_worker(&worker.actor, false).await?;
+                    }
+                    self.deliver_collaboration().await?;
                     {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;

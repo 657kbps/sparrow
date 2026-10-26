@@ -7,7 +7,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 - **Terminal-native TUI** — Full-featured terminal interface built on Ratatui + Crossterm with keyboard shortcuts, Markdown rendering, and syntax highlighting.
 - **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and OpenAI Codex Responses, connecting to DeepSeek, OpenAI (including ChatGPT subscriptions), Xiaomi MiMo, and other providers.
 - **Built-in tools** — File operations (`read`, `write`, `edit`), shell execution (`bash` on Unix, `pwsh` on Windows), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned subagent/background-task management.
-- **Subagents and background jobs** — Delegate independent work to agents with separate conversations, or run shell commands in the background. Inspect results and cancel work with `/tasks`.
+- **Subagents and background jobs** — Independent review, context-isolated research and bounded parallel work, with an optional durable task board and direct worker messaging. Run shell commands in the background; inspect and stop agents/jobs with `/tasks`.
 - **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), with OAuth login, automatic token refresh, and dynamic tool discovery.
 - **Permission control** — Configurable permission system with allow / ask / deny policies for file access, command execution, and MCP calls, with glob pattern matching.
 - **Session management** — Automatically persists conversation history. Resume the last session with `--resume` or start a new one.
@@ -627,11 +627,21 @@ critical security/concurrency boundaries; **complex problems** involve uncertain
 causes or interacting constraints requiring substantial investigation. These are
 judgments about impact, risk, and uncertainty, not file/line-count thresholds.
 
-Use subagents for substantial independent work when parallelism offers a clear
-benefit over coordination costs, or for read-only review of large changes. Small
-changes do not need routine subagent review unless explicitly requested. The parent
-retains the main work, integration, and final validation; user prohibitions take
-precedence.
+Use subagents for **independent review**, **context-isolated research** (large code
+searches, documents and logs), or genuinely independent **parallel execution**.
+Research and review can be worthwhile even when the parent must wait. Compare those
+benefits against handoff, validation, integration and likely rework; do not assume a
+worker is as capable as the main model. Small changes do not need routine review.
+The parent retains the main work, key decisions and final validation; user prohibitions
+take precedence.
+
+For cooperating workers, **`agent_collab`** provides a durable shared brief, versioned
+task contracts and dependency-aware board, findings/decision history, and private
+direct messages. Bind `spawn_agent` with `task_id`; only parent-accepted work unlocks
+dependencies. Independent first-pass reviews are isolated, idle open workers have
+bounded message-driven continuations, and cold recovery never resumes execution
+silently. Task ownership does not grant permissions. See the
+[collaboration guide and tool examples](docs/subagent-collaboration.md).
 
 The model can delegate independent work with `spawn_agent({"message":"…"})`. Spawning
 returns an `id` immediately; `wait_agent` collects compact statuses/previews and artifact

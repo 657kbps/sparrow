@@ -10,6 +10,16 @@ pub struct Workspace {
     pub git_branch: Option<String>,
 }
 
+/// Durable, source-labelled collaboration input anchored between messages.
+/// It is not a user turn, permission grant, or system instruction.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollaborationContext {
+    pub cursor: u64,
+    pub brief_revision: u64,
+    pub payload: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Change {
@@ -20,6 +30,8 @@ pub struct Change {
     pub mcp_catalog: Option<Vec<PromptServer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collaboration: Option<CollaborationContext>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<Declaration>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

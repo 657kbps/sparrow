@@ -25,6 +25,7 @@ fn state() -> AgentState {
         prompts: vec![],
         skills: vec![],
         background_tasks: vec![],
+        collaboration: None,
     }
 }
 #[test]

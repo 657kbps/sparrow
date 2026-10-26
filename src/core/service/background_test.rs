@@ -14,6 +14,9 @@ mod output_tests;
 #[path = "batch_close_test.rs"]
 mod batch_close_tests;
 
+#[path = "collaboration_integration_test.rs"]
+mod collaboration_tests;
+
 async fn fixture(
     permission: Value,
 ) -> (
@@ -45,8 +48,28 @@ async fn fixture_with_config(
             capture.lock().await.push(body.clone());
             let messages = body["messages"].as_array().unwrap();
             let last = messages.last().unwrap();
-            let prompt = last["content"].as_str().unwrap_or_default();
-            let delta = if last["role"] != "tool" && prompt == "write-file" {
+            let prompt = last["content"].as_str().or_else(|| {
+                last["content"].as_array()?.iter().rev().find_map(|part| part["text"].as_str())
+            }).unwrap_or_default();
+            let text_parts = messages.iter().flat_map(|message| {
+                let content = &message["content"];
+                if let Some(text) = content.as_str() { vec![text] } else {
+                    content.as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect()
+                }
+            }).collect::<Vec<_>>();
+            let auto_submit = text_parts.contains(&"AUTO_SUBMIT_WORKER");
+            let already_submitted = messages.iter().any(|message| message["role"] == "tool" && message["tool_call_id"] == "auto-submit");
+            let delta = if auto_submit && !already_submitted {
+                let context = text_parts.iter().rev().find_map(|content| {
+                    content.starts_with("[Sparrow collaboration context;")
+                        .then(|| serde_json::from_str::<Value>(content.split_once('\n').unwrap().1).unwrap())
+                }).expect("bound worker receives durable context");
+                let arguments = json!({"action":"update","task_id":context["task"]["id"],"attempt_id":context["task"]["attempt_id"],"task_revision":context["task"]["revision"],"brief_revision":context["brief_revision"],"status":"submitted","summary":"MODEL_SUBMITTED_RESULT","evidence":["src/core/model.rs:29"]}).to_string();
+                json!({"tool_calls":[
+                    {"index":0,"id":"auto-submit","type":"function","function":{"name":"agent_collab","arguments":arguments}},
+                    {"index":1,"id":"late-write","type":"function","function":{"name":"write","arguments":"{\"path\":\"auto-should-not-exist\",\"content\":\"bad\"}"}}
+                ]})
+            } else if last["role"] != "tool" && prompt == "write-file" {
                 json!({"tool_calls":[{"index":0,"id":"child-write","type":"function","function":{"name":"write","arguments":"{\"path\":\"child.txt\",\"content\":\"child output\"}"}}]})
             } else if last["role"] != "tool" && prompt == "hold" {
                 let (command, tool_name) = if cfg!(windows) {
@@ -373,10 +396,11 @@ fn spawn_description_limits_delegation_and_review_to_substantial_work() {
         .unwrap();
     for requirement in [
         "Default to doing the work yourself",
-        "Delegate substantial independent work when parallelism offers a clear benefit over coordination costs",
-        "use a read-only reviewer for large changes",
-        "shared contracts/data flows, cross-subsystem behavior, or critical security/concurrency boundaries",
-        "Handle small local changes and simple known-cause fixes directly",
+        "independent review, independent research/context isolation",
+        "handoff, validation, integration and rework costs",
+        "even without parallelism",
+        "Do not assume a worker is as capable as the parent",
+        "Handle small local changes and known-cause fixes directly",
         "no routine subagent review unless explicitly requested",
         "Keep the main work with the parent",
         "never use subagents when prohibited by the user",

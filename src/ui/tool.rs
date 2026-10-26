@@ -120,6 +120,8 @@ fn control_family(tool_name: &str) -> Option<&'static str> {
         "close_agent",
     ]) {
         Some("Subagent")
+    } else if any(&["agent_collab"]) {
+        Some("Collaboration")
     } else if any(&["wait_background", "view_background", "stop_background"]) {
         Some("Background")
     } else {

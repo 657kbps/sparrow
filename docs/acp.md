@@ -134,6 +134,8 @@ Sparrow 在轮次中发送 `session/update`，必要时向客户端调用 `sessi
 
 ## 子代理与后台任务
 
+`agent_collab` 为绑定任务的子代理提供持久化简报/看板、任务依赖、决策历史和定向消息。`state` 扩展的可选 `collaboration` 字段返回看板摘要；普通未启用协作的会话不增加该字段。`wait_agent.collaboration_since` 可选择在重要协作消息到达时提前返回，而不宣称执行完成。用户停止会同时撤销绑定任务（包括可能被消息唤醒的空闲执行者），冷恢复不自动重启。详细工具、权限和恢复协议见 [Subagent collaboration](subagent-collaboration.md)。
+
 Sparrow 将长时间运行的工作严格划分为两个公开工具组，不存在通用任务工具或工具别名：
 - **子代理工具组**：`spawn_agent`、`prompt_agent`、`wait_agent`、`view_agent`、`close_agent`。
 - **后台命令工具组**：`bash`（带 `background: true`）、`wait_background`、`view_background`、`stop_background`。
@@ -159,9 +161,9 @@ Sparrow 将长时间运行的工作严格划分为两个公开工具组，不存
   - `view_background`：**仅限即时读取**（不支持 `wait_ms`、`until_done`、`mode` 等等待参数）。传入 `{}`（或可选 `id` / `ids`，默认 `view: "summary"`）时以摘要方式列出当前会话注册表中的后台命令（返回 `backgrounds` 数组；单次最多返回 64 项，提供顶层条目 `offset`、`total_count` 与 `next_offset`，同样带 `offset=next_offset` 翻页，`limit` 不控制摘要条目数；列表为实时状态，增删命令时偏移不稳定）。查询单个 `id` 时，`view: "output"` 配合 `offset` 与 `limit`（Unicode 字符偏移与限制，遵循 `page.next_offset`）分页读取保留的 bash 输出（通常最多 2000 行/50 KiB）。若输出被截断，`full_output_path` 指向私有完整日志文件。
   - `stop_background`：`{"id": "…"}` 终止后台 shell 命令的进程组并等待清理，并从任务列表中完全移除。
 
-需要结果时优先使用 `wait_agent` 或 `wait_background` 单次等待，避免反复短轮询。取消等待不会取消底层任务。等待期间每秒刷新状态 revision（不是向模型流式发送中间 tool result），`backgroundTasks[].progress` 可供客户端展示阶段与计数。完成/失败/被中断的 agent 可用 `prompt_agent` 在同一历史中开始下一轮；`interrupt: true` 等待当前轮取消后追加纠正，不回滚文件。详见 [后台任务语义](background-tasks.md)。
+需要结果时优先使用 `wait_agent` 或 `wait_background` 单次等待，避免反复短轮询。取消等待不会取消底层任务。等待期间每秒刷新状态 revision（不是向模型流式发送中间 tool result），`backgroundTasks[].progress` 可供客户端展示阶段与计数。普通未绑定任务的 agent 在完成/失败/被中断后可用 `prompt_agent` 在同一历史中开始下一轮；`interrupt: true` 等待当前轮取消后追加纠正，不回滚文件。绑定协作任务的执行者遵循任务状态：提交后只允许显式只读澄清，已撤销的 attempt 必须关闭、重开任务并重新启动。详见 [后台任务语义](background-tasks.md)。
 
-主轮次结束不会停止后台任务；`session/cancel` 中止轮次时会中断该会话中所有正在运行的**子代理**（不限定为该轮创建），保留空闲会话供后续输入，但保留父会话后台 shell 命令继续运行。`state` 扩展的 `backgroundTasks` 包含任务 ID、种类、状态、描述与输出，用于 TUI 和客户端状态显示。客户端可在轮次进行中通过类型安全的扩展操作清理任务：`close_agent`（关闭子代理，释放 slot，保留 `ClosedAgent` 快照）或 `stop_background`（终止 shell 进程组并从列表中移除）；也可以通过 `session/close` 清理全部任务。父会话替换、重载、回退、切换工作区和进程退出会清空活跃会话注册表（包括保留的快照）并停止全部运行中的后台任务；旧 ID 不能在重启后恢复运行，但恢复父会话后仍可通过 `view_agent` 从 session store 归档中读取子代理历史与导出产物。
+主轮次结束不会停止后台任务；`session/cancel` 中止轮次时会中断该会话中所有正在运行的**子代理**（不限定为该轮创建），普通未绑定任务的空闲会话保留供后续输入；绑定任务的 attempt 即使空闲也会被撤销并清理其后台命令，避免被协作消息复活。父会话后台 shell 命令仍继续运行。`state` 扩展的 `backgroundTasks` 包含任务 ID、种类、状态、描述与输出，用于 TUI 和客户端状态显示。客户端可在轮次进行中通过类型安全的扩展操作清理任务：`close_agent`（关闭子代理，释放 slot，保留 `ClosedAgent` 快照）或 `stop_background`（终止 shell 进程组并从列表中移除）；也可以通过 `session/close` 清理全部任务。父会话替换、重载、回退、切换工作区和进程退出会清空活跃会话注册表（包括保留的快照）并停止全部运行中的后台任务；旧 ID 不能在重启后恢复运行，但恢复父会话后仍可通过 `view_agent` 从 session store 归档中读取子代理历史与导出产物。
 
 子代理的权限反向请求使用会话生命周期订阅，**主轮次结束后仍可能收到 `session/request_permission`**。`_meta["sparrow/request"].agentId` 标明来源，工具请求 ID 带子代理命名空间，避免与主轮次冲突。子代理的权限请求被取消时只拒绝该请求，不取消主轮次。子代理内容不混入主会话的文本流；结果通过管理工具或状态快照显式读取。
 

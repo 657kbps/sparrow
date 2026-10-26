@@ -138,6 +138,66 @@ async fn batch_close_rejects_unknown_or_shell_ids_before_stopping_any_agent() {
     server.abort();
 }
 
+#[tokio::test]
+async fn batch_close_reports_cleanup_failure_and_continues_closing_other_agents() {
+    let (_home, service, _requests, server) = fixture(json!({"*":"allow"})).await;
+    tool(
+        &service,
+        "agent_collab",
+        json!({"action":"create","brief":{
+            "goal":"inspect", "acceptance":"cite", "constraints":"read only",
+            "non_goals":"no changes", "baseline":"main", "context":""
+        }}),
+    )
+    .await;
+    let revision =
+        tool(&service, "agent_collab", json!({"action":"sync"})).await["revision"].clone();
+    let task_id = tool(
+        &service,
+        "agent_collab",
+        json!({"action":"create_task","expected_revision":revision,"task":{
+            "title":"inspect", "objective":"inspect", "acceptance":"cite", "inputs":"src",
+            "deliverable":"report", "verification":"parent verifies"
+        }}),
+    )
+    .await["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bound = spawn_and_wait(&service, json!({"message":"answer","task_id":task_id})).await;
+    let ordinary = spawn_and_wait(&service, json!({"message":"answer"})).await;
+    let path = {
+        let data = service.shared.data.lock().await;
+        let active = data.as_ref().unwrap();
+        active.store.collaboration_path(&active.session.id)
+    };
+    let backup = path.with_extension("backup");
+    tokio::fs::rename(&path, &backup).await.unwrap();
+    tokio::fs::create_dir(&path).await.unwrap();
+    let result = service
+        .background_tool(
+            "close_agent",
+            json!({"ids":[bound,ordinary]}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    tokio::fs::remove_dir(&path).await.unwrap();
+    tokio::fs::rename(backup, path).await.unwrap();
+    let response = json(&result.text);
+    assert!(result.is_error, "{}", result.text);
+    assert_eq!(response["agents"][0]["status"], "closed");
+    assert!(response["agents"][0]["cleanup_error"].as_str().is_some());
+    assert_eq!(response["agents"][1]["status"], "closed");
+    assert!(response["agents"][1].get("cleanup_error").is_none());
+    assert!(matches!(
+        service.shared.background.get(&ordinary).unwrap().kind,
+        Kind::ClosedAgent(_)
+    ));
+    service.close().await.unwrap();
+    server.abort();
+}
+
 #[test]
 fn batch_close_output_retains_errors_when_large_details_are_omitted() {
     let result = output(json!({"agents":[{

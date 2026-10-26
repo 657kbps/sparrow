@@ -134,6 +134,13 @@ pub struct SessionRecord<M, C> {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration_task: Option<super::collaboration::Binding>,
+    /// Counts actual child generation jobs, including message-driven continuations.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subagent_turn: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_turn_start: Option<usize>,
     pub cwd: String,
     #[serde(default)]
     pub owner: String,
@@ -181,7 +188,31 @@ pub struct SessionRecord<M, C> {
     #[serde(default)]
     pub notices: Vec<(usize, ConversationItem)>,
 }
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 impl Session {
+    pub fn agent_turn(&self) -> usize {
+        self.subagent_turn
+            .max(self.messages.iter().filter(|m| m.role == "user").count())
+    }
+    pub fn agent_turn_start(&self) -> usize {
+        self.subagent_turn_start
+            .unwrap_or_else(|| {
+                self.messages
+                    .iter()
+                    .rposition(|m| m.role == "user")
+                    .unwrap_or(0)
+            })
+            .min(self.messages.len())
+    }
+    pub fn collaboration_context(&self) -> Option<&super::context::CollaborationContext> {
+        self.context_changes
+            .iter()
+            .rev()
+            .find_map(|change| change.collaboration.as_ref())
+    }
     pub fn ensure_message_ids(&mut self) {
         for (index, message) in self.messages.iter_mut().enumerate() {
             if message.id.is_empty() {
@@ -196,6 +227,9 @@ impl Session {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             parent_session_id: None,
+            collaboration_task: None,
+            subagent_turn: 0,
+            subagent_turn_start: None,
             cwd: cwd.to_string_lossy().into_owned(),
             owner: cwd.to_string_lossy().into_owned(),
             worktree_identity: None,
@@ -607,6 +641,14 @@ pub fn tool_command(name: &str, args: &Value) -> String {
             }
             "status::all".into()
         }
+        "agent_collab" => format!(
+            "{}::{}",
+            args["action"].as_str().unwrap_or("sync"),
+            args["task_id"]
+                .as_str()
+                .or_else(|| args["to"].as_str())
+                .unwrap_or("board")
+        ),
         // Control tools keep the `action::target` shape the mcp titles use, so
         // the handle stays readable when a narrow heading cuts the tail.
         "spawn_agent" => format!(
@@ -826,6 +868,11 @@ impl Store {
         self
     }
     /// Immutable per-turn exports, separate from the resumable session snapshot.
+    pub(super) fn collaboration_path(&self, id: &str) -> PathBuf {
+        self.directory
+            .join("collaboration")
+            .join(format!("{id}.json"))
+    }
     pub(super) fn subagent_artifacts(&self, id: &str, turn: usize) -> (PathBuf, PathBuf) {
         let directory = self.directory.join("exports");
         (
@@ -834,12 +881,11 @@ impl Store {
         )
     }
     pub(super) async fn export_subagent(&self, session: &Session) -> Result<()> {
-        let turn = session.messages.iter().filter(|m| m.role == "user").count();
+        let turn = session.agent_turn();
         let (reply_path, transcript_path) = self.subagent_artifacts(&session.id, turn);
         tokio::fs::create_dir_all(reply_path.parent().unwrap()).await?;
         let permit = self.write_permit().await?;
-        let reply = session
-            .messages
+        let reply = session.messages[session.agent_turn_start()..]
             .iter()
             .rev()
             .take_while(|m| m.role != "user")
@@ -1020,6 +1066,7 @@ impl Store {
         };
         remove_if_present(&self.directory.join(format!("{id}.{SESSION_EXTENSION}"))).await?;
         remove_if_present(&self.directory.join("runs").join(format!("{id}.json"))).await?;
+        remove_if_present(&self.collaboration_path(id)).await?;
         if latest.as_deref() == Some(id) {
             remove_if_present(&pointer).await?;
         }

@@ -36,6 +36,9 @@ pub struct AgentState {
     pub skills: Vec<PromptCommand>,
     #[serde(default)]
     pub background_tasks: Vec<BackgroundTask>,
+    /// Durable subagent board summary, available to TUI/ACP consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
