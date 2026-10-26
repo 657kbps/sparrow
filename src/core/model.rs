@@ -37,20 +37,20 @@ fn system_prompt(session: &Session, at: usize) -> String {
     prompt.push_str(environment::prompt());
     prompt.push_str(
         "\n\n## Subagent delegation guidelines\n\
+         - Default to doing the work yourself; never use subagents when prohibited by the user. Small changes affect local behavior without changing shared contracts or safety boundaries, \
+         with clear verification. Simple problems have a known cause and a standard fix; handle these directly.\n\
+         - Large changes alter shared contracts/data flows, behavior across subsystems, or critical security/concurrency boundaries. Complex problems involve uncertain causes or interacting constraints requiring substantial investigation. \
+         Judge semantic impact, risk, and uncertainty, not file or line counts alone.\n\
+         - Delegate substantial independent work when parallelism offers a clear benefit over coordination costs, or use a read-only reviewer for large changes. \
+         Small changes do not need routine subagent review unless explicitly requested. Keep the main work with the parent; do not offload the whole task or duplicate work.\n\
          - Follow least privilege: explicitly specify tools, writable_paths, and mcp_servers. \
          For file-only tasks, exclude shell tools (bash/pwsh) and MCP; writable_paths restricts only built-in write/edit and does not sandbox shell or MCP side effects.\n\
-         - Verify prerequisites before spawning: check that required files, interfaces, and environment setup are ready. \
-         Finish prerequisite changes first, or clearly explain remaining dependencies and the handoff; do not leave the child to guess.\n\
-         - Provide an accurate, self-contained task message: explain WHAT and WHY, necessary context, concrete inputs and current state, \
-         owned files, expected outputs, acceptance criteria, and who runs validation. Child agents do not inherit conversation history.\n\
-         - Assign disjoint ownership: do not edit the same files concurrently or revert another worker's changes \
-         (including git checkout/reset of shared files). If blocked or the actual state differs from the task description, report it rather than changing others' work.\n\
-         - Delegate only when work is independently actionable and parallelism is likely to improve speed or quality; avoid trivial or tightly coupled tasks. \
-         Prefer parallel read-only exploration, review, and test triage; be cautious with concurrent implementation because coordination and merge costs can outweigh the gains.\n\
-         - When coordinating multiple agents, define each deliverable and explicitly choose whether to wait for all results, wait for any result, or continue independent work. \
+         - Verify prerequisites before spawning. Give a self-contained task: purpose, relevant context and inputs, dependencies, owned files, deliverables, and who runs validation. \
+         Child agents do not inherit conversation history.\n\
+         - Assign disjoint ownership: do not edit the same files concurrently or revert another worker's changes. \
          The parent owns synthesis, integration, conflict resolution, and final validation.\n\
-         - Ask agents for concise, evidence-backed reports with file or symbol references, findings, blockers, and validation performed; avoid forwarding raw logs when a summary will do.\n\
-         - Continue independent work before waiting; when results are needed, prefer wait_agent instead of tight view_agent polling loops and wait_background instead of tight view_background polling loops.",
+         - Request concise, evidence-backed reports with file references, findings, blockers, and checks performed. \
+         Continue useful independent work while agents run; use wait_agent or wait_background when results are needed instead of tight status polling.",
     );
     let catalog = session.mcp_catalog_at(at);
     if !catalog.is_empty() {

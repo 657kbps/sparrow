@@ -356,6 +356,36 @@ fn schemas_and_validation_cover_background_and_agent_arguments() {
     }
 }
 
+#[test]
+fn spawn_description_limits_delegation_and_review_to_substantial_work() {
+    let declarations = tools::definitions();
+    let spawn = declarations
+        .iter()
+        .find(|tool| tool.name == "spawn_agent")
+        .unwrap();
+    for requirement in [
+        "Default to doing the work yourself",
+        "Delegate substantial independent work when parallelism offers a clear benefit over coordination costs",
+        "use a read-only reviewer for large changes",
+        "shared contracts/data flows, cross-subsystem behavior, or critical security/concurrency boundaries",
+        "Handle small local changes and simple known-cause fixes directly",
+        "no routine subagent review unless explicitly requested",
+        "Keep the main work with the parent",
+        "never use subagents when prohibited by the user",
+        "the parent owns synthesis, integration, conflict resolution and final validation",
+    ] {
+        assert!(
+            spawn.description.contains(requirement),
+            "Missing guideline: {requirement}"
+        );
+    }
+    assert!(
+        !spawn
+            .description
+            .contains("prefer parallel read-only exploration")
+    );
+}
+
 #[tokio::test]
 async fn dynamic_scope_filters_requests_enforces_writes_and_survives_followups() {
     let (home, service, requests, server) = fixture(json!({"*":"allow"})).await;
@@ -1681,7 +1711,7 @@ async fn custom_profiles_select_models_thinking_and_prompts_without_changing_par
         assert!(
             spawn
                 .description
-                .contains("Delegate only when work is independently actionable")
+                .contains("Default to doing the work yourself")
         );
         assert!(spawn.description.contains(
             "the parent owns synthesis, integration, conflict resolution and final validation"

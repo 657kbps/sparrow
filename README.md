@@ -619,6 +619,20 @@ between subagents and background commands: passing a subagent ID to a background
 or a background command ID to a subagent tool is an error. Both groups use standard UUID
 strings (not prefixed) in their `id` / `ids` parameter fields.
 
+The main agent should normally do the work itself. **Small changes** affect local
+behavior without changing shared contracts or safety boundaries and have clear
+verification; **simple problems** have a known cause and a standard fix.
+**Large changes** alter shared contracts/data flows, cross-subsystem behavior, or
+critical security/concurrency boundaries; **complex problems** involve uncertain
+causes or interacting constraints requiring substantial investigation. These are
+judgments about impact, risk, and uncertainty, not file/line-count thresholds.
+
+Use subagents for substantial independent work when parallelism offers a clear
+benefit over coordination costs, or for read-only review of large changes. Small
+changes do not need routine subagent review unless explicitly requested. The parent
+retains the main work, integration, and final validation; user prohibitions take
+precedence.
+
 The model can delegate independent work with `spawn_agent({"message":"…"})`. Spawning
 returns an `id` immediately; `wait_agent` collects compact statuses/previews and artifact
 paths, `view_agent` reads instant statuses, summary lists, or pages reply/transcript,
@@ -645,11 +659,13 @@ state and concrete inputs, owned files, expected results, and who runs validatio
 Do not ask it to work against an interface that is still being changed without
 clearly stating that dependency. Children must not revert another worker's changes.
 
-Each `spawn_agent` call should explicitly choose the least privileges needed:
+Each `spawn_agent` call should explicitly choose the least privileges needed.
+For example, for an independent portion of a larger theme migration (not a reason
+to delegate a standalone small edit):
 
 ```json
 {
-  "message": "Update the theme parser and its tests; leave checks to the parent.",
+  "message": "As part of the theme migration, update the parser and its tests. The parent handles renderer integration and final checks; use the agreed schema.",
   "tools": ["read", "edit"],
   "writable_paths": ["src/ui/theme/recipes.rs", "src/ui/theme/tests.rs"],
   "mcp_servers": []

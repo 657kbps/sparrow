@@ -617,18 +617,34 @@ async fn system_prompt_and_projection_include_subagent_delegation_guidelines() {
     assert!(prompt.contains("writable_paths restricts only built-in write/edit and does not sandbox shell or MCP side effects"));
     assert!(prompt.contains("Verify prerequisites before spawning"));
     assert!(prompt.contains("Child agents do not inherit conversation history"));
-    assert!(prompt.contains("explain WHAT and WHY"));
+    assert!(prompt.contains("Give a self-contained task: purpose, relevant context and inputs"));
     assert!(prompt.contains("who runs validation"));
     assert!(prompt.contains("Assign disjoint ownership"));
     assert!(prompt.contains("do not edit the same files concurrently"));
-    assert!(prompt.contains("Delegate only when work is independently actionable"));
-    assert!(prompt.contains("Prefer parallel read-only exploration, review, and test triage"));
+    for requirement in [
+        "Default to doing the work yourself",
+        "never use subagents when prohibited by the user",
+        "Small changes affect local behavior without changing shared contracts or safety boundaries",
+        "Simple problems have a known cause and a standard fix",
+        "Large changes alter shared contracts/data flows, behavior across subsystems, or critical security/concurrency boundaries",
+        "Complex problems involve uncertain causes or interacting constraints requiring substantial investigation",
+        "Judge semantic impact, risk, and uncertainty, not file or line counts alone",
+        "parallelism offers a clear benefit over coordination costs",
+        "use a read-only reviewer for large changes",
+        "Small changes do not need routine subagent review unless explicitly requested",
+        "Keep the main work with the parent; do not offload the whole task or duplicate work",
+    ] {
+        assert!(
+            prompt.contains(requirement),
+            "Missing guideline: {requirement}"
+        );
+    }
+    assert!(!prompt.contains("Prefer parallel read-only exploration, review, and test triage"));
     assert!(prompt.contains(
         "The parent owns synthesis, integration, conflict resolution, and final validation"
     ));
     assert!(prompt.contains("concise, evidence-backed reports"));
-    assert!(prompt.contains("prefer wait_agent instead of tight view_agent polling loops"));
-    assert!(prompt.contains("wait_background instead of tight view_background polling loops"));
+    assert!(prompt.contains("use wait_agent or wait_background when results are needed"));
 
     let req = projection(&session, &selection, provider, 8192);
     let first_input = req.inputs.first().expect("Instructions input present");
@@ -636,6 +652,8 @@ async fn system_prompt_and_projection_include_subagent_delegation_guidelines() {
         Input::Instructions { text, .. } => {
             assert!(text.contains("## Subagent delegation guidelines"));
             assert!(text.contains("least privilege"));
+            assert!(text.contains("Default to doing the work yourself"));
+            assert!(text.contains("use a read-only reviewer for large changes"));
             assert!(text.contains("Custom base instructions"));
         }
         other => panic!("Expected Input::Instructions, got: {other:?}"),
