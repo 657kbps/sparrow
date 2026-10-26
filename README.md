@@ -720,10 +720,14 @@ Both tool groups provide distinct waiting and instant-view tools:
     `view: "transcript"` with `offset` and `limit` pages the UTF-8 Markdown reply or complete session
     transcript (using zero-based Unicode-character offset/limit; limit defaults to and maxes at
     4096 Unicode characters; follow `page.next_offset`).
-  - `close_agent`: `{"id":"…"}` stops the subagent, waits for child cleanup, releases its active
-    slot, and retains a lightweight `ClosedAgent` snapshot in the live registry with status
-    `closed` (displayed as `Closed` in UI/list). Closed agents consume no active slots and
-    are read-only via `view_agent`. `prompt_agent` cannot restart a closed agent.
+  - `close_agent`: accepts `{"id":"…"}` or `{"ids":["…","…"]}` (1–64 unique UUIDs;
+    do not supply both). All IDs are checked before any agent is stopped. It stops the selected
+    subagents, waits for child cleanup, releases their active slots, and retains lightweight
+    `ClosedAgent` snapshots with status `closed` (displayed as `Closed` in UI/list). A single
+    `id` returns its snapshot; `ids` returns an `agents` array in input order. Cleanup errors
+    are reported per agent without skipping the remaining selected agents. Multiple IDs appear
+    as `close::[id1, id2]` in TUI messages. Closed agents consume no active slots and are
+    read-only via `view_agent`. `prompt_agent` cannot restart a closed agent.
 - **Background commands**:
   - `wait_background`: waits for background shell commands. Accepts `id` (single UUID string)
     or `ids` (array of up to 64 UUIDs; do not supply both). Defaults to `timeout_ms: 10000`

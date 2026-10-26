@@ -627,21 +627,25 @@ pub fn tool_command(name: &str, args: &Value) -> String {
             args["id"].as_str().unwrap_or_default(),
             readable(args["message"].as_str().unwrap_or_default())
         ),
-        "wait_agent" | "wait_background" => {
+        "wait_agent" | "wait_background" | "close_agent" => {
+            let action = if name == "close_agent" {
+                "close"
+            } else {
+                "wait"
+            };
             if let Some(id) = args["id"].as_str() {
-                return format!("wait::{id}");
+                return format!("{action}::{id}");
             }
             let ids = args["ids"]
                 .as_array()
                 .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
                 .unwrap_or_default();
             match ids.as_slice() {
-                [] => "wait::?".into(),
-                [id] => format!("wait::{id}"),
-                ids => format!("wait::[{}]", ids.join(", ")),
+                [] => format!("{action}::?"),
+                [id] => format!("{action}::{id}"),
+                ids => format!("{action}::[{}]", ids.join(", ")),
             }
         }
-        "close_agent" => format!("close::{}", args["id"].as_str().unwrap_or_default()),
         "view_agent" | "view_background" => {
             let selected = args["ids"].as_array().map(|ids| {
                 ids.iter()
@@ -1526,6 +1530,15 @@ mod tests {
             title("close_agent", json!({"id":"0e6a1c1e"})),
             "close::0e6a1c1e"
         );
+        assert_eq!(
+            title("close_agent", json!({"ids":["0e6a1c1e"]})),
+            "close::0e6a1c1e"
+        );
+        assert_eq!(
+            title("close_agent", json!({"ids":["0e6a1c1e","3b1f","a1c9"]})),
+            "close::[0e6a1c1e, 3b1f, a1c9]"
+        );
+        assert_eq!(title("close_agent", json!({"ids":[]})), "close::?");
         assert_eq!(title("view_agent", json!({})), "view::all");
         assert_eq!(
             title("view_agent", json!({"id":"0e6a1c1e"})),

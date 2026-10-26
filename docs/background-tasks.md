@@ -58,7 +58,7 @@ Sparrow 将长时间运行的工作划分为两个独立的公开工具组，外
   - 摘要列表：默认 `view: "summary"`，传入 `{}`（或可选 `id` / `ids`）返回当前会话中的子代理列表（`agents` 数组，包含运行中、已完成、失败、被中断及已关闭的子代理）。单次最多返回 64 项，顶层返回 `offset`（基于 0 的条目索引）、`total_count`（选中条目总数）与 `next_offset`（下一页条目偏移，末尾为 null）；带相同选择传入 `offset=next_offset` 翻页。`limit` 仅控制内容页，不控制摘要返回数量。列表为实时状态，增删条目时条目偏移不稳定；已关闭 agent 仍作为快照保留，不占活跃 slot。
   - 单项内容分页：传入单个 `id`，指定 `view: "reply"`（完整 Markdown 回复）或 `view: "transcript"`（完整会话 JSON transcript），配合 `offset` 和 `limit`（默认/最大 4096 Unicode 字符，遵循 `page.next_offset`）分页读取。
   - 已关闭的子代理在活跃注册表中保留为轻量 `ClosedAgent` 快照，状态为 `closed`（UI/列表中显示为 `Closed`），不占 slot，为只读状态，可通过 `view_agent` 分页查阅。父会话恢复后也可通过 `view_agent` 读取归档。
-- **`close_agent`**：`{"id": "<agent-id>"}` 永久停止子代理，等待清理完成并释放 slot。在活跃注册表中保留为 `ClosedAgent` 快照。
+- **`close_agent`**：传入 `{"id": "<agent-id>"}` 或 `{"ids": ["<agent-id-1>", "<agent-id-2>"]}`（1–64 个不重复 UUID，`id` / `ids` 二选一），永久停止所选子代理，等待清理完成并释放 slot。在活跃注册表中保留为 `ClosedAgent` 快照。全部 ID 验证通过后才开始停止；单个 `id` 返回原有快照，`ids` 按输入顺序返回 `agents` 数组，单项清理报错不会跳过其余 agent。TUI 中多个 ID 显示为 `close::[id1, id2]`。
 
 ### 2. 后台命令工具组
 

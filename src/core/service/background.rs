@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     path::Path,
     pin::Pin,
@@ -250,6 +250,12 @@ struct InputArgs {
 struct IdArgs {
     id: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloseArgs {
+    id: Option<String>,
+    ids: Option<Vec<String>>,
+}
 #[derive(Clone, Copy, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum WaitMode {
@@ -310,11 +316,14 @@ fn default_page() -> usize {
 // Bound the JSON-encoded preview, not just its source text: escaping can expand
 // control characters sixfold. Even a full 64-task listing must remain valid JSON.
 fn preview(text: &str) -> String {
+    bounded_preview(text, 512)
+}
+fn bounded_preview(text: &str, max_bytes: usize) -> String {
     let mut result = String::new();
     let mut bytes = 2;
     for ch in text.chars() {
         bytes += serde_json::to_string(&ch.to_string()).unwrap().len() - 2;
-        if bytes > 512 {
+        if bytes > max_bytes {
             break;
         }
         result.push(ch);
@@ -436,9 +445,26 @@ pub(crate) fn validate(name: &str, args: &Value) -> Result<()> {
             valid_id(&args.id)?;
             valid_message(&args.message)?;
         }
-        "close_agent" | "stop_background" => {
-            valid_id(&serde_json::from_value::<IdArgs>(args.clone())?.id)?
+        "close_agent" => {
+            let args: CloseArgs = serde_json::from_value(args.clone())?;
+            ensure!(
+                args.id.is_none() || args.ids.is_none(),
+                "Use id or ids, not both"
+            );
+            let ids = args.ids.unwrap_or_else(|| args.id.into_iter().collect());
+            ensure!(
+                !ids.is_empty() && ids.len() <= MAX_TASKS,
+                "Select between 1 and {MAX_TASKS} subagents to close"
+            );
+            ensure!(
+                ids.iter().collect::<BTreeSet<_>>().len() == ids.len(),
+                "Duplicate subagent ids"
+            );
+            for id in ids {
+                valid_id(&id)?;
+            }
         }
+        "stop_background" => valid_id(&serde_json::from_value::<IdArgs>(args.clone())?.id)?,
         "wait_agent" => {
             let args: WaitArgs = serde_json::from_value(args.clone())?;
             ensure!(
@@ -529,9 +555,9 @@ pub(crate) fn declarations() -> Vec<Value> {
         ),
         (
             "close_agent",
-            "Close a subagent, await cleanup and release its slot. Background-command ids are rejected. Closed agents remain listed with status closed and a read-only transcript. Returns artifact paths. The archived conversation remains readable via view_agent id with view=reply/transcript; prompt_agent cannot restart a closed agent.",
-            json!({"id":{"type":"string"}}),
-            vec!["id"],
+            "Close one or more subagents, await cleanup and release their slots. Select id or nonempty ids (maximum 64 unique ids), not both. All ids are checked before any agent is stopped; background-command and unknown ids are rejected. Batch cleanup continues if one agent reports an error. A single id returns its snapshot; ids returns an agents array in input order, with per-agent cleanup errors. Closed agents remain listed with status closed and a read-only transcript. Returns artifact paths. The archived conversation remains readable via view_agent id with view=reply/transcript; prompt_agent cannot restart a closed agent.",
+            json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64,"uniqueItems":true}}),
+            vec![],
         ),
         (
             "view_agent",
@@ -558,9 +584,20 @@ pub(crate) fn declarations() -> Vec<Value> {
             vec!["id"],
         ),
     ];
-    specs.into_iter().map(|(name, description, properties, required)| json!({"type":"function","function":{
-        "name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}
-    }})).collect()
+    let mut declarations: Vec<_> = specs
+        .into_iter()
+        .map(|(name, description, properties, required)| {
+            let mut declaration = json!({"type":"function","function":{
+                "name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}
+            }});
+            if name == "close_agent" {
+                declaration["function"]["parameters"]["oneOf"] =
+                    json!([{"required":["id"]},{"required":["ids"]}]);
+            }
+            declaration
+        })
+        .collect();
+    declarations
 }
 fn output(mut value: Value) -> ToolOutput {
     // Closed agents have no registry cap. Bound list length before compacting
@@ -585,8 +622,14 @@ fn output(mut value: Value) -> ToolOutput {
             .find(|key| value[*key].is_array())
         {
             for task in value[key].as_array_mut().unwrap() {
-                *task = json!({"id":task["id"],"kind":task["kind"],"status":task["status"],
+                let mut summary = json!({"id":task["id"],"kind":task["kind"],"status":task["status"],
                     "details_omitted":true,"hint":"Query one id for details or paged output"});
+                for field in ["error", "cleanup_error"] {
+                    if let Some(error) = task[field].as_str() {
+                        summary[field] = json!(bounded_preview(error, 128));
+                    }
+                }
+                *task = summary;
             }
         } else if value.get("page").is_some() {
             value = json!({"id":value["id"],"view":value["view"],"page":value["page"],"details_omitted":true});
@@ -898,6 +941,81 @@ impl Service {
         })
     }
 
+    /// Shared single-task cleanup keeps batch closes on the same lifecycle path
+    /// as the existing single-id tool and the TUI activity picker.
+    async fn stop_task(
+        &self,
+        id: &str,
+        task: &Arc<Task>,
+        group: Group,
+        before: Value,
+    ) -> Result<(Value, bool)> {
+        if matches!(task.kind, Kind::ClosedAgent(_)) {
+            return Ok((before, false));
+        }
+        task.cancel(false);
+        let mut cleanup_error = None;
+        if let Err(error) = task.join().await {
+            cleanup_error.get_or_insert(error);
+        }
+        if let Kind::Agent(agent) = &task.kind {
+            agent.shared.titles.cancel();
+            if let Err(error) = agent.stop_background().await {
+                cleanup_error.get_or_insert(error);
+            }
+            if let Err(error) = agent.shared.titles.join().await {
+                cleanup_error.get_or_insert(error);
+            }
+        }
+        let mut snapshot = if before["status"] == "running" {
+            task.snapshot(id).await?
+        } else {
+            before
+        };
+        if group == Group::Agent {
+            snapshot["last_turn_status"] = snapshot["status"].clone();
+            snapshot["status"] = json!("closed");
+        }
+        let failed = cleanup_error.is_some();
+        if let Some(error) = cleanup_error {
+            snapshot["cleanup_error"] = json!(format!(
+                "Worker stopped; cleanup/checkpoint reported: {error}"
+            ));
+        }
+        let retained = if let Kind::Agent(agent) = &task.kind {
+            let mut state = agent.state().await?;
+            state.session_title = task.name.clone();
+            state.busy = false;
+            Some(Arc::new(Task {
+                name: task.name.clone(),
+                description: task.description.clone(),
+                kind: Kind::ClosedAgent(Box::new(ClosedAgent {
+                    state,
+                    snapshot: snapshot.clone(),
+                })),
+            }))
+        } else {
+            None
+        };
+        {
+            let mut tasks = self.shared.background.0.lock().unwrap();
+            // Session replacement may already have removed this task.
+            // Never leak a closed child into the next parent session.
+            if tasks
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(current, task))
+            {
+                if let Some(retained) = retained {
+                    tasks.insert(id.to_owned(), retained);
+                } else {
+                    tasks.remove(id);
+                }
+            }
+        }
+        self.changed();
+        Ok((snapshot, failed))
+    }
+
     pub(super) fn background_tool<'a>(
         &'a self,
         name: &'a str,
@@ -931,66 +1049,66 @@ impl Service {
                     Ok(output(json!({"id":args.id,"status":"running",
                         "conversation":"continued","turn":snapshot["turn"],"interrupted":args.interrupt})))
                 }
-                "close_agent" | "stop_background" => {
-                    let id = serde_json::from_value::<IdArgs>(args)?.id;
-                    let group = if name == "close_agent" {
-                        Group::Agent
-                    } else {
-                        Group::Background
-                    };
-                    let task = self.shared.background.get_for(&id, group)?;
-                    if matches!(task.kind, Kind::ClosedAgent(_)) {
-                        return Ok(output(task.snapshot(&id).await?));
+                "close_agent" => {
+                    let args: CloseArgs = serde_json::from_value(args)?;
+                    let batch = args.ids.is_some();
+                    let ids = args.ids.unwrap_or_else(|| args.id.into_iter().collect());
+                    // Resolve the entire selection before stopping anything. A bad
+                    // id must not leave an otherwise valid batch partially closed.
+                    let tasks = ids
+                        .into_iter()
+                        .map(|id| {
+                            let task = self.shared.background.get_for(&id, Group::Agent)?;
+                            Ok((id, task))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    if !batch {
+                        let (id, task) = &tasks[0];
+                        let before = task.snapshot(id).await?;
+                        let (snapshot, failed) =
+                            self.stop_task(id, task, Group::Agent, before).await?;
+                        let mut result = output(snapshot);
+                        result.is_error = failed;
+                        return Ok(result);
                     }
-                    let before = task.snapshot(&id).await?;
-                    task.cancel(false);
-                    task.join().await?;
-                    if let Kind::Agent(agent) = &task.kind {
-                        agent.shared.titles.cancel();
-                        agent.stop_background().await?;
-                        agent.shared.titles.join().await?;
+                    // Preserve completed turn statuses before cancellation changes
+                    // their tokens, then signal every worker before awaiting cleanup.
+                    let mut selected = Vec::with_capacity(tasks.len());
+                    for (id, task) in tasks {
+                        let before = task.snapshot(&id).await?;
+                        selected.push((id, task, before));
                     }
-                    let mut snapshot = if before["status"] == "running" {
-                        task.snapshot(&id).await?
-                    } else {
-                        before
-                    };
-                    if group == Group::Agent {
-                        snapshot["last_turn_status"] = snapshot["status"].clone();
-                        snapshot["status"] = json!("closed");
+                    for (_, task, _) in &selected {
+                        task.cancel(false);
                     }
-                    let retained = if let Kind::Agent(agent) = &task.kind {
-                        let mut state = agent.state().await?;
-                        state.session_title = task.name.clone();
-                        state.busy = false;
-                        Some(Arc::new(Task {
-                            name: task.name.clone(),
-                            description: task.description.clone(),
-                            kind: Kind::ClosedAgent(Box::new(ClosedAgent {
-                                state,
-                                snapshot: snapshot.clone(),
-                            })),
-                        }))
-                    } else {
-                        None
-                    };
-                    {
-                        let mut tasks = self.shared.background.0.lock().unwrap();
-                        // Session replacement may already have removed this task.
-                        // Never leak a closed child into the next parent session.
-                        if tasks
-                            .get(&id)
-                            .is_some_and(|current| Arc::ptr_eq(current, &task))
-                        {
-                            if let Some(retained) = retained {
-                                tasks.insert(id.clone(), retained);
-                            } else {
-                                tasks.remove(&id);
+                    let mut agents = Vec::with_capacity(selected.len());
+                    let mut failed = false;
+                    for (id, task, before) in selected {
+                        match self.stop_task(&id, &task, Group::Agent, before).await {
+                            Ok((snapshot, cleanup_failed)) => {
+                                agents.push(snapshot);
+                                failed |= cleanup_failed;
+                            }
+                            Err(error) => {
+                                failed = true;
+                                agents.push(json!({"id":id,"kind":"agent","error":crate::logging::error(&error)}));
                             }
                         }
                     }
-                    self.changed();
-                    Ok(output(snapshot))
+                    let mut result = output(json!({"agents":agents}));
+                    result.is_error = failed;
+                    Ok(result)
+                }
+                "stop_background" => {
+                    let id = serde_json::from_value::<IdArgs>(args)?.id;
+                    let task = self.shared.background.get_for(&id, Group::Background)?;
+                    let before = task.snapshot(&id).await?;
+                    let (snapshot, failed) = self
+                        .stop_task(&id, &task, Group::Background, before)
+                        .await?;
+                    let mut result = output(snapshot);
+                    result.is_error = failed;
+                    Ok(result)
                 }
                 "wait_agent" => {
                     let args: WaitArgs = serde_json::from_value(args)?;

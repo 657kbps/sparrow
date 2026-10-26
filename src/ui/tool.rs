@@ -540,6 +540,7 @@ mod tests {
             ("wait_agent", json!({"ids":["a","b"]}), "Subagent"),
             ("view_agent", json!({"id":"a"}), "Subagent"),
             ("close_agent", json!({"id":"a"}), "Subagent"),
+            ("close_agent", json!({"ids":["a","b"]}), "Subagent"),
             ("wait_background", json!({"id":"a"}), "Background"),
             ("view_background", json!({}), "Background"),
             ("stop_background", json!({"id":"a"}), "Background"),
@@ -566,6 +567,27 @@ mod tests {
             heading(&item, false, 80, 100).to_string(),
             "+ Subagent spawn::general >> Fix the failing test in src/core/service.rs."
         );
+    }
+
+    #[test]
+    fn batch_close_heading_brackets_multiple_subagent_ids() {
+        let mut item = item("success");
+        item.tool_name = Some("close_agent".into());
+        item.command = Some(crate::core::session::tool_command(
+            "close_agent",
+            &json!({"ids":["agent-a","agent-b"]}),
+        ));
+        assert_eq!(
+            heading(&item, false, 80, 100).to_string(),
+            "+ Subagent close::[agent-a, agent-b]"
+        );
+        assert_eq!(
+            heading(&item, true, 80, 100).to_string(),
+            "- Subagent close::[agent-a, agent-b]"
+        );
+        for width in 0..40 {
+            assert!(heading(&item, false, width, 100).width() <= usize::from(width));
+        }
     }
 
     #[test]

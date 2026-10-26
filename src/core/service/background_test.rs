@@ -11,6 +11,9 @@ use axum::{Json, Router, routing::post};
 #[path = "background_output_test.rs"]
 mod output_tests;
 
+#[path = "batch_close_test.rs"]
+mod batch_close_tests;
+
 async fn fixture(
     permission: Value,
 ) -> (
@@ -214,6 +217,11 @@ fn schemas_and_validation_cover_background_and_agent_arguments() {
             json!({"id":valid_id.clone(),"view":"transcript"}),
         ),
         ("close_agent", json!({"id":valid_id.clone()})),
+        ("close_agent", json!({"ids":[valid_id.clone()]})),
+        (
+            "close_agent",
+            json!({"ids":[valid_id.clone(), uuid::Uuid::new_v4().to_string()]}),
+        ),
         ("wait_background", json!({"id":valid_id.clone()})),
         ("wait_background", json!({"ids":[valid_id.clone()]})),
         ("view_background", json!({})),
@@ -2138,11 +2146,10 @@ async fn closed_agents_consume_no_slots_allowing_full_live_capacity_and_shell_ca
             .is_err()
     );
 
-    // Close 2 agents: ids[0] and ids[1]
-    let c0 = tool(&service, "close_agent", json!({"id":ids[0]})).await;
-    assert_eq!(c0["status"], "closed");
-    let c1 = tool(&service, "close_agent", json!({"id":ids[1]})).await;
-    assert_eq!(c1["status"], "closed");
+    // Batch close releases both slots and retains both read-only snapshots.
+    let closed = tool(&service, "close_agent", json!({"ids":[ids[0], ids[1]]})).await;
+    assert_eq!(closed["agents"][0]["status"], "closed");
+    assert_eq!(closed["agents"][1]["status"], "closed");
 
     // Both closed agents remain in the registry (total 6 tasks: 4 live + 2 closed)
     let state = service.state().await.unwrap();
