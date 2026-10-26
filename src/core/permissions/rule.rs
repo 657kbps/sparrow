@@ -4,7 +4,9 @@
 //! into one flat `Rule` list, and `evaluate`
 //! scans that list from the end so the last matching rule wins.
 
-use std::path::Path;
+use std::path::{Component, Path};
+
+use super::path::{AccessPath, inside};
 
 /// A permission decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,6 +55,8 @@ pub struct Rule {
     /// Custom denial reason carried by a `{ "action": "deny", "reason": ... }` entry.
     pub reason: Option<String>,
     pub layer: Layer,
+    /// An exact approved path, whose filename must not be interpreted as a glob.
+    pub literal_path: bool,
 }
 
 impl Rule {
@@ -63,6 +67,7 @@ impl Rule {
             state,
             reason: None,
             layer: Layer::Config,
+            literal_path: false,
         }
     }
 
@@ -79,7 +84,14 @@ impl Rule {
             state: State::Allow,
             reason: None,
             layer: Layer::Session,
+            literal_path: false,
         }
+    }
+
+    pub fn session_path(surface: impl Into<String>, path: impl Into<String>) -> Self {
+        let mut rule = Self::session(surface, path);
+        rule.literal_path = true;
+        rule
     }
 }
 
@@ -119,6 +131,8 @@ pub struct Check {
     pub reason: Option<String>,
     /// The display value the decision was made against (a path, a target).
     pub value: Option<String>,
+    /// Resolved path for a narrow session approval, independent of display tokens.
+    pub approval_path: Option<String>,
     /// The bash command unit (or whole command) the decision was made against.
     pub command: Option<String>,
     /// Set when the winning bash unit came from a substitution or subshell.
@@ -151,6 +165,7 @@ impl Check {
             rule: display,
             reason: rule.reason.clone(),
             value,
+            approval_path: None,
             command: None,
             context: None,
             executed_unit: None,
@@ -171,6 +186,7 @@ impl Check {
             rule: format!("{surface}: {sentinel}"),
             reason: None,
             value: None,
+            approval_path: None,
             command: None,
             context: None,
             executed_unit: None,
@@ -236,13 +252,14 @@ pub fn evaluate(surface: &str, value: &str, rules: &[Rule], home: &Path) -> Rule
         state: State::Ask,
         reason: None,
         layer: Layer::Default,
+        literal_path: false,
     }
 }
 
 /// Evaluate one access through several alternative names, preserving rule
 /// ordering across the whole set: the last rule matching **any** value wins and
 /// the reported value is the first one that rule matches.
-/// Directory-root read grants require a confirmed directory target; aliases
+/// Directory-root grants require a confirmed directory target; aliases
 /// alone cannot establish its filesystem type.
 pub fn evaluate_any_value(
     surface: &str,
@@ -251,21 +268,97 @@ pub fn evaluate_any_value(
     home: &Path,
     target_is_directory: bool,
 ) -> (Rule, String) {
-    let fallback = values.first().cloned().unwrap_or_else(|| "*".to_string());
-    if let Some(rule) = rules.iter().rev().find(|rule| {
-        values
-            .iter()
-            .any(|value| rule_matches(rule, surface, value, home, target_is_directory))
-    }) {
-        let value = values
+    for rule in rules.iter().rev() {
+        if let Some(value) = values
             .iter()
             .find(|value| rule_matches(rule, surface, value, home, target_is_directory))
-            .cloned()
-            .unwrap_or_else(|| fallback.clone());
-        return (rule.clone(), value);
+        {
+            return (rule.clone(), value.clone());
+        }
     }
-    let rule = evaluate(surface, &fallback, rules, home);
-    (rule, fallback)
+    let fallback = values.first().cloned().unwrap_or_else(|| "*".to_string());
+    (evaluate(surface, &fallback, &[], home), fallback)
+}
+
+/// Literal config directories cover themselves and immediate files, not
+/// subdirectories. Resolve them on each decision so type changes and symlink
+/// retargeting invalidate grants. Session approvals remain exact requests.
+pub fn evaluate_path(
+    surface: &str,
+    access: &AccessPath,
+    rules: &[Rule],
+    cwd: &Path,
+    home: &Path,
+    file_only: bool,
+) -> (Rule, String) {
+    let target_is_directory = access.is_directory();
+    for rule in rules.iter().rev() {
+        if rule.layer == Layer::Config
+            && is_path_surface(surface)
+            && pattern_matches(&rule.surface, surface, home)
+            && !rule.pattern.is_empty()
+            && !rule.pattern.contains(['*', '?'])
+        {
+            let directory = AccessPath::for_path(&rule.pattern, cwd, None, home);
+            if directory.is_directory() {
+                if directory_file_matches(rule.state, access, &directory, file_only) {
+                    return (rule.clone(), access.lexical().to_string());
+                }
+                // A lexical alias alone must not bypass the directory's type
+                // and location checks, even when it matches the literal rule.
+                continue;
+            }
+        }
+        if let Some(value) = access
+            .values()
+            .iter()
+            .find(|value| rule_matches(rule, surface, value, home, target_is_directory))
+        {
+            return (rule.clone(), value.clone());
+        }
+    }
+    evaluate_any_value(surface, access.values(), &[], home, target_is_directory)
+}
+
+/// Containment on whole segments, limited to the directory and one child.
+fn is_directory_entry(target: &str, directory: &str) -> bool {
+    inside(target, Path::new(directory))
+        && Path::new(target).components().count() <= Path::new(directory).components().count() + 1
+}
+
+fn directory_file_matches(
+    state: State,
+    access: &AccessPath,
+    directory: &AccessPath,
+    file_only: bool,
+) -> bool {
+    let target = Path::new(access.boundary());
+    if access.boundary().is_empty()
+        || target
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        // Uncertain resolution never grants access. Keep restrictions on a
+        // lexical immediate target instead of silently falling back to allow.
+        return state != State::Allow
+            && (is_directory_entry(access.lexical(), directory.lexical())
+                || is_directory_entry(access.lexical(), directory.boundary()));
+    }
+    if !is_directory_entry(access.boundary(), directory.boundary()) {
+        return false;
+    }
+    if target.components().count() == Path::new(directory.boundary()).components().count() {
+        return true;
+    }
+    match std::fs::metadata(target) {
+        Ok(metadata) => metadata.is_file(),
+        // Only file tools and proven file redirections can establish that a
+        // missing immediate child will be a file rather than a new directory.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            file_only || state != State::Allow
+        }
+        Err(_) => state != State::Allow,
+    }
 }
 
 fn rule_matches(
@@ -281,6 +374,9 @@ fn rule_matches(
     if !surface_matches {
         return false;
     }
+    if rule.literal_path {
+        return is_path_surface(surface) && literal_path_matches(&rule.pattern, value, home);
+    }
     if is_pwsh_surface {
         if rule.state == State::Allow {
             pattern_matches_pwsh_allow(&rule.pattern, value, home)
@@ -292,7 +388,7 @@ fn rule_matches(
     } else if is_path_matching(surface, &rule.surface) {
         pattern_matches_path(&rule.pattern, value, home)
             || (target_is_directory
-                && is_read_path_surface(surface)
+                && is_path_surface(surface)
                 && rule.state == State::Allow
                 && pattern_matches_path_dir_root(&rule.pattern, value, home))
     } else {
@@ -337,12 +433,6 @@ pub fn is_path_surface(surface: &str) -> bool {
         "read" | "write" | "edit" | "path" | "external" | "external_directory"
     ) || surface.starts_with("path_")
         || surface.starts_with("external_")
-}
-
-/// Whether a surface is a path-reading surface whose allow grants can cover
-/// the directory root of a `/*` wildcard pattern.
-fn is_read_path_surface(surface: &str) -> bool {
-    surface == "read" || surface.ends_with("_read")
 }
 
 fn is_path_matching(surface: &str, rule_surface: &str) -> bool {
@@ -416,6 +506,20 @@ fn pattern_matches_path_dir_root(pattern: &str, value: &str, home: &Path) -> boo
         let p_chars: Vec<char> = pattern_root.chars().collect();
         let v_chars: Vec<char> = v_target.chars().collect();
         glob(&p_chars, &v_chars)
+    }
+}
+
+fn literal_path_matches(pattern: &str, value: &str, home: &Path) -> bool {
+    let expanded = expand_home(pattern, home);
+    #[cfg(windows)]
+    {
+        strip_verbatim_prefix(&expanded)
+            .replace('\\', "/")
+            .eq_ignore_ascii_case(&strip_verbatim_prefix(value).replace('\\', "/"))
+    }
+    #[cfg(not(windows))]
+    {
+        expanded == value
     }
 }
 
@@ -994,7 +1098,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn directory_root_read_grants_normalize_windows_paths() {
+    fn directory_root_grants_normalize_windows_paths() {
         for (pattern, value) in [
             (r"C:\Reference\*", "c:/reference"),
             ("C:/Reference/*", r"\\?\C:\REFERENCE"),
@@ -1003,21 +1107,17 @@ mod tests {
                 r"\\?\UNC\SERVER\SHARE\reference",
             ),
         ] {
-            let rules = vec![Rule::new("external_read", pattern, State::Allow)];
-            assert_eq!(
-                evaluate_directory("external_read", value, &rules, &home()).state,
-                State::Allow
-            );
-            assert_eq!(
-                evaluate_directory(
-                    "external_read",
-                    &format!("{value}-sibling"),
-                    &rules,
-                    &home()
-                )
-                .state,
-                State::Ask
-            );
+            for surface in ["external_read", "external_write"] {
+                let rules = vec![Rule::new(surface, pattern, State::Allow)];
+                assert_eq!(
+                    evaluate_directory(surface, value, &rules, &home()).state,
+                    State::Allow
+                );
+                assert_eq!(
+                    evaluate_directory(surface, &format!("{value}-sibling"), &rules, &home()).state,
+                    State::Ask
+                );
+            }
         }
     }
 
@@ -1059,7 +1159,15 @@ mod tests {
 
     #[test]
     fn path_wildcard_root_grants_require_confirmed_directory_type() {
-        for surface in ["read", "path_read", "external_read"] {
+        for surface in [
+            "read",
+            "write",
+            "edit",
+            "path_read",
+            "path_write",
+            "external_read",
+            "external_write",
+        ] {
             let rules = vec![Rule::new(surface, "src/*/*", State::Allow)];
             let values = vec!["src/file".to_string()];
             assert_eq!(
@@ -1078,34 +1186,66 @@ mod tests {
     }
 
     #[test]
-    fn path_wildcard_does_not_expand_write_grants_or_command_globs() {
-        let rules = vec![
-            Rule::new("*", "*", State::Ask),
-            Rule::new("write", "this/is/example/path/*", State::Allow),
-            Rule::new("path_write", "this/is/example/path/*", State::Allow),
-            Rule::new("external_write", "/var/log/*", State::Allow),
-            Rule::new("bash", "rm /*", State::Allow),
-        ];
+    fn path_wildcard_write_grants_match_directory_roots_without_widening_other_rules() {
+        for surface in ["write", "edit", "path_write", "external_write"] {
+            for pattern in ["/home/test/notes/*", "~/notes/*"] {
+                let rules = vec![
+                    Rule::new(surface, "*", State::Ask),
+                    Rule::new(surface, pattern, State::Allow),
+                ];
+                for target in ["/home/test/notes", "/home/test/notes/"] {
+                    assert_eq!(
+                        evaluate_directory(surface, target, &rules, &home()).state,
+                        State::Allow,
+                        "{surface}: {pattern} should grant {target}"
+                    );
+                }
+                assert_eq!(
+                    evaluate(surface, "/home/test/notes/child/file", &rules, &home()).state,
+                    State::Allow
+                );
+                for sibling in ["/home/test/notes-private", "/home/test/notes.txt"] {
+                    assert_eq!(
+                        evaluate_directory(surface, sibling, &rules, &home()).state,
+                        State::Ask
+                    );
+                }
 
-        // Write surfaces must NOT match directory root from 'path/*' allow
-        assert_eq!(
-            evaluate_directory("write", "this/is/example/path", &rules, &home()).state,
-            State::Ask
-        );
-        assert_eq!(
-            evaluate_directory("path_write", "this/is/example/path", &rules, &home()).state,
-            State::Ask
-        );
-        assert_eq!(
-            evaluate_directory("external_write", "/var/log", &rules, &home()).state,
-            State::Ask
-        );
+                // Last matching rule still wins, even for directory-root grants.
+                let mut rules = rules;
+                rules.push(Rule::new(surface, "/home/test/notes", State::Deny));
+                assert_eq!(
+                    evaluate_directory(surface, "/home/test/notes", &rules, &home()).state,
+                    State::Deny
+                );
+                rules.push(Rule::new(surface, pattern, State::Allow));
+                assert_eq!(
+                    evaluate_directory(surface, "/home/test/notes", &rules, &home()).state,
+                    State::Allow
+                );
+            }
 
-        // Command globs on bash must NOT expand bare commands
-        assert_eq!(
-            evaluate_directory("bash", "rm", &rules, &home()).state,
-            State::Ask
-        );
+            // Only allow rules gain the directory root, not asks or denials.
+            for state in [State::Ask, State::Deny] {
+                let rules = vec![
+                    Rule::new(surface, "*", State::Allow),
+                    Rule::new(surface, "notes/*", state),
+                ];
+                assert_eq!(
+                    evaluate_directory(surface, "notes", &rules, &home()).state,
+                    State::Allow
+                );
+            }
+        }
+
+        // Non-path surfaces do not gain directory-root matching.
+        for surface in ["bash", "pwsh", "mcp"] {
+            let rules = vec![Rule::new(surface, "rm/*", State::Allow)];
+            assert_eq!(
+                evaluate_directory(surface, "rm", &rules, &home()).state,
+                State::Ask
+            );
+        }
     }
 
     #[cfg(windows)]

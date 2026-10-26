@@ -6,6 +6,8 @@
 //! `external` query folds over its two directions most-restrictive.
 
 pub mod bash;
+#[cfg(test)]
+mod directory_test;
 mod intent;
 mod normalize;
 mod path;

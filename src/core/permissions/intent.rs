@@ -12,10 +12,11 @@ use serde_json::Value;
 
 use super::bash::{BashProgram, resolve_command_check};
 use super::normalize;
-use super::path::{AccessPath, canonical, inside, outside_working_directory};
+use super::path::{AccessPath, canonical, inside, outside_working_directory, resolve};
 use super::pwsh::{PwshProgram, pwsh_values, resolve_pwsh_command_check};
 use super::rule::{
-    Check, Rule, Ruleset, State, evaluate_any_value, most_restrictive, order_deny_first,
+    Check, Rule, Ruleset, State, evaluate_any_value, evaluate_path, expand_home, is_path_surface,
+    most_restrictive, order_deny_first,
 };
 use super::surfaces::{family_members, is_read_surface, surface_for_effect, surface_for_tool};
 
@@ -79,15 +80,19 @@ impl Policy {
         tool: &str,
         surface: &str,
         values: &[String],
-        target_is_directory: bool,
+        access: Option<&AccessPath>,
     ) -> Check {
         let rules = self.composed();
+        // An unproven shell effect folds over both directions, but does not
+        // prove that a missing path is a file (for example, mkdir's target).
+        let file_only = matches!(tool, "read" | "write" | "edit")
+            || (tool == "bash" && surface.ends_with("_write"));
         if let Some((read, write)) = family_members(surface) {
-            let first = self.resolve_surface(tool, &read, values, &rules, target_is_directory);
-            let second = self.resolve_surface(tool, &write, values, &rules, target_is_directory);
+            let first = self.resolve_surface(tool, &read, values, &rules, access, file_only);
+            let second = self.resolve_surface(tool, &write, values, &rules, access, file_only);
             return most_restrictive([first, second]).expect("a family has two members");
         }
-        self.resolve_surface(tool, surface, values, &rules, target_is_directory)
+        self.resolve_surface(tool, surface, values, &rules, access, file_only)
     }
 
     fn resolve_surface(
@@ -96,11 +101,28 @@ impl Policy {
         surface: &str,
         values: &[String],
         rules: &[Rule],
-        target_is_directory: bool,
+        access: Option<&AccessPath>,
+        file_only: bool,
     ) -> Check {
-        let (rule, value) =
-            evaluate_any_value(surface, values, rules, &self.home, target_is_directory);
-        Check::from_rule(tool, surface, &rule, Some(value))
+        let (rule, value) = if let Some(access) = access {
+            evaluate_path(surface, access, rules, &self.cwd, &self.home, file_only)
+        } else {
+            evaluate_any_value(surface, values, rules, &self.home, false)
+        };
+        let mut check = Check::from_rule(tool, surface, &rule, Some(value));
+        if is_path_surface(surface)
+            && let Some(access) = access
+        {
+            let path = if access.boundary().is_empty() {
+                access.lexical()
+            } else {
+                access.boundary()
+            };
+            if Path::new(path).is_absolute() {
+                check.approval_path = Some(path.to_string());
+            }
+        }
+        check
     }
 
     /// The ordered gate decisions for one tool call.
@@ -150,7 +172,7 @@ impl Policy {
             if let Some(check) = self.external_gate(tool, &path, &access) {
                 gates.push(check);
             }
-            let mut check = self.resolve(tool, tool, access.values(), access.is_directory());
+            let mut check = self.resolve(tool, tool, access.values(), Some(&access));
             // The skills default trusts the actual target, not a lexical alias.
             // Explicit config and session rules keep their normal precedence.
             if tool == "read"
@@ -161,9 +183,9 @@ impl Policy {
             }
             gates.push(check);
         } else if tool == "mcp" {
-            gates.push(self.resolve(tool, tool, &mcp_values(args, &self.mcp_servers), false));
+            gates.push(self.resolve(tool, tool, &mcp_values(args, &self.mcp_servers), None));
         } else {
-            gates.push(self.resolve(tool, tool, &["*".to_string()], false));
+            gates.push(self.resolve(tool, tool, &["*".to_string()], None));
         }
         Ok(order_deny_first(gates))
     }
@@ -171,7 +193,7 @@ impl Policy {
     /// The cross-cutting `path` gate for a tool's path argument.
     fn path_gate(&self, tool: &str, raw: &str, access: &AccessPath) -> Option<Check> {
         let surface = surface_for_tool("path", tool);
-        let mut check = self.resolve(tool, &surface, access.values(), access.is_directory());
+        let mut check = self.resolve(tool, &surface, access.values(), Some(access));
         if check.state == State::Allow {
             return None;
         }
@@ -195,7 +217,7 @@ impl Policy {
         if self.user_skill_read(&surface, access.boundary()) {
             return None;
         }
-        let mut check = self.resolve(tool, &surface, access.values(), access.is_directory());
+        let mut check = self.resolve(tool, &surface, access.values(), Some(access));
         check.value = Some(raw.to_string());
         Some(check)
     }
@@ -219,12 +241,8 @@ impl Policy {
                 if self.user_skill_read(&surface, access.path.boundary()) {
                     return None;
                 }
-                let check = self.resolve(
-                    "bash",
-                    &surface,
-                    access.path.values(),
-                    access.path.is_directory(),
-                );
+                let check =
+                    self.resolve("bash", &surface, access.path.values(), Some(&access.path));
                 (check.state != State::Allow).then(|| (check, access.path.lexical().to_string()))
             })
             .collect();
@@ -253,7 +271,7 @@ impl Policy {
                     "bash",
                     &surface,
                     candidate.path.values(),
-                    candidate.path.is_directory(),
+                    Some(&candidate.path),
                 );
                 // No explicit path rule matched - only the universal default
                 // fired - so the token is unrestricted.
@@ -277,7 +295,18 @@ impl Policy {
         if check.request_only || check.pattern.is_none() {
             return Rule::session(&check.surface, check.approval_value());
         }
-        Rule::session(&check.surface, check.pattern.clone().unwrap_or_default())
+        let pattern = check.pattern.as_deref().unwrap_or_default();
+        if is_path_surface(&check.surface)
+            && !pattern.contains(['*', '?'])
+            && resolve(&expand_home(pattern, &self.home), &self.cwd, &self.home).is_dir()
+        {
+            // A directory question also covers immediate files. Approval is
+            // for the resolved request, never a token rebased by a later cd.
+            if let Some(path) = &check.approval_path {
+                return Rule::session_path(&check.surface, path);
+            }
+        }
+        Rule::session(&check.surface, pattern)
     }
 }
 
@@ -934,6 +963,131 @@ mod tests {
                 gates.iter().any(|gate| gate.state == State::Ask),
                 "{path}: {gates:?}"
             );
+        }
+    }
+
+    #[test]
+    fn directory_root_write_grants_require_existing_directories_via_gates() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("workspace");
+        let directory = root.path().join("notes");
+        let sibling = root.path().join("notes-private");
+        let file = root.path().join("file");
+        let missing = root.path().join("missing");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(&file, "content").unwrap();
+
+        for (tool, surface) in [
+            ("write", "write"),
+            ("edit", "edit"),
+            ("write", "path_write"),
+            ("edit", "path_write"),
+            ("write", "external_write"),
+            ("edit", "external_write"),
+        ] {
+            let p = policy(
+                json!({
+                    "*": "allow",
+                    (surface): {
+                        "*": "ask",
+                        (format!("{}/*", directory.display())): "allow",
+                        (format!("{}/*", file.display())): "allow",
+                        (format!("{}/*", missing.display())): "allow"
+                    }
+                }),
+                &cwd,
+            );
+            for target in [&directory, &directory.join("new-file")] {
+                let gates = p.gates(tool, &json!({"path": target})).unwrap();
+                assert!(
+                    gates.iter().all(|gate| gate.state == State::Allow),
+                    "{tool} {surface} should allow {target:?}: {gates:?}"
+                );
+            }
+            for target in [&sibling, &file, &missing] {
+                let gates = p.gates(tool, &json!({"path": target})).unwrap();
+                assert!(
+                    gates
+                        .iter()
+                        .any(|gate| gate.surface == surface && gate.state == State::Ask),
+                    "{tool} {surface} must not grant {target:?}: {gates:?}"
+                );
+            }
+
+            if surface.ends_with("_write") {
+                // Analyze only: mkdir's unproven effect checks both directions.
+                for target in [&directory, &sibling, &file, &missing] {
+                    let gates = p
+                        .gates(
+                            "bash",
+                            &json!({"command": format!("mkdir -p '{}'", target.display())}),
+                        )
+                        .unwrap();
+                    if target == &directory {
+                        assert!(
+                            gates.iter().all(|gate| gate.state == State::Allow),
+                            "bash {surface} should allow {target:?}: {gates:?}"
+                        );
+                    } else {
+                        assert!(
+                            gates.iter().any(|gate| gate.state == State::Ask),
+                            "bash {surface} must not grant {target:?}: {gates:?}"
+                        );
+                    }
+                }
+            }
+
+            // Type changes must invalidate the root grant without rebuilding the policy.
+            std::fs::remove_dir(&directory).unwrap();
+            std::fs::write(&directory, "now a file").unwrap();
+            let gates = p.gates(tool, &json!({"path": directory})).unwrap();
+            assert!(
+                gates.iter().any(|gate| gate.state == State::Ask),
+                "{tool} {surface} must recheck the directory type: {gates:?}"
+            );
+            std::fs::remove_file(&directory).unwrap();
+            std::fs::create_dir(&directory).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_root_write_grants_follow_symlink_target_type() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("directory");
+        let file = root.path().join("file");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(&file, "content").unwrap();
+        std::os::unix::fs::symlink(&directory, root.path().join("dir-link")).unwrap();
+        std::os::unix::fs::symlink(&file, root.path().join("file-link")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), root.path().join("broken-link"))
+            .unwrap();
+        for (tool, surface) in [
+            ("write", "write"),
+            ("edit", "edit"),
+            ("write", "path_write"),
+            ("edit", "path_write"),
+        ] {
+            let p = policy(
+                json!({"*": "allow", (surface): {
+                    "*": "ask", "dir-link/*": "allow", "file-link/*": "allow", "broken-link/*": "allow"
+                }}),
+                root.path(),
+            );
+            let gates = p.gates(tool, &json!({"path": "dir-link"})).unwrap();
+            assert!(
+                gates.iter().all(|gate| gate.state == State::Allow),
+                "{tool} {surface}: {gates:?}"
+            );
+            for path in ["file-link", "broken-link"] {
+                let gates = p.gates(tool, &json!({"path": path})).unwrap();
+                assert!(
+                    gates.iter().any(|gate| gate.state == State::Ask),
+                    "{tool} {surface} {path}: {gates:?}"
+                );
+            }
         }
     }
 
