@@ -153,7 +153,7 @@ Sparrow 将长时间运行的工作严格划分为两个公开工具组，不存
 两类工具分别提供专用的等待和即时查看工具，互不混用：
 
 - **子代理工具**：
-  - `wait_agent`：被动等待子代理。接收 `ids`（最多 6 个 subagent ID，必填且非空）。默认 `timeout_ms: 10000`（最长 24 小时），默认 `mode: "any"`（支持 `"any"` 与 `"all"`）。`until_done: true` 表示无截止时间等待。响应包含 `agents` 数组和 `timed_out` 布尔值（仅 wait 工具返回 `timed_out`）。等待超时不会取消子代理。等待已关闭的 agent 会立即返回终态 `closed`。
+  - `wait_agent`：被动等待子代理。接收 `ids`（最多 6 个 subagent ID，必填且非空）。默认 `until_done: true`，无截止时间等待本轮完整结束（包括工具、最终回复和收尾），中途文本/思考/进度不会结束等待。默认 `mode: "any"`（支持 `"any"` 与 `"all"`）。显式设置 `until_done: false` 才使用 `timeout_ms`（默认 10000，最长 24 小时），否则忽略该超时参数。响应包含 `agents` 数组和 `timed_out` 布尔值（仅 wait 工具返回 `timed_out`）；超时返回的运行中输出是草稿，不代表完成。等待超时不会取消子代理。等待已关闭的 agent 会立即返回终态 `closed`。
   - `view_agent`：**仅限即时读取**（不支持 `wait_ms`、`until_done`、`mode` 等等待参数）。传入 `{}`（或可选 `id` / `ids`，默认 `view: "summary"`）时以摘要方式列出当前会话注册表中的子代理（返回 `agents` 数组，包含运行中、已完成、失败、被中断及已关闭的子代理）。摘要列表单次最多返回 64 项，提供顶层 `offset`（基于 0 的条目索引）、`total_count`（完整条目总数）与 `next_offset`（下一页条目偏移，末尾为 null）；传入相同选择与 `offset=next_offset` 翻页。`limit` 仅控制内容页，不控制摘要返回数量。列表为实时快照，增删条目时偏移不保证稳定；已关闭 agent 仍保留且不占活跃 slot。查询单个 `id` 时，支持 `view: "reply" | "transcript"`，配合 `offset` 与 `limit`（Unicode 字符偏移与限制，默认/最大 4096 字符，遵循 `page.next_offset`）分页查阅 Markdown 回复或完整会话 transcript。
   - `close_agent` 工具：接收 `{"id": "…"}` 或 `{"ids": ["…", "…"]}`（1–64 个不重复 UUID，二选一），停止子代理并等待清理，释放 slot。所有 ID 预先验证；`id` 返回单个快照，`ids` 按输入顺序返回 `agents` 数组，逐项报告清理错误且继续处理其余 agent。TUI 中多个 ID 使用 `[id1, id2]` 显示。`sparrow/session` 的同名扩展操作仍接收单个 `id`。核心父会话在活跃注册表中保留轻量 `ClosedAgent` 快照（无后台 `Service`），状态标记为 `closed`（UI/列表中显示为 `Closed`）。已关闭子代理不占 slot，其 transcript 为只读，可通过 `view_agent` 查阅；父会话恢复后也可通过 `view_agent` 读取归档。`prompt_agent` 无法重启已关闭的子代理。
 - **后台命令工具**：

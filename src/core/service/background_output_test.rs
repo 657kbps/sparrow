@@ -216,7 +216,7 @@ async fn independent_group_waits_heartbeats_cancellation_and_kind_isolation() {
     let agent_timeout = tool(
         &service,
         "wait_agent",
-        json!({"ids":[agent_id],"timeout_ms":0}),
+        json!({"ids":[agent_id],"until_done":false,"timeout_ms":0}),
     )
     .await;
     assert_eq!(agent_timeout["timed_out"], true);
@@ -693,15 +693,23 @@ fn wait_background_and_wait_agent_schema_defaults_and_validation() {
         .unwrap();
     let ag_props = &ag_decl["function"]["parameters"]["properties"];
     assert_eq!(ag_props["timeout_ms"]["default"], 10_000);
+    assert_eq!(ag_props["until_done"]["default"], true);
+    assert!(ag_decl["function"]["description"].as_str().unwrap().contains(
+        "intermediate text, reasoning, tool results and progress notifications do not complete the wait"
+    ));
     assert!(ag_props.get("view").is_none());
     assert!(ag_props.get("wait_ms").is_none());
     let ag_defaults: WaitArgs = serde_json::from_value(json!({"ids":[id]})).unwrap();
     assert_eq!(ag_defaults.timeout_ms, 10_000);
     assert!(ag_defaults.mode == WaitMode::Any);
-    assert!(!ag_defaults.until_done);
+    assert!(ag_defaults.until_done);
+    let bounded: WaitArgs = serde_json::from_value(json!({"ids":[id],"until_done":false})).unwrap();
+    assert!(!bounded.until_done);
+    assert_eq!(bounded.timeout_ms, 10_000);
     for args in [
         json!({"ids":[id]}),
         json!({"ids":[id],"timeout_ms":0}),
+        json!({"ids":[id],"until_done":false,"timeout_ms":0}),
         json!({"ids":[id],"mode":"all","until_done":true}),
         json!({"ids":[id],"timeout_ms":86400000}),
         json!({"ids":vec![id.clone();MAX_AGENTS]}),

@@ -55,9 +55,9 @@ Sparrow 将长时间运行的工作划分为两个独立的公开工具组，外
 - **`spawn_agent`**：非阻塞启动子代理，返回子代理的 `id`（UUID 格式）。
 - **`prompt_agent`**：在同一子代理会话历史中追加消息开始下一轮。子代理处于运行状态时默认拒绝，传入 `interrupt: true` 可先取消并等待当前轮清理后追加消息。无法重启已关闭的子代理。
 - **`wait_agent`**：被动等待子代理。接收 `ids`（最多 6 个子代理 UUID 数组，必填且非空）。
-  - 默认 `timeout_ms: 10000`（10 秒，有限等待最长为 24 小时），默认 `mode: "any"`（`"any"` 或 `"all"`）。
-  - `until_done: true` 表示无截止时间等待。
-  - 返回 `agents` 数组和 `timed_out` 布尔值（仅 wait 工具返回 `timed_out`）。
+  - 默认 `until_done: true`，无截止时间等待本轮完整结束（包括工具执行、最终回复与收尾）。中途的文本、思考、工具结果和进度通知不会结束等待。
+  - 默认 `mode: "any"`（`"any"` 或 `"all"`）。只有显式设置 `until_done: false` 才启用有限等待，使用 `timeout_ms`（默认 10000，即 10 秒，最长 24 小时）；否则忽略 `timeout_ms`。
+  - 返回 `agents` 数组和 `timed_out` 布尔值（仅 wait 工具返回 `timed_out`）。`timed_out: true` 时运行中代理的 `output` 仍是草稿，不是已完成回复。
   - 等待超时**不会**取消子代理。
   - 等待已关闭的子代理会立即返回终态 `closed`。
 - **`view_agent`**：**仅限即时读取**（不接受 `wait_ms`、`until_done`、`mode` 等等待参数）。
@@ -90,6 +90,7 @@ Sparrow 将长时间运行的工作划分为两个独立的公开工具组，外
 
 需要结果时优先使用 `wait_agent` 或 `wait_background` 单次等待，避免反复短轮询：
 - 默认 `mode: "any"`：任一任务进入非 running 状态即返回；`mode: "all"` 要求全部所选任务进入非 running 状态。失败/取消也属于结束，不代表全部成功。
+- `wait_agent` 默认等完整一轮结束，而不是等第一段文本或一次工具调用完成；`wait_background` 保留默认 10 秒的有限等待。显式传入 `collaboration_since` 仍表示选择提前接收协作通知，`reason: "collaboration_event"` 不代表所选代理结束。
 - 取消等待不会取消底层任务。等待期间每秒刷新状态 revision（不是向模型流式发送中间 tool result）。
 
 ## 输出预览与导出文件

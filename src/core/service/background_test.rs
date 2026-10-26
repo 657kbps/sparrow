@@ -14,6 +14,9 @@ mod output_tests;
 #[path = "batch_close_test.rs"]
 mod batch_close_tests;
 
+#[path = "wait_agent_test.rs"]
+mod wait_agent_tests;
+
 #[path = "collaboration_integration_test.rs"]
 mod collaboration_tests;
 
@@ -1337,7 +1340,12 @@ async fn wait_timeout_does_not_stop_agent_interrupt_replaces_turn_and_nesting_is
         .unwrap()
         .to_owned();
     until(async || home.path().join("agent-ready").exists()).await;
-    let timeout = tool(&service, "wait_agent", json!({"ids":[id],"timeout_ms":10})).await;
+    let timeout = tool(
+        &service,
+        "wait_agent",
+        json!({"ids":[id],"until_done":false,"timeout_ms":10}),
+    )
+    .await;
     assert_eq!(timeout["timed_out"], true);
     assert_eq!(timeout["agents"][0]["status"], "running");
     assert_eq!(

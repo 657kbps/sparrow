@@ -286,8 +286,11 @@ struct WaitArgs {
     timeout_ms: u64,
     #[serde(default)]
     mode: WaitMode,
-    #[serde(default)]
+    #[serde(default = "wait_for_turn_end")]
     until_done: bool,
+}
+fn wait_for_turn_end() -> bool {
+    true
 }
 fn default_wait() -> u64 {
     10_000
@@ -577,8 +580,8 @@ pub(crate) fn declarations() -> Vec<Value> {
         ),
         (
             "wait_agent",
-            "Wait only for subagent ids from spawn_agent, never background-command ids. Wait for any (default) or all with mode=all. Returns compact previews, artifact paths, progress and tool-call counts, never full reports. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline, with a status heartbeat each second to session observers. Tool results are delivered only when waiting ends. Cancelling the wait does not cancel work. Optional collaboration_since explicitly opts in to returning early on parent-directed questions or blockers after that durable history cursor; coordination does not imply completion.",
-            json!({"collaboration_since":{"type":"integer","minimum":0},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":6},"timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":false}}),
+            "Wait only for subagent ids from spawn_agent, never background-command ids. By default wait without a deadline until a subagent finishes its entire current turn, including tools, final reply and cleanup; intermediate text, reasoning, tool results and progress notifications do not complete the wait. Wait for any (default) or all with mode=all. Returns compact previews, artifact paths, progress and tool-call counts, never full reports. until_done defaults to true; explicitly set until_done=false for a bounded wait using timeout_ms (default 10000, maximum 86400000). A bounded timeout returns timed_out=true and may include unfinished drafts; it does not mean the subagent finished. Publishes a status heartbeat each second to session observers, not intermediate tool results. Cancelling the wait does not cancel work. Optional collaboration_since explicitly opts in to returning early on parent-directed questions or blockers after that durable history cursor; coordination does not imply completion.",
+            json!({"collaboration_since":{"type":"integer","minimum":0},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":6},"timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":true}}),
             vec!["ids"],
         ),
         (
@@ -1420,6 +1423,9 @@ impl Service {
                     ));
                 }
             }
+            // A streamed assistant message or a finished model/tool request is
+            // not a finished agent turn. Agent snapshots stay `running` until
+            // start_job's finalization (including artifacts/cleanup) completes.
             let finished = match mode {
                 WaitMode::Any => snapshots.iter().any(|s| s["status"] != "running"),
                 WaitMode::All => snapshots.iter().all(|s| s["status"] != "running"),

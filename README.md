@@ -714,10 +714,14 @@ Both tool groups provide distinct waiting and instant-view tools:
 
 - **Subagents**:
   - `wait_agent`: waits for subagents. Accepts `ids` (an array of up to 6 subagent IDs;
-    `ids` is required and must be non-empty). Defaults to `timeout_ms: 10000` (up to 24 hours)
-    and `mode: "any"` (`"any"` or `"all"`). Set `until_done: true` to wait without a deadline.
-    Returns an `agents` array and a `timed_out` boolean. Waiting on a closed agent returns
-    immediately with terminal status `closed`. Wait timeouts do **not** cancel the agent.
+    `ids` is required and must be non-empty). Defaults to `until_done: true`: wait without a
+    deadline until the entire current turn finishes, including tools, the final reply and cleanup.
+    Intermediate text/reasoning/progress does not end the wait. Defaults to `mode: "any"`
+    (`"any"` or `"all"`). Explicitly set `until_done: false` for a bounded wait using
+    `timeout_ms` (default 10000, up to 24 hours). Returns an `agents` array and a `timed_out`
+    boolean; `timed_out: true` means the returned running output is an unfinished draft, not
+    a completed reply. Waiting on a closed agent returns immediately with terminal status
+    `closed`. Wait timeouts do **not** cancel the agent.
   - `view_agent`: **instant reads only** (does not accept `wait_ms`, `until_done`, `mode`, etc.).
     Called with `{}` (or optional `id` / `ids`, defaulting to `view: "summary"`), it returns a
     summary list in the `agents` array of subagents in the live session (including running,
