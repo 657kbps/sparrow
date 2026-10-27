@@ -299,7 +299,8 @@ fn clicking_the_path_copies_the_complete_path() {
     assert!(!copied.contains('…'), "{copied}");
     assert_eq!(copied.matches('x').count(), 120);
 
-    // The row shortens the home directory, but the clipboard keeps the real path.
+    // The row shortens the home directory on Unix, but the clipboard keeps the real path.
+    #[cfg(not(windows))]
     if let Some(home) = dirs::home_dir() {
         app.clipboard = None;
         app.state.cwd = home.join("project/deep").to_string_lossy().into_owned();
@@ -361,6 +362,45 @@ fn windows_directory_row_and_copy_hide_verbatim_prefix_without_changing_cwd() {
     );
     assert_eq!(app.full_path(), r"Z:\Sparrow UI\project");
     assert_eq!(app.state.cwd, r"\\?\Z:\Sparrow UI\project");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_directory_row_shows_full_path_with_backslashes_and_no_tilde() {
+    let mut app = app();
+    app.state.cwd = r"C:/Users/lwq/dev/project".into();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert_eq!(
+        directory_row(&terminal, 23).trim_end(),
+        r" C:\Users\lwq\dev\project"
+    );
+    assert_eq!(app.full_path(), r"C:\Users\lwq\dev\project");
+
+    if let Some(home) = dirs::home_dir() {
+        let (commands, _) = tokio::sync::mpsc::channel(8);
+        app.clipboard = None;
+        let target = home.join(r"dev\project");
+        app.state.cwd = target.to_string_lossy().into_owned();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let expected = super::display::path_text(&app.state.cwd);
+        let row = directory_row(&terminal, 23);
+        assert!(row.contains(expected.as_ref()));
+        assert!(!row.contains('~'));
+        app.handle(
+            mouse(MouseEventKind::Down(MouseButton::Left), 3, 23),
+            &commands,
+        );
+        app.handle(
+            mouse(MouseEventKind::Up(MouseButton::Left), 3, 23),
+            &commands,
+        );
+        assert_eq!(app.clipboard.as_deref(), Some(app.state.cwd.as_str()));
+    }
 }
 
 #[test]

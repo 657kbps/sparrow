@@ -18,21 +18,43 @@ pub fn path_text(path: &str) -> Cow<'_, str> {
         use std::path::{Component, Prefix};
         if let Some(Component::Prefix(prefix)) = Path::new(path).components().next() {
             match prefix.kind() {
-                Prefix::VerbatimDisk(_) => return Cow::Borrowed(&path[4..]),
-                Prefix::VerbatimUNC(_, _) => return Cow::Owned(format!(r"\\{}", &path[8..])),
-                _ => {}
+                Prefix::VerbatimDisk(_) => {
+                    let stripped = &path[4..];
+                    if stripped.contains('/') {
+                        return Cow::Owned(stripped.replace('/', "\\"));
+                    }
+                    return Cow::Borrowed(stripped);
+                }
+                Prefix::VerbatimUNC(_, _) => {
+                    let formatted = format!(r"\\{}", &path[8..]);
+                    if formatted.contains('/') {
+                        return Cow::Owned(formatted.replace('/', "\\"));
+                    }
+                    return Cow::Owned(formatted);
+                }
+                Prefix::Disk(_) | Prefix::UNC(_, _) => {
+                    if path.contains('/') {
+                        return Cow::Owned(path.replace('/', "\\"));
+                    }
+                    return Cow::Borrowed(path);
+                }
+                _ => return Cow::Borrowed(path),
             }
+        }
+        if path.contains('/') {
+            return Cow::Owned(path.replace('/', "\\"));
         }
     }
     Cow::Borrowed(path)
 }
 
+/// Display path for the working directory row.
+///
+/// On Unix, paths within the user's home directory are shortened to `~` or `~/...`.
+/// On Windows, the complete directory path is preserved with backslashes and without `~`.
 pub fn home_path(cwd: &str, home: Option<&Path>) -> String {
     let cwd = path_text(cwd);
-    #[cfg(windows)]
-    let home_storage = home.map(|path| path_text(&path.to_string_lossy()).into_owned());
-    #[cfg(windows)]
-    let home = home_storage.as_deref().map(Path::new);
+    #[cfg(not(windows))]
     if let Some(home) = home
         && let Ok(relative) = Path::new(cwd.as_ref()).strip_prefix(home)
     {
@@ -41,6 +63,8 @@ pub fn home_path(cwd: &str, home: Option<&Path>) -> String {
         }
         return format!("~/{}", relative.display());
     }
+    #[cfg(windows)]
+    let _ = home;
     cwd.into_owned()
 }
 
@@ -238,20 +262,41 @@ mod tests {
             (r"C:\Users\lwq", r"C:\Users\lwq"),
             (r"\\.\COM1", r"\\.\COM1"),
             (r"\\?\Volume{example}\", r"\\?\Volume{example}\"),
+            (r"C:/Users/lwq/dev/project", r"C:\Users\lwq\dev\project"),
+            (r"\\server\share/dev/project", r"\\server\share\dev\project"),
+            (r"\\?\C:\Users/lwq/dev/project", r"C:\Users\lwq\dev\project"),
+            (
+                r"\\?\UNC\server\share/dev/project",
+                r"\\server\share\dev\project",
+            ),
         ] {
             assert_eq!(path_text(input), expected);
             assert_eq!(home_path(input, None), expected);
         }
         assert_eq!(
             home_path(r"\\?\C:\Users\lwq", Some(Path::new(r"C:\Users\lwq"))),
-            "~"
+            r"C:\Users\lwq"
         );
         assert_eq!(
             home_path(
                 r"C:\Users\lwq\project",
                 Some(Path::new(r"\\?\C:\Users\lwq"))
             ),
-            "~/project"
+            r"C:\Users\lwq\project"
+        );
+        assert_eq!(
+            home_path(
+                r"C:/Users/lwq/dev/project",
+                Some(Path::new(r"C:\Users\lwq"))
+            ),
+            r"C:\Users\lwq\dev\project"
+        );
+        assert_eq!(
+            home_path(
+                r"\\server\share/dev/project",
+                Some(Path::new(r"C:\Users\lwq"))
+            ),
+            r"\\server\share\dev\project"
         );
         assert_eq!(
             home_path(r"\\?\C:\Users\lwq2", Some(Path::new(r"C:\Users\lwq"))),
