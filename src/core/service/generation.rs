@@ -90,7 +90,13 @@ impl Service {
         loop {
             ensure!(!cancel.is_cancelled(), "Generation cancelled");
             match run.next_step()? {
-                AgentRunStep::Done(_) => return Ok(()),
+                AgentRunStep::Done(_) => {
+                    // Derive pending review state at the turn boundary. The
+                    // next natural model call receives the advisory; never pay
+                    // for a forced continuation or replay tools just to remind.
+                    self.refresh_collaboration_review().await?;
+                    return Ok(());
+                }
                 AgentRunStep::CallModel { turn, .. } => {
                     if let Some(worker) = &self.shared.collaboration_worker {
                         ensure!(
@@ -100,6 +106,7 @@ impl Service {
                         worker.hub.check_worker(&worker.actor, false).await?;
                     }
                     self.deliver_collaboration().await?;
+                    self.refresh_collaboration_review().await?;
                     {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
@@ -238,8 +245,13 @@ impl Service {
                     while let ModelTurnOutcome::NeedsResolution(context) = outcome {
                         // Answer every invalid call with tool feedback, not a job
                         // failure or a budgeted retry. Never guess a replacement.
+                        let discovery = if context.allowed_tools.iter().any(|name| name == "read") {
+                            " For file discovery, read an allowed directory path to list its immediate entries instead of guessing paths or invoking an unavailable shell."
+                        } else {
+                            ""
+                        };
                         let text = format!(
-                            "Unknown or unadvertised tool `{}`. No tools in this turn were executed. Use an exact name from the allowed tools: {:?}. Do not guess or alter MCP tool names; use mcp to discover or describe tools if needed.",
+                            "Unknown or unadvertised tool `{}`. No tools in this turn were executed. Use an exact name from the allowed tools: {:?}. Do not guess or alter MCP tool names; use mcp to discover or describe tools if needed.{discovery}",
                             context.tool_name, context.allowed_tools,
                         );
                         outcome =

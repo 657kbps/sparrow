@@ -74,7 +74,7 @@ impl Service {
                         Level::Warn,
                         "Model retry failed",
                         json!({"sessionId":active.session.id,"messageIndex":at,
-                            "attempt":attempt,"error":logging::error(error)}),
+                            "attempt":attempt,"error":model::error_for_log(error)}),
                     );
                 }
                 self.changed();
@@ -124,7 +124,7 @@ impl Service {
                 json!({
                     "sessionId":active.session.id,"messageIndex":at,
                     "attempt":attempt,"maxRetries":MAX_RETRIES,
-                    "delayMs":delay.as_millis(),"error":logging::error(&error),
+                    "delayMs":delay.as_millis(),"error":model::error_for_log(&error),
                 }),
             );
             drop(data);

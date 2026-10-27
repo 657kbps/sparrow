@@ -102,8 +102,8 @@ fn projection_for(
     max_tokens: u64,
     purpose: ProjectionPurpose,
 ) -> CompletionRequest {
-    let instructions = Input::instructions(system_prompt(session, session.first_kept));
     let mut input = Vec::new();
+    let instructions = Input::instructions(system_prompt(session, session.first_kept));
     if let Some(checkpoint) = session.active_checkpoint() {
         let before = checkpoint
             .replacement
@@ -233,6 +233,17 @@ fn projection_for(
         for item in &mut input {
             omit_images(item);
         }
+    }
+    // Cache stability takes priority over reminder placement. Runtime feedback
+    // must not modify system instructions or any existing conversation input.
+    // Keep it ephemeral, source-labelled and last; summary/worker requests omit it.
+    if matches!(purpose, ProjectionPurpose::Conversation)
+        && session.parent_session_id.is_none()
+        && let Some(notice) = &session.collaboration_review_notice
+    {
+        input.push(Input::RuntimeNotice {
+            text: notice.clone(),
+        });
     }
     let mut request = CompletionRequest::new(selection, provider, max_tokens);
     request.inputs = input;
@@ -419,6 +430,18 @@ pub(super) fn is_retryable_error(error: &anyhow::Error) -> bool {
         || error
             .downcast_ref::<rig_backend::ProviderFailure>()
             .is_some_and(|failure| failure.retryable)
+}
+
+/// Safe model failure metadata for default logs. Provider bodies are user-only:
+/// no heuristic scrubber can prove arbitrary upstream prose contains no prompt.
+pub(super) fn error_for_log(error: &anyhow::Error) -> serde_json::Value {
+    if let Some(failure) = error.downcast_ref::<rig_backend::ProviderFailure>() {
+        serde_json::json!({"kind":"provider", "httpStatus":failure.http_status, "retryable":failure.retryable})
+    } else if let Some(failure) = error.downcast_ref::<rig_backend::NetworkFailure>() {
+        serde_json::json!({"kind":"network", "detail":failure.to_string(), "retryable":true})
+    } else {
+        serde_json::json!({"kind":"local", "detail":crate::logging::error(error), "retryable":false})
+    }
 }
 
 /// Provider replies are shown verbatim to the user, never fed back to a model.
@@ -651,6 +674,14 @@ impl ContextEstimate {
         } else {
             context_usage::request_tokens(&projected, &source)
         };
+        let runtime_tokens = projected
+            .inputs
+            .iter()
+            .filter_map(|input| match input {
+                Input::RuntimeNotice { text } => Some((text.len() as u64).div_ceil(4)),
+                _ => None,
+            })
+            .sum::<u64>();
         let content_revision = Self::content_revision(&projected);
         projected
             .inputs
@@ -786,7 +817,13 @@ impl ContextEstimate {
                 .fold(0u64, |tokens, (payload, _)| {
                     tokens.saturating_add((payload.len() as u64).div_ceil(4))
                 });
-            let unmeasured = unmeasured_messages.saturating_add(unmeasured_collaboration);
+            // A past server total may include a previous ephemeral notice. Do
+            // not subtract a guessed token count from measured usage. Conservatively
+            // retain that small overhead and charge the current tail once; notice
+            // changes must not invalidate the measured stable history wholesale.
+            let unmeasured = unmeasured_messages
+                .saturating_add(unmeasured_collaboration)
+                .saturating_add(runtime_tokens);
             let total = message
                 .tokens
                 .filter(|tokens| *tokens > 0)
@@ -868,7 +905,12 @@ impl ContextEstimate {
         let items = request
             .inputs
             .iter()
-            .filter(|input| !matches!(input, Input::Instructions { .. }))
+            .filter(|input| {
+                !matches!(
+                    input,
+                    Input::Instructions { .. } | Input::RuntimeNotice { .. }
+                )
+            })
             .collect::<Vec<_>>();
         format!(
             "{:x}",

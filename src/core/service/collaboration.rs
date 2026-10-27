@@ -143,6 +143,45 @@ impl Service {
         Ok(ToolOutput::text(serde_json::to_string(&result)?))
     }
 
+    /// Refresh the ephemeral parent-only review guard from authoritative state.
+    /// The ledger persists pending reviews; the reminder itself is never saved
+    /// or displayed, so acceptance, rewind and recovery cannot replay stale asks.
+    pub(super) async fn refresh_collaboration_review(&self) -> Result<bool> {
+        let (hub, session_id, cwd) = {
+            let data = self.shared.data.lock().await;
+            let active = data.as_ref().context("Agent unavailable")?;
+            if active.session.parent_session_id.is_some() {
+                return Ok(false);
+            }
+            (
+                active.collaboration.clone(),
+                active.session.id.clone(),
+                active.session.cwd.clone(),
+            )
+        };
+        let notice = match hub.review_notice(&cwd).await {
+            Ok(notice) => notice,
+            Err(error) => {
+                // This advisory is not a permission gate. A temporarily busy
+                // ledger must not prevent an otherwise valid model response.
+                crate::logging::log(
+                    crate::logging::Level::Warn,
+                    "Cannot refresh pending review notice",
+                    json!({"sessionId": session_id, "error": crate::logging::error(&error)}),
+                );
+                None
+            }
+        };
+        let pending = notice.is_some();
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Agent unavailable")?;
+        if active.session.id != session_id {
+            return Ok(false);
+        }
+        active.session.collaboration_review_notice = notice;
+        Ok(pending)
+    }
+
     /// Insert a durable context boundary, never a fake user message. The cursor
     /// advances only in the same session checkpoint that stores its exact payload.
     pub(super) async fn deliver_collaboration(&self) -> Result<()> {

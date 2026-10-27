@@ -70,6 +70,14 @@ fn project_with_source(
     for input in &request.inputs {
         match input {
             Input::Instructions { .. } => {}
+            Input::RuntimeNotice { text } => {
+                // Use ordinary source-labelled context, not System: Responses
+                // adapters may hoist System messages back into top instructions,
+                // invalidating the entire conversation's cached prefix.
+                messages.push(RigMessage::User {
+                    content: vec![UserContent::text(text)],
+                });
+            }
             Input::User(content) => {
                 let content = content
                     .iter()
@@ -440,10 +448,38 @@ fn request_error(error: rig_core::error::ProviderError) -> anyhow::Error {
         };
     }
     if matches!(error, rig_core::error::ProviderError::Truncated) || error.is_retryable() {
+        message.push_str(&format!("; transport={}", transport_category(&error)));
         anyhow::Error::new(NetworkFailure(message))
     } else {
         anyhow::anyhow!(message)
     }
+}
+
+/// Classify typed transport causes without logging URLs, headers or bodies.
+fn transport_category(error: &rig_core::error::ProviderError) -> &'static str {
+    if matches!(error, rig_core::error::ProviderError::Truncated) {
+        return "stream_truncated";
+    }
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<reqwest::Error>() {
+            return if error.is_timeout() {
+                "timeout"
+            } else if error.is_connect() {
+                "connect"
+            } else if error.is_body() {
+                "body"
+            } else if error.is_decode() {
+                "decode"
+            } else if error.is_request() {
+                "request"
+            } else {
+                "http"
+            };
+        }
+        cause = error.source();
+    }
+    "unknown"
 }
 
 /// User-only upstream diagnostic. Its body is deliberately not redacted or
@@ -499,7 +535,30 @@ mod registry_tests {
             assert!(super::super::is_provider_error(&error));
             assert_eq!(super::super::is_retryable_error(&error), retryable);
             assert!(super::super::error_for_user(&error).ends_with(&body));
+            let log = super::super::error_for_log(&error);
+            assert_eq!(log["kind"], "provider");
+            assert_eq!(log["retryable"], retryable);
+            assert!(!log.to_string().contains("secret-key"));
+            assert!(!log.to_string().contains("原始请求"));
         }
+    }
+
+    #[test]
+    fn unstructured_upstream_prose_never_enters_default_model_error_logs() {
+        let body = "The rejected input was a private customer question with no JSON markers";
+        let error = request_error(rig_core::error::ProviderError::from_provider_body(body));
+        assert!(super::super::error_for_user(&error).contains(body));
+        assert!(
+            !super::super::error_for_log(&error)
+                .to_string()
+                .contains("private customer")
+        );
+        let error = request_error(rig_core::error::ProviderError::Truncated);
+        assert!(
+            super::super::error_for_log(&error)
+                .to_string()
+                .contains("stream_truncated")
+        );
     }
 
     #[test]

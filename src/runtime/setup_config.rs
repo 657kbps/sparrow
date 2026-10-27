@@ -385,8 +385,33 @@ pub(super) fn documents(
     Ok((config, models_doc))
 }
 
+/// Exclusive advisory lock over `.setup.lock`, held for one setup critical section.
+///
+/// The lock belongs to the open file description, so closing our descriptor only
+/// unmakes it once every duplicate is gone -- including a duplicate inherited by
+/// an unrelated, concurrently forked child that has not `exec`ed yet. Releasing
+/// the lock explicitly in `Drop` ends the critical section deterministically
+/// instead of letting it trail into another process's fork/exec window.
+struct SetupLock(std::fs::File);
+
+impl SetupLock {
+    fn try_acquire(file: std::fs::File) -> Result<Self> {
+        file.try_lock()
+            .context("Another setup is saving configuration; retry shortly")?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for SetupLock {
+    fn drop(&mut self) {
+        // Only the lock owned by this description is released; a lock held by a
+        // competing wizard's own description stays untouched.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Prepares the sparrow configuration directory (0700) and acquires an exclusive OS lock (0600).
-async fn prepare_setup_dir_and_lock(home: &Path) -> Result<(std::path::PathBuf, std::fs::File)> {
+async fn prepare_setup_dir_and_lock(home: &Path) -> Result<(std::path::PathBuf, SetupLock)> {
     let directory = home.join(".config/sparrow");
     let mut builder = tokio::fs::DirBuilder::new();
     builder.recursive(true);
@@ -413,8 +438,7 @@ async fn prepare_setup_dir_and_lock(home: &Path) -> Result<(std::path::PathBuf, 
         lock_options.mode(0o600);
     }
     let lock = lock_options.open(directory.join(".setup.lock"))?;
-    lock.try_lock()
-        .context("Another setup is saving configuration; retry shortly")?;
+    let lock = SetupLock::try_acquire(lock)?;
 
     Ok((directory, lock))
 }
@@ -1113,8 +1137,16 @@ mod tests {
         assert!(needed(home.path()).await.unwrap());
 
         // Another wizard's OS lock prevents any changes to the user's config.
-        let lock = std::fs::File::create(dir.join(".setup.lock")).unwrap();
-        lock.try_lock().unwrap();
+        let lock = SetupLock::try_acquire(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(dir.join(".setup.lock"))
+                .unwrap(),
+        )
+        .unwrap();
         assert!(save(home.path(), &config, &models_doc).await.is_err());
         assert_eq!(
             serde_json::from_slice::<Value>(
@@ -1567,5 +1599,155 @@ mod tests {
 
         server.abort();
         let _ = server.await;
+    }
+
+    /// Duplicates the setup lock's descriptor, like a child forked by a concurrent
+    /// test that has not `exec`ed yet: both copies share one open file description,
+    /// so closing just one of them cannot end the critical section.
+    #[cfg(unix)]
+    fn duplicate_setup_lock(lock: &SetupLock) -> std::fs::File {
+        lock.0.try_clone().unwrap()
+    }
+
+    /// Opens `.setup.lock` without taking the lock, to probe the file directly.
+    #[cfg(unix)]
+    fn open_setup_lock(dir: &Path) -> std::fs::File {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(".setup.lock"))
+            .unwrap()
+    }
+
+    // Regression: the lock used to be released only by `close()`. A descriptor
+    // duplicate inherited by a concurrent test's fork/exec window kept the open
+    // file description (and therefore the flock) alive, so the next `save()` failed
+    // with EWOULDBLOCK even after the guard was dropped -- the intermittent failure
+    // of `save_atomic_persistence_permissions_and_no_clobber`. `Drop` now unlocks
+    // explicitly, which releases the whole description regardless of duplicates.
+    // Unix-only: the `flock` open-file-description semantics this asserts do not
+    // hold on Windows handle-based locking.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_lock_release_is_explicit_even_when_the_descriptor_was_duplicated() {
+        let home = tempfile::tempdir().unwrap();
+        let (directory, lock) = prepare_setup_dir_and_lock(home.path()).await.unwrap();
+        let inherited = duplicate_setup_lock(&lock);
+
+        // Held: competing wizards are still rejected.
+        assert!(prepare_setup_dir_and_lock(home.path()).await.is_err());
+
+        drop(lock);
+        // `inherited` still pins the same open file description, so only the
+        // explicit unlock in `Drop` can have released the lock at this point.
+        if let Err(error) = prepare_setup_dir_and_lock(home.path()).await {
+            panic!("setup lock stayed held after the guard was dropped: {error:#}");
+        }
+        drop(inherited);
+        assert!(directory.join(".setup.lock").exists());
+    }
+
+    #[cfg(unix)]
+    const HOLDER_ROLE: &str = "SPARROW_TEST_SETUP_LOCK_HOLDER";
+    #[cfg(unix)]
+    const HOLDER_HOME: &str = "SPARROW_TEST_SETUP_LOCK_HOME";
+    #[cfg(unix)]
+    const HOLDER_TEST: &str = "runtime::setup_config::tests::setup_lock_holder_helper";
+
+    /// Child-side helper for the cross-process mutual-exclusion test below.
+    #[cfg(unix)]
+    #[test]
+    fn setup_lock_holder_helper() {
+        if std::env::var_os(HOLDER_ROLE).is_none() {
+            return;
+        }
+        use std::io::Write;
+        let home = std::path::PathBuf::from(std::env::var_os(HOLDER_HOME).unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let guard = runtime.block_on(prepare_setup_dir_and_lock(&home)).unwrap();
+        println!("setup-lock-held");
+        std::io::stdout().flush().unwrap();
+        // Keep the lock live until the parent closes our stdin.
+        let mut sink = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut sink);
+        drop(guard);
+    }
+
+    /// Kills and reaps the helper child even if the parent assertion panics.
+    #[cfg(unix)]
+    struct HolderChild(std::process::Child);
+    #[cfg(unix)]
+    impl Drop for HolderChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // Cross-process mutual exclusion must keep working, and a guard's unlock must
+    // never release another process's lock.
+    #[cfg(unix)]
+    #[test]
+    fn setup_lock_rejects_a_live_holder_in_another_process() {
+        use std::io::BufRead;
+        let home = tempfile::tempdir().unwrap();
+        let mut child = HolderChild(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", HOLDER_TEST, "--nocapture"])
+                .env(HOLDER_ROLE, "1")
+                .env(HOLDER_HOME, home.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdout = std::io::BufReader::new(child.0.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(
+                stdout.read_line(&mut line).unwrap() > 0,
+                "setup lock holder exited before taking the lock"
+            );
+            if line.contains("setup-lock-held") {
+                break;
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let error = runtime
+            .block_on(prepare_setup_dir_and_lock(home.path()))
+            .err()
+            .expect("a live holder in another process must exclude this wizard");
+        assert!(
+            error
+                .to_string()
+                .contains("Another setup is saving configuration")
+        );
+
+        // Unlocking a descriptor we never locked must not free the holder's lock.
+        let interloper = open_setup_lock(&home.path().join(".config/sparrow"));
+        let _ = interloper.unlock();
+        assert!(
+            runtime
+                .block_on(prepare_setup_dir_and_lock(home.path()))
+                .is_err(),
+            "unlocking a non-owning descriptor released another process's lock"
+        );
+        drop(interloper);
+
+        // Once the holder exits, the lock is available again.
+        drop(child.0.stdin.take());
+        assert!(child.0.wait().unwrap().success());
+        runtime
+            .block_on(prepare_setup_dir_and_lock(home.path()))
+            .expect("lock must be released after the holder exits");
     }
 }

@@ -173,6 +173,10 @@ pub struct SessionRecord<M, C> {
     pub initial_tools: Option<Vec<super::registry::Declaration>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_changes: Vec<super::context::Change>,
+    /// Trusted, derived review guard input. Rebuilt from the live board; never
+    /// serialized, displayed, archived in a summary, or restored as user text.
+    #[serde(skip)]
+    pub collaboration_review_notice: Option<String>,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
@@ -248,6 +252,7 @@ impl Session {
             initial_mcp_catalog: vec![],
             initial_tools: None,
             context_changes: vec![],
+            collaboration_review_notice: None,
             summary: String::new(),
             first_kept: 0,
             compaction_details: None,
@@ -401,12 +406,9 @@ impl Session {
             .iter()
             .rev()
             .filter(|message| message.role == "assistant")
-            .find_map(|message| {
-                message
-                    .usage
-                    .as_ref()
-                    .and_then(super::model::Usage::cache_hit_rate)
-            })
+            .filter_map(|message| message.usage.as_ref())
+            .find(|usage| usage.input_tokens.is_some_and(|input| input > 0))
+            .and_then(super::model::Usage::cache_hit_rate)
     }
     pub fn items(&self) -> Vec<ConversationItem> {
         self.items_with_notices(&[])
@@ -1663,8 +1665,8 @@ mod tests {
             .cached_input_tokens = None;
         assert_eq!(
             session.cache_hit_rate(),
-            Some(0.0),
-            "a missing cache counter defaults to zero when input is known"
+            None,
+            "an unreported cache counter is unknown, not a measured miss"
         );
         session
             .messages

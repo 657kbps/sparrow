@@ -299,6 +299,8 @@ async fn brief_changes_reject_outdated_updates_and_outdated_acceptance() {
             cwd,
             Command::Accept {
                 expected_revision: revision(&hub).await,
+                task_revision: None,
+                brief_revision: None,
                 task_id: id,
                 reason: "Cannot accept obsolete assumptions".into()
             }

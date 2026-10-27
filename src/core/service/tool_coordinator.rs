@@ -10,7 +10,7 @@ use crate::{
         session::{Message, ToolCall, now},
         tools::{self, ToolOutput},
     },
-    logging::{self, Level, log},
+    logging::{Level, log},
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -372,14 +372,9 @@ impl Service {
             Ok(args) => PreparedToolCall::Ready(args),
             // Validation and permission failures become model-visible results.
             // The coordinator handles cancellation and persistence failures.
-            Err(error) => PreparedToolCall::Rejected(ToolOutput {
-                file_preview: None,
-                structured: None,
-                line_ranges: vec![],
-                text: logging::redact(&error.to_string()),
-                is_error: true,
-                images: vec![],
-            }),
+            Err(error) => {
+                PreparedToolCall::Rejected(ToolOutput::failure(&call.name, "preparation", &error))
+            }
         }
     }
     async fn tool_permission(
@@ -546,14 +541,7 @@ impl Service {
         );
         match result {
             Ok(output) => output,
-            Err(error) => ToolOutput {
-                file_preview: None,
-                structured: None,
-                line_ranges: vec![],
-                text: logging::redact(&error.to_string()),
-                is_error: true,
-                images: vec![],
-            },
+            Err(error) => ToolOutput::failure(&call.name, "execution", &error),
         }
     }
     /// Write one result into its placeholder and persist it.

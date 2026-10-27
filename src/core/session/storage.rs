@@ -703,6 +703,7 @@ impl<M, C> SessionRecord<M, C> {
             initial_mcp_catalog: self.initial_mcp_catalog,
             initial_tools: self.initial_tools,
             context_changes: self.context_changes,
+            collaboration_review_notice: self.collaboration_review_notice,
             summary: self.summary,
             first_kept: self.first_kept,
             compaction_details: self.compaction_details,

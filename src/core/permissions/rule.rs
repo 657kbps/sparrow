@@ -57,6 +57,9 @@ pub struct Rule {
     pub layer: Layer,
     /// An exact approved path, whose filename must not be interpreted as a glob.
     pub literal_path: bool,
+    /// Exact session path approvals distinguish file reads/writes from directory
+    /// discovery. Replacing an approved file with a directory must not grant a listing.
+    pub directory_path: bool,
 }
 
 impl Rule {
@@ -68,6 +71,7 @@ impl Rule {
             reason: None,
             layer: Layer::Config,
             literal_path: false,
+            directory_path: false,
         }
     }
 
@@ -85,12 +89,15 @@ impl Rule {
             reason: None,
             layer: Layer::Session,
             literal_path: false,
+            directory_path: false,
         }
     }
 
     pub fn session_path(surface: impl Into<String>, path: impl Into<String>) -> Self {
         let mut rule = Self::session(surface, path);
         rule.literal_path = true;
+        rule.directory_path =
+            std::fs::metadata(&rule.pattern).is_ok_and(|metadata| metadata.is_dir());
         rule
     }
 }
@@ -253,6 +260,7 @@ pub fn evaluate(surface: &str, value: &str, rules: &[Rule], home: &Path) -> Rule
         reason: None,
         layer: Layer::Default,
         literal_path: false,
+        directory_path: false,
     }
 }
 
@@ -375,7 +383,9 @@ fn rule_matches(
         return false;
     }
     if rule.literal_path {
-        return is_path_surface(surface) && literal_path_matches(&rule.pattern, value, home);
+        return is_path_surface(surface)
+            && rule.directory_path == target_is_directory
+            && literal_path_matches(&rule.pattern, value, home);
     }
     if is_pwsh_surface {
         if rule.state == State::Allow {

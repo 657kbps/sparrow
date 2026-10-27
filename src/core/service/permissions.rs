@@ -111,6 +111,7 @@ impl Service {
         cancel: &CancellationToken,
         agent_id: Option<String>,
     ) -> Result<()> {
+        let started = std::time::Instant::now();
         let _gate = tokio::select! {
             _ = cancel.cancelled() => bail!("Permission confirmation cancelled"),
             guard = self.shared.permission_gate.lock() => guard,
@@ -184,6 +185,15 @@ impl Service {
             self.changed();
             active.config.permission_timeout_ms
         };
+        let prompted = std::time::Instant::now();
+        log(
+            Level::Info,
+            "Permission confirmation started",
+            json!({
+                "id":id,"callId":call.id,"toolName":call.name,
+                "queueMs":started.elapsed().as_millis(),"timeoutMs":timeout_ms,
+            }),
+        );
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -202,7 +212,7 @@ impl Service {
                 if active.permissions.pending.as_ref().is_some_and(|pending| pending.request.id == id) {
                     active.permissions.pending = None;
                     self.changed();
-                    log(Level::Warn, "Permission confirmation timed out", json!({"id":id,"tool":call.name,"timeoutMs":timeout_ms}));
+                    log(Level::Warn, "Permission confirmation timed out", json!({"id":id,"callId":call.id,"toolName":call.name,"timeoutMs":timeout_ms,"waitMs":prompted.elapsed().as_millis()}));
                     bail!("Permission confirmation timed out after {timeout_ms} ms; automatically denied");
                 }
                 // A reply may have won the lock while this deadline was being polled.
@@ -211,6 +221,15 @@ impl Service {
                 receive.await.context("Permission confirmation interrupted")?
             },
         };
+        log(
+            Level::Info,
+            "Permission confirmation finished",
+            json!({
+                "id":id,"callId":call.id,"toolName":call.name,
+                "waitMs":prompted.elapsed().as_millis(),
+                "outcome":if response.decision == PermissionDecision::Deny { "denied" } else { "approved" },
+            }),
+        );
         if response.decision == PermissionDecision::Deny {
             bail!(
                 "Permission denied by user{}",

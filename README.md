@@ -467,9 +467,10 @@ cache hit rate next to its context usage, for example `0.0%/272K · 92.1%`. The 
 is cached input tokens divided by **all input tokens**,
 not output tokens or a session average. Sparrow's input total already includes
 cached tokens, so they are not added twice. Before the conversation starts or
-before cache activity, the extra label is hidden. After cache activity, both a
-measured miss and a missing cache counter with a known positive input total display
-`0.0%`. While a newer request has no usable usage (missing usage,
+before cache activity, the extra label is hidden. After cache activity, a
+measured miss displays `0.0%`; a missing cache counter with a known positive input
+total hides the rate rather than presenting an unknown measurement as a miss.
+While a newer request has no usable usage (missing usage,
 missing input count, or zero input total), the last known rate stays visible; a
 newer valid measurement replaces it. Resumed sessions restore the rate from saved
 usage.
@@ -1201,6 +1202,20 @@ After editing, adding, or removing servers in either `mcp.json`, run `/reload` w
 
 ## File tools
 
+`read` accepts text files, supported images, and directories. Directory reads list
+one level only, sorted by name, with `offset`/`limit` counting **entries**, not
+lines (1-based, up to 500 entries / 16 KiB per page). The result is JSON containing
+entry names, paths and types; use `nextOffset` to continue. Child symlinks are
+listed as symlinks, never traversed, and file contents are not opened. Directory
+names are untrusted data, not instructions. At most 10,000 entries / 4 MiB of names
+are scanned; larger directories fail explicitly rather than returning an unstable
+partial listing. Non-UTF-8 names are counted as skipped, not replaced with unusable
+lossy paths. Pagination is deterministic for an unchanged directory, not a snapshot
+across concurrent renames. The usual read, path and external permission gates
+apply to the requested directory; listing names does not grant access to file
+contents or child directories. This lets read-only agents discover paths without
+shell access or repeated guesses.
+
 `write` creates or overwrites UTF-8 files and creates missing parent directories.
 `edit` validates all replacements against the original text before changing the
 file: matches must be unique and replacement ranges must not overlap. Matching
@@ -1294,7 +1309,7 @@ Reading `~/.config/sparrow/skills/` is allowed by default: it is Sparrow's own i
 
 Cross-cutting path boundaries use `path` (directional members: `path_read`, `path_write`) and `external` (directional members: `external_read`, `external_write`). A path allow pattern ending in `/*` (such as `this/is/example/path/*`) also covers the directory root itself (`this/is/example/path`) for both read and write permissions, including the `write` and `edit` tools, but only when the resolved target is an existing directory. Regular files and unresolved paths receive no extra allowance. Sibling paths remain denied or subject to rule ordering.
 
-A literal configuration path naming an existing directory (for example, `"~/example": "allow"`) covers that directory and its **immediate files only**, without requiring `/*`. If `example` contains `a.json`, `b.txt`, and a subdirectory `c`, the directory rule covers `example/a.json` and `example/b.txt`, but not `example/c` or `example/c/nested.txt`. File tools and proven shell file redirections may also create new files directly in the directory; this does not authorize creating subdirectories. This non-recursive behavior applies to file-tool and directional path/external rules, for `allow`, `ask`, and `deny`. Relative directory rules resolve against the workspace; `~` resolves against the user's home. Directory and target types and canonical locations are checked on each decision: same-prefix siblings and symlink or `..` escapes do not inherit grants. Unresolved paths receive no extra allowance, and unresolved immediate targets do not silently discard directory restrictions. Rules naming nonexistent paths or regular files retain exact-path matching. Command/MCP patterns and explicit wildcard behavior are unchanged; use a wildcard rule when recursive access is intended. Session approvals of literal paths remain exact and bind to the resolved request, not a relative shell token that could name another file after `cd`. Permission grants do not make directory targets valid inputs for tools that only operate on files.
+A literal configuration path naming an existing directory (for example, `"~/example": "allow"`) covers that directory and its **immediate files only**, without requiring `/*`. If `example` contains `a.json`, `b.txt`, and a subdirectory `c`, the directory rule covers `example/a.json` and `example/b.txt`, but not `example/c` or `example/c/nested.txt`. File tools and proven shell file redirections may also create new files directly in the directory; this does not authorize creating subdirectories. This non-recursive behavior applies to file-tool and directional path/external rules, for `allow`, `ask`, and `deny`. Relative directory rules resolve against the workspace; `~` resolves against the user's home. Directory and target types and canonical locations are checked on each decision: same-prefix siblings and symlink or `..` escapes do not inherit grants. Unresolved paths receive no extra allowance, and unresolved immediate targets do not silently discard directory restrictions. Rules naming nonexistent paths or regular files retain exact-path matching. Command/MCP patterns and explicit wildcard behavior are unchanged; use a wildcard rule when recursive access is intended. Session approvals of literal paths remain exact and bind to the resolved request, not a relative shell token that could name another file after `cd`. They also distinguish file targets from directory targets: replacing an approved file with a directory does not authorize a directory listing, and approving a listing does not approve reading its children. Permission grants do not make directory targets valid inputs for tools that only operate on files.
 
 The rule engine and shell-command analysis pipeline use these rules:
 the last matching rule decides, the most restrictive rule wins across surfaces (`deny` > `ask` > `allow`), every command in a shell chain is evaluated on its own, and anything the analyzer cannot prove — an unparseable command, or an indirection wrapper such as `sudo` or `bash -c` — fails closed to `ask` rather than running ungated.

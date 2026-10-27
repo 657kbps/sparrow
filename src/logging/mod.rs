@@ -1,6 +1,6 @@
 mod redaction;
 
-use redaction::{redact_text, sanitize};
+use redaction::{redact_text, sanitize, sanitize_text};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -97,7 +97,7 @@ impl FileLogger {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let message = redact_text(message, &state.secrets);
+        let message = sanitize_text(message, &state.secrets);
         let mut details = String::new();
         append_fields(&mut details, "", &sanitize(fields, &state.secrets, 0));
         let line = format!(
@@ -167,12 +167,35 @@ pub(crate) fn initialize() -> Result<PathBuf> {
     Ok(file)
 }
 
-/// Shared log API: optional diagnostic fields are flattened into plain-text key=value pairs.
+tokio::task_local! {
+    static OPERATION_CONTEXT: Value;
+}
+
+/// Poll an operation with content-free correlation metadata. Task-local rather
+/// than thread-local: concurrent parent/worker futures must never share IDs.
+/// Explicitly spawned tasks must install their own scope.
+pub(crate) async fn scope<T>(fields: Value, operation: impl std::future::Future<Output = T>) -> T {
+    OPERATION_CONTEXT.scope(fields, operation).await
+}
+
+fn correlated_fields(mut fields: Value) -> Value {
+    if let Some(object) = fields.as_object_mut() {
+        let _ = OPERATION_CONTEXT.try_with(|context| {
+            if let Some(context) = context.as_object() {
+                for (key, value) in context {
+                    object.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        });
+    }
+    fields
+}
+
 pub(crate) fn log(level: Level, message: &str, fields: Value) {
     if let Some(logger) = LOGGER.get()
         && logger.enabled(&Metadata::builder().target("sparrow").level(level).build())
     {
-        logger.write(level, message, fields);
+        logger.write(level, message, correlated_fields(fields));
     }
 }
 
@@ -199,9 +222,41 @@ pub(crate) fn redact(text: &str) -> String {
     }
 }
 
-/// Keep every cause for diagnostics, using the same secret redaction as log fields.
+/// Render an error for user-facing diagnostics, keeping every cause.
+///
+/// Only known secrets are removed here: provider replies and local failure
+/// details are shown to the user verbatim. That is deliberately weaker than the
+/// default log policy, so anything that reaches the log file is sanitized again
+/// by [`FileLogger::write`], no matter which call site produced the string.
 pub(crate) fn error(error: &anyhow::Error) -> String {
     redact(&format!("{error:#}"))
+}
+
+/// Identity of the running build for the startup event.
+///
+/// Values come from `build.rs` and degrade to `unknown` when a build has no
+/// usable metadata (git worktree, source package, wrapped compiler). They are
+/// compile-time constants: no repository config, remote URL or environment dump
+/// is read or recorded here.
+pub(crate) fn startup_fields() -> Value {
+    fn build(name: &str) -> &'static str {
+        match name {
+            "sha" => option_env!("SPARROW_BUILD_SHA").unwrap_or("unknown"),
+            "target" => option_env!("SPARROW_BUILD_TARGET").unwrap_or("unknown"),
+            "profile" => option_env!("SPARROW_BUILD_PROFILE").unwrap_or("unknown"),
+            "rustc" => option_env!("SPARROW_BUILD_RUSTC").unwrap_or("unknown"),
+            _ => "unknown",
+        }
+    }
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "platform": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH,
+        "buildSha": build("sha"),
+        "buildTarget": build("target"),
+        "buildProfile": build("profile"),
+        "rustc": build("rustc"),
+    })
 }
 
 pub(crate) fn file_path() -> Option<PathBuf> {
@@ -223,6 +278,29 @@ pub(crate) fn finish() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn operation_correlation_is_isolated_across_async_tasks() {
+        let capture = |id: &'static str| {
+            super::scope(
+                serde_json::json!({"generationId":id,"sessionId":"session"}),
+                async move {
+                    tokio::task::yield_now().await;
+                    super::correlated_fields(serde_json::json!({"callId":"call"}))
+                },
+            )
+        };
+        let (left, right) = tokio::join!(capture("left"), capture("right"));
+        assert_eq!(left["generationId"], "left");
+        assert_eq!(right["generationId"], "right");
+        assert_eq!(left["callId"], "call");
+        assert_eq!(left["sessionId"], "session");
+        assert!(
+            super::correlated_fields(serde_json::json!({}))
+                .get("generationId")
+                .is_none()
+        );
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -259,6 +337,86 @@ mod tests {
             "Invalid model event stream: Failed to read model response body: Connection reset by peer"
         );
         assert_eq!(super::error(&anyhow::anyhow!("plain error")), "plain error");
+    }
+
+    #[test]
+    fn default_log_drops_echoed_bodies_but_keeps_the_cause_and_status() {
+        let home = tempfile::tempdir().unwrap();
+        let logger =
+            FileLogger::new(home.path(), "provider-echo".into(), LevelFilter::Info).unwrap();
+        // Shape of a real provider failure: a safe classification followed by the
+        // upstream response body, which is a string, not structured JSON.
+        let body = concat!(
+            "Rig model request failed (provider_error, status=Some(400))\n",
+            r#"{"error":{"message":"prompt was rejected","type":"invalid_request_error","#,
+            r#""messages":[{"role":"user","content":"private question"}],"#,
+            r#""authorization":"Bearer private-credential"}}"#,
+        );
+        let error = anyhow::anyhow!(body.to_owned())
+            .context("Model generation failed")
+            .context("Invalid model event stream");
+        logger.write(
+            Level::Error,
+            "Sparrow failed",
+            json!({
+                "sessionId": "session-1",
+                "error": super::error(&error),
+                "prompt": "private" ,
+            }),
+        );
+        let text = fs::read_to_string(&logger.file).unwrap();
+        for leaked in [
+            "prompt was rejected",
+            "private question",
+            "private-credential",
+            "role",
+        ] {
+            assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+        }
+        // The failure stays locatable without the body.
+        for kept in [
+            "ERROR sparrow[",
+            "Sparrow failed",
+            "Model generation failed",
+            "Invalid model event stream",
+            "Rig model request failed (provider_error, status=Some(400))",
+            "sessionId=\"session-1\"",
+        ] {
+            assert!(text.contains(kept), "{kept} lost: {text}");
+        }
+        // User-facing rendering of the same error is unchanged.
+        assert!(super::error(&error).contains("private question"));
+    }
+
+    #[test]
+    fn log_messages_themselves_are_sanitized() {
+        let home = tempfile::tempdir().unwrap();
+        let logger = FileLogger::new(home.path(), "message".into(), LevelFilter::Info).unwrap();
+        logger.write(
+            Level::Warn,
+            r#"upstream rejected: {"body":"raw body","prompt":"private prompt"}"#,
+            json!({}),
+        );
+        let text = fs::read_to_string(&logger.file).unwrap();
+        assert!(!text.contains("raw body") && !text.contains("private prompt"));
+        assert!(text.contains("upstream rejected"));
+    }
+
+    #[test]
+    fn startup_fields_identify_the_build_without_repository_data() {
+        let fields = super::startup_fields();
+        assert_eq!(fields["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(fields["platform"], std::env::consts::OS);
+        assert_eq!(fields["architecture"], std::env::consts::ARCH);
+        for key in ["buildSha", "buildTarget", "buildProfile", "rustc"] {
+            let value = fields[key].as_str().unwrap();
+            assert!(!value.is_empty(), "{key} is empty");
+        }
+        // No repository location, remote or configuration is exported.
+        let rendered = fields.to_string();
+        for private in ["http://", "https://", "@", ".git", "/home/", "/Users/"] {
+            assert!(!rendered.contains(private), "{private} in {rendered}");
+        }
     }
 
     #[test]

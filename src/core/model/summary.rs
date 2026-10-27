@@ -63,7 +63,7 @@ pub fn compaction_request(
 fn transcript_entry(input: Input) -> Option<String> {
     match input {
         Input::Instructions { text, .. } if text.starts_with("[Recorded workspace") => Some(text),
-        Input::Instructions { .. } => None, // Executable instructions are re-injected on resume.
+        Input::Instructions { .. } | Input::RuntimeNotice { .. } => None, // Neither policy nor ephemeral feedback is transcript data.
         Input::User(parts) => Some(format!(
             "[User]\n{}",
             parts

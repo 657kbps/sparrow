@@ -15,6 +15,13 @@ Sparrow — a terminal-native AI coding assistant in Rust.
 - Add or update tests for behavior changes.
 - Do not edit `Cargo.lock` manually; let Cargo update it when dependencies change.
 
+## Prompt cache stability
+
+- Cache-prefix stability takes priority over where a runtime reminder appears. Keep system prompts/instructions byte-stable during an active agent run: do not prepend, append, rewrite or reorder them for collaboration state, task IDs, revisions, progress, timestamps or other dynamic runtime feedback.
+- Put bounded, source-labelled runtime advisories at the request tail, after existing conversation inputs. Do not rewrite the saved conversation prefix, promote worker/tool content to system instructions, or rely on a stable `prompt_cache_key` to compensate for changed prefix content.
+- Genuine user-requested instruction/configuration or workspace changes are explicit context boundaries, not a mechanism for injecting runtime notices. Preserve the existing prefix wherever the requested change does not require invalidation.
+- Verify the final provider wire request, not just internal projection: reminders appearing/changing/disappearing must leave system instructions, tools, cache identity and all preceding conversation content unchanged and in order. If the SDK merges adjacent user messages or changes a single text part's JSON envelope, verify exact prior content-part preservation and tail-only addition; do not allow earlier content to be rewritten. Cover Chat Completions, Responses and Codex Responses when changing this path; keep token accounting, compaction and worker isolation correct.
+
 ## Checks
 
 Run what is relevant to the change. Report results honestly.

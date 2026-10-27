@@ -19,6 +19,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod discovery;
+mod feedback;
 #[cfg(windows)]
 mod windows;
 
@@ -131,10 +133,10 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
 pub fn declarations() -> Value {
     let shell_description = "Run shell commands in the project directory. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command. Use wait_background, view_background, and stop_background to manage background jobs. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.";
     let mut declarations = json!([
-        {"type":"function","function":{"name":"read","description":"Read text (first 500 lines/16 KiB) or an image. Prefer focused ranges for large files.","parameters":{"type":"object","properties":{
+        {"type":"function","function":{"name":"read","description":"Read text (first 500 lines/16 KiB), an image, or a sorted, nonrecursive directory page (up to 500 entries/16 KiB; at most 10,000 entries scanned). Use directory reads to discover paths rather than guessing. Child symlinks are listed, not followed. Prefer focused ranges for large files.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to read."},
-            "offset":{"type":"integer","minimum":1,"description":"First text line to read (1-based)."},
-            "limit":{"type":"integer","minimum":1,"description":"Maximum number of text lines to read."}
+            "offset":{"type":"integer","minimum":1,"description":"First text line or directory entry to read (1-based)."},
+            "limit":{"type":"integer","minimum":1,"description":"Maximum number of text lines or directory entries to read (up to 500)."}
         },"required":["path"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to create or replace."},
@@ -243,7 +245,7 @@ pub(super) async fn execute_unlocked(
     match name {
         "read" => tokio::select! {
             _ = cancel.cancelled() => bail!("Read cancelled"),
-            result = read(serde_json::from_value(args)?, cwd, home, accepts_images) => result,
+            result = read(serde_json::from_value(args)?, cwd, home, accepts_images, cancel) => result,
         },
         "write" => write(serde_json::from_value(args)?, cwd, home, cancel).await,
         "edit" => edit(serde_json::from_value(args)?, cwd, home, cancel).await,
@@ -258,11 +260,27 @@ pub(super) async fn execute_unlocked(
         _ => bail!("Unknown tool"),
     }
 }
-async fn read(args: ReadArgs, cwd: &Path, home: &Path, accepts_images: bool) -> Result<ToolOutput> {
+async fn read(
+    args: ReadArgs,
+    cwd: &Path,
+    home: &Path,
+    accepts_images: bool,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput> {
     let path = resolve(&args.path, cwd, home);
+    let metadata = tokio::fs::metadata(&path).await?;
+    if metadata.is_dir() {
+        return discovery::read_directory(
+            &path,
+            args.offset.unwrap_or(1),
+            args.limit.unwrap_or(TEXT_LINE_LIMIT).min(TEXT_LINE_LIMIT),
+            cancel,
+        )
+        .await;
+    }
     ensure!(
-        tokio::fs::metadata(&path).await?.is_file(),
-        "Read only supports regular files"
+        metadata.is_file(),
+        "Read only supports regular files or directories"
     );
     let mut file = tokio::fs::File::open(&path)
         .await
@@ -756,15 +774,25 @@ async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<
     };
     // Do not retain a reaped PID across subsequent asynchronous disk operations.
     drop(group.take());
+    let no_output = output.bytes == 0;
     let mut text = output.finish().await?;
     if let Some(reason) = stopped {
         text.push_str(&format!("\n{reason}"));
     } else if !status.success() {
+        if no_output {
+            text.push_str("[No stdout or stderr was produced]");
+        }
         text.push_str(&format!("\nCommand exited with {status}"));
     }
+    let failed = stopped.is_some() || !status.success();
     Ok(ToolOutput {
         text,
-        is_error: stopped.is_some() || !status.success(),
+        is_error: failed,
+        structured: failed.then(|| json!({
+            "errorCode": match stopped { Some("Command cancelled") => "command_cancelled", Some(_) => "command_timeout", None => "command_exit" },
+            "exitCode": status.code(), "retryable": false, "emptyOutput": no_output,
+            "nextAction": "Inspect the command's exit code and state before rerunning. A nonzero exit may mean no search matches or failed validation; it is not permission to suppress errors or repeat side effects.",
+        })),
         ..ToolOutput::default()
     })
 }
@@ -803,6 +831,68 @@ mod tty_tests;
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn read_discovers_paths_without_shell_or_opening_child_contents() {
+        let root = tempfile::tempdir().unwrap();
+        tokio::fs::write(root.path().join("b.rs"), "PRIVATE_BODY")
+            .await
+            .unwrap();
+        tokio::fs::create_dir(root.path().join("a")).await.unwrap();
+        let result = execute(
+            "read",
+            json!({"path":".","limit":1}),
+            root.path(),
+            root.path(),
+            &CancellationToken::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error);
+        assert!(result.line_ranges.is_empty());
+        assert!(result.file_preview.is_none());
+        let page: Value = serde_json::from_str(&result.text).unwrap();
+        assert_eq!(page["entries"][0]["name"], "a");
+        assert_eq!(page["entries"][0]["type"], "dir");
+        assert_eq!(page["nextOffset"], 2);
+        let result = execute(
+            "read",
+            json!({"path":".","offset":2}),
+            root.path(),
+            root.path(),
+            &CancellationToken::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!result.text.contains("PRIVATE_BODY"));
+        assert!(result.text.contains("b.rs"));
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn empty_nonzero_shell_result_preserves_exit_code_and_recovery_context() {
+        let root = tempfile::tempdir().unwrap();
+        let result = bash(
+            BashArgs {
+                command: "exit 1".into(),
+                background: false,
+                timeout: Some(2.0),
+            },
+            root.path(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_error);
+        assert!(result.text.contains("No stdout or stderr"));
+        let details = result.structured.unwrap();
+        assert_eq!(details["errorCode"], "command_exit");
+        assert_eq!(details["exitCode"], 1);
+        assert_eq!(details["emptyOutput"], true);
+        assert_eq!(details["retryable"], false);
+    }
 
     #[test]
     fn cached_catalogs_are_deeply_isolated_between_sessions() {

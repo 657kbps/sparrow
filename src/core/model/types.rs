@@ -46,6 +46,11 @@ pub enum Input {
         removed: Vec<String>,
     },
     User(Vec<Content>),
+    /// Ephemeral, source-labelled runtime context at the request tail. This is
+    /// not a user turn or system instruction; never fold it into Instructions.
+    RuntimeNotice {
+        text: String,
+    },
     Assistant {
         text: String,
         reasoning: String,
@@ -82,11 +87,11 @@ pub struct Usage {
 }
 impl Usage {
     /// Input totals already include cached tokens. Return a percentage, not a
-    /// fraction. Missing cache counters default to zero when input is known;
-    /// missing/zero input still has no measurable rate. Keep raw Options intact.
+    /// fraction. An unreported cache counter is unknown, not a measured miss;
+    /// missing/zero input also has no measurable rate. Keep raw Options intact.
     pub fn cache_hit_rate(&self) -> Option<f64> {
         let input = self.input_tokens?;
-        let cached = self.cached_input_tokens.unwrap_or(0);
+        let cached = self.cached_input_tokens?;
         (input > 0 && cached <= input).then(|| cached as f64 / input as f64 * 100.0)
     }
     pub fn merge(&mut self, latest: &Self) {

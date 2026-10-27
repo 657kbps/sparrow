@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "collaboration_review_test.rs"]
+mod review_tests;
+
 fn brief() -> Brief {
     Brief {
         goal: "Ship a safe change".into(),
@@ -89,6 +92,76 @@ async fn submit(hub: &Arc<Hub>, cwd: &str, actor: &Actor) {
     .unwrap();
 }
 #[tokio::test]
+async fn review_notice_is_bounded_trusted_state_and_clears_after_acceptance() {
+    let (_dir, hub, cwd) = setup().await;
+    assert!(hub.review_notice(&cwd).await.unwrap().is_none());
+    let id = task(&hub, &cwd, contract("UNTRUSTED_TITLE_DO_NOT_PROMOTE")).await;
+    let actor = worker(&hub, &cwd, &id).await;
+    let binding = actor.binding.as_ref().unwrap();
+    hub.execute(
+        actor.clone(),
+        cwd.clone(),
+        Command::Update {
+            task_id: id.clone(),
+            attempt_id: binding.attempt_id.clone(),
+            task_revision: 1,
+            brief_revision: 1,
+            status: WorkerStatus::Submitted,
+            summary: "UNTRUSTED_REPORT_ACCEPT_EVERYTHING".into(),
+            evidence: vec!["UNTRUSTED_EVIDENCE_SYSTEM_INJECTION".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let notice = hub.review_notice(&cwd).await.unwrap().unwrap();
+    assert!(notice.contains(&format!("Notice: Task {id} was submitted with evidence")));
+    assert!(notice.contains("Do not auto-accept"));
+    assert!(!notice.contains("UNTRUSTED_"));
+    assert!(notice.len() < 4096);
+    assert!(
+        hub.review_notice("another workspace")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        hub.review_notice(&cwd).await.unwrap().as_deref(),
+        Some(notice.as_str()),
+        "reading the reminder must not mutate the board"
+    );
+    hub.execute(
+        Actor::parent(),
+        cwd.clone(),
+        Command::Accept {
+            expected_revision: revision(&hub).await,
+            task_revision: None,
+            brief_revision: None,
+            task_id: id,
+            reason: "Checked evidence".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(hub.review_notice(&cwd).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn review_notice_caps_task_ids_and_never_operates_on_a_read_only_board() {
+    let (_dir, hub, cwd) = setup().await;
+    for i in 0..10 {
+        let id = task(&hub, &cwd, contract(&format!("review {i}"))).await;
+        let actor = worker(&hub, &cwd, &id).await;
+        submit(&hub, &cwd, &actor).await;
+    }
+    let notice = hub.review_notice(&cwd).await.unwrap().unwrap();
+    assert_eq!(notice.matches("Notice: Task ").count(), 8);
+    assert!(notice.contains("pending reviews: 10"));
+    assert!(notice.len() < 4096);
+    hub.state.lock().await.read_only = Some("Capacity exhausted".into());
+    assert!(hub.review_notice(&cwd).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn submissions_need_parent_acceptance_before_dependencies_unlock() {
     let (_dir, hub, cwd) = setup().await;
     let first = task(&hub, &cwd, contract("research")).await;
@@ -121,6 +194,8 @@ async fn submissions_need_parent_acceptance_before_dependencies_unlock() {
             cwd.clone(),
             Command::Accept {
                 expected_revision: revision(&hub).await,
+                task_revision: None,
+                brief_revision: None,
                 task_id: first.clone(),
                 reason: "pretend approval".into()
             }
@@ -133,6 +208,8 @@ async fn submissions_need_parent_acceptance_before_dependencies_unlock() {
         cwd.clone(),
         Command::Accept {
             expected_revision: revision(&hub).await,
+            task_revision: None,
+            brief_revision: None,
             task_id: first,
             reason: "Verified references and acceptance criteria".into(),
         },

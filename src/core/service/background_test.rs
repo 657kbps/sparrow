@@ -62,7 +62,21 @@ async fn fixture_with_config(
             }).collect::<Vec<_>>();
             let auto_submit = text_parts.contains(&"AUTO_SUBMIT_WORKER");
             let already_submitted = messages.iter().any(|message| message["role"] == "tool" && message["tool_call_id"] == "auto-submit");
-            let delta = if auto_submit && !already_submitted {
+            let review_notice = text_parts.iter().find(|text| text.contains("[Sparrow runtime context: pending task review]"));
+            let review_parent = text_parts.contains(&"review-submissions");
+            let delta = if review_parent && let Some(notice) = review_notice {
+                let task_id = notice.split("Notice: Task ").nth(1).unwrap().split_whitespace().next().unwrap();
+                if let Some(inspected) = messages.iter().rev().find(|message| message["role"] == "tool" && message["tool_call_id"] == "review-get-task") {
+                    let task: Value = serde_json::from_str(inspected["content"].as_str().unwrap()).unwrap();
+                    json!({"tool_calls":[{"index":0,"id":"review-accept","type":"function","function":{
+                        "name":"agent_collab","arguments":json!({"action":"accept","task_id":task_id,"expected_revision":task["revision"],"task_revision":task["task"]["revision"],"brief_revision":task["brief_revision"],"reason":"Verified the fixture evidence"}).to_string()
+                    }}]})
+                } else {
+                    json!({"tool_calls":[{"index":0,"id":"review-get-task","type":"function","function":{
+                        "name":"agent_collab","arguments":json!({"action":"get_task","task_id":task_id}).to_string()
+                    }}]})
+                }
+            } else if auto_submit && !already_submitted {
                 let context = text_parts.iter().rev().find_map(|content| {
                     content.starts_with("[Sparrow collaboration context;")
                         .then(|| serde_json::from_str::<Value>(content.split_once('\n').unwrap().1).unwrap())

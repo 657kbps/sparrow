@@ -3,6 +3,96 @@ use super::{Policy, Rule, State};
 use serde_json::json;
 use std::path::Path;
 
+#[test]
+fn exact_session_file_approval_does_not_turn_into_directory_discovery() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    std::fs::write(&target, "file").unwrap();
+    let file_grant = Rule::session_path("read", target.to_string_lossy());
+    let policy = Policy::new(&json!({"*":"ask"}), root.path(), root.path(), vec![])
+        .unwrap()
+        .with_session(vec![file_grant]);
+    assert_state(&policy, "read", &target, State::Allow);
+    std::fs::remove_file(&target).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    assert_state(&policy, "read", &target, State::Ask);
+    let directory_grant = Rule::session_path("read", target.to_string_lossy());
+    let policy = Policy::new(&json!({"*":"ask"}), root.path(), root.path(), vec![])
+        .unwrap()
+        .with_session(vec![directory_grant]);
+    assert_state(&policy, "read", &target, State::Allow);
+    std::fs::write(target.join("child"), "private").unwrap();
+    assert_state(&policy, "read", &target.join("child"), State::Ask);
+}
+
+#[test]
+fn real_session_approval_entry_binds_exact_file_and_directory_types() {
+    for permission in [
+        json!({"*":"ask"}),
+        json!({"*":"allow","read":{"target":"ask"}}),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::write(&target, "file").unwrap();
+        let policy = Policy::new(&permission, root.path(), root.path(), vec![]).unwrap();
+        let check = policy
+            .gates("read", &json!({"path":"target"}))
+            .unwrap()
+            .into_iter()
+            .find(|check| check.state == State::Ask)
+            .unwrap();
+        let grant = policy.session_rule(&check);
+        assert!(grant.literal_path);
+        let policy = policy.with_session(vec![grant]);
+        assert_state(&policy, "read", &target, State::Allow);
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        assert_state(&policy, "read", &target, State::Ask);
+        let check = policy
+            .gates("read", &json!({"path":"target"}))
+            .unwrap()
+            .into_iter()
+            .find(|check| check.state == State::Ask)
+            .unwrap();
+        let grant = policy.session_rule(&check);
+        assert!(grant.directory_path);
+        let policy = policy.with_session(vec![grant]);
+        assert_state(&policy, "read", &target, State::Allow);
+        std::fs::write(target.join("child"), "private").unwrap();
+        // A literal ask keeps its existing deny/ask fallback semantics for
+        // unrelated children. A default ask must never approve child contents.
+        if permission["*"] == "ask" {
+            assert_state(&policy, "read", &target.join("child"), State::Ask);
+        }
+    }
+}
+
+#[test]
+fn intentional_wildcard_session_rule_approvals_keep_their_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let policy = Policy::new(
+        &json!({"*":"allow","read":{"*":"ask"}}),
+        root.path(),
+        root.path(),
+        vec![],
+    )
+    .unwrap();
+    let check = policy
+        .gates("read", &json!({"path":"a"}))
+        .unwrap()
+        .into_iter()
+        .find(|check| check.state == State::Ask)
+        .unwrap();
+    let grant = policy.session_rule(&check);
+    assert!(!grant.literal_path);
+    assert_state(
+        &policy.with_session(vec![grant]),
+        "read",
+        &root.path().join("b"),
+        State::Allow,
+    );
+}
+
 fn assert_state(policy: &Policy, tool: &str, path: &Path, state: State) {
     let gates = policy.gates(tool, &json!({"path": path})).unwrap();
     assert!(

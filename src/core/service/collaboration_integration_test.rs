@@ -45,6 +45,125 @@ async fn submit(service: &Service, child: &Service, id: &str) {
     tool(child, TOOL, json!({"action":"update","task_id":id,"attempt_id":task["task"]["attempt_id"],"task_revision":task["task"]["revision"],"brief_revision":task["brief_revision"],"status":"submitted","summary":"Inspected; no defect found","evidence":["src/core/model.rs:29"]})).await;
 }
 #[tokio::test]
+async fn pending_submission_is_reviewable_on_the_next_natural_turn() {
+    let (_home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    tool(
+        &service,
+        TOOL,
+        json!({"action":"create","brief":brief_json()}),
+    )
+    .await;
+    let task = create(&service, "review before finishing").await;
+    let (_id, child) = start(&service, &task).await;
+    submit(&service, &child, &task).await;
+    {
+        let mut data = service.shared.data.lock().await;
+        data.as_mut()
+            .unwrap()
+            .session
+            .sync_instructions("LATEST_PARENT_POLICY".into());
+    }
+    let before_requests = requests.lock().await.len();
+    let before_users = service
+        .history()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == "user")
+        .count();
+    service
+        .call("agent.prompt", json!({"text":"review-submissions"}))
+        .await
+        .unwrap();
+    until(async || !service.state().await.unwrap().busy).await;
+    assert!(service.state().await.unwrap().error.is_none());
+    assert_eq!(board(&service).await["tasks"][0]["status"], "accepted");
+    let requests = requests.lock().await;
+    assert_eq!(
+        requests.len() - before_requests,
+        3,
+        "get_task, scoped acceptance, then completion without a paid repair loop"
+    );
+    assert!(
+        requests[before_requests]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("Sparrow runtime context: pending task review")
+    );
+    let system = &requests[before_requests]["messages"][0];
+    assert!(system.to_string().contains("LATEST_PARENT_POLICY"));
+    assert!(
+        !system
+            .to_string()
+            .contains("Sparrow runtime context: pending task review")
+    );
+    for request in &requests[before_requests..] {
+        assert_eq!(
+            &request["messages"][0], system,
+            "review must not rewrite system instructions"
+        );
+    }
+    assert!(
+        !requests
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("Sparrow runtime context: pending task review"),
+        "resolved state removes the transient reminder"
+    );
+    drop(requests);
+    let history = service.history().await.unwrap();
+    assert_eq!(
+        history.iter().filter(|m| m.role == "user").count(),
+        before_users + 1
+    );
+    assert!(
+        !serde_json::to_string(&history)
+            .unwrap()
+            .contains("Sparrow runtime context: pending task review")
+    );
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn ignored_review_guard_is_bounded_and_never_auto_accepts() {
+    let (_home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    tool(
+        &service,
+        TOOL,
+        json!({"action":"create","brief":brief_json()}),
+    )
+    .await;
+    let task = create(&service, "ignored review").await;
+    let (_id, child) = start(&service, &task).await;
+    submit(&service, &child, &task).await;
+    let before = requests.lock().await.len();
+    service
+        .call("agent.prompt", json!({"text":"ignore-review"}))
+        .await
+        .unwrap();
+    until(async || !service.state().await.unwrap().busy).await;
+    assert!(service.state().await.unwrap().error.is_none());
+    assert_eq!(
+        requests.lock().await.len() - before,
+        1,
+        "no forced continuation when the model ignores the advisory"
+    );
+    assert_eq!(board(&service).await["tasks"][0]["status"], "submitted");
+    let data = service.shared.data.lock().await;
+    let active = data.as_ref().unwrap();
+    let saved = serde_json::to_string(&active.session).unwrap();
+    assert!(!saved.contains("Sparrow runtime context: pending task review"));
+    drop(data);
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn bound_workers_receive_context_not_parent_history_and_have_restricted_operations() {
     let (_home, service, requests, server) = fixture(json!({"*":"allow"})).await;
     tool(

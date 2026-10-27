@@ -173,6 +173,7 @@ fn push_entries(rules: &mut Ruleset, surface: &str, entries: &Value) {
                         reason: entry["reason"].as_str().map(String::from),
                         layer: Layer::Config,
                         literal_path: false,
+                        directory_path: false,
                     });
                 }
             }
@@ -193,6 +194,7 @@ pub fn compose(universal: State, config: Ruleset) -> Ruleset {
         reason: None,
         layer: Layer::Default,
         literal_path: false,
+        directory_path: false,
     }];
     rules.extend(config);
     rules

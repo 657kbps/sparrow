@@ -300,7 +300,7 @@ async fn service_exposes_the_last_usable_cache_rate_and_restores_it_from_session
     let service = Service::new(home.path().into(), home.path().into()).unwrap();
     service.call("agent.initialize", json!({})).await.unwrap();
     assert_eq!(service.state().await.unwrap().cache_hit_rate, None);
-    for expected in [Some(92.1), Some(0.0), Some(0.0), Some(0.0)] {
+    for expected in [Some(92.1), None, None, Some(0.0)] {
         service
             .call("agent.prompt", json!({"text":"hello"}))
             .await

@@ -1548,7 +1548,11 @@ async fn auxiliary_branch_model_does_not_change_main_selection_and_timeout_is_a_
         let (home, repo, service, mock, server) = repo_fixture(mode).await;
         let path = home.path().join(".config/sparrow/config.json");
         let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        config["agent"] = json!({"requestTimeoutMs":30});
+        // This checks failed creation and the retry budget, not sub-30ms
+        // performance. A tiny deadline can expire during request preparation
+        // before the mock sees it, making its exact request count load-dependent.
+        // Keep ample scheduling room while still timing out the 30s/stalled mock.
+        config["agent"] = json!({"requestTimeoutMs":1000});
         std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
         service.call("agent.reload", json!({})).await.unwrap();
         prompt(&service, "/worktree title task").await;
@@ -1556,6 +1560,14 @@ async fn auxiliary_branch_model_does_not_change_main_selection_and_timeout_is_a_
         assert_eq!(
             state(&service).await.items[0].text,
             "Worktree creation failed"
+        );
+        assert!(
+            state(&service).await.items[0]
+                .output
+                .as_deref()
+                .unwrap()
+                .contains("timed out"),
+            "{mode}: creation must fail because of the configured deadline"
         );
         assert_eq!(mock.count.load(Ordering::Relaxed), 6);
         assert!(saved(home.path(), &repo).await.messages.is_empty());

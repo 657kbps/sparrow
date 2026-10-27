@@ -5,6 +5,94 @@ use crate::core::{
 };
 
 #[tokio::test]
+async fn review_guard_is_tail_context_but_not_saved_summarized_or_inherited() {
+    let home = configured_home();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session
+        .messages
+        .push(Message::user("actual user request".into()));
+    let baseline = ContextEstimate::new(&session, &selection, provider).tokens();
+    let before = projection(&session, &selection, provider, 1024);
+    session.collaboration_review_notice = Some("TRUSTED_REVIEW_GUARD".into());
+    let request = projection(&session, &selection, provider, 1024);
+    assert!(
+        matches!(request.inputs.last(), Some(Input::RuntimeNotice { text }) if text == "TRUSTED_REVIEW_GUARD")
+    );
+    assert_eq!(
+        serde_json::to_value(&request.inputs[..request.inputs.len() - 1]).unwrap(),
+        serde_json::to_value(&before.inputs).unwrap()
+    );
+    assert_eq!(request.cache_key, before.cache_key);
+    assert_eq!(request.current_tools(), before.current_tools());
+    assert!(ContextEstimate::new(&session, &selection, provider).tokens() > baseline);
+    let summary = compaction_request(&session, &selection, provider, 1024);
+    assert!(!format!("{:?}", summary.inputs).contains("TRUSTED_REVIEW_GUARD"));
+    let encoded = serde_json::to_value(&session).unwrap();
+    assert!(!encoded.to_string().contains("TRUSTED_REVIEW_GUARD"));
+    let restored: Session = serde_json::from_value(encoded).unwrap();
+    assert!(restored.collaboration_review_notice.is_none());
+    assert_eq!(session.messages.len(), 1);
+    session.parent_session_id = Some(uuid::Uuid::new_v4().to_string());
+    assert!(
+        !format!(
+            "{:?}",
+            projection(&session, &selection, provider, 1024).inputs
+        )
+        .contains("TRUSTED_REVIEW_GUARD")
+    );
+}
+
+#[tokio::test]
+async fn review_guard_keeps_system_and_history_unchanged_after_explicit_policy_replacements() {
+    let home = configured_home();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session
+        .messages
+        .push(Message::user("before policy change".into()));
+    session.sync_instructions("INTERMEDIATE_POLICY".into());
+    session
+        .messages
+        .push(Message::user("after policy change".into()));
+    session.sync_instructions("LATEST_REPLACEMENT_POLICY".into());
+    let baseline =
+        rig_request(&projection(&session, &selection, provider, 1024), provider).unwrap();
+    session.collaboration_review_notice = Some("TRUSTED_REVIEW_GUARD".into());
+    let request = projection(&session, &selection, provider, 1024);
+    assert!(
+        request
+            .inputs
+            .iter()
+            .filter(|input| matches!(input, Input::Instructions { text, .. } if !text.is_empty()))
+            .count()
+            >= 2
+    );
+    let rig = rig_request(&request, provider).unwrap();
+    let rig_core::message::Message::System { content } = &rig.chat_history[0] else {
+        panic!("system instructions must be first")
+    };
+    assert!(!content.contains("TRUSTED_REVIEW_GUARD"));
+    assert!(content.contains("LATEST_REPLACEMENT_POLICY"));
+    assert!(content.contains("## Subagent delegation guidelines"));
+    assert_eq!(
+        serde_json::to_value(&rig.chat_history[..rig.chat_history.len() - 1]).unwrap(),
+        serde_json::to_value(&baseline.chat_history).unwrap()
+    );
+    assert!(
+        serde_json::to_string(rig.chat_history.last().unwrap())
+            .unwrap()
+            .contains("TRUSTED_REVIEW_GUARD")
+    );
+    let summary = compaction_request(&session, &selection, provider, 1024);
+    assert!(!format!("{:?}", summary.inputs).contains("TRUSTED_REVIEW_GUARD"));
+}
+
+#[tokio::test]
 async fn collaboration_projection_preserves_provenance_history_boundaries_and_compaction() {
     let home = configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();
@@ -113,6 +201,40 @@ fn projected_count(
             _ => false,
         })
         .count()
+}
+
+#[tokio::test]
+async fn runtime_notice_changes_preserve_calibration_and_charge_the_current_tail() {
+    let home = configured_home();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session
+        .messages
+        .push(Message::user("large measured history".repeat(10000)));
+    session.collaboration_review_notice = Some("PREVIOUS_NOTICE".into());
+    record_server_sample(&mut session, &selection, provider, 100, 120);
+    let measurement_key = session.messages[1]
+        .context_usage
+        .as_ref()
+        .unwrap()
+        .key
+        .clone();
+    for notice in [
+        None,
+        Some("NEW_NOTICE".to_owned()),
+        Some("CHANGED_NOTICE".repeat(100)),
+    ] {
+        session.collaboration_review_notice = notice.clone();
+        let estimate = ContextEstimate::new(&session, &selection, provider);
+        assert_eq!(estimate.usage_source(), UsageSource::Measured);
+        assert_eq!(estimate.measurement().key, measurement_key);
+        assert_eq!(
+            estimate.tokens(),
+            120 + notice.map_or(0, |text| (text.len() as u64).div_ceil(4))
+        );
+    }
 }
 
 #[tokio::test]

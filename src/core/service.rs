@@ -669,10 +669,19 @@ impl Service {
         let cancel = active.cancel.clone();
         let (done, completion) = watch::channel(false);
         active.job_done = completion;
-        let job = tokio::spawn(self.shared.processes.clone().scope(async move {
+        let trace = json!({
+            "sessionId": session_id,
+            "parentSessionId": active.session.parent_session_id,
+            "generationId": uuid::Uuid::new_v4().to_string(),
+        });
+        let job = tokio::spawn(self.shared.processes.clone().scope(logging::scope(trace, async move {
             let started = Instant::now();
             let started_at = now();
             use futures_util::FutureExt;
+            log(Level::Info, "Generation started", json!({
+                "provider":selection.provider,"model":selection.model.id,
+                "thinking":selection.thinking,"manualCompaction":manual_compaction,
+            }));
             let result = std::panic::AssertUnwindSafe(async {
                 if let Some(input) = worktree_input {
                     service.stop_background().await?;
@@ -683,6 +692,7 @@ impl Service {
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Generation task panicked")));
+            let mut failure_stage = result.as_ref().err().map(|_| "run");
             let mut data = service.shared.data.lock().await;
             if let Some(active) = data.as_mut() {
                 let worktree_failed = active.session.worktree_attempt.is_some();
@@ -696,7 +706,7 @@ impl Service {
                     log(
                         Level::Warn,
                         "Generation failed",
-                        json!({"sessionId":active.session.id,"error":logging::error(error)}),
+                        json!({"error":model::error_for_log(error)}),
                     );
                     active.error = Some(model::error_for_user(error));
                 }
@@ -748,12 +758,16 @@ impl Service {
                 if !service.shared.exit.is_cancelled()
                     && let Err(error) = active.store.save(&active.session).await
                 {
+                    failure_stage = Some("persistence");
+                    log(Level::Warn, "Generation final checkpoint failed", json!({"error":logging::error(&error)}));
                     active.error = Some(format!("Cannot save session: {error}"));
                 }
                 if active.session.parent_session_id.is_some()
                     && !service.shared.exit.is_cancelled()
                     && let Err(error) = active.store.export_subagent(&active.session).await
                 {
+                    failure_stage = Some("export");
+                    log(Level::Warn, "Generation artifact export failed", json!({"error":logging::error(&error)}));
                     active.error = Some(format!("Cannot export subagent artifacts: {error}"));
                 }
                 for (index, message) in active.session.messages.iter().enumerate() {
@@ -773,6 +787,8 @@ impl Service {
             if !manual_compaction
                 && let Err(error) = service.finish_collaboration(cancel.is_cancelled(), result.as_ref().err().map(ToString::to_string)).await {
                 let mut data = service.shared.data.lock().await;
+                failure_stage = Some("collaboration_checkpoint");
+                log(Level::Warn, "Generation collaboration checkpoint failed", json!({"error":logging::error(&error)}));
                 if let Some(active) = data.as_mut() { active.error = Some(format!("Cannot checkpoint collaboration lifecycle: {error}")); }
             }
             {
@@ -787,10 +803,12 @@ impl Service {
             log(
                 Level::Info,
                 "Generation finished",
-                json!({"durationMs":started.elapsed().as_millis(),"cancelled":cancel.is_cancelled(),"manualCompaction":manual_compaction}),
+                json!({"durationMs":started.elapsed().as_millis(),"cancelled":cancel.is_cancelled(),"manualCompaction":manual_compaction,
+                    "outcome": if cancel.is_cancelled() { "cancelled" } else if failure_stage.is_some() { "failed" } else { "succeeded" },
+                    "failureStage":failure_stage}),
             );
             if !manual_compaction { service.queue_collaboration_wake(); }
-        }));
+        })));
         active.job = Some(job);
         self.changed();
         Ok(())

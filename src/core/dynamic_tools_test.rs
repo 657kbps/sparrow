@@ -176,7 +176,19 @@ async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_rem
             })
             .expect("A direct MCP call must display its qualified tool name");
         assert_eq!(displayed.tool_name.as_deref(), Some("mcp"));
-        assert_eq!(displayed.output.as_deref(), Some(echo.text.as_str()));
+        assert_eq!(
+            displayed.output.as_deref(),
+            Some(echo.result_text().as_str())
+        );
+        if action == "deny" {
+            let feedback = echo
+                .structured
+                .as_ref()
+                .expect("typed preparation feedback");
+            assert_eq!(feedback["errorCode"], "permission_denied");
+            assert_eq!(feedback["phase"], "preparation");
+            assert_eq!(feedback["retryable"], false);
+        }
         assert!(echo.tool_name.starts_with("mcp_server_echo_"));
         assert!(saved.messages.iter().any(|message| {
             message.provider_state.as_ref().is_some_and(|output| {

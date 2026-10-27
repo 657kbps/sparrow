@@ -91,7 +91,7 @@ impl Service {
                 log(
                     Level::Warn,
                     "Session title generation failed",
-                    json!({"sessionId":id,"error":error.to_string()}),
+                    json!({"sessionId":id,"error":crate::core::model::error_for_log(&error)}),
                 );
             }
             service.shared.titles.jobs.lock().await.remove(&id);

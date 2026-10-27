@@ -56,7 +56,7 @@ async fn run() -> ExitCode {
             json!({"error": info.to_string()}),
         );
     }));
-    log(Level::Info, "Sparrow starting", json!({}));
+    log(Level::Info, "Sparrow starting", logging::startup_fields());
     let result = runtime::run().await;
     let code = match result {
         Ok(()) => {

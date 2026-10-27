@@ -12,10 +12,10 @@ use serde_json::Value;
 
 use super::bash::{BashProgram, resolve_command_check};
 use super::normalize;
-use super::path::{AccessPath, canonical, inside, outside_working_directory, resolve};
+use super::path::{AccessPath, canonical, inside, outside_working_directory};
 use super::pwsh::{PwshProgram, pwsh_values, resolve_pwsh_command_check};
 use super::rule::{
-    Check, Rule, Ruleset, State, evaluate_any_value, evaluate_path, expand_home, is_path_surface,
+    Check, Rule, Ruleset, State, evaluate_any_value, evaluate_path, is_path_surface,
     most_restrictive, order_deny_first,
 };
 use super::surfaces::{family_members, is_read_surface, surface_for_effect, surface_for_tool};
@@ -292,21 +292,24 @@ impl Policy {
 
     /// The session rule an approval records, so the next similar call is a hit.
     pub fn session_rule(&self, check: &Check) -> Rule {
+        let exact = check.request_only
+            || check
+                .pattern
+                .as_ref()
+                .is_none_or(|pattern| !pattern.contains(['*', '?']));
+        if is_path_surface(&check.surface)
+            && exact
+            && let Some(path) = &check.approval_path
+        {
+            // Every exact path approval (including universal/default asks and
+            // literal FILE rules) binds the resolved target and its type. Do
+            // not accidentally grant directory discovery after file replacement.
+            return Rule::session_path(&check.surface, path);
+        }
         if check.request_only || check.pattern.is_none() {
             return Rule::session(&check.surface, check.approval_value());
         }
-        let pattern = check.pattern.as_deref().unwrap_or_default();
-        if is_path_surface(&check.surface)
-            && !pattern.contains(['*', '?'])
-            && resolve(&expand_home(pattern, &self.home), &self.cwd, &self.home).is_dir()
-        {
-            // A directory question also covers immediate files. Approval is
-            // for the resolved request, never a token rebased by a later cd.
-            if let Some(path) = &check.approval_path {
-                return Rule::session_path(&check.surface, path);
-            }
-        }
-        Rule::session(&check.surface, pattern)
+        Rule::session(&check.surface, check.pattern.as_deref().unwrap_or_default())
     }
 }
 
