@@ -465,6 +465,84 @@ fn a_single_logical_line_can_scroll_past_u16_max_visual_rows() {
 }
 
 #[test]
+fn shrinking_editor_reuses_message_rows_without_adding_bottom_slack() {
+    for busy in [false, true] {
+        let mut app = app();
+        app.state.busy = busy;
+        app.state.items = vec![item(
+            "assistant",
+            &format!("{}end-marker", "word ".repeat(400)),
+        )];
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let initial_area = app.message_area;
+        let initial_rows: Vec<_> = screen(&terminal)
+            .lines()
+            .take(usize::from(initial_area.height))
+            .map(str::to_owned)
+            .collect();
+
+        // Both explicit newlines and visual wrapping can enlarge the editor.
+        // Repeating the cycle must not accumulate a blank band below messages.
+        for draft in ["draft\n".repeat(6), "wide ".repeat(120)] {
+            app.editor.insert_str(draft);
+            terminal
+                .draw(|frame| render::render(frame, &mut app))
+                .unwrap();
+            assert!(app.message_area.height < initial_area.height);
+            assert_eq!(app.cache.slack, 0);
+
+            app.editor = crate::ui::input::draft();
+            terminal
+                .draw(|frame| render::render(frame, &mut app))
+                .unwrap();
+            assert_eq!(app.message_area, initial_area);
+            assert_eq!(app.scroll_from_bottom, 0);
+            assert_eq!(app.cache.slack, 0, "busy={busy}");
+            let rows: Vec<_> = screen(&terminal)
+                .lines()
+                .take(usize::from(initial_area.height))
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(rows, initial_rows);
+        }
+    }
+}
+
+#[test]
+fn shrinking_editor_preserves_the_anchor_when_scrolled_up() {
+    let mut app = app();
+    app.state.items = vec![item("notice", &format!("{}TAIL", "line\n".repeat(100)))];
+    app.editor.insert_str("draft\n".repeat(6));
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    app.scroll_from_bottom = 30;
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let before = app
+        .cache
+        .start(app.scroll_from_bottom, usize::from(app.message_area.height));
+    let small_height = app.message_area.height;
+
+    app.editor = crate::ui::input::draft();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(app.message_area.height > small_height);
+    assert_eq!(app.cache.slack, 0);
+    assert_eq!(
+        app.cache
+            .start(app.scroll_from_bottom, usize::from(app.message_area.height)),
+        before
+    );
+}
+
+#[test]
 fn hidden_band_rows_stay_blank_below_the_conversation_instead_of_sliding_it() {
     let mut app = app();
     app.state.busy = true;

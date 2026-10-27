@@ -140,6 +140,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
                 area: transcript,
                 band_rows: resting,
                 menu_rows: 0,
+                input_rows: input.panel.height,
             },
             &mut app.scroll_from_bottom,
         );
@@ -236,6 +237,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             area: layout.transcript,
             band_rows: resting,
             menu_rows: extra + blend,
+            input_rows: layout.panel.height,
         },
         &mut app.scroll_from_bottom,
     );

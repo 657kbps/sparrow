@@ -29,8 +29,8 @@ pub(super) struct TranscriptCache {
     dirty: bool,
     total: usize,
     viewport: usize,
-    /// Viewport height excluding temporary menu reservations, so menu open/close
-    /// and tab switching do not get mistaken for status band changes.
+    /// Transcript budget including input and temporary menu reservations, so
+    /// editor resizing and menu changes do not get mistaken for status band changes.
     base_viewport: usize,
     width: u16,
     /// Relative completion labels must age even when no state update arrives.
@@ -83,6 +83,7 @@ impl TranscriptCache {
                 area,
                 band_rows: 0,
                 menu_rows: 0,
+                input_rows: 0,
             },
             scroll,
             now,
@@ -102,9 +103,12 @@ impl TranscriptCache {
             area,
             band_rows,
             menu_rows,
+            input_rows,
         } = viewport;
         let height = usize::from(area.height);
-        let base = height.saturating_add(usize::from(menu_rows));
+        let base = height
+            .saturating_add(usize::from(menu_rows))
+            .saturating_add(usize::from(input_rows));
         let same = self.session == state.session_id;
         if !same {
             self.blocks.clear();
@@ -149,8 +153,8 @@ impl TranscriptCache {
             // Rows the band hands back stay blank below the conversation: sliding the
             // messages down for a layout change would move everything the user reads.
             // Growth spends the slack first, so the tail still follows without a jump.
-            // Menu open/close and tab switching adjust visible height without changing
-            // the base transcript budget, so temporary chrome deltas do not create slack.
+            // Editor resizing, menu open/close and tab switching adjust visible height
+            // without changing the base budget, so these deltas do not create slack.
             self.slack = self
                 .slack
                 .saturating_add(base.saturating_sub(self.base_viewport))
@@ -374,13 +378,14 @@ impl TranscriptCache {
     }
 }
 
-/// The rows a frame draws the conversation into, the rows the status band may hand
-/// back to it once the band goes away, and the rows reserved by temporary menu chrome.
+/// The conversation area, the rows the status band may hand back once it goes
+/// away, and input/menu reservations whose resizing must not create blank slack.
 #[derive(Clone, Copy)]
 pub(super) struct Viewport {
     pub(super) area: Rect,
     pub(super) band_rows: u16,
     pub(super) menu_rows: u16,
+    pub(super) input_rows: u16,
 }
 
 #[cfg(test)]
@@ -390,6 +395,7 @@ impl Viewport {
             area,
             band_rows,
             menu_rows,
+            input_rows: 0,
         }
     }
 }
