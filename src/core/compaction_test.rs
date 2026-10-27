@@ -157,7 +157,12 @@ async fn automatic_compaction_uses_server_total_plus_only_unmeasured_tool_output
         assert_eq!(estimate.tokens(), 77_115 + (tool_bytes as u64).div_ceil(4));
         if should_compact {
             let request = model::compaction_request(&saved, &selection, provider, 819);
-            assert_eq!(estimate.output_limit(&request, &selection), 0);
+            // Bounded tool output and no replayed agent system prompt leave
+            // ample output capacity, even when the foreground context is full.
+            assert_eq!(
+                estimate.output_limit(&request, &selection),
+                selection.model.max_tokens
+            );
         }
         let store = Store::new(home.path(), home.path());
         store.save(&saved).await.unwrap();
@@ -355,7 +360,7 @@ async fn automatic_compaction_cuts_inside_a_long_tool_turn_instead_of_leaving_th
 }
 
 #[tokio::test]
-async fn local_compaction_summarizes_native_history_once_without_file_lists() {
+async fn local_compaction_uses_standalone_transcript_without_changing_thinking() {
     let (home, service, mock, server) = fixture("summary-budget-limit", json!({"*":"allow"})).await;
     service.close().await.unwrap();
     let (mut config, mut models) = config::load(home.path()).await.unwrap();
@@ -480,11 +485,13 @@ async fn local_compaction_summarizes_native_history_once_without_file_lists() {
         assert_eq!(request["reasoning_effort"], "max");
     }
     let messages = requests[0]["messages"].as_array().unwrap();
-    assert_eq!(messages[1]["content"], "inspect the project");
-    // Rig normalizes historical calls to role-preserving text when no executable
-    // tool definitions are advertised. Sparrow still supplies native history.
-    assert!(message_text(&messages[2]["content"]).contains("read"));
-    assert!(message_text(&messages[3]["content"]).contains("alpha"));
+    assert_eq!(messages.len(), 2);
+    assert!(message_text(&messages[0]["content"]).contains("context summarization assistant"));
+    let transcript = message_text(&messages[1]["content"]);
+    assert!(transcript.contains("inspect the project"));
+    assert!(transcript.contains("[Tool call read-1] read"));
+    assert!(transcript.contains("[Tool result read-1"));
+    assert!(transcript.contains("alpha"));
     assert!(
         messages
             .iter()
@@ -501,7 +508,7 @@ async fn local_compaction_summarizes_native_history_once_without_file_lists() {
 }
 
 #[tokio::test]
-async fn input_recovery_recalculates_output_capacity_after_trimming() {
+async fn provider_input_recovery_folds_the_prefix_instead_of_discarding_it() {
     let (home, service, mock, server) =
         fixture("summary-context-limit", json!({"*":"allow"})).await;
     let (config, models) = config::load(home.path()).await.unwrap();
@@ -517,14 +524,176 @@ async fn input_recovery_recalculates_output_capacity_after_trimming() {
         Message::user("current task".into()),
     ];
     let request = model::compaction_request(&session, &selection, provider, 819);
-    let initial_count = request.inputs.len();
     let summary = model::summarize(
         &reqwest::Client::new(),
         provider,
         request,
+        selection.model.max_tokens,
+        |_| 4096,
+        config.agent.timeouts(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary, "summary");
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 3); // Rejected full input, complete prefix, then merged suffix.
+    assert!(requests.iter().all(|request| request["max_tokens"] == 819));
+    assert!(requests[1].to_string().contains("old task"));
+    assert!(requests[1].to_string().contains("old progress"));
+    assert!(requests[2].to_string().contains("current task"));
+    assert!(requests[2].to_string().contains("<previous-summary>"));
+    assert_eq!(session.messages.len(), 3);
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn context_limited_summary_reserves_output_and_folds_every_entry_in_order() {
+    for ceiling in [300, 2289] {
+        let (home, service, mock, server) = fixture("summary-fold", json!({"*":"allow"})).await;
+        let (config, models) = config::load(home.path()).await.unwrap();
+        let mut selection = models.default_selection(&config).unwrap();
+        selection.thinking = "max".into();
+        let provider = &models.providers[&selection.provider];
+        let mut session = Session::new(home.path(), &selection, String::new());
+        session.messages = vec![
+            Message::user("EARLY_REQUIREMENT".into()),
+            Message::user("MIDDLE_DECISION".into()),
+            Message::user("CURRENT_TASK".into()),
+        ];
+        let original = serde_json::to_value(&session.messages).unwrap();
+        let request = model::compaction_request(&session, &selection, provider, 8192);
+        let summary = model::summarize(
+            &reqwest::Client::new(),
+            provider,
+            request,
+            4096,
+            |request| {
+                if format!("{:?}", request.inputs).matches("[User]").count() > 1 {
+                    ceiling
+                } else {
+                    8192
+                }
+            },
+            config.agent.timeouts(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary, "EARLY_REQUIREMENT MIDDLE_DECISION CURRENT_TASK");
+        assert_eq!(serde_json::to_value(&session.messages).unwrap(), original);
+        let requests = mock.requests.lock().await;
+        if ceiling == 300 {
+            assert_eq!(requests.len(), 3);
+            assert!(requests.iter().all(|request| request["max_tokens"] == 4096));
+            assert!(!requests[0].to_string().contains("CURRENT_TASK"));
+            assert!(requests[1].to_string().contains("<previous-summary>"));
+            assert!(requests[2].to_string().contains("CURRENT_TASK"));
+        } else {
+            // Even the empty request only advertises 4096 output tokens here.
+            // A feasible reservation lets this complete history use its 2289
+            // available tokens instead of demanding an impossible 4096 reserve.
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["max_tokens"], ceiling);
+            assert!(requests[0].to_string().contains("CURRENT_TASK"));
+        }
+        assert!(requests.iter().all(|request| {
+            request["reasoning_effort"] == "max" && request.get("tools").is_none()
+        }));
+        drop(requests);
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn spark_maximum_summary_target_does_not_fragment_short_history() {
+    let (home, service, mock, server) = fixture("normal", json!({"*":"allow"})).await;
+    let (mut config, models) = config::load(home.path()).await.unwrap();
+    config.compaction.summary_max_tokens = 128_000;
+    let mut selection = models.default_selection(&config).unwrap();
+    selection.model = models
+        .find("openai-codex", "gpt-5.3-codex-spark")
+        .unwrap()
+        .clone();
+    assert_eq!(selection.model.context_window, 128_000);
+    assert_eq!(selection.model.max_tokens, 128_000);
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session.messages = (0..65)
+        .map(|i| Message::user(format!("requirement {i}")))
+        .collect();
+    let original = serde_json::to_value(&session.messages).unwrap();
+    let request = model::compaction_request(
+        &session,
+        &selection,
+        provider,
+        config.compaction.summary_max_tokens,
+    );
+    let estimate = ContextEstimate::new(&session, &selection, provider);
+    let full_capacity = estimate.output_limit(&request, &selection);
+    assert!(full_capacity > 110_000 && full_capacity < config.compaction.summary_max_tokens);
+    let summary = model::summarize(
+        &reqwest::Client::new(),
+        provider,
+        request,
+        selection.model.max_tokens,
+        |request| estimate.output_limit(request, &selection),
+        config.agent.timeouts(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary, "summary");
+    let requests = mock.requests.lock().await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "short history should fit in one summary request"
+    );
+    let max_tokens = requests[0]
+        .get("max_completion_tokens")
+        .or_else(|| requests[0].get("max_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap();
+    assert!(max_tokens > 0 && max_tokens <= full_capacity);
+    for i in 0..65 {
+        assert!(
+            requests[0]
+                .to_string()
+                .contains(&format!("requirement {i}"))
+        );
+    }
+    assert_eq!(serde_json::to_value(&session.messages).unwrap(), original);
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn a_successful_lower_output_budget_is_reused_by_later_batches() {
+    let (home, service, mock, server) = fixture("normal", json!({"*":"allow"})).await;
+    let (config, models) = config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session.messages = (0..65)
+        .map(|i| Message::user(format!("requirement {i}")))
+        .collect();
+    let request = model::compaction_request(&session, &selection, provider, 4096);
+    let summary = model::summarize(
+        &reqwest::Client::new(),
+        provider,
+        request,
+        4096,
         |request| {
-            if request.inputs.len() == initial_count {
-                1
+            if format!("{:?}", request.inputs).contains("[User]") {
+                300
             } else {
                 4096
             }
@@ -536,12 +705,211 @@ async fn input_recovery_recalculates_output_capacity_after_trimming() {
     .unwrap();
     assert_eq!(summary, "summary");
     let requests = mock.requests.lock().await;
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0]["max_tokens"], 1);
-    assert_eq!(requests[1]["max_tokens"], 819);
-    assert!(requests[1].to_string().contains("current task"));
-    assert_eq!(session.messages.len(), 3);
+    assert_eq!(
+        requests.len(),
+        2,
+        "don't fragment again after the lower budget succeeds"
+    );
+    assert!(requests.iter().all(|request| request["max_tokens"] == 300));
+    assert!(requests[1].to_string().contains("<previous-summary>"));
+    assert!(requests[1].to_string().contains("requirement 64"));
     drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn rolling_summaries_have_a_bounded_provider_call_budget() {
+    let (home, service, mock, server) = fixture("normal", json!({"*":"allow"})).await;
+    let (config, models) = config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session.messages = (0..66)
+        .map(|i| Message::user(format!("task {i}")))
+        .collect();
+    let original = serde_json::to_value(&session.messages).unwrap();
+    let request = model::compaction_request(&session, &selection, provider, 4096);
+    let error = model::summarize(
+        &reqwest::Client::new(),
+        provider,
+        request,
+        4096,
+        |request| {
+            if format!("{:?}", request.inputs).matches("[User]").count() > 1 {
+                0
+            } else {
+                4096
+            }
+        },
+        config.agent.timeouts(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("64-call summary limit"));
+    assert_eq!(mock.requests.lock().await.len(), 64);
+    assert_eq!(serde_json::to_value(&session.messages).unwrap(), original);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn a_failed_late_fold_never_commits_a_partial_checkpoint() {
+    let (home, service, mock, server) =
+        fixture("summary-fold-fail-last", json!({"*":"allow"})).await;
+    service.close().await.unwrap();
+    let (mut config, mut models) = config::load(home.path()).await.unwrap();
+    config.compaction.summary_max_tokens = 1024;
+    models.providers.get_mut("test").unwrap().models[0].context_window = 7500;
+    for (file, value) in [
+        ("config.json", serde_json::to_value(&config).unwrap()),
+        ("models.json", serde_json::to_value(&models).unwrap()),
+    ] {
+        tokio::fs::write(
+            home.path().join(".config/sparrow").join(file),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let selection = models.default_selection(&config).unwrap();
+    let mut saved = Session::new(home.path(), &selection, String::new());
+    saved.summary = "previous complete checkpoint".into();
+    saved.messages = vec![
+        Message::user(format!(
+            "EARLY_REQUIREMENT {}",
+            "first evidence ".repeat(1000)
+        )),
+        Message::user(format!(
+            "MIDDLE_DECISION {}",
+            "middle evidence ".repeat(1000)
+        )),
+        Message::user("CURRENT_TASK".into()),
+    ];
+    let original = serde_json::to_value(&saved.messages).unwrap();
+    let store = Store::new(home.path(), home.path());
+    store.save(&saved).await.unwrap();
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    service
+        .call("session.resume", json!({"id":saved.id}))
+        .await
+        .unwrap();
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    assert!(
+        state(&service)
+            .await
+            .error
+            .unwrap()
+            .contains("output token limit")
+    );
+    let after = store.load(Some(&saved.id)).await.unwrap().unwrap();
+    assert_eq!(after.summary, saved.summary);
+    assert_eq!(after.context_generation, saved.context_generation);
+    assert!(after.active_checkpoint().is_none());
+    assert_eq!(serde_json::to_value(&after.messages).unwrap(), original);
+    let requests = mock.requests.lock().await;
+    assert!(requests.len() >= 3);
+    assert!(!requests[0].to_string().contains("CURRENT_TASK"));
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.to_string().contains("<previous-summary>"))
+    );
+    assert!(
+        requests
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("CURRENT_TASK")
+    );
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn summary_at_model_output_cap_fails_without_discarding_input() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (home, service, mock, server) =
+        fixture("summary-context-budget", json!({"*":"allow"})).await;
+    let (config, models) = config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session.messages = vec![
+        Message::user("old task".into()),
+        Message::user("current task".into()),
+    ];
+    let request = model::compaction_request(&session, &selection, provider, 8192);
+    let evaluations = AtomicUsize::new(0);
+    let error = model::summarize(
+        &reqwest::Client::new(),
+        provider,
+        request,
+        512,
+        |_| {
+            evaluations.fetch_add(1, Ordering::Relaxed);
+            8192
+        },
+        config.agent.timeouts(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.is::<model::OutputTokenLimit>());
+    assert!(error.to_string().contains("512-token output ceiling"));
+    assert_eq!(evaluations.load(Ordering::Relaxed), 1);
+    let requests = mock.requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["max_tokens"], 512);
+    assert!(requests[0].to_string().contains("old task"));
+    drop(requests);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn summary_partitioning_honors_cancellation_before_dispatch() {
+    let (home, service, mock, server) =
+        fixture("summary-context-budget", json!({"*":"allow"})).await;
+    let (config, models) = config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session.messages = vec![
+        Message::user("old task".into()),
+        Message::user("older progress".into()),
+        Message::user("current task".into()),
+    ];
+    let request = model::compaction_request(&session, &selection, provider, 8192);
+    let initial_count = request.inputs.len();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let error = model::summarize(
+        &reqwest::Client::new(),
+        provider,
+        request,
+        4096,
+        |request| {
+            if request.inputs.len() < initial_count {
+                cancel.cancel();
+            }
+            300
+        },
+        config.agent.timeouts(),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("Compaction cancelled"));
+    assert!(mock.requests.lock().await.is_empty());
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;
@@ -556,8 +924,16 @@ async fn zero_output_capacity_recovery_is_bounded_and_protects_the_current_task(
     let selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
     for (old_messages, expected_evaluations, expected_error) in [
-        (12, 13, "Cannot safely reduce compaction input"),
-        (0, 1, "Cannot safely reduce compaction input"),
+        (
+            12,
+            10, // Each partition probes both the batch and the carry-only capacity.
+            "smallest transcript fragment exceed the context window",
+        ),
+        (
+            0,
+            2,
+            "smallest transcript fragment exceed the context window",
+        ),
     ] {
         let mut session = Session::new(home.path(), &selection, String::new());
         session.messages = (0..old_messages)
@@ -571,6 +947,7 @@ async fn zero_output_capacity_recovery_is_bounded_and_protects_the_current_task(
             &reqwest::Client::new(),
             provider,
             request,
+            selection.model.max_tokens,
             |_| {
                 evaluations.fetch_add(1, Ordering::Relaxed);
                 0
@@ -611,6 +988,7 @@ async fn zero_output_capacity_recovery_honors_cancellation() {
         &reqwest::Client::new(),
         provider,
         request,
+        selection.model.max_tokens,
         |_| {
             if evaluations.fetch_add(1, Ordering::Relaxed) == 1 {
                 cancel.cancel();
@@ -638,23 +1016,17 @@ async fn capacity_recovery_preserves_the_provider_input_retry_limit() {
     let selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
     let mut session = Session::new(home.path(), &selection, String::new());
-    session.messages = (0..12)
-        .map(|index| Message::user(format!("old task {index}")))
-        .collect();
-    session.messages.push(Message::user("current task".into()));
+    session.messages = vec![
+        Message::user("old task ".repeat(16384)),
+        Message::user("current task".into()),
+    ];
     let request = model::compaction_request(&session, &selection, provider, 819);
-    let initial_count = request.inputs.len();
     let error = model::summarize(
         &reqwest::Client::new(),
         provider,
         request,
-        |request| {
-            if request.inputs.len() == initial_count {
-                0
-            } else {
-                4096
-            }
-        },
+        selection.model.max_tokens,
+        |_| 4096,
         config.agent.timeouts(),
         &tokio_util::sync::CancellationToken::new(),
     )
@@ -664,13 +1036,9 @@ async fn capacity_recovery_preserves_the_provider_input_retry_limit() {
     let requests = mock.requests.lock().await;
     assert_eq!(requests.len(), 9); // Initial request plus eight provider retries.
     assert!(requests.iter().all(|request| request["max_tokens"] == 819));
-    assert!(requests.iter().all(|request| {
-        request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| message_text(&message["content"]).contains("current task"))
-    }));
+    // The unsummarized suffix stays queued; it isn't dropped into an alleged checkpoint.
+    assert!(requests[0].to_string().contains("current task"));
+    assert!(requests[1].to_string().contains("old task"));
     drop(requests);
     service.close().await.unwrap();
     server.abort();
@@ -678,14 +1046,13 @@ async fn capacity_recovery_preserves_the_provider_input_retry_limit() {
 }
 
 #[tokio::test]
-async fn summary_output_retries_stop_at_remaining_context_and_preserve_the_checkpoint() {
+async fn incomplete_batch_summaries_preserve_the_authoritative_checkpoint() {
     let (home, service, mock, server) = fixture("summary-length", json!({"*":"allow"})).await;
     service.close().await.unwrap();
     let (mut config, mut models) = config::load(home.path()).await.unwrap();
     config.compaction.keep_recent_tokens = 1;
     config.compaction.summary_max_tokens = 512;
-    // Leave room for the expanded delegation policy while keeping the summary
-    // retry ceiling below max_tokens. Production token accounting stays unchanged.
+    // The standalone summary still respects the real remaining context capacity.
     models.providers.get_mut("test").unwrap().models[0].context_window = 7500;
     for (file, value) in [
         ("config.json", serde_json::to_value(&config).unwrap()),
@@ -745,14 +1112,17 @@ async fn summary_output_retries_stop_at_remaining_context_and_preserve_the_check
     );
     let requests = mock.requests.lock().await;
     assert_eq!(requests[0]["max_tokens"], 512);
-    assert_eq!(requests.last().unwrap()["max_tokens"], limit);
+    let final_budget = requests.last().unwrap()["max_tokens"].as_u64().unwrap();
+    assert!(final_budget > limit);
+    assert!(final_budget <= selection.model.max_tokens);
+    assert!(requests[0].to_string().contains("inspect the project"));
     assert!(
         requests
             .windows(2)
             .all(|pair| pair[1]["max_tokens"].as_u64().unwrap()
                 > pair[0]["max_tokens"].as_u64().unwrap())
     );
-    assert!(requests.len() <= 4);
+    assert!(requests.len() <= 8);
     drop(requests);
     service.close().await.unwrap();
     server.abort();
@@ -879,7 +1249,11 @@ async fn legacy_summary_participates_in_single_handoff_without_cumulative_file_l
             .iter()
             .any(|message| message_text(&message["content"]).contains("first"))
     );
-    assert!(messages.iter().any(|message| message["content"] == "next"));
+    assert!(
+        messages
+            .iter()
+            .any(|message| message_text(&message["content"]).contains("[User]\nnext"))
+    );
     drop(requests);
     service.close().await.unwrap();
     server.abort();

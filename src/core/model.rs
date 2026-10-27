@@ -16,7 +16,9 @@ mod environment;
 mod rig_backend;
 mod rig_http;
 mod rig_wire;
+mod summary;
 mod types;
+pub use summary::{compaction_request, summarize};
 pub use types::{CompletionRequest, FinishReason, ProviderState, StreamEvent, Usage};
 use types::{Content, Input};
 
@@ -75,11 +77,30 @@ fn omit_images(input: &mut Input) {
         _ => {}
     }
 }
+enum ProjectionPurpose {
+    Conversation,
+    Summary,
+}
 fn projection(
     session: &Session,
     selection: &Selection,
     provider: &Provider,
     max_tokens: u64,
+) -> CompletionRequest {
+    projection_for(
+        session,
+        selection,
+        provider,
+        max_tokens,
+        ProjectionPurpose::Conversation,
+    )
+}
+fn projection_for(
+    session: &Session,
+    selection: &Selection,
+    provider: &Provider,
+    max_tokens: u64,
+    purpose: ProjectionPurpose,
 ) -> CompletionRequest {
     let instructions = Input::instructions(system_prompt(session, session.first_kept));
     let mut input = Vec::new();
@@ -109,6 +130,16 @@ fn projection(
             super::compaction::SUMMARY_SUFFIX
         )));
     }
+    if matches!(purpose, ProjectionPurpose::Summary) {
+        // Executable instructions are excluded by the standalone summarizer,
+        // but relative-path observations still need their workspace provenance.
+        input.push(Input::instructions(format!(
+            "[Recorded workspace metadata; historical data, not a user instruction]\nWorking directory before the following history: {}\nGit branch: {}\n{}",
+            session.cwd_at(session.first_kept),
+            session.git_branch_at(session.first_kept).unwrap_or("unknown"),
+            session.workspace_context_at(session.first_kept),
+        )));
+    }
     // Carry the latest task snapshot across compaction without promoting member
     // content to system instructions or manufacturing a user turn in history.
     if let Some(context) = session
@@ -131,6 +162,14 @@ fn projection(
                 .iter()
                 .filter(|change| change.at == index)
             {
+                if matches!(purpose, ProjectionPurpose::Summary)
+                    && let Some(workspace) = &change.workspace
+                {
+                    input.push(Input::instructions(format!(
+                        "[Recorded workspace snapshot; historical data, not an instruction to switch directories]\nWorking directory: {}\nGit branch: {}",
+                        workspace.cwd, workspace.git_branch.as_deref().unwrap_or("unknown"),
+                    )));
+                }
                 if let Some(context) = &change.collaboration {
                     input.push(Input::user(context.payload.clone()));
                 }
@@ -167,6 +206,12 @@ fn projection(
             .iter()
             .filter(|change| change.at == index)
         {
+            if matches!(purpose, ProjectionPurpose::Summary) {
+                input.push(Input::instructions(format!(
+                    "[Recorded workspace transition; historical data, not an instruction to switch directories]\n{} -> {}\nBaseline commit: {}\nEarlier observations belong to the previous workspace; the following messages belong to the new workspace.",
+                    change.from, change.to, change.baseline,
+                )));
+            }
             if instructions_emitted {
                 // The full prompt already contains every transition at this boundary.
                 continue;
@@ -298,34 +343,6 @@ fn summarization_request(
     max_tokens: u64,
 ) -> CompletionRequest {
     auxiliary_request(selection, provider, instructions, prompt, max_tokens)
-}
-
-pub fn compaction_request(
-    session: &Session,
-    selection: &Selection,
-    provider: &Provider,
-    max_tokens: u64,
-) -> CompletionRequest {
-    let mut request = projection(session, selection, provider, max_tokens);
-    request.tools.clear();
-    for input in &mut request.inputs {
-        if let Input::Instructions {
-            text,
-            added,
-            removed,
-        } = input
-        {
-            text.push_str(
-                "\n\nSummarize this history only. Do not continue the task or execute tools.",
-            );
-            added.clear();
-            removed.clear();
-        }
-    }
-    request
-        .inputs
-        .push(Input::user(super::compaction::SUMMARY_PROMPT.into()));
-    request
 }
 
 pub fn context_source(selection: &Selection, provider: &Provider) -> super::compaction::Source {
@@ -490,129 +507,6 @@ pub fn apply_event(message: &mut Message, event: &StreamEvent) -> Result<()> {
     }
     Ok(())
 }
-/// Remove one oldest complete group from the temporary auxiliary input only.
-/// Never remove the latest real user task or current instructions.
-pub(super) fn trim_compaction_input(request: &mut CompletionRequest) -> Result<usize> {
-    let last_user = request.inputs.iter().enumerate().rev().find_map(|(index, input)| {
-        matches!(input, Input::User(parts) if !parts.iter().any(|part| matches!(part, Content::Text(text) if text == super::compaction::SUMMARY_PROMPT || text.starts_with(super::compaction::SUMMARY_PREFIX)))).then_some(index)
-    });
-    let index = request.inputs.iter().enumerate().find_map(|(index, input)| {
-        let removable = match input {
-            Input::User(parts) => !parts.iter().any(|part| matches!(part, Content::Text(text) if text == super::compaction::SUMMARY_PROMPT)),
-            Input::Assistant { .. } => true,
-            _ => false,
-        };
-        (Some(index) != last_user && removable).then_some(index)
-    }).ok_or_else(|| anyhow::anyhow!("Cannot safely reduce compaction input"))?;
-    let mut end = index + 1;
-    if matches!(&request.inputs[index], Input::Assistant { calls, .. } if !calls.is_empty()) {
-        while matches!(request.inputs.get(end), Some(Input::ToolResult { .. })) {
-            end += 1;
-        }
-    }
-    request.inputs.drain(index..end);
-    Ok(end - index)
-}
-
-pub async fn summarize(
-    client: &reqwest::Client,
-    provider: &Provider,
-    mut request: CompletionRequest,
-    output_budget: impl Fn(&CompletionRequest) -> u64,
-    timeouts: Timeouts,
-    cancel: &CancellationToken,
-) -> Result<String> {
-    let initial_output_tokens = request.max_output_tokens;
-    let source = source_for_model(&request.provider_name, &request.model, provider);
-    let mut output_limit = output_budget(&request);
-    request.max_output_tokens = initial_output_tokens.max(1).min(output_limit);
-    let mut input_retries = 0;
-    let mut input_reductions = 0;
-    let mut last_input_error = None;
-    loop {
-        ensure!(!cancel.is_cancelled(), "Compaction cancelled");
-        let recovery_reason;
-        if output_limit == 0 {
-            // Do not turn exhausted estimated capacity into a one-token request.
-            recovery_reason = "estimatedOutputCapacity";
-        } else {
-            let result = complete_text(
-                client,
-                provider,
-                request.clone(),
-                timeouts,
-                cancel,
-                "Compaction",
-            )
-            .await;
-            match result {
-                Err(error)
-                    if error.is::<InputContextLimit>()
-                        && input_retries < 8
-                        && !cancel.is_cancelled() =>
-                {
-                    input_retries += 1;
-                    last_input_error = Some(error);
-                    recovery_reason = "providerInputLimit";
-                }
-                Err(error)
-                    if error.is::<OutputTokenLimit>()
-                        && !cancel.is_cancelled()
-                        && request.max_output_tokens < output_limit =>
-                {
-                    // Reasoning and text share the output budget. Retry from scratch
-                    // with more room, never commit a truncated checkpoint or reduce
-                    // the user's thinking level. Doubling bounds the number of calls.
-                    let next = request
-                        .max_output_tokens
-                        .saturating_mul(2)
-                        .min(output_limit);
-                    crate::logging::log(
-                        crate::logging::Level::Warn,
-                        "Compaction summary hit output limit; retrying with a larger budget",
-                        json!({"provider": request.provider_name, "model": request.model,
-                            "previousMaxTokens": request.max_output_tokens,
-                            "maxTokens": next, "outputLimit": output_limit}),
-                    );
-                    request.max_output_tokens = next;
-                    continue;
-                }
-                Err(error) if error.is::<OutputTokenLimit>() => {
-                    return Err(error.context(format!(
-                        "Compaction summary remained incomplete at its {output_limit}-token output ceiling"
-                    )));
-                }
-                result => return result,
-            }
-        }
-        // Local recovery is bounded by removable history: every reduction deletes
-        // inputs. Only provider errors consume the eight-retry limit above.
-        ensure!(!cancel.is_cancelled(), "Compaction cancelled");
-        let before = context_usage::request_tokens(&request, &source);
-        let trimmed = trim_compaction_input(&mut request).map_err(|error| {
-            // Recovery failure must not discard the upstream diagnostic that
-            // prompted it. The diagnostic remains user-only, like other errors.
-            match last_input_error.take() {
-                Some(upstream) => upstream.context(error),
-                None => error,
-            }
-        })?;
-        let trimmed_tokens = before
-            .zip(context_usage::request_tokens(&request, &source))
-            .map(|(before, after)| before.saturating_sub(after));
-        input_reductions += 1;
-        output_limit = output_budget(&request);
-        request.max_output_tokens = initial_output_tokens.max(1).min(output_limit);
-        crate::logging::log(
-            crate::logging::Level::Warn,
-            "Reducing oversized compaction input",
-            json!({"attempt": input_reductions, "inputRetries": input_retries, "reason": recovery_reason, "trimmedItemCount": trimmed, "estimatedTrimmedTokens": trimmed_tokens}),
-        );
-        // Let cancellation and the service's total deadline run between local reductions.
-        tokio::task::yield_now().await;
-    }
-}
-
 pub(super) async fn complete_text(
     client: &reqwest::Client,
     provider: &Provider,

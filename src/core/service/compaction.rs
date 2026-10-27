@@ -184,6 +184,7 @@ impl Service {
                     &self.shared.client,
                     provider,
                     plan.request.clone(),
+                    selection.model.max_tokens,
                     |request| plan.revision.output_limit(request, selection),
                     config.agent.timeouts(),
                     cancel,

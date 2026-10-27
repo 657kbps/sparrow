@@ -356,8 +356,28 @@ async fn mock(
     let branch_request = summary
         && message_text(&body["messages"][0]["content"]).starts_with("Generate a git branch name");
     let summary_max_tokens = body["max_tokens"].as_u64().unwrap_or(0);
-    let summary_output_limited = summary_max_tokens < 2048;
     let mode = state.mode.strip_prefix("json-").unwrap_or(state.mode);
+    let summary_output_limited = summary_max_tokens
+        < if mode == "summary-context-budget" {
+            4096
+        } else {
+            2048
+        };
+    let folded_summary = if matches!(mode, "summary-fold" | "summary-fold-fail-last") {
+        let transcript = body["messages"].to_string();
+        let summary = ["EARLY_REQUIREMENT", "MIDDLE_DECISION", "CURRENT_TASK"]
+            .into_iter()
+            .filter(|marker| transcript.contains(marker))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if summary.is_empty() {
+            "summary".into()
+        } else {
+            summary
+        }
+    } else {
+        String::new()
+    };
     // Long-loop tests only need the count; do not retain hundreds of full transcripts.
     if !matches!(state.mode, "many-tools" | "endless-tools") {
         state.requests.lock().await.push(body);
@@ -803,7 +823,9 @@ async fn mock(
     if summary {
         match state.mode.strip_prefix("json-").unwrap_or(state.mode) {
             // Reproduce a summary that needs more than the initial output budget.
-            "summary-budget-limit" | "summary-budget-slow" if summary_output_limited => {
+            "summary-budget-limit" | "summary-budget-slow" | "summary-context-budget"
+                if summary_output_limited =>
+            {
                 data["choices"][0]["delta"] = json!({"reasoning_content":"still thinking",
                     "content":"incomplete checkpoint"});
                 data["choices"][0]["finish_reason"] = json!("length");
@@ -813,6 +835,14 @@ async fn mock(
                 data["choices"][0]["finish_reason"] = json!("length");
                 data["usage"]["completion_tokens"] = json!(summary_max_tokens);
                 data["usage"]["total_tokens"] = json!(30 + summary_max_tokens);
+            }
+            "summary-fold" | "summary-fold-fail-last" => {
+                if mode == "summary-fold-fail-last" && folded_summary.contains("CURRENT_TASK") {
+                    data["choices"][0]["delta"] = json!({"content": "incomplete checkpoint"});
+                    data["choices"][0]["finish_reason"] = json!("length");
+                } else {
+                    data["choices"][0]["delta"] = json!({"content": folded_summary});
+                }
             }
             "summary-length" => data["choices"][0]["finish_reason"] = json!("length"),
             "summary-filtered" => data["choices"][0]["finish_reason"] = json!("content_filter"),

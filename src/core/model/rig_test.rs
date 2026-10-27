@@ -104,45 +104,61 @@ async fn thinking_display_labels_never_change_foreground_or_summary_effort() {
 }
 
 #[tokio::test]
-async fn input_recovery_removes_call_result_groups_and_never_the_current_task() {
+async fn summary_projection_omits_agent_instructions_reasoning_and_native_state() {
     let home = configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();
     let selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
-    let mut request = CompletionRequest::new(&selection, provider, 8192);
-    request.inputs = vec![
-        Input::instructions("instructions".into()),
-        Input::user("old task".into()),
-        Input::Assistant {
-            text: String::new(),
-            reasoning: String::new(),
+    let mut session = Session::new(
+        home.path(),
+        &selection,
+        "FOREGROUND_INSTRUCTIONS".repeat(1000),
+    );
+    session.messages = vec![
+        Message::user("old task".into()),
+        Message {
+            text: "verified progress".into(),
+            reasoning: "HISTORICAL_REASONING".repeat(10000),
             calls: vec![ToolCall {
-                id: "call".into(),
+                id: "read-call".into(),
                 name: "read".into(),
-                arguments: "{}".into(),
+                arguments: r#"{"path":"a.rs"}"#.into(),
             }],
-            state: None,
+            ..Message::assistant()
         },
-        Input::ToolResult {
-            id: "call".into(),
-            text: "long result".repeat(2000),
-            structured: None,
-            images: vec![],
-            is_error: false,
+        Message {
+            role: "tool".into(),
+            tool_call_id: "read-call".into(),
+            text: format!("RESULT_START{}RESULT_END", "中间数据".repeat(10000)),
+            ..Message::default()
         },
-        Input::user("current task".into()),
-        Input::user(super::super::compaction::SUMMARY_PROMPT.into()),
+        Message::user("current task".into()),
     ];
-    assert_eq!(trim_compaction_input(&mut request).unwrap(), 1);
-    assert_eq!(trim_compaction_input(&mut request).unwrap(), 2);
+    let request = compaction_request(&session, &selection, provider, 8192);
+    let projected = format!("{:?}", request.inputs);
+    assert!(!projected.contains("FOREGROUND_INSTRUCTIONS"));
+    assert!(!projected.contains("HISTORICAL_REASONING"));
+    for expected in [
+        "old task",
+        "verified progress",
+        "read-call",
+        "a.rs",
+        "RESULT_START",
+        "RESULT_END",
+        "tokens truncated",
+        "current task",
+    ] {
+        assert!(projected.contains(expected), "missing {expected}");
+    }
+    assert!(projected.len() < 5000);
+    assert!(request.cache_key.is_none());
+    assert!(request.tools.is_empty());
     assert!(
         request
             .inputs
             .iter()
-            .all(|input| !matches!(input, Input::Assistant { .. } | Input::ToolResult { .. }))
+            .all(|input| matches!(input, Input::Instructions { .. } | Input::User(_)))
     );
-    assert!(trim_compaction_input(&mut request).is_err());
-    assert_eq!(request.inputs.len(), 3);
 }
 
 #[tokio::test]
