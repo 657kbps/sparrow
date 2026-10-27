@@ -500,10 +500,14 @@ so SSE comments and lifecycle frames count as activity; `0` disables the body id
 timeout without disabling cancellation.
 
 File reads and shell output use smaller 500-line/16 KiB budgets to avoid flooding
-the model context. Prefer focused file ranges and targeted shell queries. Reads
-return a continuation offset; truncated shell output retains its tail and saves
-the complete output to a private log that can be read in pages. These smaller
-budgets do not change the limits for structured or explicitly paged tool results.
+the model context. Prefer focused file ranges and targeted shell queries. A file
+read that completes an explicit `offset`/`limit` page does not report truncation
+just because later lines exist. When the default/clamped 500-line cap or the
+16 KiB byte budget actually cuts a read short, its notice identifies the limit
+and gives a continuation offset. Truncated shell output retains its tail and
+saves the complete output to a private log that can be read in pages. These
+smaller budgets do not change the limits for structured or explicitly paged tool
+results.
 
 Small MCP structured results remain JSON. Text plus serialized JSON has a 50 KiB
 budget; oversized JSON is omitted with a visible notice while retaining useful

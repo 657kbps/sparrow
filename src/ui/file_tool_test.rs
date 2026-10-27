@@ -81,16 +81,19 @@ fn file_content_keeps_blank_edge_lines_indentation_and_actual_read_offsets() {
 #[test]
 fn read_truncation_notice_is_visible_but_never_counted_as_a_file_line() {
     let mut item = content("read", "first\nsecond\n", 10);
-    item.output = Some("first\nsecond\n\n[Output truncated. Continue with offset=12.]".into());
-    let block = MessageBlock::new(&item, 76, true, 0);
-    assert_eq!(block.gutter[0].to_string(), "10  ");
-    assert_eq!(block.gutter[1].to_string(), "11  ");
-    assert_eq!(block.gutter[2].to_string(), "    ");
-    assert_eq!(block.gutter[3].to_string(), "    ");
-    assert_eq!(
-        block.line(3).to_string(),
-        "[Output truncated. Continue with offset=12.]"
-    );
+    for notice in [
+        "[Output truncated. Continue with offset=12.]",
+        "[Output truncated. Reached the 16 KiB byte limit. Continue with offset=12.]",
+        "[Output truncated. Reached the 500-line safety limit. Continue with offset=12.]",
+    ] {
+        item.output = Some(format!("first\nsecond\n\n{notice}"));
+        let block = MessageBlock::new(&item, 140, true, 0);
+        assert_eq!(block.gutter[0].to_string(), "10  ");
+        assert_eq!(block.gutter[1].to_string(), "11  ");
+        assert_eq!(block.gutter[2].to_string(), "    ");
+        assert_eq!(block.gutter[3].to_string(), "    ");
+        assert_eq!(block.line(3).to_string(), notice);
+    }
     item.output = Some("first\nsecond\n[Output truncated]".into());
     let block = MessageBlock::new(&item, 76, true, 0);
     assert_eq!(block.line(3).to_string(), "[Output truncated]");

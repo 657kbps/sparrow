@@ -322,8 +322,21 @@ async fn read(
     let mut lines = 0;
     let mut output = String::new();
     let mut buffer = Vec::with_capacity(4096);
-    let mut truncated = false;
+    let mut truncation_reason = None;
     loop {
+        if lines >= limit {
+            // Completing an explicitly requested page is not truncation. Only
+            // the default/clamped safety cap needs a notice when data remains.
+            // Do not read or validate a line outside the requested range.
+            if args
+                .limit
+                .is_none_or(|requested| requested > TEXT_LINE_LIMIT)
+                && !reader.fill_buf().await?.is_empty()
+            {
+                truncation_reason = Some("500-line safety limit");
+            }
+            break;
+        }
         // Limit a single line too: read_until alone can allocate gigabytes for a binary/one-line file.
         buffer.clear();
         let read = (&mut reader)
@@ -343,8 +356,8 @@ async fn read(
                     "Line {line_number} exceeds 16 KiB. Use {SHELL_TOOL} to inspect this long line in smaller chunks."
                 )));
             }
-            if lines >= limit || output.len() + text.len() > TEXT_OUTPUT_LIMIT {
-                truncated = true;
+            if output.len() + text.len() > TEXT_OUTPUT_LIMIT {
+                truncation_reason = Some("16 KiB byte limit");
                 break;
             }
             output.push_str(&text);
@@ -370,9 +383,9 @@ async fn read(
         text: output.clone(),
         start_line: offset,
     });
-    if truncated {
+    if let Some(reason) = truncation_reason {
         output.push_str(&format!(
-            "\n[Output truncated. Continue with offset={}.]",
+            "\n[Output truncated. Reached the {reason}. Continue with offset={}.]",
             offset + lines
         ));
     }

@@ -35,7 +35,7 @@ async fn write_preview_retains_full_content_without_expanding_model_result() {
 }
 
 #[tokio::test]
-async fn read_preview_uses_actual_offset_and_excludes_the_pagination_notice() {
+async fn read_preview_uses_actual_offset_and_completed_pages_have_no_notice() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("file"), "head\n\n  indented  \ntail\n").unwrap();
     let output = run(
@@ -52,11 +52,7 @@ async fn read_preview_uses_actual_offset_and_excludes_the_pagination_notice() {
         })
     );
     assert_eq!(output.line_ranges, [(2, 3)]);
-    assert!(
-        output
-            .text
-            .ends_with("[Output truncated. Continue with offset=4.]")
-    );
+    assert_eq!(output.text, "\n  indented  \n");
     let output = run("read", json!({"path":"file","offset":99}), root.path()).await;
     assert!(output.file_preview.is_none());
 }

@@ -87,10 +87,7 @@ async fn read_paginates_unicode_and_skips_long_lines_without_splitting_them() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        result.text,
-        "中文🦀\n\n[Output truncated. Continue with offset=3.]"
-    );
+    assert_eq!(result.text, "中文🦀\n");
     let result = execute(
         "read",
         json!({"path":"file","offset":3}),
@@ -129,6 +126,94 @@ async fn read_paginates_unicode_and_skips_long_lines_without_splitting_them() {
 }
 
 #[tokio::test]
+async fn read_completed_explicit_pages_do_not_report_truncation() {
+    let root = tempfile::tempdir().unwrap();
+    let content: String = (1..=502).map(|line| format!("line {line}\n")).collect();
+    tokio::fs::write(root.path().join("file"), &content)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    for (offset, limit, returned) in [(1, 1, 1), (2, 10, 10), (1, 500, 500), (501, 10, 2)] {
+        let result = execute(
+            "read",
+            json!({"path":"file","offset":offset,"limit":limit}),
+            root.path(),
+            root.path(),
+            &cancel,
+            false,
+        )
+        .await
+        .unwrap();
+        let expected: String = (offset..offset + returned)
+            .map(|line| format!("line {line}\n"))
+            .collect();
+        assert_eq!(result.text, expected, "offset={offset}, limit={limit}");
+        assert_eq!(result.line_ranges, vec![(offset, offset + returned - 1)]);
+    }
+}
+
+#[tokio::test]
+async fn read_safety_limits_at_eof_do_not_report_truncation() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    for content in [
+        "line\n".repeat(TEXT_LINE_LIMIT),
+        format!("{}last", "line\n".repeat(TEXT_LINE_LIMIT - 1)),
+        "x".repeat(TEXT_OUTPUT_LIMIT),
+    ] {
+        tokio::fs::write(root.path().join("file"), &content)
+            .await
+            .unwrap();
+        for limit in [None, Some(TEXT_LINE_LIMIT), Some(usize::MAX)] {
+            let result = execute(
+                "read",
+                json!({"path":"file","limit":limit}),
+                root.path(),
+                root.path(),
+                &cancel,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.text, content);
+        }
+    }
+}
+
+#[tokio::test]
+async fn read_does_not_validate_binary_data_after_the_returned_line_range() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    for (count, limit) in [(1, Some(1)), (TEXT_LINE_LIMIT, None)] {
+        let page = "safe text\n".repeat(count);
+        tokio::fs::write(root.path().join("file"), format!("{page}\0binary"))
+            .await
+            .unwrap();
+        let result = execute(
+            "read",
+            json!({"path":"file","limit":limit}),
+            root.path(),
+            root.path(),
+            &cancel,
+            false,
+        )
+        .await
+        .unwrap();
+        if limit.is_some() {
+            assert_eq!(result.text, page);
+        } else {
+            assert_eq!(
+                result.text,
+                format!(
+                    "{page}\n[Output truncated. Reached the 500-line safety limit. Continue with offset=501.]"
+                )
+            );
+        }
+        assert_eq!(result.line_ranges, vec![(1, count)]);
+    }
+}
+
+#[tokio::test]
 async fn read_defaults_and_explicit_large_limits_preserve_line_pagination() {
     assert_eq!(TEXT_LINE_LIMIT, 500);
     let root = tempfile::tempdir().unwrap();
@@ -151,7 +236,9 @@ async fn read_defaults_and_explicit_large_limits_preserve_line_pagination() {
         assert_eq!(result.line_ranges, vec![(1, 500)]);
         assert_eq!(
             result.text,
-            format!("{first_page}\n[Output truncated. Continue with offset=501.]")
+            format!(
+                "{first_page}\n[Output truncated. Reached the 500-line safety limit. Continue with offset=501.]"
+            )
         );
         assert_eq!(truncate(result.text.clone()), result.text);
     }
@@ -179,22 +266,33 @@ async fn read_small_byte_budget_preserves_unicode_and_the_exact_next_offset() {
         .await
         .unwrap();
     let cancel = CancellationToken::new();
-    let result = execute(
-        "read",
-        json!({"path":"file"}),
-        root.path(),
-        root.path(),
-        &cancel,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.line_ranges, vec![(1, 1)]);
-    assert_eq!(
-        result.text,
-        format!("{first_line}\n[Output truncated. Continue with offset=2.]")
-    );
-    assert_eq!(truncate(result.text.clone()), result.text);
+    for limit in [None, Some(2)] {
+        let result = execute(
+            "read",
+            json!({"path":"file","limit":limit}),
+            root.path(),
+            root.path(),
+            &cancel,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.line_ranges, vec![(1, 1)]);
+        assert_eq!(
+            result.text,
+            format!(
+                "{first_line}\n[Output truncated. Reached the 16 KiB byte limit. Continue with offset=2.]"
+            )
+        );
+        assert_eq!(
+            result.file_preview,
+            Some(crate::protocol::FilePreview::Content {
+                text: first_line.clone(),
+                start_line: 1,
+            })
+        );
+        assert_eq!(truncate(result.text.clone()), result.text);
+    }
     let next = execute(
         "read",
         json!({"path":"file","offset":2}),
@@ -231,9 +329,9 @@ async fn read_bounds_lossy_utf8_after_decoding_without_losing_the_next_line() {
     assert!(first.text.len() < TEXT_OUTPUT_LIMIT);
     assert_eq!(first.line_ranges, vec![(1, 1)]);
     assert!(
-        first
-            .text
-            .ends_with("[Output truncated. Continue with offset=2.]")
+        first.text.ends_with(
+            "[Output truncated. Reached the 16 KiB byte limit. Continue with offset=2.]"
+        )
     );
     let next = execute(
         "read",
