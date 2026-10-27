@@ -287,6 +287,42 @@ mod tests {
     }
 
     #[test]
+    fn readonly_pipelines_and_null_redirects_need_exact_approval() {
+        for command in [
+            "Get-Location; Get-ChildItem -Force | Select-Object Mode,Length,Name;",
+            "git status --short; git log --oneline -5 2>$null",
+        ] {
+            // Even an unrestricted wildcard cannot prove opaque syntax safe.
+            let mut rules = vec![Rule::new("pwsh", "*", State::Allow)];
+            let program = PwshProgram::parse(command).unwrap();
+            let check = resolve_pwsh_command_check(&program, |c, s| resolve_with(&rules, c, s));
+            assert_eq!(check.state, State::Ask);
+            assert_eq!(check.rule, format!("pwsh: {OPAQUE_PWSH_SENTINEL}"));
+            assert!(check.request_only);
+
+            // A user may deliberately grant this exact script in config or
+            // for the session. Neither form grants a modified script.
+            for approval in [
+                Rule::new("pwsh", command, State::Allow),
+                Rule::session("pwsh", command),
+            ] {
+                rules.truncate(1);
+                rules.push(approval);
+                assert_eq!(
+                    resolve_pwsh_command_check(&program, |c, s| resolve_with(&rules, c, s)).state,
+                    State::Allow
+                );
+                let modified =
+                    PwshProgram::parse(&format!("{command}; Write-Output changed")).unwrap();
+                assert_eq!(
+                    resolve_pwsh_command_check(&modified, |c, s| resolve_with(&rules, c, s)).state,
+                    State::Ask
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_opaque_exact_session_approval_allows_and_does_not_loop() {
         let mut rules = default_rules();
         let cmd = "git diff > file.txt";

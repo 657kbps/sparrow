@@ -1283,6 +1283,17 @@ Unlike Bash, PowerShell arguments are not projected onto `path` or
 confirmation by default; explicit `pwsh` allows must not be treated as a path
 sandbox. Use the built-in file tools when path-level permissions are needed.
 
+Pipelines and redirections, including read-only-looking scripts such as
+`Get-ChildItem -Force | Select-Object Mode,Length,Name` and
+`git log --oneline -5 2>$null`, currently require confirmation. The analyzer does
+not yet prove pipeline stages or distinguish null redirection from file writes.
+Wildcard allows such as `"git log *": "allow"` (even `"*": "allow"`) do not
+bypass this safety floor. Approve the individual request, or deliberately add a
+byte-exact **whole-script** allow to `permission.pwsh` for a trusted recurring
+script. Exact config/session approvals still respect detected denials; changing
+the script requires a new approval. Automatically allowing these constructs
+would require extending the analyzer, not merely broadening the default rules.
+
 ## Permission System
 
 The `permission` field in `config.json` controls tool-call permissions with fine-grained, glob-based rules:
