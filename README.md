@@ -1274,29 +1274,58 @@ job, including descendant processes. Registration failure rejects the command
 instead of running an untracked process.
 
 PowerShell permissions use the separate `permission.pwsh` surface; Bash rules
-do not apply to it. The generated configuration includes conservative defaults
-for PowerShell, including denial of destructive commands and confirmation for
-other execution. PowerShell command analysis is intentionally conservative,
+do not apply to it. When `permission` is omitted, the runtime and newly generated
+configuration allow an explicit list of read-only PowerShell operations:
+
+- Discovery/listing: `Get-Command`, `Get-Location`, `Get-ChildItem`, `Get-Date`.
+- Path queries/construction: `Test-Path`, `Split-Path`, `Join-Path`.
+- Pipeline inspection/transformation: `Select-Object`, `Sort-Object`,
+  `Group-Object`, `Measure-Object`, `Compare-Object`, `Get-Unique`, `Get-Member`.
+
+Both bare commands and literal arguments are covered, including known aliases.
+Other operations still default to confirmation; there is no blanket `Get-*`
+allow. An explicit `permission` object replaces these defaults, rather than
+merging with them, so existing user policies are never silently broadened.
+The manual example configuration also includes explicit destructive-command
+denials. PowerShell command analysis is intentionally conservative,
 not a full PowerShell parser or filesystem sandbox: opaque or dynamic scripts
 require confirmation rather than inheriting a safe command prefix's approval.
 Path-qualified and module-qualified commands do not inherit allows for bare
 command names; allowing them requires a matching qualified rule. Deny checks
 also consider the unqualified command name and its known aliases.
 Unlike Bash, PowerShell arguments are not projected onto `path` or
-`external` permission gates. File-reading commands therefore require
-confirmation by default; explicit `pwsh` allows must not be treated as a path
-sandbox. Use the built-in file tools when path-level permissions are needed.
+`external` permission gates. File-content reads such as `Get-Content` therefore require
+confirmation by default. The allowed listing/path queries are not restricted to
+the workspace: `Get-ChildItem` can also enumerate other PowerShell providers,
+including `Env:`. Explicit `pwsh` allows must not be treated as a path sandbox.
+Use the built-in file tools when path-level permissions are needed.
 
-Pipelines and redirections, including read-only-looking scripts such as
-`Get-ChildItem -Force | Select-Object Mode,Length,Name` and
-`git log --oneline -5 2>$null`, currently require confirmation. The analyzer does
-not yet prove pipeline stages or distinguish null redirection from file writes.
-Wildcard allows such as `"git log *": "allow"` (even `"*": "allow"`) do not
-bypass this safety floor. Approve the individual request, or deliberately add a
-byte-exact **whole-script** allow to `permission.pwsh` for a trusted recurring
-script. Exact config/session approvals still respect detected denials; changing
-the script requires a new approval. Automatically allowing these constructs
-would require extending the analyzer, not merely broadening the default rules.
+Literal PowerShell pipelines are analyzed stage by stage. For example,
+`Get-ChildItem -Force | Select-Object Mode,Length,Name` runs without confirmation
+only if **both** commands are allowed by `permission.pwsh`; an allowed first
+stage never approves an unknown, restricted or destructive later stage. The
+same rule applies to semicolon-separated commands. Syntax recognition does not
+itself grant permission or bypass existing file-access limitations.
+
+Trailing redirects to the exact unquoted `$null` sink are recognized:
+`> $null`, `1>$null` through `6>$null`, and `*>$null` (case-insensitive target).
+For example, `git log --oneline -5 2>$null` can inherit the corresponding
+`git log` allow. Raw command spellings remain checked, so redirect-specific
+restrictions and normalized command denials still apply. Each redirect must
+start at a whitespace-separated token boundary after the arguments; a separated
+digit such as `2 >$null` remains an argument. Command names must be literal ASCII
+for this narrow grammar; Unicode arguments are supported, while quoted or
+Unicode command names still require confirmation.
+
+File redirects, append redirects (including `>>$null`), stream merges (`2>&1`),
+other variable/expression targets, dynamic stages, script blocks, backticks,
+`&&`, `||` and background execution still require confirmation. Unsupported
+syntax does not inherit a safe prefix's wildcard allow. A deliberate byte-exact
+whole-script config/session approval remains available for trusted opaque
+scripts and still respects detected denials. Request-derived session approvals
+match literal command bytes: the `*` in `*>$null` (or in a literal argument)
+does not become a wildcard granting additional arguments. Explicit policy glob
+grants retain their normal meaning.
 
 For native Windows terminal input and multiline paste support, see
 [Windows terminal input](docs/windows-input.md).

@@ -4,13 +4,11 @@
 //! approval; the scanner additionally discovers visible commands in chains,
 //! script blocks and interpolations so their deny rules still take effect.
 
-use super::aliases::{
-    deobfuscate_word, generate_deny_spellings, generate_spellings, strip_module_qualification,
-};
+use super::aliases::{generate_deny_spellings, generate_spellings};
 
 /// PowerShell accepts these smart quotes interchangeably with ASCII delimiters.
 /// Classify delimiters without rewriting quoted data or changing command text.
-fn quote_kind(ch: char) -> Option<char> {
+pub(super) fn quote_kind(ch: char) -> Option<char> {
     match ch {
         '\'' | '\u{2018}'..='\u{201b}' => Some('\''),
         '"' | '\u{201c}'..='\u{201e}' => Some('"'),
@@ -28,6 +26,7 @@ pub struct PwshUnit {
 
 pub struct ParseResult {
     pub units: Vec<PwshUnit>,
+    pub literal_units: Vec<PwshUnit>,
     pub unparseable: bool,
     pub has_opaque_syntax: bool,
 }
@@ -40,10 +39,30 @@ pub fn parse_script(command: &str) -> ParseResult {
         unparseable: false,
     };
     scanner.scan(&mut 0, None, 0);
+    let literal_units = super::literal::parse(source).and_then(|commands| {
+        commands
+            .into_iter()
+            .map(|command| {
+                let mut unit = build_unit(command.command)?;
+                if command.text != command.command {
+                    // Resolve raw-specific asks/allows together with the normalized
+                    // command, preserving policy order and exact session grants.
+                    let raw = build_unit(command.text)?;
+                    unit.spellings.push(raw.text);
+                    unit.spellings.extend(raw.spellings);
+                    unit.text = command.text.to_string();
+                    unit.executed_unit = Some(command.command.to_string());
+                }
+                Some(unit)
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let has_opaque_syntax = literal_units.is_none();
     ParseResult {
         units: scanner.units,
+        literal_units: literal_units.unwrap_or_default(),
         unparseable: scanner.unparseable,
-        has_opaque_syntax: has_non_simple_syntax(source),
+        has_opaque_syntax,
     }
 }
 
@@ -81,60 +100,6 @@ pub fn strip_leading_comments(command: &str) -> &str {
             return rest;
         }
     }
-}
-
-pub fn has_non_simple_syntax(text: &str) -> bool {
-    // Deliberately conservative even inside literal arguments: a false prompt
-    // is preferable to inheriting `git diff *` for a script with side effects.
-    if text
-        .chars()
-        .any(|ch| (ch.is_control() && ch != '\t') || matches!(ch, '\u{2028}' | '\u{2029}'))
-        || text.contains([
-            '>', '<', '$', '(', ')', '{', '}', '`', '=', '|', '&', '#', '\n', '\r', '@', '[', ']',
-        ])
-    {
-        return true;
-    }
-    // Check every statement, not only the first safe-looking prefix.
-    text.split(';').any(|statement| {
-        let first = statement.split_whitespace().next().unwrap_or("");
-        let word = deobfuscate_word(first).to_ascii_lowercase();
-        let word = strip_module_qualification(&word);
-        first.starts_with('.')
-            || first
-                .chars()
-                .next()
-                .is_some_and(|ch| quote_kind(ch).is_some())
-            || matches!(
-                word,
-                "if" | "else"
-                    | "elseif"
-                    | "switch"
-                    | "while"
-                    | "for"
-                    | "foreach"
-                    | "do"
-                    | "until"
-                    | "try"
-                    | "catch"
-                    | "finally"
-                    | "trap"
-                    | "function"
-                    | "filter"
-                    | "class"
-                    | "using"
-                    | "iex"
-                    | "invoke-expression"
-                    | "icm"
-                    | "invoke-command"
-                    | "cmd"
-                    | "cmd.exe"
-                    | "powershell"
-                    | "powershell.exe"
-                    | "pwsh"
-                    | "pwsh.exe"
-            )
-    })
 }
 
 struct Scanner {
@@ -325,6 +290,8 @@ mod tests {
             "git diff --stat",
             "Get-Command cargo",
             "Get-Content ./Cargo.toml",
+            "git diff | Out-File x",
+            "git status 2>$null | Select-Object Name",
         ] {
             assert!(!parse_script(simple).has_opaque_syntax, "{simple}");
         }
@@ -332,7 +299,7 @@ mod tests {
             "git diff > file",
             "git diff $file",
             "git diff&rm file",
-            "git diff | Out-File x",
+            "git diff >>$null",
             "& git diff",
             "git diff `\n --stat",
             "iex $cmd",

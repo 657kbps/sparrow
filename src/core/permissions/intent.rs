@@ -307,6 +307,9 @@ impl Policy {
             return Rule::session_path(&check.surface, path);
         }
         if check.request_only || check.pattern.is_none() {
+            if check.surface.eq_ignore_ascii_case("pwsh") {
+                return Rule::session_pwsh_command(check.approval_value());
+            }
             return Rule::session(&check.surface, check.approval_value());
         }
         Rule::session(&check.surface, check.pattern.as_deref().unwrap_or_default())
@@ -1548,6 +1551,12 @@ mod tests {
             "gl",
             "pwd",
             "git status",
+            "Get-Location 2>$null",
+            "gl *>$NULL; git status >$null",
+            "Get-Command cargo | Get-Command git",
+            "Get-ChildItem C:\\",
+            "Get-ChildItem C:\\ 2>$null",
+            "Get-ChildItem -Force | Select-Object Mode,Length,Name",
         ];
         for cmd in simple_allows {
             let gates = policy.gates("pwsh", &json!({"command": cmd})).unwrap();
@@ -1562,7 +1571,7 @@ mod tests {
         for cmd in [
             "Get-Content .env",
             "cat .env",
-            "Get-ChildItem C:\\",
+            "Get-Location | Out-File list.txt",
             "git diff",
             "cargo test",
             "Start-Process app -Verb RunAs",
@@ -1577,7 +1586,6 @@ mod tests {
             "git diff > file.txt",
             "git diff >> file.txt",
             "git diff < input.txt",
-            "git diff | Out-File list.txt",
             "git diff $file",
             "git diff $(Get-Date)",
             "& git diff",
@@ -1700,6 +1708,184 @@ mod tests {
             "Blanket Session('*') must NOT suppress opacity floor in policy"
         );
         assert!(opaque_blanket_gates[0].request_only);
+    }
+
+    #[test]
+    fn pwsh_runtime_defaults_allow_only_selected_readonly_operations() {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = crate::core::config::Config::default().permission;
+        let p = policy(defaults.clone(), root.path());
+        for command in [
+            "Get-Command",
+            "Get-Command cargo",
+            "Get-Location -Stack",
+            "Get-ChildItem",
+            "Get-ChildItem -Force | Select-Object Mode,Length,Name",
+            "gci -Force | select Name *>$null",
+            "Get-ChildItem '目录' | Sort-Object Name | Select-Object -First 10",
+            "Get-ChildItem | Group-Object Extension | Select-Object Name,Count",
+            "Get-ChildItem | Measure-Object Length -Sum",
+            "Get-ChildItem | Get-Member",
+            "Get-ChildItem | Get-Unique",
+            "Compare-Object old new",
+            "Get-Date -Format yyyy-MM-dd",
+            "Test-Path ./Cargo.toml",
+            "Split-Path ./src/main.rs -Parent",
+            "Join-Path ./src main.rs",
+        ] {
+            let gates = p.gates("pwsh", &json!({"command": command})).unwrap();
+            assert!(
+                gates.iter().all(|gate| gate.state == State::Allow),
+                "{command}: {gates:?}"
+            );
+        }
+        // No broad Get-* grant, path/content bypass, mutation, network or native
+        // executable expansion. An allowed stage must not grant a later one.
+        for command in [
+            "Get-Content .env",
+            "cat .env",
+            "Get-ItemProperty HKCU:\\Environment",
+            "Get-Credential",
+            "Get-ChildItem | Out-File report.txt",
+            "Get-ChildItem | Remove-Item",
+            "Get-ChildItem; Set-Content report.txt changed",
+            "Select-Object Name >report.txt",
+            "Get-ChildItem | Select-Object @{Name='x';Expression={Remove-Item x}}",
+            "Get-ChildItem | ForEach-Object { Remove-Item x }",
+            "Invoke-WebRequest https://example.com",
+            "Start-Process app",
+            "git log --oneline -5 2>$null",
+            "UntrustedModule\\Get-ChildItem",
+            "C:\\untrusted\\Get-ChildItem.exe",
+        ] {
+            assert_eq!(
+                p.gates("pwsh", &json!({"command": command})).unwrap()[0].state,
+                State::Ask,
+                "{command}"
+            );
+        }
+        for state in ["ask", "deny"] {
+            let mut overridden = defaults.clone();
+            overridden["pwsh"]["Get-ChildItem *"] = json!(state);
+            let overridden = policy(overridden, root.path());
+            assert_eq!(
+                overridden
+                    .gates("pwsh", &json!({"command": "gci -Force | select Name"}))
+                    .unwrap()[0]
+                    .state,
+                if state == "deny" {
+                    State::Deny
+                } else {
+                    State::Ask
+                },
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn pwsh_literal_pipeline_policy_approves_each_stage_independently() {
+        let root = tempfile::tempdir().unwrap();
+        let policy = policy(
+            json!({
+                "*": "ask",
+                "pwsh": {
+                    "Get-Location": "allow",
+                    "Get-ChildItem *": "allow",
+                    "Select-Object *": "allow",
+                    "git status *": "allow",
+                    "git log *": "allow",
+                    "Remove-Item *": "deny"
+                }
+            }),
+            root.path(),
+        );
+        for command in [
+            "Get-Location; Get-ChildItem -Force | Select-Object Mode,Length,Name;",
+            "git status --short; git log --oneline -5 2>$null",
+            "gci -Force 2>$null | select Name *>$null",
+        ] {
+            let gates = policy.gates("pwsh", &json!({"command": command})).unwrap();
+            assert!(
+                gates.iter().all(|gate| gate.state == State::Allow),
+                "{command}: {gates:?}"
+            );
+        }
+        let command = "Get-Location | Unknown-Command 2>$null";
+        let gates = policy.gates("pwsh", &json!({"command": command})).unwrap();
+        assert_eq!(gates[0].state, State::Ask);
+        assert!(!gates[0].request_only);
+        assert_eq!(gates[0].command.as_deref(), Some("Unknown-Command 2>$null"));
+        let approval = policy.session_rule(&gates[0]);
+        assert_eq!(approval.pattern, "Unknown-Command 2>$null");
+        let approved = policy.with_session(vec![approval]);
+        assert_eq!(
+            approved
+                .gates("pwsh", &json!({"command": command}))
+                .unwrap()[0]
+                .state,
+            State::Allow
+        );
+        for (script, expected) in [
+            ("Get-Location | Another-Command 2>$null", State::Ask),
+            ("Get-Location | Unknown-Command 2>file.txt", State::Ask),
+            (
+                "Get-Location | Unknown-Command 2>$null | rm victim",
+                State::Deny,
+            ),
+            (
+                "Get-Location | Unknown-Command 2>$null; rm victim",
+                State::Deny,
+            ),
+        ] {
+            assert_eq!(
+                approved.gates("pwsh", &json!({"command": script})).unwrap()[0].state,
+                expected,
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn pwsh_request_derived_stage_approvals_do_not_turn_redirect_stars_into_globs() {
+        let root = tempfile::tempdir().unwrap();
+        let base = policy(
+            json!({
+                "*": "ask",
+                "pwsh": {"Get-Location": "allow", "Remove-Item *": "deny"}
+            }),
+            root.path(),
+        );
+        for prefix in ["", "Get-Location | "] {
+            for arguments in ["", "'literal*?' "] {
+                let command = format!("{prefix}git branch {arguments}*>$null");
+                let gates = base.gates("pwsh", &json!({"command": command})).unwrap();
+                assert_eq!(gates[0].state, State::Ask);
+                let approval = base.session_rule(&gates[0]);
+                assert!(approval.literal_command);
+                let approved = base.clone().with_session(vec![approval]);
+                assert_eq!(
+                    approved
+                        .gates("pwsh", &json!({"command": command}))
+                        .unwrap()[0]
+                        .state,
+                    State::Allow
+                );
+                let modified = format!("{prefix}git branch {arguments}-D important *>$null");
+                assert_eq!(
+                    approved
+                        .gates("pwsh", &json!({"command": modified}))
+                        .unwrap()[0]
+                        .state,
+                    State::Ask
+                );
+                let denied = format!("{command} | Remove-Item victim");
+                assert_eq!(
+                    approved.gates("pwsh", &json!({"command": denied})).unwrap()[0].state,
+                    State::Deny
+                );
+            }
+        }
     }
 
     #[test]

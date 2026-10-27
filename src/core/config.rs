@@ -38,11 +38,38 @@ impl Default for Config {
             images: ImagesConfig::default(),
             search: None,
             compaction: CompactionConfig::default(),
-            permission: json!({"*":"ask"}),
+            permission: default_permission(),
             permission_timeout_ms: 180_000,
         }
     }
 }
+/// Defaults apply only when `permission` is omitted, never over an explicit
+/// policy. Keep command names explicit: `Get-*` also includes content reads and
+/// provider-specific operations that need a separate trust decision.
+fn default_permission() -> Value {
+    let mut pwsh = json!({"*": "ask"});
+    for command in [
+        "Get-Command",
+        "Get-Location",
+        "Get-ChildItem",
+        "Get-Date",
+        "Test-Path",
+        "Split-Path",
+        "Join-Path",
+        "Select-Object",
+        "Sort-Object",
+        "Group-Object",
+        "Measure-Object",
+        "Compare-Object",
+        "Get-Unique",
+        "Get-Member",
+    ] {
+        pwsh[command] = json!("allow");
+        pwsh[format!("{command} *")] = json!("allow");
+    }
+    json!({"*": "ask", "pwsh": pwsh})
+}
+
 impl Config {
     fn default_reference(&self) -> Result<(&str, &str, &str)> {
         model_reference(Some(&self.default_model), "defaultModel")?
@@ -856,6 +883,36 @@ fn decode_document<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_pwsh_permissions_do_not_replace_explicit_policies() {
+        let defaults = Config::default().permission;
+        let omitted: Config = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(omitted.permission, defaults);
+        assert_eq!(defaults["*"], "ask");
+        assert_eq!(defaults["pwsh"]["*"], "ask");
+
+        // Manual examples stay in sync with the runtime's read-only allows.
+        for example in [
+            include_str!("../../assets/config.example.json"),
+            include_str!("../../tests/fixtures/config.json"),
+        ] {
+            let example: Value = serde_json::from_str(example).unwrap();
+            for (command, state) in defaults["pwsh"].as_object().unwrap() {
+                assert_eq!(&example["permission"]["pwsh"][command], state, "{command}");
+            }
+        }
+
+        for permission in [
+            json!({"*": "ask"}),
+            json!({"*": "deny"}),
+            json!({"pwsh": {"*": "ask", "Get-ChildItem *": "deny"}}),
+        ] {
+            let explicit: Config =
+                serde_json::from_value(json!({"permission": permission})).unwrap();
+            assert_eq!(explicit.permission, permission);
+        }
+    }
 
     #[tokio::test]
     async fn pending_manual_setup_never_falls_back_to_builtin_codex() {

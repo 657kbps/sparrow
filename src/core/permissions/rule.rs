@@ -57,6 +57,9 @@ pub struct Rule {
     pub layer: Layer,
     /// An exact approved path, whose filename must not be interpreted as a glob.
     pub literal_path: bool,
+    /// A request-derived PowerShell approval; '*' and '?' are command text,
+    /// never policy wildcards (for example, the '*' in `*>$null`).
+    pub literal_command: bool,
     /// Exact session path approvals distinguish file reads/writes from directory
     /// discovery. Replacing an approved file with a directory must not grant a listing.
     pub directory_path: bool,
@@ -71,6 +74,7 @@ impl Rule {
             reason: None,
             layer: Layer::Config,
             literal_path: false,
+            literal_command: false,
             directory_path: false,
         }
     }
@@ -89,8 +93,15 @@ impl Rule {
             reason: None,
             layer: Layer::Session,
             literal_path: false,
+            literal_command: false,
             directory_path: false,
         }
+    }
+
+    pub fn session_pwsh_command(command: impl Into<String>) -> Self {
+        let mut rule = Self::session("pwsh", command);
+        rule.literal_command = true;
+        rule
     }
 
     pub fn session_path(surface: impl Into<String>, path: impl Into<String>) -> Self {
@@ -260,6 +271,7 @@ pub fn evaluate(surface: &str, value: &str, rules: &[Rule], home: &Path) -> Rule
         reason: None,
         layer: Layer::Default,
         literal_path: false,
+        literal_command: false,
         directory_path: false,
     }
 }
@@ -386,6 +398,9 @@ fn rule_matches(
         return is_path_surface(surface)
             && rule.directory_path == target_is_directory
             && literal_path_matches(&rule.pattern, value, home);
+    }
+    if rule.literal_command {
+        return is_pwsh_surface && rule.pattern == value;
     }
     if is_pwsh_surface {
         if rule.state == State::Allow {
@@ -748,6 +763,33 @@ mod tests {
         assert_eq!(ordered[0].state, State::Deny);
         assert_eq!(ordered[1].state, State::Allow);
         assert_eq!(ordered[2].state, State::Ask);
+    }
+
+    #[test]
+    fn request_derived_pwsh_rules_match_literal_command_bytes() {
+        let command = "git branch 'literal*?' *>$null";
+        let rules = [
+            Rule::new("*", "*", State::Ask),
+            Rule::session_pwsh_command(command),
+        ];
+        assert_eq!(
+            evaluate("pwsh", command, &rules, &home()).state,
+            State::Allow
+        );
+        for changed in [
+            "git branch 'literal*?' -D important *>$null",
+            "git branch 'literal123' *>$null",
+            "git branch 'literal*?' 2>$null",
+            "GIT branch 'literal*?' *>$null",
+        ] {
+            assert_eq!(
+                evaluate("pwsh", changed, &rules, &home()).state,
+                State::Ask,
+                "{changed}"
+            );
+        }
+        assert_eq!(evaluate("bash", command, &rules, &home()).state, State::Ask);
+        assert_eq!(evaluate("read", command, &rules, &home()).state, State::Ask);
     }
 
     #[test]

@@ -44,7 +44,7 @@ On every platform:
 
 ```bash
 cargo test --locked multiline_paste_never_submits_until_a_separate_enter
-cargo test --locked readonly_pipelines_and_null_redirects_need_exact_approval
+cargo test --locked literal_pipelines_and_null_redirects_respect_stage_rules
 ```
 
 On **native Windows**, also run:

@@ -2,15 +2,16 @@
 //!
 //! Evaluates PowerShell scripts against policy without relying on bash grammar,
 //! recognizing cmdlets and aliases case-insensitively. Enforces a conservative
-//! synthetic Ask floor for any syntax beyond proven simple literal command units
-//! (such as redirection, dynamic expansions, subexpressions, script blocks,
-//! pipelines, and backticks) so high-risk operations cannot hide behind a benign
-//! wildcard allow prefix (like `git diff *`).
+//! synthetic Ask floor for syntax beyond literal command chains/pipelines and
+//! trailing `$null` redirects (such as file writes, dynamic expansions,
+//! subexpressions, script blocks and backticks), so high-risk operations cannot
+//! hide behind a benign wildcard allow prefix (like `git diff *`).
 //!
 //! Explicit denials always win. Opaque exact session approvals allow the exact
 //! command without blanket granting and without looping.
 
 pub(crate) mod aliases;
+mod literal;
 pub(crate) mod parser;
 
 use anyhow::Result;
@@ -27,6 +28,7 @@ pub const OPAQUE_PWSH_SENTINEL: &str = "<opaque-pwsh-script>";
 pub struct PwshProgram {
     command: String,
     units: Vec<PwshUnit>,
+    literal_units: Vec<PwshUnit>,
     unparseable: bool,
     has_opaque_syntax: bool,
 }
@@ -38,6 +40,7 @@ impl PwshProgram {
         Ok(Self {
             command: command.to_string(),
             units: parsed.units,
+            literal_units: parsed.literal_units,
             unparseable: parsed.unparseable,
             has_opaque_syntax: parsed.has_opaque_syntax,
         })
@@ -58,8 +61,8 @@ impl PwshProgram {
         self.unparseable
     }
 
-    /// True when the command contains syntax beyond simple literal commands
-    /// (redirection, variables, subexpressions, script blocks, pipes, etc.).
+    /// True when syntax exceeds literal chains/pipelines and trailing null sinks
+    /// (file redirects, other variables, subexpressions, script blocks, etc.).
     pub fn has_opaque_syntax(&self) -> bool {
         self.has_opaque_syntax
     }
@@ -121,8 +124,9 @@ where
         return whole;
     }
 
-    // 2. Check all extracted units and nested candidates: EXPLICIT DENIAL ALWAYS WINS
-    for unit in program.units() {
+    // 2. Check raw/nested candidates AND normalized stages. Removing a null sink
+    // must not evade an argument-specific deny, nor hide a raw-redirection deny.
+    for unit in program.units().iter().chain(&program.literal_units) {
         let target = unit.executed_unit.as_deref().unwrap_or(&unit.text);
         let rule = resolve(target, &unit.deny_spellings);
         if rule.state == State::Deny {
@@ -150,21 +154,22 @@ where
     }
 
     // 5. Conservative Ask floor: ANY syntax beyond proven simple literal command units
-    // (such as redirection `git diff > file`, dynamic expansions, subexpressions,
-    // script blocks, pipes, backticks, or assignments) MUST NOT inherit wildcard allow rules.
+    // (such as file redirection, dynamic expansions, subexpressions, script blocks,
+    // backticks, or assignments) MUST NOT inherit wildcard allow rules.
     if program.has_opaque_syntax() {
         return Check::synthetic("pwsh", "pwsh", OPAQUE_PWSH_SENTINEL)
             .with_command(Some(command.to_string()));
     }
 
-    if program.units().is_empty() {
+    if program.literal_units.is_empty() {
         return Check::synthetic("pwsh", "pwsh", UNPARSEABLE_PWSH_SENTINEL)
             .with_command(Some(command.to_string()));
     }
 
-    // 6. Proven simple literal commands: evaluate units and take the most restrictive check
+    // 6. Every proven literal pipeline stage is independently gated. An allowed
+    // prefix never grants a later stage or a second command after a semicolon.
     let results: Vec<Check> = program
-        .units()
+        .literal_units
         .iter()
         .map(|unit| {
             let target = unit.executed_unit.as_deref().unwrap_or(&unit.text);
@@ -259,7 +264,6 @@ mod tests {
             "git diff > file.txt",
             "git diff >> file.txt",
             "git diff < input.txt",
-            "git diff | Out-File list.txt",
             "git diff $file",
             "git diff $(Get-Date)",
             "git diff `\n  --stat",
@@ -287,39 +291,140 @@ mod tests {
     }
 
     #[test]
-    fn readonly_pipelines_and_null_redirects_need_exact_approval() {
+    fn literal_pipelines_and_null_redirects_respect_stage_rules() {
+        let mut rules = default_rules();
+        rules.extend([
+            Rule::new("pwsh", "Get-Location", State::Allow),
+            Rule::new("pwsh", "Select-Object *", State::Allow),
+            Rule::new("pwsh", "git status *", State::Allow),
+            Rule::new("pwsh", "git log *", State::Allow),
+        ]);
         for command in [
             "Get-Location; Get-ChildItem -Force | Select-Object Mode,Length,Name;",
             "git status --short; git log --oneline -5 2>$null",
+            "gci -Force | select Mode,Length,Name *>$NULL",
+            "get-location 2> $null | select Path 3>$null",
+            "git diff --stat 2>$null >$null; git status",
         ] {
-            // Even an unrestricted wildcard cannot prove opaque syntax safe.
-            let mut rules = vec![Rule::new("pwsh", "*", State::Allow)];
+            let program = PwshProgram::parse(command).unwrap();
+            assert!(!program.has_opaque_syntax(), "{command}");
+            let check = resolve_pwsh_command_check(&program, |c, s| resolve_with(&rules, c, s));
+            assert_eq!(check.state, State::Allow, "{command}: {check:?}");
+        }
+        for command in [
+            "Get-ChildItem | Out-File report.txt",
+            "git diff | Unknown-Command | Select-Object Name",
+            "git diff 2>$null; Start-Process app",
+        ] {
             let program = PwshProgram::parse(command).unwrap();
             let check = resolve_pwsh_command_check(&program, |c, s| resolve_with(&rules, c, s));
-            assert_eq!(check.state, State::Ask);
-            assert_eq!(check.rule, format!("pwsh: {OPAQUE_PWSH_SENTINEL}"));
-            assert!(check.request_only);
+            assert_eq!(check.state, State::Ask, "{command}: {check:?}");
+            assert!(!check.request_only, "Every stage is literal: {command}");
+        }
+        // A stream digit must touch '>'; otherwise it remains a native argument.
+        let program = PwshProgram::parse("git status 2 >$null").unwrap();
+        let exact = [
+            Rule::new("pwsh", "*", State::Ask),
+            Rule::new("pwsh", "git status", State::Allow),
+        ];
+        assert_eq!(
+            resolve_pwsh_command_check(&program, |c, s| resolve_with(&exact, c, s)).state,
+            State::Ask
+        );
+    }
 
-            // A user may deliberately grant this exact script in config or
-            // for the session. Neither form grants a modified script.
-            for approval in [
-                Rule::new("pwsh", command, State::Allow),
-                Rule::session("pwsh", command),
-            ] {
-                rules.truncate(1);
-                rules.push(approval);
+    #[test]
+    fn pipelines_and_null_sinks_preserve_raw_and_normalized_denials() {
+        let mut rules = default_rules();
+        rules.extend([
+            Rule::new("pwsh", "Get-Location", State::Deny),
+            Rule::new("pwsh", "git status 2>*", State::Deny),
+            Rule::new("pwsh", "git log --oneline -5", State::Deny),
+        ]);
+        for command in [
+            "Get-Location 2>$null",
+            "gl 3>$null",
+            "git status 2>$null",
+            "git log --oneline -5 2>$null",
+            "Get-ChildItem | Remove-Item",
+            "Get-ChildItem 2>$null | rm victim 3>$null",
+            "git diff 2>$null; Remove-Item victim",
+            "Write-Output $(rm victim) 2>$null",
+            "& { Remove-Item victim } 2>$null",
+            "r`m victim 2>$null",
+            r"Microsoft.PowerShell.Management\Remove-Item victim 2>$null",
+        ] {
+            let program = PwshProgram::parse(command).unwrap();
+            assert_eq!(
+                resolve_pwsh_command_check(&program, |c, s| resolve_with(&rules, c, s)).state,
+                State::Deny,
+                "{command}"
+            );
+            let mut exact = rules.clone();
+            exact.push(Rule::session("pwsh", command));
+            // Nested/unit denials still beat an exact whole-pipeline approval.
+            if command.contains('|') || command.contains(';') {
                 assert_eq!(
-                    resolve_pwsh_command_check(&program, |c, s| resolve_with(&rules, c, s)).state,
-                    State::Allow
-                );
-                let modified =
-                    PwshProgram::parse(&format!("{command}; Write-Output changed")).unwrap();
-                assert_eq!(
-                    resolve_pwsh_command_check(&modified, |c, s| resolve_with(&rules, c, s)).state,
-                    State::Ask
+                    resolve_pwsh_command_check(&program, |c, s| resolve_with(&exact, c, s)).state,
+                    State::Deny,
+                    "{command}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn unsupported_pipeline_syntax_cannot_inherit_blanket_allows() {
+        let rules = [Rule::new("pwsh", "*", State::Allow)];
+        for command in [
+            "git status |",
+            "| git status",
+            "git status || git diff",
+            "git status && git diff",
+            "git status & git diff",
+            "git status 2>&1 | Select-Object Name",
+            "git status >>$null",
+            "git status >$null.txt",
+            "git status >'$null'",
+            "git status >${null}",
+            "git status >$null extra",
+            "git status --% 2>$null",
+            "git status | Select-Object @{Name='x';Expression={Get-Location}}",
+            "git status | pwsh -Command Get-Location",
+            "git status $(Get-Location)",
+            "git status 2>$null\nGet-Location",
+            "r\"m\" victim | Select-Object Name",
+        ] {
+            let program = PwshProgram::parse(command).unwrap();
+            let check = resolve_pwsh_command_check(&program, |c, s| resolve_with(&rules, c, s));
+            assert_eq!(check.state, State::Ask, "{command}: {check:?}");
+            assert!(check.request_only, "{command}");
+        }
+    }
+
+    #[test]
+    fn null_sink_matching_preserves_specific_asks_and_rule_order() {
+        let command = "git status 2>$null";
+        let program = PwshProgram::parse(command).unwrap();
+        let mut rules = vec![
+            Rule::new("pwsh", "*", State::Ask),
+            Rule::new("pwsh", "git status", State::Allow),
+            Rule::new("pwsh", "git status 2>*", State::Ask),
+        ];
+        assert_eq!(
+            resolve_pwsh_command_check(&program, |c, s| resolve_with(&rules, c, s)).state,
+            State::Ask
+        );
+        rules.push(Rule::session("pwsh", command));
+        assert_eq!(
+            resolve_pwsh_command_check(&program, |c, s| resolve_with(&rules, c, s)).state,
+            State::Allow
+        );
+        let other = PwshProgram::parse("git status 2>$null | Unknown-Command").unwrap();
+        assert_eq!(
+            resolve_pwsh_command_check(&other, |c, s| resolve_with(&rules, c, s)).state,
+            State::Ask
+        );
     }
 
     #[test]
