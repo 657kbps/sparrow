@@ -570,53 +570,90 @@ pub(crate) fn declarations() -> Vec<Value> {
     let specs = [
         (
             "spawn_agent",
-            "Start a subagent and immediately return its id (not a background-command id). Default to doing the work yourself; never use subagents when prohibited by the user. Use independent review, independent research/context isolation, or genuinely independent parallel execution only when their value exceeds handoff, validation, integration and rework costs. Large code searches, logs and independent diff reviews are strong candidates even without parallelism. Do not assume a worker is as capable as the parent; prefer bounded evidence gathering over high-risk implementation. Handle small local changes and known-cause fixes directly; no routine subagent review unless explicitly requested. Keep the main work with the parent. Optional task_id binds a pending agent_collab task: accepted dependencies are required, the brief/contract and bounded relevant context are delivered automatically, and agent_collab must be allowed in tools. Ownership metadata never grants write permissions. Uses the configured defaultSubagentModel or inherits the current model; a profile-specific model takes precedence. The default/general agent uses the thinking effort value (not a thinkingLevelMap label) in defaultSubagentModel's provider/model/thinkingLevel reference (off when omitted); custom profiles keep their own thinking/inheritance rules. Inherits instructions, cwd and permission policy, but not conversation history. Optional tools is a built-in tool allowlist (mcp also permits loaded MCP aliases); writable_paths limits built-in write/edit to the listed files or directory trees; mcp_servers limits MCP discovery and calls to listed server names. Omitted lists inherit; empty lists deny all. These restrictions never grant permissions and persist across prompt_agent. Writable paths are not a sandbox for shell or MCP side effects; exclude those tools for file-only work. Give a self-contained task with explicit least-privilege restrictions and disjoint file ownership; the parent owns synthesis, integration, conflict resolution and final validation. At most six agents; nesting is disabled. Use wait_agent for results rather than polling; continue useful independent work while it runs. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait_agent/view_agent returns a short preview and artifact paths. Use view_agent view=reply or transcript to page the complete content. Optional agent_type chooses a custom profile from ~/.config/sparrow/agents; general inherits the parent defaults.",
-            json!({"message":{"type":"string"},"agent_type":{"type":"string"},"task_id":{"type":"string"},
-                "tools":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
-                "writable_paths":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256},
-                "mcp_servers":{"type":"array","items":{"type":"string","minLength":1},"maxItems":256}}),
+            "Start a subagent and immediately return its id (not a background-command id). Default to doing the work yourself; never use subagents when prohibited by the user. Use independent review, independent research/context isolation, or genuinely independent parallel execution only when their value exceeds handoff, validation, integration and rework costs. Large code searches, logs and independent diff reviews are strong candidates even without parallelism. Do not assume a worker is as capable as the parent; prefer bounded evidence gathering over high-risk implementation. Handle small local changes and known-cause fixes directly; no routine subagent review unless explicitly requested. Keep the main work with the parent. The subagent inherits instructions, cwd and permission policy, but not conversation history. At most six agents; nesting is disabled. Use wait_agent for results rather than polling; continue useful independent work while it runs. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait_agent/view_agent returns a short preview and artifact paths; the parent owns synthesis, integration, conflict resolution and final validation.",
+            json!({
+                "message":{"type":"string","description":"Task instructions and relevant context for the subagent."},
+                "agent_type":{"type":"string","description":"Subagent specialization to use."},
+                "task_id":{"type":"string","description":"ID of the pending collaboration task to assign to the subagent."},
+                "tools":{"type":"array","items":{"type":"string","minLength":1,"description":"Tool name."},"maxItems":256,"description":"Tools the subagent may use. Omit to inherit; an empty list allows none."},
+                "writable_paths":{"type":"array","items":{"type":"string","minLength":1,"description":"File or directory path."},"maxItems":256,"description":"Files or directories the subagent may modify with file-writing tools. Omit for no extra restriction; an empty list allows none."},
+                "mcp_servers":{"type":"array","items":{"type":"string","minLength":1,"description":"MCP server name."},"maxItems":256,"description":"MCP servers the subagent may access. Omit to inherit; an empty list allows none."}
+            }),
             vec!["message"],
         ),
         (
             "prompt_agent",
-            "Continue the SAME subagent conversation with its existing history, including completed/failed/cancelled turns. Starts a new turn, not a new agent. Without interrupt, a running agent rejects input. interrupt=true cancels and awaits the current turn (including foreground tools) before appending your correction; completed work/files are not rolled back and detached shell jobs keep running. Prefer interruption for obsolete work, waiting when you need its result. Returns id and turn immediately.",
-            json!({"id":{"type":"string"},"message":{"type":"string"},"interrupt":{"type":"boolean","default":false}}),
+            "Continue the SAME subagent conversation with its existing history, including completed/failed/cancelled turns. Starts a new turn, not a new agent. Returns the subagent id and turn immediately; use wait_agent for completion.",
+            json!({
+                "id":{"type":"string","description":"ID of the subagent to continue."},
+                "message":{"type":"string","description":"Follow-up instructions for the subagent."},
+                "interrupt":{"type":"boolean","default":false,"description":"Cancel the running turn before sending the follow-up message."}
+            }),
             vec!["id", "message"],
         ),
         (
             "wait_agent",
-            "Wait only for subagent ids from spawn_agent, never background-command ids. By default wait without a deadline until a subagent finishes its entire current turn, including tools, final reply and cleanup; intermediate text, reasoning, tool results and progress notifications do not complete the wait. Wait for any (default) or all with mode=all. Returns compact previews, artifact paths, progress and tool-call counts, never full reports. until_done defaults to true; explicitly set until_done=false for a bounded wait using timeout_ms (default 10000, maximum 86400000). A bounded timeout returns timed_out=true and may include unfinished drafts; it does not mean the subagent finished. Publishes a status heartbeat each second to session observers, not intermediate tool results. Cancelling the wait does not cancel work. Optional collaboration_since explicitly opts in to returning early on parent-directed questions or blockers after that durable history cursor; coordination does not imply completion.",
-            json!({"collaboration_since":{"type":"integer","minimum":0},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":6},"timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":true}}),
+            "Wait only for subagents; use wait_background for background commands. Returns compact previews, artifact paths, progress and tool-call counts, never full reports. Publishes a status heartbeat each second to session observers, not intermediate tool results. Cancelling the wait does not cancel work, and coordination does not imply completion.",
+            json!({
+                "collaboration_since":{"type":"integer","minimum":0,"description":"History cursor after which relevant collaboration events may end the wait early."},
+                "ids":{"type":"array","items":{"type":"string","description":"Subagent ID returned by spawn_agent."},"minItems":1,"maxItems":6,"description":"IDs of the subagents to wait for."},
+                "timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000,"description":"Maximum wait in milliseconds when until_done is false."},
+                "mode":{"type":"string","enum":["any","all"],"default":"any","description":"Whether to wait for any or all selected subagents to finish."},
+                "until_done":{"type":"boolean","default":true,"description":"Wait without a timeout for the selected subagents to finish their current turns."}
+            }),
             vec!["ids"],
         ),
         (
             "close_agent",
-            "Close one or more subagents, await cleanup and release their slots. Select id or nonempty ids (maximum 64 unique ids), not both. All ids are checked before any agent is stopped; background-command and unknown ids are rejected. Batch cleanup continues if one agent reports an error. A single id returns its snapshot; ids returns an agents array in input order, with per-agent cleanup errors. Closed agents remain listed with status closed and a read-only transcript. Returns artifact paths. The archived conversation remains readable via view_agent id with view=reply/transcript; prompt_agent cannot restart a closed agent.",
-            json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64,"uniqueItems":true}}),
+            "Close one or more subagents, await cleanup and release their slots. All selected IDs are checked before any agent is stopped; background-command and unknown IDs are rejected. Closed agents remain listed with status closed and a read-only transcript; artifact paths are returned. The archived conversation remains readable via view_agent; prompt_agent cannot restart a closed agent.",
+            json!({
+                "id":{"type":"string","description":"ID of one subagent to close; use instead of ids."},
+                "ids":{"type":"array","items":{"type":"string","description":"Subagent ID to close."},"minItems":1,"maxItems":64,"uniqueItems":true,"description":"IDs of subagents to close together; use instead of id."}
+            }),
             vec![],
         ),
         (
             "view_agent",
-            "Immediately inspect subagents without waiting. {} lists only subagents, including closed agents; id selects one, ids selects several. Summary includes progress, previews and exported artifact paths, with at most 64 entries per response. For summary lists, offset counts entries (default 0); pass the returned top-level next_offset as offset to continue, null means end, and total_count is the full selection size. List offsets are not stable while agents are added. view=reply or transcript pages one subagent with zero-based Unicode-character offset and limit (default/max 4096); next_offset=null means end. Closed agents remain read-only, and archives are readable within the same parent session after resume. Background-command ids are rejected. No wait parameters are accepted; use wait_agent for completion.",
-            json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"view":{"type":"string","enum":["summary","reply","transcript"],"default":"summary"},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":4096}}),
+            "Immediately inspect subagents without waiting; background-command IDs are rejected. Includes closed agents, which remain read-only and are readable within the same parent session after resume. No wait parameters are accepted; use wait_agent for completion.",
+            json!({
+                "id":{"type":"string","description":"ID of one subagent to inspect; required for reply or transcript pages."},
+                "ids":{"type":"array","items":{"type":"string","description":"Subagent ID to summarize."},"minItems":1,"maxItems":64,"description":"IDs of subagents to summarize; use instead of id. Omit both to list all."},
+                "view":{"type":"string","enum":["summary","reply","transcript"],"default":"summary","description":"Content to inspect: status summary, latest reply, or full transcript."},
+                "offset":{"type":"integer","minimum":0,"default":0,"description":"Zero-based starting entry for summaries, or Unicode-character position for reply and transcript pages."},
+                "limit":{"type":"integer","minimum":1,"maximum":4096,"default":4096,"description":"Maximum Unicode characters to return per reply or transcript page."}
+            }),
             vec![],
         ),
         (
             "wait_background",
-            "Wait only for background commands started with a shell tool (bash or pwsh) background=true; subagent ids are rejected. Select id or nonempty ids; mode=any (default) returns when any selected command finishes, mode=all waits for all. timeout_ms defaults to 10000 (maximum 86400000); until_done=true waits without a deadline. Returns compact status/output previews and log paths, not paged output. Cancelling the wait leaves commands running. Publishes a state heartbeat every second, not intermediate model tool results. Continue independent work before waiting; use view_background for immediate status or paged output.",
-            json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000},"mode":{"type":"string","enum":["any","all"],"default":"any"},"until_done":{"type":"boolean","default":false}}),
+            "Wait only for background commands; subagent IDs are rejected. Returns compact status/output previews and log paths, not paged output. Cancelling the wait leaves commands running. Publishes a state heartbeat every second, not intermediate model tool results. Continue independent work before waiting; use view_background for immediate status or paged output.",
+            json!({
+                "id":{"type":"string","description":"ID of one background command to wait for; use instead of ids."},
+                "ids":{"type":"array","items":{"type":"string","description":"Background-command ID returned by a shell tool started with background=true."},"minItems":1,"maxItems":64,"description":"IDs of background commands to wait for; use instead of id."},
+                "timeout_ms":{"type":"integer","minimum":0,"maximum":86400000,"default":10000,"description":"Maximum wait in milliseconds when until_done is false."},
+                "mode":{"type":"string","enum":["any","all"],"default":"any","description":"Whether to wait for any or all selected commands to finish."},
+                "until_done":{"type":"boolean","default":false,"description":"Wait without a timeout for the selected commands to finish."}
+            }),
             vec![],
         ),
         (
             "view_background",
-            "Immediately inspect background commands without waiting; subagent ids are rejected. {} lists only background commands; id selects one, ids selects several. Summary lists return at most 64 entries, with offset counting entries and top-level next_offset (null at end) and total_count; pass next_offset as offset to continue. List offsets are not stable while commands are added or removed. view=output pages the retained output for one id with zero-based Unicode-character offset and limit (default/max 4096); next_offset=null means end. full_output_path names the complete private log when shell output was truncated. Output becomes available when execution finishes. No wait parameters are accepted; use wait_background for completion.",
-            json!({"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"view":{"type":"string","enum":["summary","output"],"default":"summary"},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":4096,"default":4096}}),
+            "Immediately inspect background commands without waiting; subagent IDs are rejected. Output becomes available when execution finishes. No wait parameters are accepted; use wait_background for completion.",
+            json!({
+                "id":{"type":"string","description":"ID of one background command to inspect; required for output pages."},
+                "ids":{"type":"array","items":{"type":"string","description":"Background-command ID returned when a shell tool ran with background=true."},"minItems":1,"maxItems":64,"description":"IDs of background commands to summarize; use instead of id. Omit both to list all."},
+                "view":{"type":"string","enum":["summary","output"],"default":"summary","description":"Content to inspect: status summary or retained command output."},
+                "offset":{"type":"integer","minimum":0,"default":0,"description":"Zero-based starting entry for summaries, or Unicode-character position for output pages."},
+                "limit":{"type":"integer","minimum":1,"maximum":4096,"default":4096,"description":"Maximum Unicode characters to return per output page."}
+            }),
             vec![],
         ),
         (
             "stop_background",
-            "Stop only a background command started with a shell tool (bash or pwsh) background=true, terminate its process group, await cleanup and remove it from the background list. Subagent ids are rejected; use close_agent for subagents.",
-            json!({"id":{"type":"string"}}),
+            "Stop a background command, terminate its process group, await cleanup and remove it from the background list. Subagent IDs are rejected; use close_agent for subagents.",
+            json!({
+                "id":{"type":"string","description":"ID of the background command to stop."}
+            }),
             vec!["id"],
         ),
     ];

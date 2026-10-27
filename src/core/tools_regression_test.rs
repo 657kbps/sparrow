@@ -285,6 +285,98 @@ async fn shell_retention_uses_small_byte_and_line_budgets_and_keeps_full_logs() 
 }
 
 #[test]
+fn all_builtin_tool_parameters_have_concise_generic_descriptions() {
+    fn check(schema: &Value, path: &str) {
+        if let Some(description) = schema.get("description").and_then(Value::as_str) {
+            assert!(
+                description.chars().count() <= 200,
+                "Parameter description is too long: {path}"
+            );
+            let normalized = description.to_lowercase();
+            for term in [
+                "sparrow",
+                "defaultsubagentmodel",
+                "thinkinglevelmap",
+                "linux",
+                "windows",
+                "powershell",
+                "pwsh",
+                "bash",
+            ] {
+                assert!(
+                    !normalized.contains(term),
+                    "Parameter description contains {term}: {path}"
+                );
+            }
+        }
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            for (name, parameter) in properties {
+                let path = format!("{path}.{name}");
+                assert!(
+                    parameter["description"]
+                        .as_str()
+                        .is_some_and(|description| !description.trim().is_empty()),
+                    "Missing parameter description: {path}"
+                );
+                check(parameter, &path);
+            }
+        }
+        for keyword in ["items", "additionalProperties", "$defs", "definitions"] {
+            if let Some(child) = schema.get(keyword) {
+                if matches!(keyword, "$defs" | "definitions") {
+                    if let Some(definitions) = child.as_object() {
+                        for (name, definition) in definitions {
+                            check(definition, &format!("{path}.{keyword}.{name}"));
+                        }
+                    }
+                } else {
+                    check(child, &format!("{path}.{keyword}"));
+                }
+            }
+        }
+        for keyword in ["oneOf", "anyOf", "allOf", "prefixItems"] {
+            if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+                for (index, branch) in branches.iter().enumerate() {
+                    check(branch, &format!("{path}.{keyword}[{index}]"));
+                }
+            }
+        }
+    }
+
+    let mut declarations = definitions();
+    // Web tools are conditional at runtime, but their schemas must always comply.
+    declarations.extend(crate::core::web::definitions());
+    for declaration in declarations {
+        jsonschema::validator_for(&declaration.parameters)
+            .unwrap_or_else(|error| panic!("Invalid schema for {}: {error}", declaration.name));
+        check(&declaration.parameters, &declaration.name);
+    }
+}
+
+#[test]
+fn file_shell_and_mcp_usage_is_described_on_parameters() {
+    let declarations = definitions();
+    let parameter_description = |tool: &str, parameter: &str| {
+        declarations
+            .iter()
+            .find(|declaration| declaration.name == tool)
+            .unwrap()
+            .parameters["properties"][parameter]["description"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(parameter_description("read", "offset").contains("1-based"));
+    assert!(parameter_description("edit", "edits").contains("Non-overlapping"));
+    assert!(parameter_description(SHELL_TOOL, "timeout").contains("seconds"));
+    assert_eq!(
+        parameter_description(SHELL_TOOL, "command"),
+        "Shell command or script to execute."
+    );
+    assert!(parameter_description(SHELL_TOOL, "background").contains("immediately"));
+    assert!(parameter_description("mcp", "describe").contains("server:tool"));
+}
+
+#[test]
 fn read_and_shell_descriptions_advertise_small_output_and_targeted_queries() {
     let definitions = definitions();
     for name in ["read", SHELL_TOOL] {

@@ -1,6 +1,14 @@
 use super::{Response, Service};
 use serde_json::{Value, json};
 
+// Keep the small-window compaction fixtures independent of tool documentation size.
+fn compaction_fixture_catalog_tokens() -> u64 {
+    (serde_json::to_vec(&super::tools::definitions())
+        .unwrap()
+        .len() as u64)
+        .div_ceil(4)
+}
+
 fn message_text(content: &Value) -> String {
     if let Some(text) = content.as_str() {
         return text.into();
@@ -815,7 +823,8 @@ async fn mock(
         // Automatic compaction now trusts server usage. Give the first turn a
         // realistic near-limit sample instead of relying on its JSON byte size
         // to override the mock's otherwise tiny 40-token total.
-        data["usage"] = json!({"prompt_tokens":9000,"completion_tokens":10,"total_tokens":9010});
+        let prompt_tokens = 9000 + compaction_fixture_catalog_tokens();
+        data["usage"] = json!({"prompt_tokens":prompt_tokens,"completion_tokens":10,"total_tokens":prompt_tokens + 10});
     }
     if state.mode == "missing-usage-after-compaction" && count == 2 && !summary {
         data.as_object_mut().unwrap().remove("usage");
@@ -919,7 +928,7 @@ async fn fixture_with_permission_timeout(
         .await
         .unwrap();
     tokio::fs::write(home.path().join(".config/sparrow/config.json"),serde_json::to_vec(&json!({"defaultModel":"test/model/off","permission":permission,"permissionTimeoutMs":timeout_ms,"compaction":{"reserveTokens":1024,"keepRecentTokens":512,"summaryMaxTokens":819}})).unwrap()).await.unwrap();
-    tokio::fs::write(home.path().join(".config/sparrow/models.json"),serde_json::to_vec(&json!({"providers":{"test":{"api":"openai-completions","baseUrl":url,"models":[{"id":"model","name":"Mock","reasoning":true,"contextWindow":if matches!(mode, "compaction" | "compaction-slow-next") { 15000 } else { 100000 },"maxTokens":4096}]}}})).unwrap()).await.unwrap();
+    tokio::fs::write(home.path().join(".config/sparrow/models.json"),serde_json::to_vec(&json!({"providers":{"test":{"api":"openai-completions","baseUrl":url,"models":[{"id":"model","name":"Mock","reasoning":true,"contextWindow":if matches!(mode, "compaction" | "compaction-slow-next") { 15000 + compaction_fixture_catalog_tokens() } else { 100000 },"maxTokens":4096}]}}})).unwrap()).await.unwrap();
     let service = Service::new(home.path().into(), home.path().into()).unwrap();
     initialize(&service).await;
     (home, service, mock_state, server)
@@ -1836,7 +1845,10 @@ async fn automatic_compaction_shows_unknown_while_the_next_request_is_pending_or
     let (_home, service, mock, server) =
         fixture("compaction-slow-next", json!({"*":"allow"})).await;
     prompt_and_wait(&service, &"a".repeat(9000)).await;
-    assert_eq!(state(&service).await.context_tokens, Some(9010));
+    assert_eq!(
+        state(&service).await.context_tokens,
+        Some(9010 + compaction_fixture_catalog_tokens())
+    );
     service
         .call("agent.prompt", json!({"text":"b".repeat(22000)}))
         .await

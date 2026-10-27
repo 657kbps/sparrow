@@ -725,9 +725,12 @@ fn wait_background_and_wait_agent_schema_defaults_and_validation() {
     let ag_props = &ag_decl["function"]["parameters"]["properties"];
     assert_eq!(ag_props["timeout_ms"]["default"], 10_000);
     assert_eq!(ag_props["until_done"]["default"], true);
-    assert!(ag_decl["function"]["description"].as_str().unwrap().contains(
-        "intermediate text, reasoning, tool results and progress notifications do not complete the wait"
-    ));
+    assert!(
+        ag_props["until_done"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Wait without a timeout")
+    );
     assert!(ag_props.get("view").is_none());
     assert!(ag_props.get("wait_ms").is_none());
     let ag_defaults: WaitArgs = serde_json::from_value(json!({"ids":[id]})).unwrap();

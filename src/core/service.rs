@@ -1232,8 +1232,12 @@ fn available_tools(
             .map(|agent| format!("{}: {}", agent.name, agent.description))
             .collect::<Vec<_>>()
             .join("; ");
-        tool.description
-            .push_str(&format!(" Available custom agent types: {catalog}."));
+        let description = tool.parameters["properties"]["agent_type"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        tool.parameters["properties"]["agent_type"]["description"] = json!(format!(
+            "{description} Available custom agent types: {catalog}."
+        ));
         tool.parameters["properties"]["agent_type"]["enum"] = json!(
             std::iter::once("general")
                 .chain(agents.iter().map(|agent| agent.name.as_str()))

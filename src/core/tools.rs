@@ -129,17 +129,38 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
     DEFINITIONS.clone()
 }
 pub fn declarations() -> Value {
-    let shell_description = if cfg!(windows) {
-        "Run PowerShell (pwsh.exe) in the project directory, without profiles or interactive prompts. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Set background=true to return a background id immediately; use wait_background, view_background, and stop_background to manage it. Cancellation stops the shell. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit."
-    } else {
-        "Run bash in the project directory. Default timeout is 60 seconds; override with timeout in seconds. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation terminates the process group. Set background=true to return a background id immediately; use wait_background with id to wait for completion, view_background for immediate status or paged results, and stop_background to stop it. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit."
-    };
+    let shell_description = "Run shell commands in the project directory. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command. Use wait_background, view_background, and stop_background to manage background jobs. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.";
     let mut declarations = json!([
-        {"type":"function","function":{"name":"read","description":"Read text (first 500 lines/16 KiB) or an image. Prefer a focused range using offset (1-based) and limit; continue from the returned offset for large files.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically. Use a single edits array for multiple changes.","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":SHELL_TOOL,"description":shell_description,"parameters":{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean","default":false},"timeout":{"type":"number","exclusiveMinimum":0,"default":60}},"required":["command"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"mcp","description":"MCP gateway: {} status; {server} lists tools; {connect} connects; {search,server?} searches; {describe,server?} shows schema; {tool,server?,args} calls. Search, list and describe load selected schemas as directly callable model tools. Qualified gateway names are server:tool; search results also include modelName aliases. Do not automatically retry failed calls.","parameters":{"type":"object","properties":{"server":{"type":"string"},"connect":{"type":"string"},"search":{"type":"string"},"describe":{"type":"string"},"tool":{"type":"string"},"args":{"type":"object"},"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}}}
+        {"type":"function","function":{"name":"read","description":"Read text (first 500 lines/16 KiB) or an image. Prefer focused ranges for large files.","parameters":{"type":"object","properties":{
+            "path":{"type":"string","description":"Path of the file to read."},
+            "offset":{"type":"integer","minimum":1,"description":"First text line to read (1-based)."},
+            "limit":{"type":"integer","minimum":1,"description":"Maximum number of text lines to read."}
+        },"required":["path"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions.","parameters":{"type":"object","properties":{
+            "path":{"type":"string","description":"Path of the file to create or replace."},
+            "content":{"type":"string","description":"Complete file contents to write."}
+        },"required":["path","content"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically.","parameters":{"type":"object","properties":{
+            "path":{"type":"string","description":"Path of the file to edit."},
+            "edits":{"type":"array","description":"Non-overlapping text replacements to apply to the original file.","items":{"type":"object","properties":{
+                "oldText":{"type":"string","description":"Text to match exactly once in the original file."},
+                "newText":{"type":"string","description":"Replacement text; an empty string deletes the matched text."}
+            },"required":["oldText","newText"],"additionalProperties":false}}
+        },"required":["path","edits"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":SHELL_TOOL,"description":shell_description,"parameters":{"type":"object","properties":{
+            "command":{"type":"string","description":"Shell command or script to execute."},
+            "background":{"type":"boolean","default":false,"description":"Run in the background and return a job ID immediately."},
+            "timeout":{"type":"number","exclusiveMinimum":0,"default":60,"description":"Maximum execution time in seconds."}
+        },"required":["command"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"mcp","description":"Discover and call configured MCP tools; an empty request returns connection status. Choose at most one action: connect, search, describe, or tool. Search, list and describe load selected schemas as directly callable model tools. Do not automatically retry failed calls.","parameters":{"type":"object","properties":{
+            "server":{"type":"string","description":"Server name to scope discovery or tool lookup. Used alone, lists that server's tools."},
+            "connect":{"type":"string","description":"Name of the server to connect to."},
+            "search":{"type":"string","description":"Text to search for in tool names and descriptions."},
+            "describe":{"type":"string","description":"Name of the tool whose schema to load, optionally qualified as server:tool."},
+            "tool":{"type":"string","description":"Name of the tool to call, optionally qualified as server:tool."},
+            "args":{"type":"object","description":"Arguments to pass to the selected tool."},
+            "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum number of tools to return when listing or searching."}
+        },"additionalProperties":false}}}
     ]);
     declarations
         .as_array_mut()

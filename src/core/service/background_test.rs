@@ -1747,7 +1747,13 @@ async fn custom_profiles_select_models_thinking_and_prompts_without_changing_par
             .iter()
             .find(|tool| tool.name == "spawn_agent")
             .unwrap();
-        assert!(spawn.description.contains("audit: Review code"));
+        assert!(
+            spawn.parameters["properties"]["agent_type"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("audit: Review code")
+        );
+        assert!(!spawn.description.contains("audit: Review code"));
         assert!(
             spawn
                 .description
