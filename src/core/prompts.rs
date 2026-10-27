@@ -17,6 +17,7 @@ pub struct PromptTemplate {
 /// Commands implemented by the application itself; templates may not shadow them.
 pub(crate) const RESERVED_COMMANDS: &[&str] = &[
     "/compact",
+    "/copy",
     "/help",
     "/login",
     "/mcp",

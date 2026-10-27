@@ -991,6 +991,7 @@ Type `/` in the input box to open the command menu:
 | `/login`     | Sign in to an OpenAI Codex subscription |
 | `/rewind`    | Rewind the conversation to an earlier message |
 | `/compact`   | Compact the current conversation     |
+| `/copy`      | Copy the last completed agent reply  |
 | `/new`       | Start a new session                  |
 | `/resume`    | Resume a previous session            |
 | `/reload`    | Reload configuration, prompts and model catalog |
@@ -998,6 +999,12 @@ Type `/` in the input box to open the command menu:
 | `/worktree`  | Run changes in an isolated worktree  |
 | `/custom`    | User-defined prompt template command |
 | `/skill:name` | Load a skill's instructions, with arguments appended as a request |
+
+`/copy` copies the final reply from the most recent successfully completed task
+in the current conversation, preserving its original Markdown. Thinking, tool
+output and unfinished replies are excluded. While a new task is running, it
+copies the previous completed reply. Clipboard access uses the terminal's OSC 52
+support, like selection copying.
 
 ## Skills
 

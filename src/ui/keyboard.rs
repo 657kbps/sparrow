@@ -353,6 +353,8 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
             app.slash = super::slash::Menu::default();
             app.mention = super::mention::Menu::default();
         }
+    } else if action == Some(SlashAction::Copy) {
+        app.request_output_copy();
     } else if action == Some(SlashAction::New) {
         app.request_session(commands, Command::NewSession);
     } else if (app.busy() || !app.queue.messages.is_empty())

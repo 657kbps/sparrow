@@ -644,6 +644,21 @@ impl App {
         }
     }
 
+    pub(super) fn request_output_copy(&mut self) {
+        if let Some(text) =
+            super::clipboard::last_completed_output(&self.conversation_state().items)
+        {
+            self.clipboard = Some(text);
+            // As with copying input, consume the command only after a successful write.
+            self.clipboard_copy_pending = true;
+        } else {
+            self.show_notice(
+                "No completed agent output to copy",
+                std::time::Instant::now(),
+            );
+        }
+    }
+
     pub(super) fn finish_clipboard_copy(&mut self, result: std::io::Result<()>) {
         match result {
             Ok(()) => self.copied(std::time::Instant::now()),

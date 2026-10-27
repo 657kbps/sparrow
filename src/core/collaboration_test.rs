@@ -115,7 +115,7 @@ async fn review_notice_is_bounded_trusted_state_and_clears_after_acceptance() {
     .unwrap();
     let notice = hub.review_notice(&cwd).await.unwrap().unwrap();
     assert!(notice.contains(&format!("Notice: Task {id} was submitted with evidence")));
-    assert!(notice.contains("Do not auto-accept"));
+    assert!(notice.contains("Do not accept based only on a submission or worker exit."));
     assert!(!notice.contains("UNTRUSTED_"));
     assert!(notice.len() < 4096);
     assert!(

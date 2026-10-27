@@ -16,6 +16,7 @@ pub(super) enum Action {
     Worktree,
     New,
     Compact,
+    Copy,
     Reload,
     Rewind,
     Mcp,
@@ -71,6 +72,12 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
         description: "Summarize earlier context",
         shortcut: None,
         action: Action::Compact,
+    },
+    SlashCommand {
+        name: "/copy",
+        description: "Copy the last completed agent reply",
+        shortcut: None,
+        action: Action::Copy,
     },
     SlashCommand {
         name: "/reload",

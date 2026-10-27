@@ -53,14 +53,7 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
     let mut terminal = draw(&mut app);
     let text = screen(&terminal);
     for name in [
-        "/new",
-        "/compact",
-        "/reload",
-        "/mcp",
-        "/resume",
-        "/rewind",
-        "/help",
-        "/worktree",
+        "/new", "/compact", "/copy", "/reload", "/mcp", "/resume", "/rewind", "/help",
     ] {
         assert!(text.contains(name));
     }
@@ -74,16 +67,8 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
     assert_eq!(
         names,
         [
-            "/compact",
-            "/help",
-            "/login",
-            "/mcp",
-            "/new",
-            "/reload",
-            "/resume",
-            "/rewind",
-            "/tasks",
-            "/worktree"
+            "/compact", "/copy", "/help", "/login", "/mcp", "/new", "/reload", "/resume",
+            "/rewind", "/tasks"
         ]
     );
     let menu_row = text.lines().position(|line| line.contains("/new")).unwrap();
@@ -170,11 +155,12 @@ fn paging_moves_the_selection_and_spares_the_message_list() {
     app.state.items = vec![long_message()];
     app.editor.insert_str("/");
     draw(&mut app);
-    // Seven commands fit one page: the flip parks the selection on the last row.
+    // Ten commands fit; the last page moves the viewport one row, preserving
+    // the selection's screen row instead of jumping to the last command.
     press(&mut app, &tx, KeyCode::PageDown);
     assert_eq!(app.scroll_from_bottom, 0);
     press(&mut app, &tx, KeyCode::Tab);
-    assert_eq!(app.editor.lines(), &["/worktree"]);
+    assert_eq!(app.editor.lines(), &["/copy"]);
     assert!(rx.try_recv().is_err());
     // Without a candidate menu the keys scroll the message list again.
     press(&mut app, &tx, KeyCode::PageUp);
@@ -330,14 +316,17 @@ fn menu_has_no_hint_footer_and_selection_uses_adaptive_highlight() {
         assert!(!text.contains("Enter run"));
         assert!(!text.contains("Esc close"));
         let menu = app.slash.area(ratatui::layout::Rect::new(0, 0, 80, 18));
-        assert_eq!(menu.height, 1 + super::slash::COMMANDS.len() as u16); // A half-block edge and commands, no footer.
+        let rows = super::slash::COMMANDS
+            .len()
+            .min(super::candidate_menu::MAX_ROWS) as u16;
+        assert_eq!(menu.height, 1 + rows); // A half-block edge and visible commands, no footer.
         assert_eq!(menu.bottom(), app.message_area.bottom());
-        assert!(text.lines().nth(17).unwrap().contains("/worktree"));
+        assert!(text.lines().nth(17).unwrap().trim_start().starts_with('/'));
         let buffer = terminal.backend().buffer();
-        for index in 0..super::slash::COMMANDS.len() as u16 {
+        for index in 0..rows {
             for x in 0..80 {
                 let cell = &buffer[(x, menu.y + 1 + index)];
-                if index == selected {
+                if index == selected.min(rows - 1) {
                     let style = super::theme::Theme::selected();
                     assert_eq!(cell.bg, style.bg.unwrap());
                     assert_eq!(cell.fg, style.fg.unwrap());
@@ -790,6 +779,8 @@ fn lookalike_names_and_template_arguments_still_submit_the_full_text() {
         "/helper",
         "/compactor",
         "/compact-notes",
+        "/copycat",
+        "/Copy",
         "/reload_files now",
         "/newer",
     ] {
@@ -972,6 +963,86 @@ fn skill_commands_join_the_menu_and_complete_like_builtins() {
 }
 
 #[test]
+fn copy_command_uses_clipboard_without_sending_or_changing_history() {
+    for command in ["/copy", "  /copy now", "/cop"] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.state.items = serde_json::from_value(serde_json::json!([
+            {"kind": "user", "text": "task"},
+            {"kind": "assistant", "text": "**完成**\n\n```rust\nfn main() {}\n```\n"},
+            {"kind": "notice", "text": "Worked for", "status": "worked"}
+        ]))
+        .unwrap();
+        let original = app.state.items.clone();
+        app.editor.insert_str(command);
+        press(&mut app, &tx, KeyCode::Enter);
+        assert_eq!(app.clipboard.as_deref(), Some(original[1].text.as_str()));
+        assert!(app.input_pending());
+        assert!(!app.pending_prompt);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.state.items, original);
+        assert_eq!(
+            app.editor.expanded_text(),
+            if command == "/cop" { "/copy" } else { command }
+        );
+        app.finish_clipboard_copy(Ok(()));
+        assert_eq!(app.editor.lines(), &[""]);
+        assert!(!app.input_pending());
+        assert_eq!(app.notice(std::time::Instant::now()), Some("Copied"));
+    }
+}
+
+#[test]
+fn copy_while_busy_uses_previous_completed_reply_and_preserves_failed_command() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.busy = true;
+    app.state.items = serde_json::from_value(serde_json::json!([
+        {"kind": "user", "text": "first task"},
+        {"kind": "assistant", "text": "finished reply"},
+        {"kind": "notice", "text": "Worked for", "status": "worked"},
+        {"kind": "user", "text": "next task"},
+        {"kind": "assistant", "text": "streaming reply"}
+    ]))
+    .unwrap();
+    app.editor.insert_str("/copy");
+    press(&mut app, &tx, KeyCode::Enter);
+    assert_eq!(app.clipboard.take().as_deref(), Some("finished reply"));
+    assert!(app.queue.messages.is_empty());
+    assert!(rx.try_recv().is_err());
+    app.finish_clipboard_copy(Err(std::io::Error::other("clipboard unavailable")));
+    assert_eq!(app.editor.lines(), &["/copy"]);
+    assert!(!app.input_pending());
+    assert!(
+        app.diagnostics
+            .last()
+            .unwrap()
+            .item
+            .text
+            .contains("clipboard unavailable")
+    );
+    press(&mut app, &tx, KeyCode::Enter);
+    assert_eq!(app.clipboard.as_deref(), Some("finished reply"));
+    app.finish_clipboard_copy(Ok(()));
+    assert_eq!(app.editor.lines(), &[""]);
+}
+
+#[test]
+fn copy_without_a_completed_reply_shows_notice_instead_of_submitting() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.editor.insert_str("/copy");
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(app.clipboard.is_none());
+    assert!(!app.input_pending());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        app.notice(std::time::Instant::now()),
+        Some("No completed agent output to copy")
+    );
+}
+
+#[test]
 fn prompt_templates_cannot_shadow_builtin_commands() {
     let builtins: HashSet<&str> = super::slash::COMMANDS
         .iter()
@@ -1006,7 +1077,7 @@ fn descriptions_share_one_column_even_when_template_names_are_long() {
     };
     let shared = column("/code-review", "[focus] Review code changes");
     assert_eq!(column("/compact", "Summarize earlier context"), shared);
-    assert_eq!(column("/tasks", "Inspect subagents"), shared);
+    assert_eq!(column("/reload", "Reload configuration"), shared);
     // Argument hints lead the description in the same shared column.
     let row = text
         .lines()
@@ -1038,7 +1109,7 @@ fn long_command_names_truncate_with_an_ellipsis_at_half_the_terminal() {
         .unwrap();
     let text = screen(&terminal);
     assert!(text.contains("/code-rev…"), "{text}");
-    assert!(text.contains("/tasks "), "{text}");
+    assert!(text.contains("/resume "), "{text}");
 }
 
 #[test]
