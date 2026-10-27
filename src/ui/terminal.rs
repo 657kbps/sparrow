@@ -11,8 +11,8 @@ use crossterm::event::{
 use crossterm::{
     SynchronizedUpdate,
     event::{
-        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture, EventStream,
+        DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
+        EnableMouseCapture, EventStream,
     },
     execute,
     terminal::EndSynchronizedUpdate,
@@ -66,10 +66,10 @@ impl TerminalGuard {
         if std::mem::take(&mut self.keyboard_enhanced) {
             let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         }
+        let _ = super::disable_bracketed_paste(&mut std::io::stdout());
         let _ = execute!(
             std::io::stdout(),
             EndSynchronizedUpdate,
-            DisableBracketedPaste,
             DisableFocusChange,
             DisableMouseCapture,
             crossterm::cursor::Show
@@ -281,7 +281,8 @@ async fn run_terminal(
     // One input owner at a time. On Unix the response adapter stays alive
     // across SSH delays and suspend/resume. Windows probes VT defaults during
     // initialize(), before EventStream exists, and replays non-response input
-    // before handing ownership to the normal native console event reader.
+    // before handing ownership to the VT-aware Windows console event reader.
+    // EnableBracketedPaste owns VT input mode while that reader is active.
     let mut colors = super::theme::ColorProbe::default();
     let mut responses = ColorResponses::new(
         std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some(),

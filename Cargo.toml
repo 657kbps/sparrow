@@ -73,3 +73,6 @@ lto = "thin"
 # See vendor/tui-markdown/PATCHES.md.
 [patch.crates-io]
 tui-markdown = { path = "vendor/tui-markdown" }
+# Windows VT input + bracketed paste (upstream PR #1030). Pin this revision
+# until a crates.io release includes it; see docs/windows-input.md.
+crossterm = { git = "https://github.com/crossterm-rs/crossterm", rev = "94ed7154e35d24a2f643c61760e1eb05b8ca9e63" }

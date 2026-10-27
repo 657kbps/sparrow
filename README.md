@@ -1294,6 +1294,9 @@ script. Exact config/session approvals still respect detected denials; changing
 the script requires a new approval. Automatically allowing these constructs
 would require extending the analyzer, not merely broadening the default rules.
 
+For native Windows terminal input and multiline paste support, see
+[Windows terminal input](docs/windows-input.md).
+
 ## Permission System
 
 The `permission` field in `config.json` controls tool-call permissions with fine-grained, glob-based rules:

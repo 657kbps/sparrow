@@ -10,9 +10,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use crossterm::{
     event::{
-        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseEventKind,
+        DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
+        EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -38,9 +37,9 @@ struct Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         if self.screen {
+            let _ = crate::ui::disable_bracketed_paste(&mut std::io::stdout());
             let _ = execute!(
                 std::io::stdout(),
-                DisableBracketedPaste,
                 DisableFocusChange,
                 DisableMouseCapture,
                 LeaveAlternateScreen,

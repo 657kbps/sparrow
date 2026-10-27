@@ -77,6 +77,7 @@ mod terminal;
 mod terminal_integration;
 #[cfg(test)]
 mod terminal_integration_test;
+mod terminal_modes;
 mod terminal_responses;
 #[cfg(test)]
 mod terminal_test;
@@ -96,3 +97,4 @@ pub(crate) use app::{App, Screen};
 pub(crate) use commands::{Action, Command, Update};
 pub(crate) use paste::{CLIPBOARD_HELPER_ARG, run_clipboard_helper};
 pub(crate) use terminal::run;
+pub(crate) use terminal_modes::disable_bracketed_paste;

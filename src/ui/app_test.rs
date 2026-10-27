@@ -341,6 +341,32 @@ fn the_redraw_tick_rotates_a_working_status_that_outlived_its_maximum() {
     assert_ne!(app.working.label(0), label);
 }
 
+#[cfg(windows)]
+#[path = "terminal_windows_input_test.rs"]
+mod windows_input;
+
+#[test]
+fn multiline_paste_never_submits_until_a_separate_enter() {
+    for pasted in [
+        "first\r\n第二行😀\rthird\n",
+        "\nfirst\nsecond\n",
+        "literal\r\n/new\r\n/cancel\r\nlast\r\n",
+    ] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = App::new(state());
+        let expected = super::paste::normalize_newlines(pasted);
+        app.handle(Event::Paste(pasted.into()), &tx);
+        assert!(
+            rx.try_recv().is_err(),
+            "Paste must not execute input: {pasted:?}"
+        );
+        assert_eq!(app.editor.lines().join("\n"), expected);
+        app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(text) if text == expected));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 #[test]
 fn submits_once_preserves_failed_drafts_and_clears_acknowledged_input() {
     let (tx, mut rx) = mpsc::channel(8);
