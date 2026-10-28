@@ -52,8 +52,7 @@ async fn batch_close_preserves_order_statuses_archives_and_drains_detached_work(
     } else {
         "sleep 30"
     };
-    child
-        .background_bash(json!({"command":command}), home.path())
+    start_background(child, json!({"command":command}), home.path())
         .await
         .unwrap();
 
@@ -106,8 +105,7 @@ async fn batch_close_rejects_unknown_or_shell_ids_before_stopping_any_agent() {
     let (home, service, _requests, server) = fixture(json!({"*":"allow"})).await;
     let id = spawn_and_wait(&service, json!({"message":"answer"})).await;
     let command = if cfg!(windows) { "$true" } else { "true" };
-    let shell = service
-        .background_bash(json!({"command":command}), home.path())
+    let shell = start_background(&service, json!({"command":command}), home.path())
         .await
         .unwrap();
     let shell_id = json(&shell.text)["id"].as_str().unwrap().to_owned();

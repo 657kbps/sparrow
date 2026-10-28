@@ -273,6 +273,7 @@ impl Service {
                 .clone()
                 .or_else(|| active.directory_error.clone())
                 .or(collaboration_error),
+            full_access: active.permissions.sandbox.full_access(),
             permission_request: active
                 .permissions
                 .pending
@@ -409,6 +410,7 @@ impl Service {
             Operation::ResumeSession(id) => self.replace(Some(&id)).await?,
             Operation::CycleModel => self.cycle_model().await?,
             Operation::CycleThinking => self.cycle_thinking().await?,
+            Operation::ToggleFullAccess => self.toggle_full_access().await?,
             Operation::RespondPermission {
                 id,
                 decision,
@@ -474,6 +476,7 @@ impl Service {
             store.collaboration_path(&session.id),
             session.id.clone(),
         );
+        let permissions = PermissionState::new(Path::new(&session.cwd))?;
         let mut data = self.shared.data.lock().await;
         *data = Some(Active {
             config,
@@ -489,7 +492,7 @@ impl Service {
             busy: false,
             error: None,
             retry_notices: Vec::new(),
-            permissions: PermissionState::default(),
+            permissions,
             cancel: CancellationToken::new(),
             job: None,
             job_done: watch::channel(true).1,
@@ -961,6 +964,7 @@ impl Service {
         if id.is_some() {
             active.store.save(&next).await?;
         }
+        let permissions = PermissionState::new(Path::new(&next.cwd))?;
         active.mcp.close().await;
         active.mcp = manager;
         active.collaboration.close().await;
@@ -973,7 +977,7 @@ impl Service {
         active.prompts = prompts;
         active.skills = skills;
         active.selection = selection;
-        active.permissions.rules.clear();
+        active.permissions = permissions;
         active.error = None;
         active.directory_error = directory_error;
         active.permissions.pending = None;
@@ -1092,7 +1096,6 @@ impl Service {
         active.skills = skills;
         active.selection = selection;
         active.mcp = manager;
-        active.permissions.rules.clear();
         // A newly enabled auxiliary model can title a session whose first user message is already saved.
         self.schedule_title(active).await;
         self.settings_changed();
@@ -1480,7 +1483,6 @@ mod worker_tests {
             let (config, manager, model) = {
                 let mut data = service.shared.data.lock().await;
                 let active = data.as_mut().unwrap();
-                active.config.permission = json!({"*":"allow"});
                 active.config.search = enabled.then(|| super::super::config::SearchConfig {
                     base_url: endpoint.clone(),
                     api_key: None,
@@ -1512,34 +1514,6 @@ mod worker_tests {
         }
         service.close().await.unwrap();
         server.abort();
-    }
-
-    #[test]
-    fn web_tools_use_normal_permission_rules() {
-        let home = tempfile::tempdir().unwrap();
-        let policy = crate::core::permissions::Policy::new(
-            &json!({"*":"ask", "web_search":"allow", "web_fetch":"deny"}),
-            home.path(),
-            home.path(),
-            vec![],
-        )
-        .unwrap();
-        for (name, args, expected) in [
-            (
-                "web_search",
-                json!({"query":"Rust"}),
-                crate::core::permissions::State::Allow,
-            ),
-            (
-                "web_fetch",
-                json!({"url":"https://example.com"}),
-                crate::core::permissions::State::Deny,
-            ),
-        ] {
-            let gates = policy.gates(name, &args).unwrap();
-            assert_eq!(gates.len(), 1);
-            assert_eq!(gates[0].state, expected);
-        }
     }
 
     #[tokio::test]

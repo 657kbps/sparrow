@@ -12,9 +12,7 @@ fn state(id: Option<&str>) -> AgentState {
         "modelName": "ModelHidden", "thinkingLevel": "off", "contextWindow": 100,
         "contextTokens": 0, "error": null,
         "permissionRequest": id.map(|id| json!({
-            "id": id, "tool": "bash", "input": "{\"command\": \"git commit -m test\"}",
-            "rules": ["bash: git commit *"], "command": "git commit -m test",
-            "fullCommand": "git add file && git commit -m test"
+            "id": id, "tool": "bash", "input": "{\"command\": \"git commit -m test\"}"
         }))
     }))
     .unwrap()
@@ -175,136 +173,44 @@ fn warning_text(buffer: &Buffer, label: &str) -> String {
 }
 
 #[test]
-fn command_highlighting_marks_rule_literals_and_only_the_matching_shell_node() {
+fn approval_shows_the_operation_input_and_optional_justification_without_rule_fragments() {
     let mut app = App::new(state(Some("one")));
     let request = app.state.permission_request.as_mut().unwrap();
-    request.command = Some("git commit -m 'test'".into());
-    request.full_command = Some("echo \"git commit -m 'test'\" && git commit -m 'test'".into());
-    let (buffer, _) = draw(&mut app, 140, 40);
-    assert_eq!(warning_text(&buffer, "command      :"), "git commit");
-    assert_eq!(warning_text(&buffer, "full command :"), "git commit");
-    assert_eq!(warning_text(&buffer, "rule         :"), "git commit *");
-    let y = (0..40)
-        .find(|&y| row(&buffer, y).contains("command      :"))
-        .unwrap();
-    let x = row(&buffer, y).find("test").unwrap() as u16;
-    assert_eq!(buffer[(x, y)].fg, Theme::syntax(2).fg.unwrap());
-}
-
-#[test]
-fn pwsh_permission_extracts_command_and_highlights_rules_without_tree_sitter() {
-    let mut app = App::new(state(None));
-    app.state.permission_request = Some(
-        serde_json::from_value(json!({
-            "id": "pwsh-1",
-            "tool": "pwsh",
-            "input": "{\"command\": \"Get-ChildItem -Recurse\"}",
-            "rules": ["pwsh: Get-ChildItem *"],
-            "command": "Get-ChildItem -Recurse",
-            "fullCommand": "Get-ChildItem -Recurse"
-        }))
-        .unwrap(),
+    request.agent_id = Some("worker-1".into());
+    request.justification = Some("Writes outside the workspace".into());
+    let (buffer, _) = draw(&mut app, 100, 40);
+    let output = text(&buffer);
+    assert!(output.contains("tool         : bash"));
+    assert!(output.contains("subagent     : worker-1"));
+    assert!(output.contains("input        : {\"command\": \"git commit -m test\"}"));
+    assert!(output.contains("justification: Writes outside the workspace"));
+    assert_eq!(
+        warning_text(&buffer, "justification:"),
+        "Writes outside the workspace"
     );
-    let (buffer, _) = draw(&mut app, 140, 40);
-    assert_eq!(warning_text(&buffer, "command      :"), "Get-ChildItem");
-    assert_eq!(warning_text(&buffer, "full command :"), "Get-ChildItem");
-    assert_eq!(warning_text(&buffer, "rule         :"), "Get-ChildItem *");
-    let full_text = text(&buffer);
-    assert!(full_text.contains("tool         : pwsh"));
-    assert!(full_text.contains("Yes, allow pwsh \"Get-ChildItem *\" for this session"));
-
-    // Also test extraction fallback from raw JSON input when command/fullCommand are absent
-    let mut app2 = App::new(state(None));
-    app2.state.permission_request = Some(
-        serde_json::from_value(json!({
-            "id": "pwsh-2",
-            "tool": "pwsh",
-            "input": "{\"command\": \"Get-Service\"}",
-            "rules": ["pwsh: Get-Service"]
-        }))
-        .unwrap(),
-    );
-    let (buffer2, _) = draw(&mut app2, 140, 40);
-    assert_eq!(warning_text(&buffer2, "command      :"), "Get-Service");
-    assert_eq!(warning_text(&buffer2, "full command :"), "Get-Service");
-    assert!(text(&buffer2).contains("command      : Get-Service"));
-}
-
-#[test]
-fn rule_highlighting_handles_wildcards_exact_matches_multiple_rules_and_other_surfaces() {
-    for (rules, command, expected) in [
-        (vec!["bash: git commit *"], "git commit", "git commit"),
-        (vec!["bash: git ?ommit *"], "git commit -m test", "gitommit"),
-        (
-            vec!["bash: * --force *"],
-            "git push --force origin",
-            "--force",
-        ),
-        (
-            vec!["bash: git commit", "bash: * commit"],
-            "git commit",
-            "git commit",
-        ),
-        (vec!["bash: *"], "git commit -m test", "git commit -m test"),
-        (vec!["bash"], "git commit -m test", "git commit -m test"),
-        (vec!["*"], "git commit -m test", "git commit -m test"),
-        (vec!["external_read: *"], "git commit -m test", ""),
-        (vec!["bash: rm *"], "git commit -m test", ""),
-        (vec!["bash: ?"], "git commit -m test", ""),
-        (vec!["bash: echo 你好*"], "echo 你好世界", "echo 你好"),
-        (
-            vec!["pwsh: Get-Process *"],
-            "Get-Process -Name sparrow",
-            "Get-Process",
-        ),
-        (vec!["pwsh: *"], "Get-Service", "Get-Service"),
-        (vec!["pwsh"], "Get-Service", "Get-Service"),
-    ] {
-        let mut app = App::new(state(Some("one")));
-        let request = app.state.permission_request.as_mut().unwrap();
-        if rules[0].starts_with("pwsh") {
-            request.tool = "pwsh".into();
-        }
-        request.rules = rules.iter().map(|rule| (*rule).to_owned()).collect();
-        request.command = Some(command.into());
-        request.full_command = Some(command.into());
-        let (buffer, _) = draw(&mut app, 140, 40);
-        assert_eq!(
-            warning_text(&buffer, "command      :"),
-            expected,
-            "{rules:?}"
-        );
-        assert_eq!(
-            warning_text(&buffer, "full command :"),
-            expected,
-            "{rules:?}"
-        );
+    for obsolete in ["rule", "surface", "command      :", "full command"] {
+        assert!(!output.contains(obsolete), "unexpected {obsolete}");
     }
 }
 
 #[test]
-fn command_highlighting_sanitizes_controls_and_preserves_multiline_byte_offsets() {
+fn approval_sanitizes_operation_input_and_justification_and_omits_absent_justification() {
     let mut app = App::new(state(Some("one")));
     let request = app.state.permission_request.as_mut().unwrap();
-    request.command = Some("git\tcommit -m test".into());
-    request.full_command = Some("echo '\u{1b}[31m你好\u{1b}[0m'\ngit\tcommit -m test".into());
-    request.rules = vec!["bash: git?commit *".into()];
-    let (buffer, _) = draw(&mut app, 140, 40);
+    request.tool = "mcp".into();
+    request.input = "\u{1b}[31mremote:read\u{1b}[0m".into();
+    let (buffer, _) = draw(&mut app, 100, 40);
     let output = text(&buffer);
     assert!(!output.contains('\u{1b}'));
-    assert!(!output.contains("[31m"));
-    assert!(!output.contains("[0m"));
-    assert!(output.contains("你好"));
-    assert_eq!(warning_text(&buffer, "command      :"), "gitcommit");
-    let y = (0..40)
-        .find(|&y| row(&buffer, y).contains("echo '"))
-        .unwrap()
-        + 1;
-    let highlighted: String = (0..140)
-        .filter(|&x| buffer[(x, y)].fg == Theme::warning().fg.unwrap())
-        .map(|x| buffer[(x, y)].symbol())
-        .collect();
-    assert_eq!(highlighted, "gitcommit");
+    assert!(output.contains("input        : remote:read"));
+    assert!(!output.contains("justification"));
+
+    app.state.permission_request.as_mut().unwrap().justification =
+        Some("\u{1b}[31moutside\u{1b}[0m".into());
+    let (buffer, _) = draw(&mut app, 100, 40);
+    let output = text(&buffer);
+    assert!(!output.contains('\u{1b}'));
+    assert!(output.contains("justification: outside"));
 }
 
 #[test]
@@ -315,7 +221,7 @@ fn selected_options_use_the_slash_menu_highlight_without_a_left_arrow() {
     let (bright, dark) = (selected.bg.unwrap(), selected.fg.unwrap());
     for label in [
         "(y) Yes",
-        "(s) Yes, allow bash",
+        "(s) Yes, enable Full Access for this session",
         "(n) No",
         "(r) No, provide reason",
     ] {
@@ -367,16 +273,24 @@ fn selection_wraps_and_changing_options_or_requests_discards_armed_letters() {
 }
 
 #[test]
-fn escape_denies_immediately_and_control_shortcuts_cannot_approve_or_change_the_session() {
+fn escape_denies_immediately_and_control_shortcuts_cannot_approve_the_request() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = App::new(state(Some("one")));
-    for code in ['y', 'n', '`'] {
+    for code in ['n', '`'] {
         app.handle(
             Event::Key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::CONTROL)),
             &tx,
         );
     }
     assert!(rx.try_recv().is_err());
+    assert_eq!(app.permission.armed, None);
+    // Ctrl+Y is the one control shortcut that acts here, and it only toggles the
+    // session sandbox instead of approving the displayed operation.
+    app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+        &tx,
+    );
+    assert!(matches!(rx.try_recv().unwrap(), Command::ToggleFullAccess));
     assert_eq!(app.permission.armed, None);
     app.handle(key(KeyCode::Esc), &tx);
     assert!(matches!(
@@ -487,13 +401,10 @@ fn bottom_overlay_keeps_the_transcript_and_directory_but_covers_the_editor_and_s
         "conversation stays visible",
         "Permission Required",
         "tool         : bash",
-        "rule         : git commit *",
-        "command      : git commit -m test",
-        "full command : git add file",
+        "input        : {\"command\": \"git commit -m test\"}",
+        "(s) Yes, enable Full Access for this session",
         "(r) No, provide reason",
-        "allow bash",
-        "git commit *",
-        "/test",
+        super::display::path_text("/test").as_ref(),
     ] {
         assert!(output.contains(value), "missing {value}");
     }
@@ -518,19 +429,20 @@ fn bottom_overlay_keeps_the_transcript_and_directory_but_covers_the_editor_and_s
 }
 
 #[test]
-fn sequential_surfaces_show_only_current_rules_and_reset_pending_confirmation() {
+fn sequential_requests_show_only_the_current_operation_and_reset_pending_confirmation() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut initial = state(Some("external"));
     let request = initial.permission_request.as_mut().unwrap();
-    request.surface = Some("external_read".into());
-    request.rules = vec!["external_read: *".into()];
+    request.tool = "write".into();
+    request.input = "{\"path\":\"../outside.txt\"}".into();
+    request.justification = Some("Write outside the workspace".into());
     let mut app = App::new(initial);
     app.editor.insert_str("preserved draft");
     let (buffer, _) = draw(&mut app, 100, 40);
     let output = text(&buffer);
-    assert!(output.contains("surface      : external_read"));
-    assert!(output.contains("rule         : external_read: *"));
-    assert!(!output.contains("rule         : git commit *"));
+    assert!(output.contains("tool         : write"));
+    assert!(output.contains("justification: Write outside the workspace"));
+    assert!(!output.contains("tool         : bash"));
     app.handle(key(KeyCode::Char('s')), &tx);
     app.handle(key(KeyCode::Enter), &tx);
     assert!(
@@ -541,16 +453,16 @@ fn sequential_surfaces_show_only_current_rules_and_reset_pending_confirmation() 
     assert!(app.permission.pending);
 
     let mut next = state(Some("bash"));
-    next.permission_request.as_mut().unwrap().surface = Some("bash".into());
+    next.permission_request.as_mut().unwrap().tool = "bash".into();
     app.update(Update::State(next));
     assert!(!app.permission.pending);
     assert_eq!(app.permission.selected, Choice::Yes);
     assert_eq!(app.permission.armed, None);
     let (buffer, _) = draw(&mut app, 100, 40);
     let output = text(&buffer);
-    assert!(output.contains("rule         : git commit *"));
-    assert!(!output.contains("external_read"));
-    assert!(!output.contains("surface      : bash"));
+    assert!(output.contains("tool         : bash"));
+    assert!(!output.contains("outside.txt"));
+    assert!(!output.contains("Write outside the workspace"));
     app.handle(key(KeyCode::Char('y')), &tx);
     assert!(rx.try_recv().is_err());
     app.handle(key(KeyCode::Enter), &tx);
@@ -586,8 +498,7 @@ fn long_content_grows_the_overlay_then_scrolls_details_without_hiding_the_option
     let mut app = App::new(state(Some("one")));
     draw(&mut app, 100, 40);
     let short = app.permission.area.height;
-    app.state.permission_request.as_mut().unwrap().full_command =
-        Some("long command detail\n".repeat(100));
+    app.state.permission_request.as_mut().unwrap().input = "long command detail\n".repeat(100);
     let (buffer, _) = draw(&mut app, 100, 40);
     assert!(app.permission.area.height > short);
     assert!(app.message_area.height > 0);
@@ -656,26 +567,11 @@ fn permission_changes_clear_drag_snapshots_so_the_current_request_cannot_be_hidd
 }
 
 #[test]
-fn uncertainty_requests_label_session_approval_as_identical_request_only() {
-    let mut app = App::new(state(Some("one")));
-    app.state.permission_request.as_mut().unwrap().session_scope =
-        crate::protocol::PermissionScope::Request;
-    let (buffer, _) = draw(&mut app, 100, 40);
-    assert!(text(&buffer).contains("allow identical request for this session"));
-    assert!(!text(&buffer).contains("allow bash"));
-    assert_eq!(
-        warning_text(&buffer, "command      :"),
-        "git commit -m test"
-    );
-}
-
-#[test]
 fn resizing_and_non_bash_requests_keep_rendering_safe_and_sanitize_terminal_controls() {
     let mut app = App::new(state(Some("one")));
     let request = app.state.permission_request.as_mut().unwrap();
     request.tool = "mcp".into();
     request.input = format!("\x1b[31m{}\x1b[0m", "long arguments ".repeat(100));
-    request.rules = vec!["mcp: remote:read".into(), "mcp: remote:write".into()];
     for (width, height) in [(1, 1), (2, 2), (10, 6), (20, 12), (100, 40)] {
         let (buffer, _) = draw(&mut app, width, height);
         assert!(!text(&buffer).contains('\x1b'));
@@ -684,5 +580,5 @@ fn resizing_and_non_bash_requests_keep_rendering_safe_and_sanitize_terminal_cont
     }
     let (buffer, _) = draw(&mut app, 100, 40);
     assert!(text(&buffer).contains("input        :"));
-    assert!(text(&buffer).contains("allow these rules"));
+    assert!(text(&buffer).contains("enable Full Access for this session"));
 }

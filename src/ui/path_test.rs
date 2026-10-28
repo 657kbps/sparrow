@@ -74,7 +74,10 @@ fn branch_clicks_copy_only_the_full_branch_even_with_a_scrolled_path() {
                     mouse(MouseEventKind::Up(MouseButton::Left), x, target.y),
                     &commands,
                 );
-                assert_eq!(app.clipboard.as_deref(), Some(path.as_str()));
+                assert_eq!(
+                    app.clipboard.as_deref(),
+                    Some(super::display::path_text(&path).as_ref())
+                );
             }
         }
     }
@@ -162,7 +165,7 @@ fn path_keeps_the_leaf_visible_and_reserves_the_branch_width() {
         .unwrap();
     assert_eq!(
         directory_row(&terminal, 29),
-        format!(" /{}… (main)", "x".repeat(90))
+        format!(" {}{}… (main)", std::path::MAIN_SEPARATOR, "x".repeat(90))
     );
     assert_eq!(app.path_scroll, 29);
 
@@ -194,7 +197,10 @@ fn path_with_ligatures_keeps_the_leaf_and_scrolls_to_the_root() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert_eq!(directory_row(&terminal, 29), " /لا/… (main)");
+    assert_eq!(
+        directory_row(&terminal, 29),
+        format!(" {}… (main)", super::display::path_text("/لا/"))
+    );
     assert_eq!(app.path_scroll, 3);
 
     wheel(&mut app, MouseEventKind::ScrollDown, 100);
@@ -233,11 +239,15 @@ fn clicking_the_blank_tail_of_the_path_row_does_not_copy() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    let label = "/core/project";
-    assert!(directory_row(&terminal, 23).trim_end().ends_with(label));
+    let label = super::display::path_text("/core/project");
+    assert!(
+        directory_row(&terminal, 23)
+            .trim_end()
+            .ends_with(label.as_ref())
+    );
     // The label starts after one padding column; the rest of the row is blank.
     assert_eq!(app.path_area.x, 1);
-    let first_blank = app.path_area.x + UnicodeWidthStr::width(label) as u16;
+    let first_blank = app.path_area.x + UnicodeWidthStr::width(label.as_ref()) as u16;
     for x in [first_blank, first_blank + 1, 59] {
         app.handle(
             mouse(MouseEventKind::Down(MouseButton::Left), x, 23),
@@ -258,7 +268,7 @@ fn clicking_the_blank_tail_of_the_path_row_does_not_copy() {
         mouse(MouseEventKind::Up(MouseButton::Left), first_blank - 1, 23),
         &commands,
     );
-    assert_eq!(app.clipboard.as_deref(), Some("/core/project"));
+    assert_eq!(app.clipboard.as_deref(), Some(label.as_ref()));
 }
 
 #[test]
@@ -277,7 +287,10 @@ fn clicking_the_path_copies_the_complete_path() {
         mouse(MouseEventKind::Up(MouseButton::Left), 3, 23),
         &commands,
     );
-    assert_eq!(app.clipboard.as_deref(), Some("/core/project"));
+    assert_eq!(
+        app.clipboard.as_deref(),
+        Some(super::display::path_text("/core/project").as_ref())
+    );
 
     // A clipped row still copies every character, never the visible window.
     app.clipboard = None;
@@ -295,7 +308,10 @@ fn clicking_the_path_copies_the_complete_path() {
         &commands,
     );
     let copied = app.clipboard.take().unwrap();
-    assert!(copied.ends_with("/leaf"), "{copied}");
+    assert!(
+        copied.ends_with(super::display::path_text("/leaf").as_ref()),
+        "{copied}"
+    );
     assert!(!copied.contains('…'), "{copied}");
     assert_eq!(copied.matches('x').count(), 120);
 
@@ -331,7 +347,10 @@ fn short_paths_ignore_horizontal_scrolling_and_keep_the_branch_adjacent() {
         .unwrap();
     assert_eq!(
         directory_row(&terminal, 23).trim_end(),
-        " /core/project (feature/menu)"
+        format!(
+            " {} (feature/menu)",
+            super::display::path_text("/core/project")
+        )
     );
     for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
         app.handle(mouse(kind, 3, 23), &commands);
@@ -343,7 +362,10 @@ fn short_paths_ignore_horizontal_scrolling_and_keep_the_branch_adjacent() {
         .unwrap();
     assert_eq!(
         directory_row(&terminal, 23).trim_end(),
-        " /core/project (feature/menu)"
+        format!(
+            " {} (feature/menu)",
+            super::display::path_text("/core/project")
+        )
     );
 }
 
@@ -419,4 +441,58 @@ fn changing_directory_resets_the_path_scroll() {
     app.update(Update::State(state));
     assert_eq!(app.path_scroll, 0);
     assert!(app.git_branch.is_none());
+}
+
+#[test]
+fn full_access_warning_sits_at_the_right_of_the_path_row_with_a_two_column_gap() {
+    use super::theme::{Role, Theme};
+    let mut app = app();
+    app.git_branch = Some("main".into());
+    app.state.full_access = true;
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let row = directory_row(&terminal, 23);
+    let warning = row.rfind("Full Access").unwrap();
+    assert!(row[..warning].ends_with("  "), "{row:?}");
+    assert!(row.trim_end().ends_with("Full Access"));
+    assert!(row[..warning].contains(" (main)"));
+    assert_eq!(UnicodeWidthStr::width(row.as_str()), 80);
+    let x = warning as u16;
+    assert_eq!(
+        terminal.backend().buffer()[(x, 23)].fg,
+        Theme::style(Role::FullAccess).fg.unwrap()
+    );
+
+    // Full Access is a label, not part of the path copy target.
+    let (commands, _) = tokio::sync::mpsc::channel(8);
+    app.handle(
+        mouse(MouseEventKind::Down(MouseButton::Left), x, 23),
+        &commands,
+    );
+    app.handle(
+        mouse(MouseEventKind::Up(MouseButton::Left), x, 23),
+        &commands,
+    );
+    assert!(app.clipboard.is_none());
+
+    app.state.full_access = false;
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    assert!(!directory_row(&terminal, 23).contains("Full Access"));
+
+    // Narrow rows clip either label safely instead of panicking or overflowing.
+    app.state.full_access = true;
+    app.state.cwd = format!("/{}", "x".repeat(120));
+    for width in [1, 2, 5, 10, 11, 12, 13, 20, 40] {
+        terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, &mut app))
+            .unwrap();
+        let row = directory_row(&terminal, 7);
+        assert_eq!(UnicodeWidthStr::width(row.as_str()), usize::from(width));
+        assert!(app.path_text_width <= width);
+    }
 }

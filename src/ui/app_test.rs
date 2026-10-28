@@ -12,6 +12,7 @@ fn state() -> AgentState {
         restored_input: None,
         revision: 0,
         busy: false,
+        full_access: false,
         items: vec![],
         model_name: "Model".into(),
         thinking_level: "off".into(),

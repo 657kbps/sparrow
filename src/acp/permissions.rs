@@ -26,14 +26,14 @@ pub(super) fn request_permission(
         PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
         PermissionOption::new(
             "allow_session",
-            "Allow for this session",
+            "Enable Full Access for this session",
             PermissionOptionKind::AllowAlways,
         ),
         PermissionOption::new("deny", "Reject", PermissionOptionKind::RejectOnce),
     ];
     let background = request.agent_id.is_some();
     let fields = ToolCallUpdateFields::new()
-        .title(request.command.clone().unwrap_or(request.tool.clone()))
+        .title(request.tool.clone())
         .raw_input(serde_json::from_str::<Value>(&request.input).unwrap_or(Value::Null));
     let mut meta = Meta::new();
     meta.insert(

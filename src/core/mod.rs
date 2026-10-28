@@ -20,6 +20,7 @@ mod process;
 pub(crate) mod prompts;
 pub(crate) mod provider_registry;
 pub(crate) mod registry;
+pub(crate) mod sandbox;
 mod service;
 pub(crate) mod session;
 mod settings;

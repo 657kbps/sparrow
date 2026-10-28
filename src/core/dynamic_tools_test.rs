@@ -8,12 +8,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 async fn mcp(
     Json(request): Json<Value>,
     calls: Arc<Mutex<Vec<Value>>>,
     redefined: Arc<AtomicBool>,
+    gate: Arc<Semaphore>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let result = match request["method"].as_str() {
@@ -26,6 +27,9 @@ async fn mcp(
         }
         Some("tools/call") => {
             calls.lock().await.push(request.clone());
+            // Hold the in-flight call so the test can change server state before
+            // the next model request is assembled.
+            gate.acquire().await.unwrap().forget();
             json!({"content":[{"type":"text","text":request["params"]["arguments"]["text"]}],"isError":false})
         }
         _ => return axum::http::StatusCode::NO_CONTENT.into_response(),
@@ -33,8 +37,8 @@ async fn mcp(
     Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
 }
 #[tokio::test]
-async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_removal() {
-    for action in ["approve", "deny", "disable", "redefine"] {
+async fn discovered_schema_tools_run_without_approval_persist_and_fall_back_after_removal() {
+    for action in ["run", "disable", "redefine"] {
         let home = crate::core::test_support::configured_home();
         config::load(home.path()).await.unwrap();
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -43,10 +47,12 @@ async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_rem
         let mcp_calls = calls.clone();
         let redefined = Arc::new(AtomicBool::new(false));
         let mcp_definition = redefined.clone();
+        let call_gate = Arc::new(Semaphore::new(0));
+        let mcp_gate = call_gate.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
-            .route("/mcp", post(move |request| mcp(request, mcp_calls.clone(), mcp_definition.clone())))
+            .route("/mcp", post(move |request| mcp(request, mcp_calls.clone(), mcp_definition.clone(), mcp_gate.clone())))
             .route("/responses", post(move |Json(body): Json<Value>| {
                 let capture = capture.clone();
                 async move {
@@ -90,52 +96,46 @@ async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_rem
             "api":"openai-responses","baseUrl":base,"models":[{"id":"responses","name":"Responses","reasoning":false,
                 "contextWindow":100000,"maxTokens":4096}]
         }}})).unwrap()).await.unwrap();
-        tokio::fs::write(home.path().join(".config/sparrow/config.json"), serde_json::to_vec(&json!({
-            "defaultModel":"test/responses/off","permission":{"*":"allow","mcp":{"*":"allow","mcp_call":"ask"}}
-        })).unwrap()).await.unwrap();
+        tokio::fs::write(
+            home.path().join(".config/sparrow/config.json"),
+            serde_json::to_vec(&json!({
+                "defaultModel":"test/responses/off"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
         let service = Service::new(home.path().into(), home.path().into()).unwrap();
         initialize(&service).await;
         service
             .call("agent.prompt", json!({"text":"load echo and call it"}))
             .await
             .unwrap();
-        let pending = wait_permission(&service).await;
-        assert_eq!(pending.tool, "mcp");
-        let input: Value = serde_json::from_str(&pending.input).unwrap();
-        assert_eq!(input["tool"], "server:echo");
-        assert_eq!(input["args"]["text"], "quote\" slash\\ newline\n中文");
-        assert!(calls.lock().await.is_empty());
+        // Opaque MCP calls run without an approval. Hold the call inside the
+        // server so state changes can still be ordered before the next model turn.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while calls.lock().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(state(&service).await.permission_request.is_none());
         if action == "disable" {
             service
                 .call("mcp.setEnabled", json!({"server":"server","enabled":false}))
                 .await
                 .unwrap();
         }
-        if action == "redefine" {
-            redefined.store(true, Ordering::Relaxed);
-            service
-                .call("mcp.discover", json!({"server":"server"}))
-                .await
-                .unwrap();
-            let mut changes = service.subscribe();
-            tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                while state(&service).await.mcp_servers[0].status
-                    != crate::protocol::McpStatus::Connected
-                {
-                    changes.changed().await.unwrap();
-                }
-            })
-            .await
-            .unwrap();
-        }
-        service.call("permission.respond", json!({"id":pending.id,"decision":if action == "deny" { "deny" } else { "allow_once" }})).await.unwrap();
+        call_gate.add_permits(1);
         wait_idle(&service).await;
         assert!(
             state(&service).await.error.is_none(),
             "{:?}",
             state(&service).await.error
         );
-        assert_eq!(calls.lock().await.len(), usize::from(action == "approve"));
+        assert!(state(&service).await.permission_request.is_none());
+        assert_eq!(calls.lock().await.len(), 1);
         {
             let captured = requests.lock().await;
             assert!(
@@ -145,8 +145,8 @@ async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_rem
                     .contains("Echo server purpose")
             );
             if action == "disable" {
-                // A switch during a permission wait reaches the next tool-loop
-                // request, without changing the request already emitted.
+                // The switch reaches the next tool-loop request without changing
+                // the request that dispatched the already-running MCP call.
                 let latest = captured[2]["instructions"].as_str().unwrap();
                 assert!(latest.contains("You are a coding assistant"));
                 assert!(!latest.contains("Available MCP servers"));
@@ -167,7 +167,12 @@ async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_rem
             .iter()
             .find(|message| message.role == "tool" && message.tool_call_id == "echo")
             .unwrap();
-        assert_eq!(echo.is_error, action != "approve");
+        assert_eq!(
+            echo.is_error,
+            action == "disable",
+            "{action}: {}",
+            echo.text
+        );
         let displayed = saved
             .items()
             .into_iter()
@@ -180,15 +185,6 @@ async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_rem
             displayed.output.as_deref(),
             Some(echo.result_text().as_str())
         );
-        if action == "deny" {
-            let feedback = echo
-                .structured
-                .as_ref()
-                .expect("typed preparation feedback");
-            assert_eq!(feedback["errorCode"], "permission_denied");
-            assert_eq!(feedback["phase"], "preparation");
-            assert_eq!(feedback["retryable"], false);
-        }
         assert!(echo.tool_name.starts_with("mcp_server_echo_"));
         assert!(saved.messages.iter().any(|message| {
             message.provider_state.as_ref().is_some_and(|output| {
@@ -201,8 +197,38 @@ async fn discovered_schema_tools_use_permissions_persist_and_fall_back_after_rem
             })
         }));
         let change_count = saved.context_changes.len();
+        if action == "redefine" {
+            // A redefinition is picked up on the next model turn after the
+            // already-dispatched call completes.
+            redefined.store(true, Ordering::Relaxed);
+            service
+                .call("mcp.discover", json!({"server":"server"}))
+                .await
+                .unwrap();
+            let mut changes = service.subscribe();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while state(&service).await.mcp_servers[0].status
+                    != crate::protocol::McpStatus::Connected
+                {
+                    changes.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            service
+                .call("agent.prompt", json!({"text":"use the redefined schema"}))
+                .await
+                .unwrap();
+            wait_idle(&service).await;
+            let bodies = requests.lock().await;
+            assert!(
+                bodies.last().unwrap()["tools"]
+                    .to_string()
+                    .contains("Changed definition")
+            );
+        }
         service.close().await.unwrap();
-        if action == "approve" {
+        if action == "run" {
             let resumed = Service::new(home.path().into(), home.path().into()).unwrap();
             resumed
                 .call("agent.initialize", json!({"resume":true}))

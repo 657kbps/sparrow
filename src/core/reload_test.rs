@@ -285,7 +285,7 @@ async fn invalid_reload_keeps_old_configuration_and_snapshot_untouched() {
 }
 
 #[tokio::test]
-async fn reload_is_rejected_while_waiting_for_permission_and_clears_old_session_grants_when_idle() {
+async fn reload_is_rejected_while_waiting_for_permission_and_retains_full_access_when_idle() {
     let (home, service, _, server) = fixture("repeated-tool", json!({"*":"ask"})).await;
     service
         .call("agent.prompt", json!({"text":"first"}))
@@ -312,14 +312,31 @@ async fn reload_is_rejected_while_waiting_for_permission_and_clears_old_session_
         )
         .await
         .unwrap();
+    assert!(state(&service).await.full_access);
     wait_idle(&service).await;
     let mut cfg = read(home.path(), "config.json").await;
     cfg["permissionTimeoutMs"] = json!(5000);
     cfg["agent"] = json!({"requestTimeoutMs":5000});
     write(home.path(), "config.json", &cfg).await;
     reload(&service).await;
+    assert!(
+        state(&service).await.full_access,
+        "A config reload keeps the live session at Full Access"
+    );
     service
         .call("agent.prompt", json!({"text":"second"}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    assert!(
+        state(&service).await.permission_request.is_none(),
+        "Full Access must persist across a config reload"
+    );
+    // A new session is a workspace boundary and resets Full Access.
+    service.call("session.new", json!({})).await.unwrap();
+    assert!(!state(&service).await.full_access);
+    service
+        .call("agent.prompt", json!({"text":"third"}))
         .await
         .unwrap();
     let pending = wait_permission(&service).await;
@@ -331,6 +348,7 @@ async fn reload_is_rejected_while_waiting_for_permission_and_clears_old_session_
         .await
         .unwrap();
     wait_idle(&service).await;
+    assert!(state(&service).await.permission_request.is_none());
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;

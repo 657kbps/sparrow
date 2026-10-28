@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -40,6 +40,8 @@ struct PreparedTool {
     args: Value,
     permission: ToolPermission,
     declaration: Option<Box<registry::Declaration>>,
+    sandbox: Arc<crate::core::sandbox::Sandbox>,
+    elevated: bool,
 }
 impl PreparedTool {
     fn file_target(&self) -> Option<&Path> {
@@ -51,25 +53,18 @@ impl PreparedTool {
 }
 
 struct ToolPermission {
-    checks: Vec<permissions::Check>,
     target: Option<PathBuf>,
-    /// The session approvals in force when the call was prepared. Carried here
-    /// so the execution-time recheck never acquires the coordinator's data lock,
-    /// which is held while tool futures are polled concurrently.
-    session: permissions::Ruleset,
 }
 
 impl ToolPermission {
     fn matches(&self, previous: &Self) -> bool {
-        self.checks == previous.checks
-            && self.session == previous.session
-            && match (&self.target, &previous.target) {
-                (Some(current), Some(previous)) => {
-                    crate::core::file_identity::same_destination(current, previous)
-                }
-                (None, None) => true,
-                _ => false,
+        match (&self.target, &previous.target) {
+            (Some(current), Some(previous)) => {
+                crate::core::file_identity::same_destination(current, previous)
             }
+            (None, None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -254,33 +249,17 @@ impl Service {
             }),
         );
         let result = async {
-            let (cwd, mut session) = {
+            let (cwd, sandbox) = {
                 let data = self.shared.data.lock().await;
                 let active = data.as_ref().context("Agent unavailable")?;
                 (
                     PathBuf::from(active.session.cwd.clone()),
-                    active.permissions.rules.clone(),
+                    active.permissions.sandbox.clone(),
                 )
             };
-            if let Some(parent) = self
-                .shared
-                .permission_parent
-                .as_ref()
-                .and_then(std::sync::Weak::upgrade)
-            {
-                session = parent
-                    .data
-                    .lock()
-                    .await
-                    .as_ref()
-                    .context("Parent agent unavailable")?
-                    .permissions
-                    .rules
-                    .clone();
-            }
             let original: Value =
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
-            let (name, args, declaration) = if matches!(
+            let (name, mut args, declaration) = if matches!(
                 call.name.as_str(),
                 "read" | "write" | "edit" | "bash" | "pwsh" | "mcp"
             ) || super::background::is_tool(&call.name)
@@ -295,6 +274,7 @@ impl Service {
                 name: name.clone(),
                 ..call.clone()
             };
+            let escalation = crate::core::sandbox::take_escalation(&name, &mut args)?;
             tools::validate(&name, &args)?;
             if crate::core::web::is_tool(&name) {
                 ensure!(
@@ -302,50 +282,30 @@ impl Service {
                     "Web tools are disabled; configure search.baseUrl in config.json"
                 );
             }
-            let mut approved = HashSet::new();
+            let mut approved = HashMap::new();
             for attempt in 0..16 {
-                let permission = self
-                    .tool_permission(&execution_call, &args, config, manager, &cwd, &session)
-                    .await?;
-                // The gates arrive deny-first, and a denial outranks every
-                // approval, including a session grant.
-                let target = permission
-                    .target
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let mut confirmed = false;
-                for check in &permission.checks {
-                    match check.state {
-                        permissions::State::Allow => {}
-                        permissions::State::Deny => bail!(
-                            "Permission denied: {}{}",
-                            check.rule,
-                            check
-                                .reason
-                                .as_ref()
-                                .map(|r| format!(" ({r})"))
-                                .unwrap_or_default()
-                        ),
-                        permissions::State::Ask => {
-                            let key = format!(
-                                "{}:{}:{}:{target}",
-                                check.surface,
-                                check.rule,
-                                check.command.as_deref().unwrap_or("")
-                            );
-                            if approved.contains(&key) {
-                                continue;
-                            }
-                            self.authorize(&execution_call, &args, check.clone(), cancel)
-                                .await?;
-                            approved.insert(key);
-                            confirmed = true;
-                        }
-                    }
-                }
-                // Re-evaluate after waiting: the target or its symlinks may have changed.
-                if !confirmed {
+                let permission = self.tool_permission(&execution_call, &args, &cwd).await?;
+                let outside = !sandbox.full_access()
+                    && matches!(name.as_str(), "write" | "edit")
+                    && !sandbox.allows_write(
+                        permission
+                            .target
+                            .as_deref()
+                            .context("Missing write target")?,
+                    )?;
+                let key = permission.target.clone().unwrap_or_default();
+                if !sandbox.full_access()
+                    && (outside || escalation.is_some())
+                    && !approved.contains_key(&key)
+                {
+                    // Automatic outside-file approval needs no synthetic reason:
+                    // the exact path and contents are already in the operation input.
+                    // Only an explicit model escalation carries a justification.
+                    let granted = self
+                        .authorize(&execution_call, &args, escalation.clone(), cancel)
+                        .await?;
+                    approved.insert(key, granted);
+                } else {
                     ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
                     return Ok(PreparedTool {
                         cwd,
@@ -353,6 +313,8 @@ impl Service {
                         args,
                         permission,
                         declaration,
+                        sandbox,
+                        elevated: approved.get(&key).copied().unwrap_or(false),
                     });
                 }
                 ensure!(attempt < 15, "Permission targets kept changing; try again");
@@ -381,10 +343,7 @@ impl Service {
         &self,
         call: &ToolCall,
         args: &Value,
-        config: &Config,
-        manager: &Manager,
         cwd: &Path,
-        session: &permissions::Ruleset,
     ) -> Result<ToolPermission> {
         // A task ceiling cannot be widened by parent/session approvals. Reused
         // both before permission prompts and under the execution-time file lock.
@@ -412,18 +371,17 @@ impl Service {
                 )
                 .await?;
         }
-        let target = args["path"]
-            .as_str()
-            .or_else(|| args["args"]["path"].as_str())
-            .map(|path| permissions::canonical(&permissions::resolve(path, cwd, &self.shared.home)))
-            .transpose()?;
-        Ok(ToolPermission {
-            checks: self.tool_checks(config, manager, &call.name, args, cwd, session)?,
-            // MCP may affect more than its optional path argument; it stays opaque
-            // for scheduling, but the path is still part of permission verification.
-            target,
-            session: session.to_vec(),
-        })
+        let target = if matches!(call.name.as_str(), "read" | "write" | "edit") {
+            args["path"]
+                .as_str()
+                .map(|path| {
+                    permissions::canonical(&permissions::resolve(path, cwd, &self.shared.home))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(ToolPermission { target })
     }
     /// Run one prepared call against the host.
     async fn run_tool(
@@ -465,18 +423,26 @@ impl Service {
                 );
             }
             ensure!(
-                self.tool_permission(
-                    &execution_call,
-                    &prepared.args,
-                    config,
-                    manager,
-                    cwd,
-                    &prepared.permission.session,
-                )
-                .await?
-                .matches(&prepared.permission),
+                self.tool_permission(&execution_call, &prepared.args, cwd,)
+                    .await?
+                    .matches(&prepared.permission),
                 "Permission target or rules changed before execution; submit a new call"
             );
+            if matches!(prepared.name.as_str(), "write" | "edit")
+                && !prepared.elevated
+                && !prepared.sandbox.full_access()
+            {
+                ensure!(
+                    prepared.sandbox.allows_write(
+                        prepared
+                            .permission
+                            .target
+                            .as_deref()
+                            .context("Missing write target")?
+                    )?,
+                    "FS_SANDBOX_DENIED: Full Access was disabled; submit a new call for approval"
+                );
+            }
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
             log(
                 Level::Info,
@@ -489,7 +455,12 @@ impl Service {
                 self.background_tool(&prepared.name, prepared.args, cancel)
                     .await
             } else if prepared.name == tools::SHELL_TOOL && prepared.args["background"] == true {
-                self.background_bash(prepared.args, cwd).await
+                crate::core::sandbox::scope(
+                    prepared.sandbox.clone(),
+                    prepared.elevated,
+                    self.background_bash(prepared.args, cwd),
+                )
+                .await
             } else if prepared.name == "mcp" {
                 match prepared.declaration.as_deref() {
                     Some(expected) => {
@@ -508,23 +479,28 @@ impl Service {
                 )
                 .await
             } else if prepared.name == tools::SHELL_TOOL {
-                tools::execute(
-                    &prepared.name,
-                    prepared.args,
-                    cwd,
-                    &self.shared.home,
-                    cancel,
-                    images,
+                crate::core::sandbox::scope(
+                    prepared.sandbox.clone(),
+                    prepared.elevated,
+                    tools::execute(
+                        &prepared.name,
+                        prepared.args,
+                        cwd,
+                        &self.shared.home,
+                        cancel,
+                        images,
+                    ),
                 )
                 .await
             } else {
-                tools::execute_unlocked(
+                tools::execute_verified(
                     &prepared.name,
                     prepared.args,
                     cwd,
                     &self.shared.home,
                     cancel,
                     images,
+                    prepared.permission.target.clone(),
                 )
                 .await
             }
@@ -613,6 +589,10 @@ impl Service {
 }
 
 #[cfg(test)]
+#[path = "sandbox_test.rs"]
+mod sandbox_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -628,11 +608,12 @@ mod tests {
                 name: name.into(),
                 args: json!({}),
                 permission: ToolPermission {
-                    checks: vec![],
                     target: target.map(PathBuf::from),
-                    session: vec![],
                 },
                 declaration: None,
+                sandbox: crate::core::sandbox::Sandbox::new(std::env::temp_dir().as_path())
+                    .unwrap(),
+                elevated: false,
             }),
         )
     }

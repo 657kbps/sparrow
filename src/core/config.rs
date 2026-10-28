@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -23,7 +23,6 @@ pub struct Config {
     pub images: ImagesConfig,
     pub search: Option<SearchConfig>,
     pub compaction: CompactionConfig,
-    pub permission: Value,
     pub permission_timeout_ms: u64,
 }
 impl Default for Config {
@@ -38,36 +37,9 @@ impl Default for Config {
             images: ImagesConfig::default(),
             search: None,
             compaction: CompactionConfig::default(),
-            permission: default_permission(),
             permission_timeout_ms: 180_000,
         }
     }
-}
-/// Defaults apply only when `permission` is omitted, never over an explicit
-/// policy. Keep command names explicit: `Get-*` also includes content reads and
-/// provider-specific operations that need a separate trust decision.
-fn default_permission() -> Value {
-    let mut pwsh = json!({"*": "ask"});
-    for command in [
-        "Get-Command",
-        "Get-Location",
-        "Get-ChildItem",
-        "Get-Date",
-        "Test-Path",
-        "Split-Path",
-        "Join-Path",
-        "Select-Object",
-        "Sort-Object",
-        "Group-Object",
-        "Measure-Object",
-        "Compare-Object",
-        "Get-Unique",
-        "Get-Member",
-    ] {
-        pwsh[command] = json!("allow");
-        pwsh[format!("{command} *")] = json!("allow");
-    }
-    json!({"*": "ask", "pwsh": pwsh})
 }
 
 impl Config {
@@ -715,7 +687,7 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
     }
     let models = catalog_models(home, &overrides)?;
     let config_path = directory.join("config.json");
-    let mut config: Config = document(&config_path, &Config::default(), false).await?;
+    let mut config: Config = config_document(&config_path, &Config::default(), false).await?;
     ensure!(
         (1..=600_000).contains(&config.agent.request_timeout_ms),
         "Invalid requestTimeoutMs"
@@ -748,7 +720,6 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
             "defaultThinkingLevels keys must include a provider"
         );
     }
-    crate::core::permissions::validate(&config.permission)?;
     if let Some(search) = &config.search {
         search.validate()?;
     }
@@ -801,7 +772,7 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
         #[cfg(unix)]
         builder.mode(0o700);
         builder.create(&directory).await?;
-        let _: Config = document(&config_path, &config, true).await?;
+        let _: Config = config_document(&config_path, &config, true).await?;
     }
     Ok((config, models))
 }
@@ -837,11 +808,7 @@ pub(crate) fn catalog_models(home: &Path, overrides: &Value) -> Result<Models> {
     Ok(models)
 }
 
-async fn document<T: serde::de::DeserializeOwned + Serialize>(
-    path: &Path,
-    default: &T,
-    create_template: bool,
-) -> Result<T> {
+async fn config_document(path: &Path, default: &Config, create_template: bool) -> Result<Config> {
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create_template => {
@@ -883,34 +850,44 @@ fn decode_document<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn default_pwsh_permissions_do_not_replace_explicit_policies() {
-        let defaults = Config::default().permission;
-        let omitted: Config = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(omitted.permission, defaults);
-        assert_eq!(defaults["*"], "ask");
-        assert_eq!(defaults["pwsh"]["*"], "ask");
+    fn serialized_config_has_no_permission_policy() {
+        let config = Config::default();
+        assert_eq!(config.permission_timeout_ms, 180_000);
+        let serialized = serde_json::to_value(config).unwrap();
+        assert!(serialized.get("permission").is_none());
+        assert_eq!(serialized["permissionTimeoutMs"], 180_000);
+    }
 
-        // Manual examples stay in sync with the runtime's read-only allows.
-        for example in [
-            include_str!("../../assets/config.example.json"),
-            include_str!("../../tests/fixtures/config.json"),
-        ] {
-            let example: Value = serde_json::from_str(example).unwrap();
-            for (command, state) in defaults["pwsh"].as_object().unwrap() {
-                assert_eq!(&example["permission"]["pwsh"][command], state, "{command}");
-            }
-        }
-
+    #[tokio::test]
+    async fn legacy_permission_configuration_is_ignored_on_load_and_reload() {
+        let home = super::super::test_support::configured_home();
+        let path = home.path().join(".config/sparrow/config.json");
         for permission in [
-            json!({"*": "ask"}),
+            json!({"*": "allow"}),
             json!({"*": "deny"}),
-            json!({"pwsh": {"*": "ask", "Get-ChildItem *": "deny"}}),
+            json!("obsolete"),
+            Value::Null,
         ] {
-            let explicit: Config =
-                serde_json::from_value(json!({"permission": permission})).unwrap();
-            assert_eq!(explicit.permission, permission);
+            let bytes = serde_json::to_vec(&json!({
+                "permission": permission,
+                "permissionTimeoutMs": 75,
+            }))
+            .unwrap();
+            tokio::fs::write(&path, &bytes).await.unwrap();
+            for result in [load(home.path()).await, reload(home.path()).await] {
+                let (config, _) = result.unwrap();
+                assert_eq!(config.permission_timeout_ms, 75);
+                assert!(
+                    serde_json::to_value(config)
+                        .unwrap()
+                        .get("permission")
+                        .is_none()
+                );
+            }
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
         }
     }
 
@@ -982,7 +959,7 @@ mod tests {
 
         let directory = home.path().join(".config/sparrow");
         tokio::fs::create_dir_all(&directory).await.unwrap();
-        let bytes = br#"{ "permission": {"*":"deny"}, "defaultModel":"custom/model/off" }"#;
+        let bytes = br#"{ "defaultModel":"custom/model/off" }"#;
         tokio::fs::write(directory.join("config.json"), bytes)
             .await
             .unwrap();
@@ -1181,6 +1158,7 @@ mod tests {
         assert!(serialized["defaultSubagentModel"].is_null());
         assert!(config.images.auto_resize);
         assert!(serialized["auxiliaryModel"].is_null());
+        assert!(serialized.get("permission").is_none());
         assert_eq!(serialized["permissionTimeoutMs"], 180_000);
         for name in ["config.json", "models.json"] {
             let bytes = tokio::fs::read(home.path().join(".config/sparrow").join(name))

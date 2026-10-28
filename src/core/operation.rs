@@ -26,6 +26,7 @@ pub enum Operation {
     DeleteSession(String),
     CycleModel,
     CycleThinking,
+    ToggleFullAccess,
     SetModel(String),
     SetThinking(String),
     RespondPermission {

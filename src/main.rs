@@ -17,6 +17,15 @@ fn diagnostic(message: impl std::fmt::Display) {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    match core::sandbox::run_helper() {
+        Ok(Some(code)) => std::process::exit(code),
+        Ok(None) => {}
+        Err(error) => {
+            diagnostic(format_args!("SANDBOX_UNAVAILABLE: {error:#}"));
+            return ExitCode::FAILURE;
+        }
+    }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         // Tokio's Windows child pipes each occupy a blocking worker while idle.

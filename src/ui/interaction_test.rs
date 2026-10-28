@@ -59,7 +59,10 @@ fn selects_message_and_directory_text_and_freezes_streaming_during_drag() {
         mouse(MouseEventKind::Up(MouseButton::Left), 13, 23),
         &commands,
     );
-    assert_eq!(app.clipboard.as_deref(), Some("/core/project"));
+    assert_eq!(
+        app.clipboard.as_deref(),
+        Some(super::display::path_text("/core/project").as_ref())
+    );
 }
 #[test]
 fn clicking_or_moving_within_one_cell_does_not_select_or_freeze_output() {

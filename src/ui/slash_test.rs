@@ -53,7 +53,15 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
     let mut terminal = draw(&mut app);
     let text = screen(&terminal);
     for name in [
-        "/new", "/compact", "/copy", "/reload", "/mcp", "/resume", "/rewind", "/help",
+        "/new",
+        "/compact",
+        "/copy",
+        "/reload",
+        "/mcp",
+        "/resume",
+        "/rewind",
+        "/help",
+        "/full-access",
     ] {
         assert!(text.contains(name));
     }
@@ -67,8 +75,16 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
     assert_eq!(
         names,
         [
-            "/compact", "/copy", "/help", "/login", "/mcp", "/new", "/reload", "/resume",
-            "/rewind", "/tasks"
+            "/compact",
+            "/copy",
+            "/full-access",
+            "/help",
+            "/login",
+            "/mcp",
+            "/new",
+            "/reload",
+            "/resume",
+            "/rewind"
         ]
     );
     let menu_row = text.lines().position(|line| line.contains("/new")).unwrap();
@@ -160,7 +176,7 @@ fn paging_moves_the_selection_and_spares_the_message_list() {
     press(&mut app, &tx, KeyCode::PageDown);
     assert_eq!(app.scroll_from_bottom, 0);
     press(&mut app, &tx, KeyCode::Tab);
-    assert_eq!(app.editor.lines(), &["/copy"]);
+    assert_eq!(app.editor.lines(), &["/full-access"]);
     assert!(rx.try_recv().is_err());
     // Without a candidate menu the keys scroll the message list again.
     press(&mut app, &tx, KeyCode::PageUp);
@@ -258,6 +274,21 @@ fn escape_still_cancels_generation_when_there_are_no_command_candidates() {
 }
 
 #[test]
+fn full_access_command_toggles_locally_even_while_busy_without_queueing_or_reaching_the_model() {
+    for busy in [false, true] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.state.busy = busy;
+        app.editor.insert_str("/full-access");
+        press(&mut app, &tx, KeyCode::Enter);
+        assert!(matches!(rx.try_recv().unwrap(), Command::ToggleFullAccess));
+        assert!(app.editor.lines().join("\n").is_empty());
+        assert!(app.queue.messages.is_empty());
+        assert!(!app.pending_prompt);
+    }
+}
+
+#[test]
 fn menu_is_hidden_for_plain_text_arguments_multiline_overlays_and_pending_input() {
     for text in ["hello /", "/compact later", "/new\n", " /new", "/unknown"] {
         let mut app = app();
@@ -280,7 +311,7 @@ fn menu_is_hidden_for_plain_text_arguments_multiline_overlays_and_pending_input(
     app.screen = Screen::Conversation;
     app.state.permission_request = Some(
         serde_json::from_value(serde_json::json!({
-            "id": "test", "tool": "bash", "input": "pwd", "rules": []
+            "id": "test", "tool": "bash", "input": "pwd"
         }))
         .unwrap(),
     );
@@ -397,8 +428,9 @@ fn menu_floats_over_messages_without_changing_viewport_height_or_scroll_anchor()
         }
     }
     for y in menu.y + 1..viewport.bottom() {
-        assert!(baseline[(60, y)].symbol() == "X");
-        assert_eq!(terminal.backend().buffer()[(60, y)].symbol(), " ");
+        // A column past every menu description still holds covered message text.
+        assert!(baseline[(68, y)].symbol() == "X");
+        assert_eq!(terminal.backend().buffer()[(68, y)].symbol(), " ");
     }
     // The working band sits behind the popup's last rows, hidden, not below the menu.
     for y in viewport.bottom()..menu.bottom() {
@@ -894,13 +926,17 @@ fn closing_menu_allows_literal_slash_input_and_does_not_hijack_history() {
 fn directory_shows_branch_and_clears_it_when_cwd_changes() {
     let mut app = app();
     app.git_branch = Some("feature/menu".into());
-    assert!(screen(&draw(&mut app)).contains("/core/project (feature/menu)"));
+    let directory = super::display::path_text("/core/project");
+    let first_text = screen(&draw(&mut app));
+    let label = format!("{} (feature/menu)", directory.as_ref());
+    assert!(first_text.contains(&label));
     let mut state = app.state.clone();
     state.cwd = "/another/project".into();
     app.update(Update::State(state));
     assert!(app.git_branch.is_none());
+    let changed = super::display::path_text("/another/project");
     let text = screen(&draw(&mut app));
-    assert!(text.contains("/another/project"));
+    assert!(text.contains(changed.as_ref()));
     assert!(!text.contains("feature/menu"));
 }
 
@@ -921,6 +957,10 @@ fn prompt_templates_join_the_menu_and_complete_like_builtins() {
         },
     ];
     press(&mut app, &tx, KeyCode::Char('/'));
+    // The built-in list fills the ten-row popup, so filter to the templates before
+    // checking their rows and relative order.
+    press(&mut app, &tx, KeyCode::Char('r'));
+    press(&mut app, &tx, KeyCode::Char('e'));
     let text = screen(&draw(&mut app));
     assert!(text.contains("/review"));
     assert!(text.contains("Review staged changes"));
@@ -929,8 +969,6 @@ fn prompt_templates_join_the_menu_and_complete_like_builtins() {
     // Templates sort together with the built-in commands.
     assert!(text.find("/release").unwrap() < text.find("/reload").unwrap());
     assert!(text.find("/resume").unwrap() < text.find("/review").unwrap());
-    press(&mut app, &tx, KeyCode::Char('r'));
-    press(&mut app, &tx, KeyCode::Char('e'));
     press(&mut app, &tx, KeyCode::Char('v'));
     press(&mut app, &tx, KeyCode::Tab);
     assert_eq!(app.editor.lines(), &["/review"]);
@@ -949,12 +987,12 @@ fn skill_commands_join_the_menu_and_complete_like_builtins() {
         argument_hint: None,
     }];
     press(&mut app, &tx, KeyCode::Char('/'));
-    let text = screen(&draw(&mut app));
-    assert!(text.contains("/skill:pdf-tools"));
-    assert!(text.contains("Extract PDF text"));
     for key in "skill:pdf".chars() {
         press(&mut app, &tx, KeyCode::Char(key));
     }
+    let text = screen(&draw(&mut app));
+    assert!(text.contains("/skill:pdf-tools"));
+    assert!(text.contains("Extract PDF text"));
     press(&mut app, &tx, KeyCode::Tab);
     assert_eq!(app.editor.lines(), &["/skill:pdf-tools"]);
     assert!(rx.try_recv().is_err());

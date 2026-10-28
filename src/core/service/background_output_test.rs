@@ -198,8 +198,7 @@ async fn independent_group_waits_heartbeats_cancellation_and_kind_isolation() {
         "while [ ! -f release-shell ]; do sleep 0.01; done; printf shell-done"
     };
     let shell = json(
-        &service
-            .background_bash(json!({"command": command}), home.path())
+        &start_background(&service, json!({"command": command}), home.path())
             .await
             .unwrap()
             .text,
@@ -490,8 +489,7 @@ async fn shell_summary_keeps_full_log_path_and_viewer_keeps_retained_output() {
         "printf '%060000d' 0"
     };
     let launched = json(
-        &service
-            .background_bash(json!({"command": command}), home.path())
+        &start_background(&service, json!({"command": command}), home.path())
             .await
             .unwrap()
             .text,

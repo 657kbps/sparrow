@@ -39,6 +39,8 @@ pub(crate) enum Command {
     },
     CycleModel,
     CycleThinking,
+    /// Toggle session-wide Full Access: skip the workspace-write sandbox.
+    ToggleFullAccess,
     Exit,
 }
 

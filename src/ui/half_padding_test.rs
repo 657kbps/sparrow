@@ -20,7 +20,8 @@ fn multiline_editor_keeps_full_padding_and_half_status_edge_outside_editable_row
         assert_eq!(terminal.backend().buffer()[(0, y)].symbol(), symbol);
     }
     assert!(text.lines().nth(21).unwrap().contains("0.0%/272K"));
-    assert!(text.lines().nth(23).unwrap().starts_with(" /core/project"));
+    let directory = format!(" {}", super::display::path_text("/core/project").as_ref());
+    assert!(text.lines().nth(23).unwrap().starts_with(&directory));
     terminal.backend_mut().assert_cursor_position((7, 19));
     assert_eq!(app.editor.lines(), ["first", "second", "third"]);
 }

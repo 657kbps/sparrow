@@ -58,15 +58,8 @@ impl Notification {
     }
 
     pub fn permission(request: &PermissionRequest) -> Self {
-        // Prefer the command for the current permission surface, not a different
-        // command in the same shell script. Other tools show their input.
-        if let Some(command) = request
-            .command
-            .as_deref()
-            .or(request.full_command.as_deref())
-        {
-            return Self::new("Permission required", [command]);
-        }
+        // Shell requests carry their command as JSON input. Other tools show the
+        // operation input directly; the approval dialog holds the full detail.
         if request.tool == "bash" || request.tool == "pwsh" {
             let parsed = serde_json::from_str::<serde_json::Value>(&request.input).ok();
             if let Some(command) = parsed
@@ -660,26 +653,19 @@ mod tests {
     }
 
     #[test]
-    fn permission_previews_prefer_current_command_then_full_command_and_json_input() {
-        let mut request: PermissionRequest = serde_json::from_value(serde_json::json!({
-            "id": "first", "tool": "bash", "input": "{\"command\":\"git status\"}", "rules": [],
-            "command": "git diff", "fullCommand": "git diff && git status"
+    fn permission_previews_extract_shell_commands_and_show_operation_input_otherwise() {
+        let request: PermissionRequest = serde_json::from_value(serde_json::json!({
+            "id": "first", "tool": "bash", "input": "{\"command\":\"git status\"}"
         }))
         .unwrap();
-        assert_eq!(Notification::permission(&request).body, "git diff");
-        request.command = None;
-        assert_eq!(
-            Notification::permission(&request).body,
-            "git diff && git status"
-        );
-        request.full_command = None;
         assert_eq!(Notification::permission(&request).body, "git status");
-        request.input = "raw command".into();
-        assert_eq!(Notification::permission(&request).body, "raw command");
-        request.tool = "write".into();
-        request.input = "{\"path\":\"src/main.rs\"}".into();
+        let mut raw = request.clone();
+        raw.input = "raw command".into();
+        assert_eq!(Notification::permission(&raw).body, "raw command");
+        raw.tool = "write".into();
+        raw.input = "{\"path\":\"src/main.rs\"}".into();
         assert_eq!(
-            Notification::permission(&request).body,
+            Notification::permission(&raw).body,
             "write {\"path\":\"src/main.rs\"}"
         );
     }

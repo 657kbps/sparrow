@@ -44,9 +44,14 @@ async fn generation_outcomes_and_tools_are_correlated_without_upstream_or_user_b
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let directory = home.path().join(".config/sparrow");
     std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(directory.join("config.json"), serde_json::to_vec(&json!({
-        "defaultModel":"test/test/off", "permission":{"*":"allow"}, "compaction":{"enabled":false}
-    })).unwrap()).unwrap();
+    std::fs::write(
+        directory.join("config.json"),
+        serde_json::to_vec(&json!({
+            "defaultModel":"test/test/off", "compaction":{"enabled":false}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     std::fs::write(directory.join("models.json"), serde_json::to_vec(&json!({
         "providers":{"test":{"api":"openai-completions","baseUrl":format!("http://{address}"),"models":[{"id":"test","name":"test","reasoning":false,"contextWindow":100000,"maxTokens":10000}]}}
     })).unwrap()).unwrap();

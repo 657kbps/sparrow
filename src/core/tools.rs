@@ -131,18 +131,18 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
     DEFINITIONS.clone()
 }
 pub fn declarations() -> Value {
-    let shell_description = "Run shell commands in the project directory. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command. Use wait_background, view_background, and stop_background to manage background jobs. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.";
+    let shell_description = "Run shell commands in the session workspace. By default, reads are unrestricted and writes are confined to the workspace and a private temporary directory. For necessary outside writes, request one-call escalation with sandbox_permissions and justification; never blindly replay a command after partial failure. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command. Use wait_background, view_background, and stop_background to manage background jobs. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.";
     let mut declarations = json!([
         {"type":"function","function":{"name":"read","description":"Read text (first 500 lines/16 KiB), an image, or a sorted, nonrecursive directory page (up to 500 entries/16 KiB; at most 10,000 entries scanned). Use directory reads to discover paths rather than guessing. Child symlinks are listed, not followed. Prefer focused ranges for large files.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to read."},
             "offset":{"type":"integer","minimum":1,"description":"First text line or directory entry to read (1-based)."},
             "limit":{"type":"integer","minimum":1,"description":"Maximum number of text lines or directory entries to read (up to 500)."}
         },"required":["path"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions.","parameters":{"type":"object","properties":{
+        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions. Writes outside the session workspace and OS temp require user approval for this call.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to create or replace."},
             "content":{"type":"string","description":"Complete file contents to write."}
         },"required":["path","content"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically.","parameters":{"type":"object","properties":{
+        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically. Writes outside the session workspace and OS temp require user approval for this call.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to edit."},
             "edits":{"type":"array","description":"Non-overlapping text replacements to apply to the original file.","items":{"type":"object","properties":{
                 "oldText":{"type":"string","description":"Text to match exactly once in the original file."},
@@ -164,6 +164,16 @@ pub fn declarations() -> Value {
             "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum number of tools to return when listing or searching."}
         },"additionalProperties":false}}}
     ]);
+    for declaration in declarations.as_array_mut().unwrap() {
+        let function = &mut declaration["function"];
+        if matches!(
+            function["name"].as_str(),
+            Some("write" | "edit" | "bash" | "pwsh")
+        ) {
+            function["parameters"]["properties"]["sandbox_permissions"] = json!({"type":"string", "enum":["danger-full-access"], "description":"Request user approval to run this exact operation once without the write sandbox. Supply justification too. Never automatically repeat a failed command: inspect partial side effects first."});
+            function["parameters"]["properties"]["justification"] = json!({"type":"string", "minLength":1, "maxLength":4000, "description":"Why this operation needs writes outside the workspace/private shell temp. Required with sandbox_permissions."});
+        }
+    }
     declarations
         .as_array_mut()
         .unwrap()
@@ -230,6 +240,27 @@ pub async fn execute(
     } else {
         execute_unlocked(name, args, cwd, home, cancel, accepts_images).await
     }
+}
+/// Execute a write/edit against the canonical target verified by the service
+/// under this call's file lock. Other tools and unscoped callers keep their
+/// normal path resolution.
+pub(super) async fn execute_verified(
+    name: &str,
+    args: Value,
+    cwd: &Path,
+    home: &Path,
+    cancel: &CancellationToken,
+    accepts_images: bool,
+    target: Option<PathBuf>,
+) -> Result<ToolOutput> {
+    if let Some(target) = target {
+        match name {
+            "write" => return write_target(serde_json::from_value(args)?, target, cancel).await,
+            "edit" => return edit_target(serde_json::from_value(args)?, target, cancel).await,
+            _ => {}
+        }
+    }
+    execute_unlocked(name, args, cwd, home, cancel, accepts_images).await
 }
 // The service also uses this entry point after taking a file lock and checking
 // permissions under that lock. Do not acquire the same lock a second time.
@@ -466,6 +497,16 @@ async fn write(
     cancel: &CancellationToken,
 ) -> Result<ToolOutput> {
     let path = resolve(&args.path, cwd, home);
+    write_target(args, path, cancel).await
+}
+/// Write to the exact canonical target that permission checks verified under the
+/// file lock. Re-resolving the model-provided path here would follow a symlink
+/// retargeted between the check and the open.
+async fn write_target(
+    args: WriteArgs,
+    path: PathBuf,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput> {
     let bytes = args.content.len();
     let content = args.content;
     replace_file(path, content.clone(), cancel.clone()).await?;
@@ -485,6 +526,14 @@ async fn edit(
     cancel: &CancellationToken,
 ) -> Result<ToolOutput> {
     let path = resolve(&args.path, cwd, home);
+    edit_target(args, path, cancel).await
+}
+/// Read and replace the verified canonical target, not a freshly resolved path.
+async fn edit_target(
+    args: EditArgs,
+    path: PathBuf,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput> {
     ensure!(!cancel.is_cancelled(), "Edit cancelled");
     ensure!(
         tokio::fs::metadata(&path).await?.len() <= 16 * 1024 * 1024,
@@ -744,8 +793,9 @@ fn shell_command(tool: &str, script: &str) -> Command {
 // Both shell tools share output bounds, deadlines and cancellation handling.
 async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<ToolOutput> {
     let mut command = shell_command(SHELL_TOOL, &args.command);
+    command.current_dir(cwd);
+    let (_sandbox, confined) = super::sandbox::configure_shell(&mut command, cwd)?;
     command
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -798,6 +848,9 @@ async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<
         text.push_str(&format!("\nCommand exited with {status}"));
     }
     let failed = stopped.is_some() || !status.success();
+    if failed && confined {
+        text.push_str("\n[sandbox: workspace-write; writes outside the workspace/private temp are denied. If escalation is necessary, inspect partial side effects, then request this exact operation once with sandbox_permissions: danger-full-access and justification.]");
+    }
     Ok(ToolOutput {
         text,
         is_error: failed,

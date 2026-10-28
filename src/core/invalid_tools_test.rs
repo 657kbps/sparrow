@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 
 #[tokio::test]
 async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit() {
-    for mode in ["approve", "deny", "repeat"] {
+    for mode in ["run", "repeat"] {
         let correction_turn = if mode == "repeat" { 6 } else { 2 };
         let home = crate::core::test_support::configured_home();
         config::load(home.path()).await.unwrap();
@@ -113,8 +113,7 @@ async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit()
         tokio::fs::write(
             home.path().join(".config/sparrow/config.json"),
             serde_json::to_vec(&json!({
-                "defaultModel":"test/responses/off",
-                "permission":{"*":"allow","mcp":{"*":"allow","mcp_call":"ask"}}
+                "defaultModel":"test/responses/off"
             }))
             .unwrap(),
         )
@@ -126,24 +125,13 @@ async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit()
             .call("agent.prompt", json!({"text":"read URL"}))
             .await
             .unwrap();
-        let pending = wait_permission(&service).await;
-        assert_eq!(pending.tool, "mcp");
-        assert!(calls.lock().await.is_empty());
-        assert!(!marker.exists());
-        service
-            .call(
-                "permission.respond",
-                json!({
-                    "id":pending.id,"decision":if mode == "deny" { "deny" } else { "allow_once" }
-                }),
-            )
-            .await
-            .unwrap();
         wait_idle(&service).await;
         let snapshot = state(&service).await;
         assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+        // MCP tools are opaque and run without an approval prompt.
+        assert!(snapshot.permission_request.is_none());
         assert_eq!(requests.lock().await.len(), correction_turn + 2);
-        assert_eq!(calls.lock().await.len(), usize::from(mode != "deny"));
+        assert_eq!(calls.lock().await.len(), 1);
         assert!(!marker.exists());
         let saved = Store::new(home.path(), home.path())
             .load(None)
@@ -190,7 +178,7 @@ async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit()
                 .any(|message| { message.role == "assistant" && message.text == "done" })
         );
         service.close().await.unwrap();
-        if mode == "approve" {
+        if mode == "run" {
             let resumed = Service::new(home.path().into(), home.path().into()).unwrap();
             resumed
                 .call("agent.initialize", json!({"resume":true}))

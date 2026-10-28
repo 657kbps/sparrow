@@ -17,7 +17,7 @@ fn complete(text: &str) -> Notification {
 
 fn permission(id: &str) -> PermissionRequest {
     serde_json::from_value(serde_json::json!({
-        "id": id, "tool": "bash", "input": "git status", "rules": ["bash:*"],
+        "id": id, "tool": "bash", "input": "git status",
     }))
     .unwrap()
 }
@@ -227,7 +227,7 @@ fn new_permissions_notify_once_per_request_even_while_model_remains_busy() {
     app.update(Update::Applied(Action::Permission, state.clone()));
     assert!(take(&mut app).is_empty());
     let mut next = permission("second");
-    next.command = Some("git diff".into());
+    next.input = "git diff".into();
     state.permission_request = Some(next.clone());
     app.update(Update::State(state.clone()));
     assert_eq!(take(&mut app), [Notification::permission(&next)]);
@@ -300,7 +300,6 @@ fn pwsh_permissions_extract_command_from_json_input() {
         "id": "pwsh-req",
         "tool": "pwsh",
         "input": "{\"command\": \"Get-Process | Select-Object -First 5\"}",
-        "rules": ["pwsh: Get-Process *"],
     }))
     .unwrap();
     let notification = Notification::permission(&request);

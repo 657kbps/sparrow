@@ -570,7 +570,7 @@ pub(crate) fn declarations() -> Vec<Value> {
     let specs = [
         (
             "spawn_agent",
-            "Start a subagent and immediately return its id (not a background-command id). Default to doing the work yourself; never use subagents when prohibited by the user. Use independent review, independent research/context isolation, or genuinely independent parallel execution only when their value exceeds handoff, validation, integration and rework costs. Large code searches, logs and independent diff reviews are strong candidates even without parallelism. Do not assume a worker is as capable as the parent; prefer bounded evidence gathering over high-risk implementation. Handle small local changes and known-cause fixes directly; no routine subagent review unless explicitly requested. Keep the main work with the parent. The subagent inherits instructions, cwd and permission policy, but not conversation history. At most six agents; nesting is disabled. Use wait_agent for results rather than polling; continue useful independent work while it runs. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait_agent/view_agent returns a short preview and artifact paths; the parent owns synthesis, integration, conflict resolution and final validation.",
+            "Start a subagent and immediately return its id (not a background-command id). Default to doing the work yourself; never use subagents when prohibited by the user. Use independent review, independent research/context isolation, or genuinely independent parallel execution only when their value exceeds handoff, validation, integration and rework costs. Large code searches, logs and independent diff reviews are strong candidates even without parallelism. Do not assume a worker is as capable as the parent; prefer bounded evidence gathering over high-risk implementation. Handle small local changes and known-cause fixes directly; no routine subagent review unless explicitly requested. Keep the main work with the parent. The subagent inherits instructions, cwd, the session write sandbox and Full Access state, but not conversation history. At most six agents; nesting is disabled. Use wait_agent for results rather than polling; continue useful independent work while it runs. Close agents to release slots. Full replies and transcripts are automatically exported per turn; wait_agent/view_agent returns a short preview and artifact paths; the parent owns synthesis, integration, conflict resolution and final validation.",
             json!({
                 "message":{"type":"string","description":"Task instructions and relevant context for the subagent."},
                 "agent_type":{"type":"string","description":"Subagent specialization to use."},
@@ -843,15 +843,14 @@ impl Service {
         let cwd = cwd.to_owned();
         let home = self.shared.home.clone();
         let service = self.clone();
+        let shell_context =
+            crate::core::sandbox::shell_context().context("Missing shell sandbox context")?;
         let job = tokio::spawn(self.shared.processes.clone().scope(async move {
             use futures_util::FutureExt;
-            let result = std::panic::AssertUnwindSafe(tools::execute(
-                tools::SHELL_TOOL,
-                args,
-                &cwd,
-                &home,
-                &cancel,
-                false,
+            let result = std::panic::AssertUnwindSafe(crate::core::sandbox::scope(
+                shell_context.0,
+                shell_context.1,
+                tools::execute(tools::SHELL_TOOL, args, &cwd, &home, &cancel, false),
             ))
             .catch_unwind()
             .await
@@ -1008,7 +1007,7 @@ impl Service {
                 retry_notices: vec![],
                 permissions: PermissionState {
                     pending: None,
-                    rules: parent.permissions.rules.clone(),
+                    sandbox: parent.permissions.sandbox.clone(),
                 },
                 cancel: CancellationToken::new(),
                 job: None,

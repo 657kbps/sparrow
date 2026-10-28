@@ -28,6 +28,9 @@ impl Request {
             Some(Command::Compact) => (Operation::Compact, Some(Action::Compact)),
             Some(Command::Reload) => (Operation::Reload, Some(Action::Reload)),
             Some(Command::Cancel) => (Operation::Cancel, Some(Action::Selection)),
+            Some(Command::ToggleFullAccess) => {
+                (Operation::ToggleFullAccess, Some(Action::Selection))
+            }
             Some(Command::CancelTask(id)) => (Operation::CancelTask(id), Some(Action::Background)),
             Some(Command::RespondPermission {
                 id,

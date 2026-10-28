@@ -70,7 +70,7 @@ async fn responses_tool_loop_resizes_new_images_and_never_executes_incomplete_ca
         tokio::fs::write(
             home.path().join(".config/sparrow/config.json"),
             serde_json::to_vec(&json!({
-                "defaultModel":"test/responses/off","permission":{"*":"allow"},
+                "defaultModel":"test/responses/off",
                 "images":{"autoResize":auto_resize}
             }))
             .unwrap(),

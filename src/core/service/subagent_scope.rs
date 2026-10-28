@@ -86,7 +86,9 @@ impl ToolScope {
                 home,
             ))?;
             ensure!(
-                roots.iter().any(|root| path.starts_with(root)),
+                roots
+                    .iter()
+                    .any(|root| crate::core::sandbox::contains(&path, root)),
                 "Path is outside the subagent writable paths"
             );
         }

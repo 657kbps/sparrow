@@ -17,6 +17,7 @@ pub(super) enum Action {
     New,
     Compact,
     Copy,
+    FullAccess,
     Reload,
     Rewind,
     Mcp,
@@ -78,6 +79,12 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
         description: "Copy the last completed agent reply",
         shortcut: None,
         action: Action::Copy,
+    },
+    SlashCommand {
+        name: "/full-access",
+        description: "Toggle unrestricted file access for this session",
+        shortcut: Some("Ctrl+Y"),
+        action: Action::FullAccess,
     },
     SlashCommand {
         name: "/reload",

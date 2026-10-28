@@ -42,7 +42,7 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
     std::fs::write(
         config.join("config.json"),
         serde_json::to_vec(&json!({
-            "defaultModel":"test/test/off","permission":{"*":"allow"},
+            "defaultModel":"test/test/off",
             "compaction":{"enabled":false}
         }))
         .unwrap(),

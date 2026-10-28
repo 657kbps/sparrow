@@ -28,6 +28,8 @@ pub struct AgentState {
     #[serde(default)]
     pub permission_request: Option<PermissionRequest>,
     #[serde(default)]
+    pub full_access: bool,
+    #[serde(default)]
     pub mcp_servers: Vec<McpServerState>,
     #[serde(default)]
     pub prompts: Vec<PromptCommand>,
@@ -94,23 +96,8 @@ pub struct PermissionRequest {
     pub agent_id: Option<String>,
     pub tool: String,
     pub input: String,
-    pub rules: Vec<String>,
-    #[serde(default)]
-    pub surface: Option<String>,
-    #[serde(default)]
-    pub command: Option<String>,
-    #[serde(default)]
-    pub full_command: Option<String>,
-    #[serde(default)]
-    pub session_scope: PermissionScope,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionScope {
-    #[default]
-    Rules,
-    Request,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]

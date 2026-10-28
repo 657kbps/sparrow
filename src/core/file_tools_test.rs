@@ -312,3 +312,35 @@ async fn new_file_permissions_follow_normal_creation_and_umask() {
     };
     assert_eq!(mode("created"), mode("ordinary"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verified_writes_use_the_checked_target_instead_of_a_retargeted_link() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let inside = root.path().join("inside");
+    std::fs::write(&inside, "before").unwrap();
+    std::fs::write(outside.path().join("victim"), "safe").unwrap();
+    std::os::unix::fs::symlink(&inside, root.path().join("link")).unwrap();
+    let verified = crate::core::permissions::canonical(&root.path().join("link")).unwrap();
+    // The permission check has finished; a concurrent writer now retargets the link.
+    std::fs::remove_file(root.path().join("link")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("victim"), root.path().join("link")).unwrap();
+    let output = execute_verified(
+        "write",
+        json!({"path":"link","content":"new"}),
+        root.path(),
+        root.path(),
+        &CancellationToken::new(),
+        false,
+        Some(verified),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&inside).unwrap(), "new");
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("victim")).unwrap(),
+        "safe"
+    );
+    assert!(output.text.contains("link"), "{}", output.text);
+}

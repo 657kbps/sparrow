@@ -240,6 +240,7 @@ fn truncate(text: &str, width: usize) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn home_prefix_uses_path_components() {
         assert_eq!(
@@ -251,6 +252,28 @@ mod tests {
             "/home/test2"
         );
         assert_eq!(home_path("/home/test", Some(Path::new("/home/test"))), "~");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_home_prefix_keeps_complete_path_without_tilde() {
+        let home = Path::new(r"C:\Users\test");
+        assert_eq!(
+            home_path(r"C:\Users\test\project", Some(home)),
+            r"C:\Users\test\project"
+        );
+        assert_eq!(
+            home_path("/home/test/project", Some(Path::new("/home/test"))),
+            r"\home\test\project"
+        );
+        assert_eq!(
+            home_path("/home/test2", Some(Path::new("/home/test"))),
+            r"\home\test2"
+        );
+        assert_eq!(
+            home_path("/home/test", Some(Path::new("/home/test"))),
+            r"\home\test"
+        );
     }
 
     #[cfg(windows)]

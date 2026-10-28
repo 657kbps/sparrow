@@ -90,7 +90,7 @@ MCP 支持客户端提供的 stdio 和 Streamable HTTP 连接，不支持旧 SSE
 {"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"<session-id>","prompt":[{"type":"text","text":"解释这个项目"}]}}
 ```
 
-Sparrow 在轮次中发送 `session/update`，必要时向客户端调用 `session/request_permission`。客户端必须对权限请求的 ID 返回响应；可选项为 `allow_once`、`allow_session`、`deny`。`allow_session` 只在当前会话中记住许可，不修改全局权限配置。
+Sparrow 在轮次中发送 `session/update`，越界文件写入或显式 Shell 提权时向客户端调用 `session/request_permission`。读取不触发审批。客户端必须对权限请求的 ID 返回响应；可选项为 `allow_once`、`allow_session`、`deny`。`allow_once` 仅批准该次操作；`allow_session` 为当前会话开启 **Full Access**（包括该会话的子代理），不再保存规则级许可，也不修改配置。新建/恢复会话会重置为写沙箱。请求元数据仅包含工具、完整输入、可选的理由和子代理来源，不再包含命中的规则或命令片段。详见 [写沙箱与审批](sandbox.md)。
 
 轮次结束时才响应请求 3：
 

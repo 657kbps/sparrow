@@ -159,12 +159,13 @@ fn worktree_creation_handles_tiny_terminals_and_returns_to_normal_generation() {
     let text = screen(&terminal);
     assert!(!text.contains("Creating worktree"));
     assert!(!text.contains("Worktree created"));
+    let directory = super::display::path_text("/core/project");
     for visible in [
         "/worktree title task",
         "working on the title",
         "next draft",
         "Core Model",
-        "/core/project",
+        directory.as_ref(),
     ] {
         assert!(text.contains(visible), "missing {visible}: {text}");
     }
@@ -381,7 +382,8 @@ fn reference_layout_has_status_inside_input_path_below_and_no_hints_or_welcome()
     let text = screen(&terminal);
     assert!(text.contains("0.0%/272K"));
     assert!(text.contains("Core Model · high"));
-    assert!(text.lines().nth(23).unwrap().starts_with(" /core/project"));
+    let directory = format!(" {}", super::display::path_text("/core/project").as_ref());
+    assert!(text.lines().nth(23).unwrap().starts_with(&directory));
     assert!(text.lines().nth(21).unwrap().contains("0.0%/272K"));
     for absent in ["Enter send", "Ctrl+", "Sparrow", "welcome", "/help", "┌"] {
         assert!(!text.contains(absent), "{absent}");
@@ -710,7 +712,8 @@ fn editor_has_full_row_padding_and_status_keeps_half_height_padding() {
             super::theme::Theme::panel().bg.unwrap()
         );
     }
-    assert!(text.lines().nth(23).unwrap().starts_with(" /core/project"));
+    let directory = format!(" {}", super::display::path_text("/core/project").as_ref());
+    assert!(text.lines().nth(23).unwrap().starts_with(&directory));
 }
 
 #[test]
@@ -752,7 +755,9 @@ fn sessions_are_fullscreen_and_hide_editor_without_losing_the_draft() {
     assert!(text.starts_with("  [ Sessions ]"));
     assert!(text.contains("Esc: return"));
     assert!(text.contains("  No saved sessions in this directory"));
-    assert!(!text.contains("Private draft") && !text.contains("/core/project"));
+    let directory = super::display::path_text("/core/project");
+    assert!(!text.contains("Private draft"));
+    assert!(!text.contains(directory.as_ref()));
     assert!(!terminal.backend().cursor_visible());
     assert_eq!(app.editor.lines().join("\n"), "Private draft");
     if let Screen::Sessions { loading, .. } = &mut app.screen {

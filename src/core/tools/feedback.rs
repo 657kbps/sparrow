@@ -5,7 +5,17 @@ use super::*;
 impl ToolOutput {
     pub(crate) fn failure(tool: &str, phase: &str, error: &anyhow::Error) -> Self {
         let message = crate::logging::redact(&error.to_string());
-        let (code, next) = if message.starts_with("Permission confirmation timed out") {
+        let (code, next) = if message.starts_with("SANDBOX_UNAVAILABLE") {
+            (
+                "sandbox_unavailable",
+                "The write sandbox could not be enforced, so the command was not run. Report the blocker, or explicitly request one-call escalation with sandbox_permissions and justification; never silently run unconfined.",
+            )
+        } else if message.starts_with("FS_SANDBOX_DENIED") {
+            (
+                "sandbox_denied",
+                "The prepared call is no longer allowed by the live write sandbox. Submit a new exact operation for approval only if still necessary; do not bypass the boundary with another tool.",
+            )
+        } else if message.starts_with("Permission confirmation timed out") {
             (
                 "permission_timeout",
                 "The approval expired and the call was denied. Ask the user only if this operation is still necessary; do not retry unchanged in a loop.",
@@ -77,6 +87,16 @@ mod tests {
     #[test]
     fn feedback_preserves_errors_and_never_infers_retry_or_authority() {
         for (tool, error, expected) in [
+            (
+                "bash",
+                anyhow::anyhow!("SANDBOX_UNAVAILABLE: no runner"),
+                "sandbox_unavailable",
+            ),
+            (
+                "write",
+                anyhow::anyhow!("FS_SANDBOX_DENIED: access changed"),
+                "sandbox_denied",
+            ),
             (
                 "read",
                 anyhow::anyhow!(std::io::Error::from(std::io::ErrorKind::NotFound))

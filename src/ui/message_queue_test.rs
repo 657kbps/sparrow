@@ -389,7 +389,7 @@ fn queue_list_replaces_history_navigation_and_can_steer_during_permission_waits(
     app.editor.insert_str("draft");
     app.state.permission_request = Some(
         serde_json::from_value(serde_json::json!({
-            "id": "permission", "tool": "bash", "input": "pwd", "rules": []
+            "id": "permission", "tool": "bash", "input": "pwd"
         }))
         .unwrap(),
     );

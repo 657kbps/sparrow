@@ -26,6 +26,36 @@ fn item(kind: &str, text: &str) -> ConversationItem {
 }
 
 #[test]
+fn ctrl_y_toggles_full_access_idle_busy_and_in_a_permission_popup_but_ignores_repeats() {
+    use crossterm::event::KeyEventKind;
+    for (busy, permission) in [(false, false), (true, false), (true, true)] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = app();
+        app.state.busy = busy;
+        if permission {
+            app.state.permission_request = Some(
+                serde_json::from_value(serde_json::json!({
+                    "id": "pending", "tool": "bash", "input": "pwd"
+                }))
+                .unwrap(),
+            );
+        }
+        let press = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert!(!app.handle(Event::Key(press), &tx));
+        assert!(matches!(rx.try_recv().unwrap(), Command::ToggleFullAccess));
+        assert_eq!(app.state.permission_request.is_some(), permission);
+        // Holding the shortcut and the release that follows must not send another
+        // command or leak into the permission reason editor.
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            assert!(!app.handle(Event::Key(KeyEvent { kind, ..press }), &tx,));
+            assert!(rx.try_recv().is_err());
+        }
+        assert!(!app.handle(Event::Key(press), &tx));
+        assert!(matches!(rx.try_recv().unwrap(), Command::ToggleFullAccess));
+    }
+}
+
+#[test]
 fn exit_requires_two_distinct_presses_and_timeout_rearms_it() {
     use crossterm::event::KeyEventKind;
     use std::time::{Duration, Instant};

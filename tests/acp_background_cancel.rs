@@ -66,7 +66,7 @@ async fn assert_abort_stops_running_agents(cancel_permission: bool) {
                     )),
                     "ask-parent" => Some((
                         "write",
-                        json!({"path":"parent-effect.txt","content":"must not execute"}),
+                        json!({"path":"parent-effect.txt","content":"must not execute","sandbox_permissions":"danger-full-access","justification":"foreground approval cancelled during abort"}),
                     )),
                     _ => None,
                 }
@@ -100,8 +100,7 @@ async fn assert_abort_stops_running_agents(cancel_permission: bool) {
         config.join("config.json"),
         serde_json::to_vec(&json!({
             "defaultModel":"test/test/off",
-            // Approve this exact loop fixture, not arbitrary opaque scripts.
-            "permission":{"*":"allow","write":"ask",(SHELL_TOOL):{(SHELL_HOLD_CHILD):"allow"}},"compaction":{"enabled":false}
+            "compaction":{"enabled":false}
         }))
         .unwrap(),
     )
@@ -174,6 +173,11 @@ async fn assert_abort_stops_running_agents(cancel_permission: bool) {
             core.events.push(event);
         };
         assert!(permission["params"]["_meta"]["sparrow/request"]["agentId"].is_null());
+        assert!(
+            permission["params"]["_meta"]["sparrow/request"]["justification"]
+                .as_str()
+                .is_some_and(|justification| !justification.trim().is_empty())
+        );
         core.send(json!({"jsonrpc":"2.0","id":permission["id"],"result":{"outcome":{"outcome":"cancelled"}}}))
             .await;
     } else {

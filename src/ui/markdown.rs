@@ -7,14 +7,10 @@ use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
 use ratatui::{
     buffer::CellWidth,
     style::{Color, Modifier, Style},
-    text::{Line, Span, Text},
+    text::Text,
 };
 use std::{borrow::Cow, iter::Peekable, str::Chars, sync::LazyLock};
-use syntect::{
-    easy::HighlightLines,
-    highlighting::{Theme as SyntaxTheme, ThemeSet},
-    parsing::SyntaxSet,
-};
+use syntect::parsing::SyntaxSet;
 use tui_markdown::{AlertKind, CodeTheme, Options, StyleSheet};
 use two_face::syntax::extra_newlines;
 
@@ -26,47 +22,6 @@ static CODE_THEME: LazyLock<CodeTheme> = LazyLock::new(|| {
 // two-face packages bat's syntaxes, which cover the languages syntect's own set is missing
 // (TypeScript, TOML, Dockerfile, Kotlin, Swift, Vue, ...).
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(extra_newlines);
-
-/// Highlight shell text without Markdown fences or interpretation. Callers must
-/// sanitize terminal controls before passing the source to this function.
-pub(super) fn shell(source: &str) -> Vec<Line<'static>> {
-    static THEME: LazyLock<SyntaxTheme> = LazyLock::new(|| {
-        ThemeSet::load_from_reader(&mut std::io::Cursor::new(include_str!(
-            "code-tokens.tmTheme"
-        )))
-        .expect("embedded syntax token theme must be valid")
-    });
-    let syntax = SYNTAX_SET
-        .find_syntax_by_extension("sh")
-        .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
-    let mut highlighter = HighlightLines::new(syntax, &THEME);
-    let mut lines = Vec::new();
-    for line in source.split_inclusive('\n') {
-        let spans = match highlighter.highlight_line(line, &SYNTAX_SET) {
-            Ok(tokens) => tokens
-                .into_iter()
-                .filter_map(|(style, token)| {
-                    let token = token.trim_end_matches('\n');
-                    if token.is_empty() {
-                        return None;
-                    }
-                    let style = terminal_style(Style::default().fg(Color::Rgb(
-                        style.foreground.r,
-                        style.foreground.g,
-                        style.foreground.b,
-                    )));
-                    Some(Span::styled(token.to_owned(), style))
-                })
-                .collect(),
-            Err(_) => vec![Span::raw(line.trim_end_matches('\n').to_owned())],
-        };
-        lines.push(Line::from(spans));
-    }
-    if lines.is_empty() || source.ends_with('\n') {
-        lines.push(Line::default());
-    }
-    lines
-}
 
 /// Translate Syntect's internal token IDs to the configured semantic recipes.
 fn terminal_style(mut style: Style) -> Style {
@@ -667,9 +622,9 @@ mod tests {
     fn syntax_scopes_select_distinct_semantic_tokens() {
         use syntect::{highlighting::Highlighter, parsing::Scope};
 
-        let theme = ThemeSet::load_from_reader(&mut std::io::Cursor::new(include_str!(
-            "code-tokens.tmTheme"
-        )))
+        let theme = syntect::highlighting::ThemeSet::load_from_reader(&mut std::io::Cursor::new(
+            include_str!("code-tokens.tmTheme"),
+        ))
         .unwrap();
         let highlighter = Highlighter::new(&theme);
         // Cover specificity as well as plain scopes: numeric constants, member
@@ -772,14 +727,6 @@ mod tests {
             assert_eq!(span.style.fg, Theme::style(role).fg, "{source}: {token}");
             assert_eq!(span.style.bg, None, "{source}: {token}");
         }
-        // Command previews use the same semantic mapping as fenced code.
-        let output = shell("echo \"hello\"");
-        let command = output
-            .iter()
-            .flat_map(|line| &line.spans)
-            .find(|span| span.content.contains("echo"))
-            .expect("shell builtin must render");
-        assert_eq!(command.style.fg, Theme::style(Role::Builtin).fg);
     }
 
     #[test]

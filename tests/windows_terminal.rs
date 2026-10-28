@@ -653,15 +653,21 @@ fn exercise(osc: bool) {
             thread::sleep(Duration::from_millis(20));
         }
         // Clear only the verified prefix + 200-character tail, then exit.
-        stdin_writer.write_all(&[0x08; 209]).unwrap();
+        stdin_writer.write_all(&[0x7f; 209]).unwrap();
     }
 
-    // 9. Send Ctrl-D (0x04) to exit the empty editor.
+    // 9. Two distinct Ctrl-D presses must arrive within the one-second exit
+    // confirmation window. A 1500ms retry only re-arms the expired hint.
     thread::sleep(Duration::from_millis(150));
     stdin_writer
         .write_all(&[0x04])
         .expect("write Ctrl-D (0x04) to stdin");
     stdin_writer.flush().expect("flush Ctrl-D to stdin");
+    thread::sleep(Duration::from_millis(100));
+    stdin_writer
+        .write_all(&[0x04])
+        .expect("confirm Ctrl-D exit");
+    stdin_writer.flush().expect("flush Ctrl-D confirmation");
 
     // 10. Wait for process exit with bounded timeout and retry
     let exit_start = Instant::now();
@@ -676,7 +682,7 @@ fn exercise(osc: bool) {
             exited = true;
             break;
         }
-        if last_send.elapsed() >= Duration::from_millis(1500) {
+        if last_send.elapsed() >= Duration::from_millis(300) {
             let _ = stdin_writer.write_all(&[0x04]);
             let _ = stdin_writer.flush();
             last_send = Instant::now();
@@ -685,7 +691,7 @@ fn exercise(osc: bool) {
 
     assert!(
         exited,
-        "Sparrow process did not exit after Ctrl-D within 10s"
+        "Sparrow process did not exit after double Ctrl-D within 10s"
     );
     assert_eq!(
         exit_code, 0,

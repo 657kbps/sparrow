@@ -18,29 +18,29 @@ struct Fixture {
     server: tokio::task::JoinHandle<()>,
 }
 impl Fixture {
-    /// A session whose first model response calls the platform shell tool, which asks for
-    /// permission before it runs.
+    /// A session whose first model response calls the platform shell tool with
+    /// explicit one-call escalation, so it asks for permission before it runs.
     async fn new(tools: bool) -> Self {
         let call = tools.then(|| {
             (
                 SHELL_TOOL.to_owned(),
-                json!({"command": SHELL_WRITE_EFFECT}).to_string(),
+                json!({
+                    "command": SHELL_WRITE_EFFECT,
+                    "sandbox_permissions": "danger-full-access",
+                    "justification": "exercise reverse approval for an explicit shell escalation"
+                })
+                .to_string(),
             )
         });
-        Self::with_first_call(call, json!({"*":"ask"})).await
+        Self::with_first_call(call).await
     }
     /// A session whose first model response reads a skill file. Reads are
-    /// pre-approved, so the turn needs no reverse permission request.
+    /// unrestricted, so the turn needs no reverse permission request.
     async fn skill(path: &str) -> Self {
-        Self::skill_with(path, json!({"*": "allow"})).await
-    }
-    /// A session whose first model response reads a skill file under a chosen
-    /// permission policy.
-    async fn skill_with(path: &str, permission: Value) -> Self {
         let call = ("read".to_owned(), json!({"path": path}).to_string());
-        Self::with_first_call(Some(call), permission).await
+        Self::with_first_call(Some(call)).await
     }
-    async fn with_first_call(first_call: Option<(String, String)>, permission: Value) -> Self {
+    async fn with_first_call(first_call: Option<(String, String)>) -> Self {
         let home = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -74,7 +74,14 @@ impl Fixture {
         });
         let config = home.path().join(".config/sparrow");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("config.json"), serde_json::to_vec(&json!({"defaultModel":"test/test/off","permission":permission,"compaction":{"enabled":false}})).unwrap()).unwrap();
+        std::fs::write(
+            config.join("config.json"),
+            serde_json::to_vec(
+                &json!({"defaultModel":"test/test/off","compaction":{"enabled":false}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         std::fs::write(config.join("models.json"), serde_json::to_vec(&json!({"providers":{"test":{"api":"openai-completions","baseUrl":format!("http://{address}"),"models":[{"id":"test","name":"test","reasoning":false,"contextWindow":100000,"maxTokens":10000}]}}})).unwrap()).unwrap();
         Self {
             home,
@@ -221,6 +228,12 @@ async fn prompt_waits_for_completion_and_replays_tools_without_reexecution() {
     assert_eq!(request["params"]["sessionId"], id);
     let call_id = request["params"]["toolCall"]["toolCallId"].clone();
     assert!(
+        request["params"]["_meta"]["sparrow/request"]["justification"]
+            .as_str()
+            .is_some_and(|justification| !justification.trim().is_empty()),
+        "explicit escalation must expose its justification: {request}"
+    );
+    assert!(
         core.events
             .iter()
             .any(|e| e["params"]["update"]["toolCallId"] == call_id
@@ -339,13 +352,9 @@ async fn reads_of_skill_files_reach_clients_titled_by_the_skill() {
     core.stop().await;
 }
 #[tokio::test]
-async fn user_skill_reads_run_unprompted_under_a_strict_policy() {
+async fn reads_outside_the_session_workspace_run_without_prompting() {
     let relative = ".config/sparrow/skills/pdf-tools/SKILL.md";
-    let fixture = Fixture::skill_with(
-        "~/.config/sparrow/skills/pdf-tools/SKILL.md",
-        json!({"*": "ask", "external": "ask"}),
-    )
-    .await;
+    let fixture = Fixture::skill("~/.config/sparrow/skills/pdf-tools/SKILL.md").await;
     let skill = fixture.home.path().join(relative);
     std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
     std::fs::write(

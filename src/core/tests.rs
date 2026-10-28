@@ -77,8 +77,11 @@ async fn wait_permission(service: &Service) -> crate::protocol::PermissionReques
     .unwrap()
 }
 async fn wait_idle(service: &Service) {
+    wait_idle_budget(service, std::time::Duration::from_secs(15)).await;
+}
+async fn wait_idle_budget(service: &Service, timeout: std::time::Duration) {
     let mut changes = service.subscribe();
-    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    tokio::time::timeout(timeout, async {
         loop {
             if !state(service).await.busy {
                 break;
@@ -304,47 +307,51 @@ fn running_tool_checkpoint_command() -> String {
     }
 }
 
-fn augment_fixture_permissions_for_pwsh(mode: &str, permission: &mut Value) {
-    if !cfg!(windows) {
+/// Justification attached by mock tools that steer the fixture into an
+/// explicit one-call escalation. The real tools validate that it is nonempty.
+const FIXTURE_JUSTIFICATION: &str = "fixture requests one-call escalation";
+
+/// Legacy fixture steering: the old permission object no longer reaches config.
+/// A surface whose rule was `ask` instead makes the mock tool call request
+/// explicit Full Access, preserving approval-wait coverage.
+fn fixture_surface_asks(rule: &Value) -> bool {
+    match rule {
+        Value::String(action) => action == "ask",
+        Value::Object(entries) => entries.values().any(fixture_surface_asks),
+        _ => false,
+    }
+}
+
+fn fixture_escalates(steering: &Value, tool: &str) -> bool {
+    if !matches!(tool, "write" | "edit" | "bash" | "pwsh") {
+        return false;
+    }
+    steering
+        .get(tool)
+        .or_else(|| steering.get("*"))
+        .is_some_and(fixture_surface_asks)
+}
+
+fn escalate_fixture_tool_calls(data: &mut Value, steering: &Value) {
+    let Some(calls) = data["choices"][0]["delta"]["tool_calls"].as_array_mut() else {
         return;
-    }
-    let mut exact_commands = Vec::new();
-    match mode {
-        "parallel-tools" => {
-            exact_commands.push(peer_command("a", "b"));
-            exact_commands.push(peer_command("b", "a"));
+    };
+    for call in calls {
+        let tool = call["function"]["name"].as_str().unwrap_or_default();
+        if !fixture_escalates(steering, tool) {
+            continue;
         }
-        "batch-out-of-order" => {
-            exact_commands.push(slow_wait_command("a.started", "release-a", "slow-result"));
-            exact_commands.push(fast_output_command("fast-result"));
-        }
-        "batch-many" => {
-            for index in 0..10 {
-                exact_commands.push(slow_wait_command(
-                    &format!("job-{index}.started"),
-                    &format!("release-{index}"),
-                    &format!("result-{index}"),
-                ));
-            }
-        }
-        "batch-host-barrier" => {
-            exact_commands.push(host_barrier_first_command());
-            exact_commands.push(host_barrier_last_command());
-        }
-        "running-tool-checkpoint" => {
-            exact_commands.push(running_tool_checkpoint_command());
-        }
-        _ => {}
-    }
-    if !exact_commands.is_empty() {
-        if permission.get("pwsh").is_none() {
-            permission["pwsh"] = json!({});
-        }
-        if let Some(pwsh_map) = permission.get_mut("pwsh").and_then(Value::as_object_mut) {
-            for cmd in exact_commands {
-                pwsh_map.insert(cmd, json!("allow"));
-            }
-        }
+        let Ok(mut args) =
+            serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap_or("{}"))
+        else {
+            continue;
+        };
+        let Some(object) = args.as_object_mut() else {
+            continue;
+        };
+        object.insert("sandbox_permissions".into(), json!("danger-full-access"));
+        object.insert("justification".into(), json!(FIXTURE_JUSTIFICATION));
+        call["function"]["arguments"] = json!(args.to_string());
     }
 }
 
@@ -354,6 +361,8 @@ struct MockState {
     branch_responses: tokio::sync::Semaphore,
     requests: tokio::sync::Mutex<Vec<Value>>,
     mode: &'static str,
+    /// Test-only steering; never serialized into production config.
+    steering: Value,
 }
 async fn mock(
     axum::extract::State(state): axum::extract::State<std::sync::Arc<MockState>>,
@@ -804,7 +813,33 @@ async fn mock(
             "name":"read","arguments":"{\"path\":\"missing.txt\"}"
         });
     }
+    let invalid_escalation = if count == 0 {
+        match mode {
+            "invalid-escalation-read" => Some((
+                "read",
+                json!({"path":"source.txt","sandbox_permissions":"danger-full-access","justification":"reads must not escalate"}),
+            )),
+            "invalid-escalation-justification" => Some((
+                "write",
+                json!({"path":"created.txt","content":"hello","sandbox_permissions":"danger-full-access"}),
+            )),
+            "invalid-escalation-empty" => Some((
+                "write",
+                json!({"path":"created.txt","content":"hello","sandbox_permissions":"danger-full-access","justification":"   "}),
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some((name, arguments)) = invalid_escalation {
+        data["choices"][0]["delta"]["tool_calls"] = json!([
+            {"index":0,"id":"invalid-escalation","function":{"name":name,"arguments":arguments.to_string()}}
+        ]);
+        data["choices"][0]["finish_reason"] = json!("tool_calls");
+    }
     if !summary {
+        escalate_fixture_tool_calls(&mut data, &state.steering);
         match mode {
             "tool-length" | "text-length" => data["choices"][0]["finish_reason"] = json!("length"),
             "tool-filtered" | "text-filtered" => {
@@ -882,21 +917,24 @@ async fn mock(
     )
         .into_response()
 }
+
+/// `steering` preserves the old fixture vocabulary: `ask` surfaces make the
+/// mock tool call request explicit escalation. It is never written to config.
 async fn fixture(
     mode: &'static str,
-    permission: Value,
+    steering: Value,
 ) -> (
     tempfile::TempDir,
     Service,
     std::sync::Arc<MockState>,
     tokio::task::JoinHandle<()>,
 ) {
-    fixture_with_permission_timeout(mode, permission, 180_000).await
+    fixture_with_permission_timeout(mode, steering, 180_000).await
 }
 
 async fn fixture_with_permission_timeout(
     mode: &'static str,
-    permission: Value,
+    steering: Value,
     timeout_ms: u64,
 ) -> (
     tempfile::TempDir,
@@ -904,10 +942,6 @@ async fn fixture_with_permission_timeout(
     std::sync::Arc<MockState>,
     tokio::task::JoinHandle<()>,
 ) {
-    let mut permission = permission;
-    if permission.get("*").and_then(Value::as_str) == Some("allow") {
-        augment_fixture_permissions_for_pwsh(mode, &mut permission);
-    }
     let home = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -917,6 +951,7 @@ async fn fixture_with_permission_timeout(
         branch_responses: tokio::sync::Semaphore::new(0),
         requests: tokio::sync::Mutex::new(vec![]),
         mode,
+        steering,
     });
     let app = axum::Router::new()
         .route("/v1/chat/completions", axum::routing::post(mock))
@@ -927,7 +962,7 @@ async fn fixture_with_permission_timeout(
     tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
         .await
         .unwrap();
-    tokio::fs::write(home.path().join(".config/sparrow/config.json"),serde_json::to_vec(&json!({"defaultModel":"test/model/off","permission":permission,"permissionTimeoutMs":timeout_ms,"compaction":{"reserveTokens":1024,"keepRecentTokens":512,"summaryMaxTokens":819}})).unwrap()).await.unwrap();
+    tokio::fs::write(home.path().join(".config/sparrow/config.json"),serde_json::to_vec(&json!({"defaultModel":"test/model/off","permissionTimeoutMs":timeout_ms,"compaction":{"reserveTokens":1024,"keepRecentTokens":512,"summaryMaxTokens":819}})).unwrap()).await.unwrap();
     tokio::fs::write(home.path().join(".config/sparrow/models.json"),serde_json::to_vec(&json!({"providers":{"test":{"api":"openai-completions","baseUrl":url,"models":[{"id":"model","name":"Mock","reasoning":true,"contextWindow":if matches!(mode, "compaction" | "compaction-slow-next") { 15000 + compaction_fixture_catalog_tokens() } else { 100000 },"maxTokens":4096}]}}})).unwrap()).await.unwrap();
     let service = Service::new(home.path().into(), home.path().into()).unwrap();
     initialize(&service).await;
@@ -1073,6 +1108,12 @@ async fn permissions_wait_deny_and_cancel() {
     .await
     .unwrap();
     assert!(!home.path().join("created.txt").exists());
+    assert_eq!(pending.tool, "write");
+    assert!(pending.input.contains("created.txt"), "{}", pending.input);
+    assert_eq!(
+        pending.justification.as_deref(),
+        Some(FIXTURE_JUSTIFICATION)
+    );
     assert!(
         service
             .call(
@@ -1100,6 +1141,47 @@ async fn permissions_wait_deny_and_cancel() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn explicit_escalation_is_limited_to_effectful_tools_and_requires_justification() {
+    for (mode, expected) in [
+        ("invalid-escalation-read", "sandbox_permissions"),
+        ("invalid-escalation-justification", "justification"),
+        ("invalid-escalation-empty", "justification"),
+    ] {
+        let (home, service, _, server) = fixture(mode, json!({"*":"allow"})).await;
+        tokio::fs::write(home.path().join("source.txt"), "private")
+            .await
+            .unwrap();
+        service
+            .call("agent.prompt", json!({"text":"run invalid escalation"}))
+            .await
+            .unwrap();
+        wait_idle(&service).await;
+        let snapshot = state(&service).await;
+        assert_eq!(snapshot.error, None, "{mode}");
+        assert!(snapshot.permission_request.is_none(), "{mode}");
+        let tool = snapshot
+            .items
+            .iter()
+            .find(|item| item.tool_name.is_some())
+            .unwrap();
+        assert_eq!(tool.status.as_deref(), Some("error"), "{mode}");
+        assert!(
+            tool.output
+                .as_deref()
+                .unwrap_or_default()
+                .contains(expected),
+            "{mode}: {}",
+            tool.output.as_deref().unwrap_or_default()
+        );
+        assert!(!home.path().join("created.txt").exists(), "{mode}");
+        service.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+}
+
 #[tokio::test]
 async fn unanswered_permissions_time_out_and_continue_without_executing_the_tool() {
     let (home, service, mock, server) =
@@ -1217,13 +1299,18 @@ async fn permission_reply_before_deadline_wins_and_cancellation_does_not_wait_fo
 }
 
 #[tokio::test]
-async fn session_grants_and_fixed_turn_selection() {
+async fn session_approval_enables_full_access_and_fixes_turn_selection() {
     let (home, service, mock, server) = fixture("repeated-tool", json!({"*":"ask"})).await;
     service
         .call("agent.prompt", json!({"text":"create"}))
         .await
         .unwrap();
     let pending = wait_permission(&service).await;
+    assert_eq!(pending.tool, "write");
+    assert_eq!(
+        pending.justification.as_deref(),
+        Some(FIXTURE_JUSTIFICATION)
+    );
     service.call("thinking.cycle", json!({})).await.unwrap();
     service
         .call(
@@ -1233,6 +1320,7 @@ async fn session_grants_and_fixed_turn_selection() {
         .await
         .unwrap();
     wait_idle(&service).await;
+    assert!(state(&service).await.full_access);
     let requests = mock.requests.lock().await;
     assert_eq!(requests[0]["reasoning_effort"], "none");
     assert_eq!(requests[1]["reasoning_effort"], "none");
@@ -1241,7 +1329,12 @@ async fn session_grants_and_fixed_turn_selection() {
         .call("agent.prompt", json!({"text":"again"}))
         .await
         .unwrap();
+    // Full Access survives the next turn, so the repeated escalated write runs
+    // without another prompt.
     wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert!(snapshot.permission_request.is_none());
+    assert!(snapshot.full_access);
     assert_eq!(mock.requests.lock().await[2]["reasoning_effort"], "minimal");
     assert_eq!(
         tokio::fs::read_to_string(home.path().join("created.txt"))
@@ -1253,6 +1346,37 @@ async fn session_grants_and_fixed_turn_selection() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn toggling_full_access_approves_a_pending_escalation_and_new_sessions_reset_it() {
+    let (home, service, _, server) = fixture("tool", json!({"*":"ask"})).await;
+    service
+        .call("agent.prompt", json!({"text":"create"}))
+        .await
+        .unwrap();
+    let _ = wait_permission(&service).await;
+    service
+        .call("sandbox.toggleFullAccess", json!({}))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert!(snapshot.full_access);
+    assert!(snapshot.permission_request.is_none());
+    assert_eq!(snapshot.error, None);
+    assert_eq!(
+        tokio::fs::read_to_string(home.path().join("created.txt"))
+            .await
+            .unwrap(),
+        "hello"
+    );
+    service.call("session.new", json!({})).await.unwrap();
+    assert!(!state(&service).await.full_access);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
 #[tokio::test]
 async fn cancellation_unblocks_permission_waits() {
     let (home, service, _, server) = fixture("tool", json!({"*":"ask"})).await;
@@ -1460,13 +1584,13 @@ async fn batch_permissions_are_asked_before_any_tool_runs() {
         .await
         .unwrap();
     let first = wait_permission(&service).await;
+    assert_eq!(first.tool, shell_tool());
     assert!(
-        first
-            .full_command
-            .as_deref()
-            .unwrap()
-            .contains("prompt-a.done")
+        first.input.contains("prompt-a.done"),
+        "unexpected escalation input: {}",
+        first.input
     );
+    assert_eq!(first.justification.as_deref(), Some(FIXTURE_JUSTIFICATION));
     service
         .call(
             "permission.respond",
@@ -1476,12 +1600,11 @@ async fn batch_permissions_are_asked_before_any_tool_runs() {
         .unwrap();
     let second = wait_permission(&service).await;
     assert_ne!(second.id, first.id);
+    assert_eq!(second.tool, shell_tool());
     assert!(
-        second
-            .full_command
-            .as_deref()
-            .unwrap()
-            .contains("prompt-b.done")
+        second.input.contains("prompt-b.done"),
+        "unexpected escalation input: {}",
+        second.input
     );
     // The batch settles every approval before the first side effect runs.
     assert!(!home.path().join("prompt-a.done").exists());
@@ -1511,25 +1634,15 @@ async fn batch_permissions_are_asked_before_any_tool_runs() {
 }
 
 #[tokio::test]
-async fn batch_session_approval_skips_remaining_calls_matching_the_same_rule() {
-    let shell = super::tools::SHELL_TOOL;
-    let pattern = if cfg!(windows) {
-        "Set-Content *"
-    } else {
-        "printf *"
-    };
-    let (home, service, _, server) = fixture(
-        "parallel-permission",
-        json!({"*":"allow", shell:{pattern:"ask"}}),
-    )
-    .await;
+async fn batch_session_approval_enables_full_access_for_remaining_calls() {
+    let (home, service, _, server) = fixture("parallel-permission", json!({"*":"ask"})).await;
     service
         .call("agent.prompt", json!({"text":"approve the batch"}))
         .await
         .unwrap();
     let first = wait_permission(&service).await;
-    assert_eq!(first.rules, vec![format!("{shell}: {pattern}")]);
-    assert_eq!(first.session_scope, crate::protocol::PermissionScope::Rules);
+    assert_eq!(first.tool, super::tools::SHELL_TOOL);
+    assert_eq!(first.justification.as_deref(), Some(FIXTURE_JUSTIFICATION));
     assert!(!home.path().join("prompt-a.done").exists());
     assert!(!home.path().join("prompt-b.done").exists());
     service
@@ -1543,6 +1656,7 @@ async fn batch_session_approval_skips_remaining_calls_matching_the_same_rule() {
     let snapshot = state(&service).await;
     assert_eq!(snapshot.error, None);
     assert!(snapshot.permission_request.is_none());
+    assert!(snapshot.full_access);
     assert_eq!(
         tokio::fs::read_to_string(home.path().join("prompt-a.done"))
             .await
@@ -1610,7 +1724,7 @@ async fn tool_continuation_can_finish_after_more_than_256_rounds() {
         .call("agent.prompt", json!({"text":"continue until done"}))
         .await
         .unwrap();
-    let budget = std::time::Duration::from_secs(if cfg!(windows) { 180 } else { 60 });
+    let budget = std::time::Duration::from_secs(180);
     tokio::time::timeout(budget, async {
         while mock.count.load(std::sync::atomic::Ordering::Relaxed) < 261 {
             let snapshot = state(&service).await;
@@ -1625,7 +1739,9 @@ async fn tool_continuation_can_finish_after_more_than_256_rounds() {
     })
     .await
     .unwrap();
-    wait_idle(&service).await;
+    // Hundreds of serialized file writes can finish well after the request
+    // counter under a loaded full-suite run.
+    wait_idle_budget(&service, std::time::Duration::from_secs(180)).await;
     let snapshot = state(&service).await;
     assert_eq!(snapshot.error, None);
     assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 261);
@@ -1663,7 +1779,7 @@ async fn unlimited_tool_continuation_remains_cancellable() {
         .call("agent.prompt", json!({"text":"keep working"}))
         .await
         .unwrap();
-    let budget = std::time::Duration::from_secs(if cfg!(windows) { 180 } else { 60 });
+    let budget = std::time::Duration::from_secs(180);
     tokio::time::timeout(budget, async {
         while mock.count.load(std::sync::atomic::Ordering::Relaxed) < 270 {
             let snapshot = state(&service).await;
@@ -1685,7 +1801,7 @@ async fn unlimited_tool_continuation_remains_cancellable() {
     .await
     .unwrap()
     .unwrap();
-    wait_idle(&service).await;
+    wait_idle_budget(&service, std::time::Duration::from_secs(180)).await;
     let snapshot = state(&service).await;
     assert!(!snapshot.busy);
     assert_eq!(snapshot.error, None);

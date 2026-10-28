@@ -20,19 +20,68 @@ mod wait_agent_tests;
 #[path = "collaboration_integration_test.rs"]
 mod collaboration_tests;
 
+/// Legacy fixture steering: rules no longer reach config. A mutator whose
+/// surface asks instead requests explicit one-call escalation, preserving
+/// approval-wait coverage without inventing a policy engine.
+fn fixture_surface_asks(rule: &Value) -> bool {
+    match rule {
+        Value::String(action) => action == "ask",
+        Value::Object(entries) => entries.values().any(fixture_surface_asks),
+        _ => false,
+    }
+}
+
+fn fixture_escalates(steering: &Value, tool: &str) -> bool {
+    // Avoid a cfg-dependent duplicate pattern: SHELL_TOOL is "bash" on Unix
+    // and "pwsh" on Windows.
+    if !matches!(tool, "write" | "edit" | "bash" | "pwsh") && tool != tools::SHELL_TOOL {
+        return false;
+    }
+    steering
+        .get(tool)
+        .or_else(|| steering.get("*"))
+        .is_some_and(fixture_surface_asks)
+}
+
+fn escalate_fixture_tool_calls(delta: &mut Value, steering: &Value) {
+    let Some(calls) = delta["tool_calls"].as_array_mut() else {
+        return;
+    };
+    for call in calls {
+        let tool = call["function"]["name"].as_str().unwrap_or_default();
+        if !fixture_escalates(steering, tool) {
+            continue;
+        }
+        let Ok(mut args) =
+            serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap_or("{}"))
+        else {
+            continue;
+        };
+        let Some(object) = args.as_object_mut() else {
+            continue;
+        };
+        object.insert("sandbox_permissions".into(), json!("danger-full-access"));
+        object.insert(
+            "justification".into(),
+            json!("fixture requests one-call escalation"),
+        );
+        call["function"]["arguments"] = json!(args.to_string());
+    }
+}
+
 async fn fixture(
-    permission: Value,
+    steering: Value,
 ) -> (
     tempfile::TempDir,
     Service,
     Arc<tokio::sync::Mutex<Vec<Value>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    fixture_with_config(permission, json!({})).await
+    fixture_with_config(steering, json!({})).await
 }
 
 async fn fixture_with_config(
-    permission: Value,
+    steering: Value,
     overrides: Value,
 ) -> (
     tempfile::TempDir,
@@ -43,10 +92,13 @@ async fn fixture_with_config(
     let home = tempfile::tempdir().unwrap();
     let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let capture = requests.clone();
+    let steering = Arc::new(steering);
+    let mock_steering = steering.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
         let capture = capture.clone();
+        let steering = mock_steering.clone();
         async move {
             capture.lock().await.push(body.clone());
             let messages = body["messages"].as_array().unwrap();
@@ -64,7 +116,7 @@ async fn fixture_with_config(
             let already_submitted = messages.iter().any(|message| message["role"] == "tool" && message["tool_call_id"] == "auto-submit");
             let review_notice = text_parts.iter().find(|text| text.contains("[Sparrow runtime context: pending task review]"));
             let review_parent = text_parts.contains(&"review-submissions");
-            let delta = if review_parent && let Some(notice) = review_notice {
+            let mut delta = if review_parent && let Some(notice) = review_notice {
                 let task_id = notice.split("Notice: Task ").nth(1).unwrap().split_whitespace().next().unwrap();
                 if let Some(inspected) = messages.iter().rev().find(|message| message["role"] == "tool" && message["tool_call_id"] == "review-get-task") {
                     let task: Value = serde_json::from_str(inspected["content"].as_str().unwrap()).unwrap();
@@ -105,6 +157,7 @@ async fn fixture_with_config(
             } else if prompt == "long-answer" {
                 json!({"content":long_answer()})
             } else { json!({"content":"child answer"}) };
+            escalate_fixture_tool_calls(&mut delta, &steering);
             let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
             ([ ("content-type", "text/event-stream") ], format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
                 json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
@@ -118,7 +171,7 @@ async fn fixture_with_config(
         .await
         .unwrap();
     let mut config = json!({
-        "defaultModel":"test/inherited-model/off","permission":permission,
+        "defaultModel":"test/inherited-model/off",
         "compaction":{"reserveTokens":1024,"keepRecentTokens":512}
     });
     config
@@ -223,6 +276,31 @@ async fn dispatch(service: &Service, name: &str, args: Value) -> Message {
         .unwrap();
     service.history().await.unwrap().last().unwrap().clone()
 }
+/// Dispatch one explicitly escalated call and answer its approval prompt.
+async fn dispatch_escalated(
+    service: &Service,
+    name: &str,
+    args: Value,
+    decision: PermissionDecision,
+) -> Message {
+    let launched = {
+        let service = service.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move { dispatch(&service, &name, args).await })
+    };
+    until(async || service.state().await.unwrap().permission_request.is_some()).await;
+    let request = service.state().await.unwrap().permission_request.unwrap();
+    assert_eq!(request.tool, name);
+    service
+        .execute(Operation::RespondPermission {
+            id: request.id,
+            decision,
+            reason: None,
+        })
+        .await
+        .unwrap();
+    launched.await.unwrap()
+}
 async fn until(mut condition: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !condition().await {
@@ -231,6 +309,18 @@ async fn until(mut condition: impl AsyncFnMut() -> bool) {
     })
     .await
     .unwrap();
+}
+/// Direct launches from tests must enter the same sandbox scope as tool calls.
+async fn start_background(
+    service: &Service,
+    args: Value,
+    cwd: &std::path::Path,
+) -> anyhow::Result<crate::core::tools::ToolOutput> {
+    let sandbox = {
+        let data = service.shared.data.lock().await;
+        data.as_ref().unwrap().permissions.sandbox.clone()
+    };
+    crate::core::sandbox::scope(sandbox, false, service.background_bash(args, cwd)).await
 }
 
 #[test]
@@ -589,13 +679,16 @@ async fn empty_tool_scope_and_invalid_tool_names_are_handled_explicitly() {
 }
 
 #[tokio::test]
-async fn scoped_capabilities_do_not_override_permission_denials() {
-    let (home, service, _requests, server) = fixture(json!({"*":"allow","write":"deny"})).await;
+async fn task_ceilings_cannot_be_widened_by_explicit_escalation() {
+    let (home, service, _requests, server) = fixture(json!({"*":"allow"})).await;
+    tokio::fs::create_dir(home.path().join("allowed"))
+        .await
+        .unwrap();
     let result = dispatch(
         &service,
         "spawn_agent",
         json!({
-            "message":"answer", "tools":["write"], "writable_paths":["."]
+            "message":"answer", "tools":["write"], "writable_paths":["allowed"]
         }),
     )
     .await;
@@ -611,13 +704,24 @@ async fn scoped_capabilities_do_not_override_permission_denials() {
     let Kind::Agent(child) = &task.kind else {
         panic!("expected agent")
     };
-    let rejected = dispatch(child, "write", json!({"path":"denied.txt","content":"bad"})).await;
+    // Escalation needs an approval, but it must never widen the task ceiling.
+    let rejected = dispatch(
+        child,
+        "write",
+        json!({
+            "path":"denied.txt","content":"bad",
+            "sandbox_permissions":"danger-full-access",
+            "justification":"approval cannot widen a task ceiling"
+        }),
+    )
+    .await;
     assert!(rejected.is_error, "{}", rejected.text);
     assert!(
-        rejected.text.contains("Permission denied"),
+        rejected.text.contains("writable paths"),
         "{}",
         rejected.text
     );
+    assert!(service.state().await.unwrap().permission_request.is_none());
     assert!(!home.path().join("denied.txt").exists());
     service.close().await.unwrap();
     server.abort();
@@ -919,7 +1023,7 @@ async fn configured_thinking_only_applies_to_general_subagents() {
     tokio::fs::write(
         home.path().join(".config/sparrow/config.json"),
         serde_json::to_vec(&json!({
-            "defaultModel":"test/inherited-model/off", "permission":{"*":"allow"},
+            "defaultModel":"test/inherited-model/off",
             "defaultSubagentModel":"test/subagent-model/high"
         }))
         .unwrap(),
@@ -1411,8 +1515,7 @@ async fn aborting_the_main_turn_stops_its_subagents_and_keeps_background_command
     } else {
         "while [ ! -f release ]; do sleep 0.01; done; printf shell-done"
     };
-    let launch = service
-        .background_bash(json!({"command": command}), home.path())
+    let launch = start_background(&service, json!({"command": command}), home.path())
         .await
         .unwrap();
     let shell = json(&launch.text)["id"].as_str().unwrap().to_owned();
@@ -1489,19 +1592,25 @@ async fn platform_shell_background_reports_native_tool_and_command() {
 
 #[tokio::test]
 async fn background_launch_is_permission_gated_and_results_survive_foreground_cancel() {
-    let (home, service, _, server) = fixture(json!({"*":"allow", tools::SHELL_TOOL:"deny"})).await;
+    let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
     let forbidden_cmd = if cfg!(windows) {
         "Set-Content -NoNewline -Path forbidden -Value ''"
     } else {
         "touch forbidden"
     };
-    let rejected = dispatch(
+    let rejected = dispatch_escalated(
         &service,
         tools::SHELL_TOOL,
-        json!({"command":forbidden_cmd,"background":true}),
+        json!({
+            "command":forbidden_cmd,"background":true,
+            "sandbox_permissions":"danger-full-access",
+            "justification":"covered by the background approval test"
+        }),
+        PermissionDecision::Deny,
     )
     .await;
-    assert!(rejected.is_error);
+    assert!(rejected.is_error, "{}", rejected.text);
+    assert!(rejected.text.contains("Permission denied"));
     assert!(!home.path().join("forbidden").exists());
     assert!(service.state().await.unwrap().background_tasks.is_empty());
     let command = if cfg!(windows) {
@@ -1509,19 +1618,15 @@ async fn background_launch_is_permission_gated_and_results_survive_foreground_ca
     } else {
         "while [ ! -f release ]; do sleep 0.01; done; printf background-result"
     };
-    service
-        .shared
-        .data
-        .lock()
-        .await
-        .as_mut()
-        .unwrap()
-        .config
-        .permission = json!({"*":"allow",(tools::SHELL_TOOL):{(command):"allow"}});
-    let launch = dispatch(
+    let launch = dispatch_escalated(
         &service,
         tools::SHELL_TOOL,
-        json!({"command":command,"background":true}),
+        json!({
+            "command":command,"background":true,
+            "sandbox_permissions":"danger-full-access",
+            "justification":"covered by the background approval test"
+        }),
+        PermissionDecision::AllowOnce,
     )
     .await;
     assert!(!launch.is_error, "{}", launch.text);
@@ -1553,9 +1658,8 @@ async fn background_timeout_and_session_replacement_cleanup() {
     } else {
         "(while [ ! -f release ]; do sleep 0.01; done; touch leaked) & printf ready > shell-ready; wait"
     };
-    // An opaque PowerShell loop needs an exact fixture approval, not a blanket allow.
-    let (home, service, _, server) =
-        fixture(json!({"*":"allow",(tools::SHELL_TOOL):{(command):"allow"}})).await;
+    // Background shells inherit the workspace sandbox and need no approval.
+    let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
     let sleep_cmd = if cfg!(windows) {
         "Start-Sleep -Seconds 30"
     } else {
@@ -1707,8 +1811,7 @@ async fn exit_stops_owned_background_descendants_even_with_parent_session_lock_h
     } else {
         "(while [ ! -f release ]; do sleep 0.01; done; touch escaped) & printf ready > nested-ready; wait"
     };
-    child
-        .background_bash(json!({"command": command}), home.path())
+    start_background(child, json!({"command": command}), home.path())
         .await
         .unwrap();
     until(async || home.path().join("nested-ready").exists()).await;
@@ -1948,13 +2051,13 @@ async fn task_and_agent_limits_are_bounded_and_cancel_releases_slots() {
     }
     let command = if cfg!(windows) { "$true" } else { "true" };
     assert!(
-        service
-            .background_bash(
-                json!({"command": command}),
-                Path::new(&service.state().await.unwrap().cwd)
-            )
-            .await
-            .is_err()
+        start_background(
+            &service,
+            json!({"command": command}),
+            Path::new(&service.state().await.unwrap().cwd)
+        )
+        .await
+        .is_err()
     );
     service.close().await.unwrap();
     server.abort();
@@ -2301,8 +2404,7 @@ async fn closed_agents_consume_no_slots_allowing_full_live_capacity_and_shell_ca
     } else {
         "while [ ! -f release ]; do sleep 0.01; done; printf shell-done"
     };
-    let launch = service
-        .background_bash(json!({"command": command}), home.path())
+    let launch = start_background(&service, json!({"command": command}), home.path())
         .await
         .unwrap();
     let shell_id = json(&launch.text)["id"].as_str().unwrap().to_owned();
@@ -2414,8 +2516,7 @@ async fn cross_kind_tool_invocations_fail_atomically_without_side_effects() {
         "printf shell-result"
     };
     let shell = json(
-        &service
-            .background_bash(json!({"command": command}), home.path())
+        &start_background(&service, json!({"command": command}), home.path())
             .await
             .unwrap()
             .text,

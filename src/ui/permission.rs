@@ -2,7 +2,7 @@ use super::{
     App, Command, HORIZONTAL_PADDING, input, markdown,
     theme::{Role, Theme},
 };
-use crate::protocol::{PermissionDecision, PermissionRequest, PermissionScope};
+use crate::protocol::{PermissionDecision, PermissionRequest};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
@@ -179,13 +179,6 @@ fn submit(
 }
 
 fn details(request: &PermissionRequest) -> Text<'static> {
-    let prefix = format!("{}: ", request.tool);
-    let rules = request
-        .rules
-        .iter()
-        .map(|rule| rule.strip_prefix(&prefix).unwrap_or(rule))
-        .collect::<Vec<_>>()
-        .join("; ");
     let mut lines = vec![Line::from(markdown::sanitize(&format!(
         "tool         : {}",
         request.tool
@@ -195,214 +188,35 @@ fn details(request: &PermissionRequest) -> Text<'static> {
             "subagent     : {agent}"
         ))));
     }
-    if let Some(surface) = &request.surface
-        && surface != &request.tool
-    {
-        lines.push(Line::from(markdown::sanitize(&format!(
-            "surface      : {surface}"
-        ))));
-    }
-    lines.push(Line::from(vec![
-        Span::raw("rule         : "),
-        Span::styled(
-            markdown::sanitize(&rules),
-            Theme::on(Role::Warning, Role::Input),
-        ),
-    ]));
-    if request.tool == "bash" || request.tool == "pwsh" {
-        let parsed = serde_json::from_str::<serde_json::Value>(&request.input).ok();
-        let original = parsed
-            .as_ref()
-            .and_then(|input| input.get("command"))
-            .and_then(|value| value.as_str())
-            .unwrap_or(&request.input);
-        let command = request.command.as_deref().unwrap_or(original);
-        let full = request.full_command.as_deref().unwrap_or(original);
-        let ranges = rule_ranges(request, command);
-        lines.extend(command_lines("command      : ", command, &ranges));
-        let offsets = if request.tool == "bash" {
-            command_occurrences(full, command)
-        } else {
-            plain_command_occurrences(full, command)
-        };
-        let full_ranges = offsets
-            .into_iter()
-            .flat_map(|offset| {
-                ranges
-                    .iter()
-                    .map(move |range| offset + range.start..offset + range.end)
-            })
-            .collect::<Vec<_>>();
-        lines.extend(command_lines("full command : ", full, &full_ranges));
-    } else {
-        lines.extend(
-            Text::from(markdown::sanitize(&format!(
-                "input        : {}",
-                request.input
-            )))
-            .lines,
-        );
+    // The raw operation is the whole story now: one approval covers exactly this
+    // request, while opting into Full Access is a separate session-wide choice.
+    lines.extend(
+        Text::from(markdown::sanitize(&format!(
+            "input        : {}",
+            request.input
+        )))
+        .lines,
+    );
+    if let Some(justification) = &request.justification {
+        let justification = markdown::sanitize(justification);
+        for (index, line) in justification.split('\n').enumerate() {
+            let mut spans = vec![Span::raw(if index == 0 {
+                "justification: "
+            } else {
+                "               "
+            })];
+            spans.push(Span::styled(
+                line.to_owned(),
+                Theme::on(Role::Warning, Role::Input),
+            ));
+            lines.push(Line::from(spans));
+        }
     }
     Text::from(lines)
 }
 
-/// Highlight literal captures only, not arguments covered by a wildcard.
-/// Broad and uncertainty rules have no precise literal: mark the whole command.
-fn rule_ranges(request: &PermissionRequest, command: &str) -> Vec<std::ops::Range<usize>> {
-    let mut ranges = Vec::new();
-    for rule in &request.rules {
-        if rule == "*" || rule == &request.tool || request.session_scope == PermissionScope::Request
-        {
-            return std::iter::once(0..command.len()).collect();
-        }
-        let prefix = format!("{}: ", request.tool);
-        let Some(pattern) = rule.strip_prefix(&prefix) else {
-            continue;
-        };
-        let pattern = pattern
-            .strip_suffix(" *")
-            .filter(|prefix| *prefix == command)
-            .unwrap_or(pattern);
-        let mut expression = String::from("(?s)^");
-        let mut literal = String::new();
-        for ch in pattern.chars() {
-            if matches!(ch, '*' | '?') {
-                if !literal.is_empty() {
-                    expression.push_str(&format!("({})", regex::escape(&literal)));
-                    literal.clear();
-                }
-                expression.push_str(if ch == '*' { ".*" } else { "." });
-            } else {
-                literal.push(ch);
-            }
-        }
-        if !literal.is_empty() {
-            expression.push_str(&format!("({})", regex::escape(&literal)));
-        }
-        expression.push('$');
-        if let Ok(regex) = regex::Regex::new(&expression)
-            && let Some(captures) = regex.captures(command)
-        {
-            if captures.len() == 1 {
-                return std::iter::once(0..command.len()).collect();
-            }
-            ranges.extend(captures.iter().skip(1).flatten().filter_map(|capture| {
-                let text = capture.as_str();
-                let start = capture.start() + text.len() - text.trim_start().len();
-                let end = capture.start() + text.trim_end().len();
-                (start < end).then_some(start..end)
-            }));
-        }
-    }
-    ranges
-}
-
-/// Use shell node boundaries so quoted text resembling a command is not marked.
-fn command_occurrences(full: &str, command: &str) -> Vec<usize> {
-    if full == command {
-        return vec![0];
-    }
-    let mut parser = tree_sitter::Parser::new();
-    if parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .is_err()
-    {
-        return Vec::new();
-    }
-    let Some(tree) = parser.parse(full, None) else {
-        return Vec::new();
-    };
-    let mut offsets = Vec::new();
-    let mut nodes = vec![tree.root_node()];
-    while let Some(node) = nodes.pop() {
-        if node.kind() == "command" && node.utf8_text(full.as_bytes()).ok() == Some(command) {
-            offsets.push(node.start_byte());
-        }
-        let mut cursor = node.walk();
-        nodes.extend(node.named_children(&mut cursor));
-    }
-    offsets
-}
-
-/// Conservative plain command offset finder without tree-sitter AST parsing.
-fn plain_command_occurrences(full: &str, command: &str) -> Vec<usize> {
-    if full == command {
-        return vec![0];
-    }
-    full.match_indices(command)
-        .map(|(offset, _)| offset)
-        .collect()
-}
-
-fn command_lines(
-    label: &str,
-    command: &str,
-    ranges: &[std::ops::Range<usize>],
-) -> Vec<Line<'static>> {
-    // Sanitize the whole source before tokenization so escape sequences cannot
-    // be split across syntax spans. Remap source ranges for removed controls/tabs.
-    let ranges = ranges
-        .iter()
-        .map(|range| {
-            markdown::sanitize(&command[..range.start]).len()
-                ..markdown::sanitize(&command[..range.end]).len()
-        })
-        .collect::<Vec<_>>();
-    let mut offset = 0;
-    let mut lines = markdown::shell(&markdown::sanitize(command));
-    for line in &mut lines {
-        let mut spans = Vec::new();
-        for span in &line.spans {
-            let start = offset;
-            let end = start + span.content.len();
-            let mut boundaries = vec![start, end];
-            for range in &ranges {
-                if range.start < end && range.end > start {
-                    boundaries.extend([range.start.max(start), range.end.min(end)]);
-                }
-            }
-            boundaries.sort_unstable();
-            boundaries.dedup();
-            for pair in boundaries.windows(2) {
-                let style = if ranges.iter().any(|range| range.contains(&pair[0])) {
-                    span.style.patch(Theme::on(Role::Warning, Role::Input))
-                } else {
-                    span.style
-                };
-                spans.push(Span::styled(
-                    span.content[pair[0] - start..pair[1] - start].to_owned(),
-                    style,
-                ));
-            }
-            offset = end;
-        }
-        // shell() omits each newline from its line spans.
-        offset += 1;
-        line.spans = spans;
-    }
-    if let Some(first) = lines.first_mut() {
-        first.spans.insert(0, Span::raw(label.to_owned()));
-    }
-    lines
-}
-
-fn session_label(request: &PermissionRequest) -> String {
-    if request.session_scope == PermissionScope::Request {
-        return "Yes, allow identical request for this session".into();
-    }
-    if request.rules.len() != 1 {
-        return "Yes, allow these rules for this session".into();
-    }
-    let rule = &request.rules[0];
-    let prefix = format!("{}: ", request.tool);
-    let pattern = if rule == "*" || rule == &request.tool {
-        "*"
-    } else if let Some(pattern) = rule.strip_prefix(&prefix) {
-        pattern
-    } else {
-        return format!("Yes, allow {rule:?} for this session");
-    };
-    format!("Yes, allow {} {pattern:?} for this session", request.tool)
+fn session_label() -> &'static str {
+    "Yes, enable Full Access for this session"
 }
 
 /// Matches the selected slash menu row: a bright band with dark text.
@@ -410,10 +224,10 @@ fn selected_style() -> Style {
     Theme::selected()
 }
 
-fn options(app: &App, request: &PermissionRequest) -> Text<'static> {
+fn options(app: &App) -> Text<'static> {
     let labels = [
         "Yes".to_owned(),
-        session_label(request),
+        session_label().to_owned(),
         "No".to_owned(),
         "No, provide reason".to_owned(),
     ];
@@ -467,7 +281,7 @@ impl PermissionLayout {
             .expect("permission request required");
         let width = bounds.width.saturating_sub(HORIZONTAL_PADDING * 2).max(1);
         let details = Paragraph::new(details(request)).wrap(Wrap { trim: false });
-        let options = options(app, request);
+        let options = options(app);
         let action_height = if let Some(reason) = &app.permission.reason {
             Paragraph::new(reason.lines().join("\n"))
                 .wrap(Wrap { trim: false })

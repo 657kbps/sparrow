@@ -281,6 +281,7 @@ impl Service {
             message.display_text = Some(input.into());
             let first_message = !next.messages.iter().any(|m| m.role == "user");
             next.messages.push(message);
+            let permissions = PermissionState::new(Path::new(&next.cwd))?;
             // This single snapshot commits directory, notice, model input and display text together.
             active.store.save_cancellable(&next, cancel).await.context(
                 "Cannot save completed worktree state; working directory was not switched",
@@ -290,7 +291,7 @@ impl Service {
             self.emit_message(index, &active.session.messages[index]);
             active.prompts = prompts;
             active.skills = skills;
-            active.permissions.rules.clear();
+            active.permissions = permissions;
             active.directory_error = None;
             active.error = None;
             if first_message {

@@ -27,6 +27,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("↑ / ↓", "Input history"),
     ("", ""),
     ("Ctrl+P", "Switch model"),
+    ("Ctrl+Y", "Toggle Full Access"),
     ("Shift+Tab", "Switch thinking"),
     ("Ctrl+R", "Session list"),
     ("Ctrl +`", "MCP servers"),

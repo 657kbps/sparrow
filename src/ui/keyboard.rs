@@ -15,6 +15,17 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && request_exit(app, key);
     }
+    // Full Access is a session-wide switch and stays available while generating,
+    // while a permission popup owns the input, and while the queue is open.
+    if matches!(app.screen, Screen::Conversation)
+        && key.modifiers == KeyModifiers::CONTROL
+        && key.code == KeyCode::Char('y')
+    {
+        if key.kind == KeyEventKind::Press {
+            app.send(commands, Command::ToggleFullAccess);
+        }
+        return false;
+    }
     // Queue navigation takes precedence over history, submission and permission keys.
     if matches!(app.screen, Screen::Conversation) {
         if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
@@ -323,6 +334,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
                 | SlashAction::Help
                 | SlashAction::Rewind
                 | SlashAction::Login
+                | SlashAction::FullAccess
         )
     ) && !app.input_pending()
     {
@@ -343,6 +355,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
                 app.show_help();
                 true
             }
+            Some(SlashAction::FullAccess) => app.send(commands, Command::ToggleFullAccess),
             Some(SlashAction::Rewind) => super::rewind::open(app),
             _ => list_sessions(app, commands),
         };

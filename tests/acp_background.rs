@@ -21,7 +21,7 @@ async fn child_permissions_outlive_turns_and_shell_tasks_can_be_cancelled_by_cli
                 Some(("spawn_agent", json!({"message":"write-child"})))
             } else if last["role"] == "user" && prompt == "write-child" {
                 gate.notified().await;
-                Some(("write", json!({"path":"child-effect.txt","content":"approved child"})))
+                Some(("write", json!({"path":"child-effect.txt","content":"approved child","sandbox_permissions":"danger-full-access","justification":"child requests one-call escalation after the foreground turn"})))
             } else if last["role"] == "user" && prompt == "shell" {
                 Some((SHELL_TOOL, json!({"command":SHELL_BG_READY,"background":true})))
             } else { None };
@@ -38,9 +38,14 @@ async fn child_permissions_outlive_turns_and_shell_tasks_can_be_cancelled_by_cli
     });
     let config = home.path().join(".config/sparrow");
     std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(config.join("config.json"), serde_json::to_vec(&json!({
-        "defaultModel":"test/test/off","permission":{"*":"allow","write":"ask"},"compaction":{"enabled":false}
-    })).unwrap()).unwrap();
+    std::fs::write(
+        config.join("config.json"),
+        serde_json::to_vec(&json!({
+            "defaultModel":"test/test/off","compaction":{"enabled":false}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     std::fs::write(config.join("models.json"), serde_json::to_vec(&json!({"providers":{"test":{
         "api":"openai-completions","baseUrl":format!("http://{address}"),"models":[{"id":"test","name":"test","reasoning":false,"contextWindow":100000,"maxTokens":10000}]
     }}})).unwrap()).unwrap();
@@ -62,10 +67,14 @@ async fn child_permissions_outlive_turns_and_shell_tasks_can_be_cancelled_by_cli
         }
         core.events.push(event);
     };
-    let agent_id = permission["params"]["_meta"]["sparrow/request"]["agentId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let request = &permission["params"]["_meta"]["sparrow/request"];
+    assert!(
+        request["justification"]
+            .as_str()
+            .is_some_and(|justification| !justification.trim().is_empty()),
+        "background escalation must expose its justification: {permission}"
+    );
+    let agent_id = request["agentId"].as_str().unwrap().to_owned();
     assert!(
         permission["params"]["toolCall"]["toolCallId"]
             .as_str()

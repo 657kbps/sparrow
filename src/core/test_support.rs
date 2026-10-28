@@ -41,6 +41,7 @@ impl Service {
             "session.delete" => Operation::DeleteSession(string("id")),
             "model.cycle" => Operation::CycleModel,
             "thinking.cycle" => Operation::CycleThinking,
+            "sandbox.toggleFullAccess" => Operation::ToggleFullAccess,
             "permission.respond" => Operation::RespondPermission {
                 id: string("id"),
                 decision: serde_json::from_value(params["decision"].clone())?,

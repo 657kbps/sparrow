@@ -23,9 +23,9 @@ async fn release_jobs(root: &Path) {
 }
 
 #[tokio::test]
-async fn malformed_call_ids_abort_the_batch_before_permissions_or_side_effects() {
+async fn malformed_call_ids_abort_the_batch_before_approval_or_side_effects() {
     for mode in ["batch-duplicate-id", "batch-empty-id"] {
-        let (home, service, mock, server) = fixture(mode, json!({"*":"ask"})).await;
+        let (home, service, mock, server) = fixture(mode, json!({"*":"allow"})).await;
         service
             .call("agent.prompt", json!({"text":"invalid IDs"}))
             .await
@@ -215,29 +215,30 @@ async fn batches_larger_than_the_limit_bound_execution_and_remain_cancellable() 
 
 #[cfg(unix)]
 #[tokio::test]
-async fn permissions_are_rechecked_after_other_calls_permission_waits() {
-    let outside = tempfile::tempdir().unwrap();
-    let (home, service, _, server) = fixture(
-        "batch-stale-target",
-        json!({
-            "*":"allow", "bash":"ask", "external_write":"deny"
-        }),
-    )
-    .await;
-    tokio::fs::create_dir(home.path().join("local"))
-        .await
+async fn outside_write_target_is_rechecked_after_approval_waits() {
+    // OS temp is a writable sandbox root, so use test-owned directories outside
+    // both the session workspace and the temp tree as escape targets.
+    let outside = tempfile::Builder::new()
+        .prefix("sparrow-sandbox-escape-")
+        .tempdir_in(std::env::current_dir().unwrap())
         .unwrap();
-    std::os::unix::fs::symlink("local", home.path().join("link")).unwrap();
+    let replacement = tempfile::Builder::new()
+        .prefix("sparrow-sandbox-replacement-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .unwrap();
+    let (home, service, _, server) = fixture("batch-stale-target", json!({"*":"allow"})).await;
+    // Start outside the workspace so the write itself needs one-call approval.
+    std::os::unix::fs::symlink(outside.path(), home.path().join("link")).unwrap();
     service
         .call("agent.prompt", json!({"text":"change an approved target"}))
         .await
         .unwrap();
     let pending = wait_permission(&service).await;
-    assert_eq!(pending.tool, "bash");
+    assert_eq!(pending.tool, "write");
     tokio::fs::rename(home.path().join("link"), home.path().join("old-link"))
         .await
         .unwrap();
-    std::os::unix::fs::symlink(outside.path(), home.path().join("link")).unwrap();
+    std::os::unix::fs::symlink(replacement.path(), home.path().join("link")).unwrap();
     service
         .call(
             "permission.respond",
@@ -245,9 +246,21 @@ async fn permissions_are_rechecked_after_other_calls_permission_waits() {
         )
         .await
         .unwrap();
+    // The original approval named a different outside target, so the retarget
+    // must be approved again instead of silently reusing the first grant.
+    let renewed = wait_permission(&service).await;
+    assert_eq!(renewed.tool, "write");
+    assert_ne!(renewed.id, pending.id);
+    service
+        .call(
+            "permission.respond",
+            json!({"id":renewed.id,"decision":"deny"}),
+        )
+        .await
+        .unwrap();
     wait_idle(&service).await;
     assert!(!outside.path().join("new.txt").exists());
-    assert!(!home.path().join("local/new.txt").exists());
+    assert!(!replacement.path().join("new.txt").exists());
     let snapshot = state(&service).await;
     assert_eq!(snapshot.error, None);
     let tool = snapshot
@@ -260,7 +273,7 @@ async fn permissions_are_rechecked_after_other_calls_permission_waits() {
         tool.output
             .as_deref()
             .unwrap()
-            .contains("changed before execution")
+            .contains("Permission denied")
     );
     service.close().await.unwrap();
     server.abort();
@@ -274,7 +287,7 @@ async fn permissions_are_rechecked_after_waiting_for_the_file_lock() {
     let (home, service, _, server) = fixture(
         "batch-file-queue",
         json!({
-            "*":"allow", "external_write":"deny"
+            "*":"allow"
         }),
     )
     .await;
@@ -320,6 +333,12 @@ async fn permissions_are_rechecked_after_waiting_for_the_file_lock() {
         .find(|item| item.tool_name.is_some())
         .unwrap();
     assert_eq!(tool.status.as_deref(), Some("error"));
+    assert!(
+        tool.output
+            .as_deref()
+            .unwrap()
+            .contains("changed before execution")
+    );
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;

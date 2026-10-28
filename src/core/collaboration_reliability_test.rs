@@ -93,10 +93,11 @@ async fn a_second_live_store_owner_is_rejected_until_the_lease_is_released() {
 async fn failed_persistence_never_publishes_the_candidate_board() {
     let (dir, hub, cwd) = setup().await;
     let revision_before = revision(&hub).await;
-    let parent = hub.path.parent().unwrap().to_owned();
-    let backup = dir.path().join("backup");
-    tokio::fs::rename(&parent, &backup).await.unwrap();
-    tokio::fs::write(&parent, b"not a directory").await.unwrap();
+    let backup = dir.path().join("backup.json");
+    // Obstruct the commit target, not its parent: Windows cannot rename the
+    // parent directory while the collaboration lease holds a file open in it.
+    tokio::fs::rename(&hub.path, &backup).await.unwrap();
+    tokio::fs::create_dir(&hub.path).await.unwrap();
     let result = hub
         .execute(
             Actor::parent(),
@@ -119,14 +120,14 @@ async fn failed_persistence_never_publishes_the_candidate_board() {
             .to_string()
             .contains("UNCOMMITTED_DECISION")
     );
-    let stored = tokio::fs::read(backup.join("board.json")).await.unwrap();
+    let stored = tokio::fs::read(&backup).await.unwrap();
     assert!(
         !String::from_utf8(stored)
             .unwrap()
             .contains("UNCOMMITTED_DECISION")
     );
-    tokio::fs::remove_file(&parent).await.unwrap();
-    tokio::fs::rename(backup, parent).await.unwrap();
+    tokio::fs::remove_dir(&hub.path).await.unwrap();
+    tokio::fs::rename(backup, &hub.path).await.unwrap();
     hub.execute(
         Actor::parent(),
         cwd,
@@ -194,8 +195,16 @@ fn ownership_compares_future_paths_without_changing_execution_permissions() {
         ownership_root(&root.path().join("missing/../new/file")).unwrap(),
         std::fs::canonicalize(root.path()).unwrap().join("new/file")
     );
-    assert!(
-        super::super::permissions::canonical(&root.path().join("missing/../new/file")).is_err()
+    let execution_path =
+        super::super::permissions::canonical(&root.path().join("missing/../new/file"));
+    #[cfg(not(windows))]
+    assert!(execution_path.is_err());
+    // Win32 resolves missing/.. lexically before filesystem lookup. The
+    // execution boundary must match that native behavior, not Unix traversal.
+    #[cfg(windows)]
+    assert_eq!(
+        execution_path.unwrap(),
+        root.path().canonicalize().unwrap().join("new/file")
     );
 }
 

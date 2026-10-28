@@ -54,7 +54,19 @@ async fn repo_fixture(
     std::sync::Arc<MockState>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (home, unused, mock, server) = fixture(mode, json!({"*":"allow"})).await;
+    repo_fixture_with_steering(mode, json!({"*":"allow"})).await
+}
+async fn repo_fixture_with_steering(
+    mode: &'static str,
+    steering: Value,
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    Service,
+    std::sync::Arc<MockState>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (home, unused, mock, server) = fixture(mode, steering).await;
     unused.close().await.unwrap();
     let repo = home.path().join("repo");
     repository(&repo);
@@ -1674,21 +1686,17 @@ async fn wait_permission_or_idle(
 }
 
 #[tokio::test]
-async fn temporary_permission_grants_are_cleared_on_switch() {
+async fn full_access_is_cleared_on_worktree_switch() {
     let _git_slot = git_test_slot().await;
-    let (home, repo, service, _, server) = repo_fixture("worktree-permission").await;
-    let path = home.path().join(".config/sparrow/config.json");
-    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    config["permission"] = json!({"*":"ask"});
-    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
-    service.call("agent.reload", json!({})).await.unwrap();
+    let (_home, repo, service, _, server) =
+        repo_fixture_with_steering("worktree-permission", json!({"*":"ask"})).await;
     service
         .call("agent.prompt", json!({"text":"establish grants"}))
         .await
         .unwrap();
 
-    // A write can require several permission surfaces. Wait for either the
-    // next request or completion, never guess completion from a fixed sleep.
+    // A write can request escalation through more than one surface. Wait for
+    // either the next request or completion, never guess completion from a fixed sleep.
     while let Some(request) = wait_permission_or_idle(&service, "establish session grants")
         .await
         .unwrap_or_else(|err| panic!("{err}"))
@@ -1702,6 +1710,7 @@ async fn temporary_permission_grants_are_cleared_on_switch() {
             .unwrap();
     }
     assert!(repo.join("created.txt").exists());
+    assert!(state(&service).await.full_access);
     service
         .call("agent.prompt", json!({"text":"/worktree title task"}))
         .await
@@ -1709,7 +1718,11 @@ async fn temporary_permission_grants_are_cleared_on_switch() {
     let request = wait_permission_or_idle(&service, "write in the new worktree")
         .await
         .unwrap_or_else(|err| panic!("{err}"))
-        .expect("The new worktree must request permission instead of reusing session grants");
+        .expect("The new worktree must request permission instead of reusing session Full Access");
+    assert!(
+        !state(&service).await.full_access,
+        "The new worktree must reset the old session's Full Access"
+    );
     let cwd = PathBuf::from(state(&service).await.cwd);
     assert_ne!(cwd, repo);
     assert!(!cwd.join("created.txt").exists());

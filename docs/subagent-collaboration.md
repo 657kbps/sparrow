@@ -6,9 +6,9 @@ Ordinary one-shot `spawn_agent` calls are unchanged. Do not create a board for e
 
 ## Tool and identity
 
-`agent_collab` is a built-in tool subject to the normal permission policy. It has one space per parent session, bound to the workspace in which it was created. The parent can manage the brief and tasks. A task-bound worker can read permitted state, update its own task, publish findings/proposals and message permitted members directly. The worker schema excludes parent-only operations; execution also enforces identity independently of the schema.
+`agent_collab` is a built-in control tool, subject to task-level tool ceilings rather than configurable permission rules. It has one space per parent session, bound to the workspace in which it was created. The parent can manage the brief and tasks. A task-bound worker can read permitted state, update its own task, publish findings/proposals and message permitted members directly. The worker schema excludes parent-only operations; execution also enforces identity independently of the schema.
 
-Identity comes from the running service, never a model-supplied `from`, team id, or arbitrary path. An unbound worker cannot use the board. Membership grants no file, shell, MCP or permission-approval authority. `owned_paths` coordinate exclusive implementation ownership; they do not replace `writable_paths`, tool ceilings or the normal permission policy.
+Identity comes from the running service, never a model-supplied `from`, team id, or arbitrary path. An unbound worker cannot use the board. Membership grants no file, shell, MCP or permission-approval authority. `owned_paths` coordinate exclusive implementation ownership; they do not replace `writable_paths`, tool ceilings or the session write sandbox and one-call escalation approvals.
 
 ## Workflow
 
