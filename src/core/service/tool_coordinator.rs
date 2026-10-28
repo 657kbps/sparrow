@@ -6,7 +6,7 @@ use crate::{
         config::{Config, Model},
         images,
         mcp::Manager,
-        permissions, registry,
+        paths, registry,
         session::{Message, ToolCall, now},
         tools::{self, ToolOutput},
     },
@@ -144,11 +144,11 @@ impl Service {
                 });
             }
             active.session.select(&active.selection);
-            active
-                .store
-                .save(&active.session)
-                .await
-                .context("Cannot save session before executing tools")?;
+            drop(
+                self.checkpoint_locked(data)
+                    .await
+                    .context("Cannot save session before executing tools")?,
+            );
             self.changed();
             first_message
         };
@@ -261,7 +261,7 @@ impl Service {
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
             let (name, mut args, declaration) = if matches!(
                 call.name.as_str(),
-                "read" | "write" | "edit" | "bash" | "pwsh" | "mcp"
+                "read" | "search" | "exec" | "write" | "edit" | "bash" | "pwsh" | "mcp"
             ) || super::background::is_tool(&call.name)
                 || crate::core::web::is_tool(&call.name)
             {
@@ -363,6 +363,7 @@ impl Service {
                         call.name.as_str(),
                         "agent_collab"
                             | "read"
+                            | "search"
                             | "web_search"
                             | "web_fetch"
                             | "view_background"
@@ -374,9 +375,7 @@ impl Service {
         let target = if matches!(call.name.as_str(), "read" | "write" | "edit") {
             args["path"]
                 .as_str()
-                .map(|path| {
-                    permissions::canonical(&permissions::resolve(path, cwd, &self.shared.home))
-                })
+                .map(|path| paths::canonical(&paths::resolve(path, cwd, &self.shared.home)))
                 .transpose()?
         } else {
             None
@@ -478,7 +477,7 @@ impl Service {
                     cancel,
                 )
                 .await
-            } else if prepared.name == tools::SHELL_TOOL {
+            } else if prepared.name == tools::SHELL_TOOL || prepared.name == "exec" {
                 crate::core::sandbox::scope(
                     prepared.sandbox.clone(),
                     prepared.elevated,
@@ -557,12 +556,13 @@ impl Service {
         // received. Oversized errors still need the generic output safety net.
         let bounded_web_output = crate::core::web::is_tool(&message.tool_name)
             && output.text.len() <= tools::OUTPUT_LIMIT;
-        message.text =
-            if matches!(message.tool_name.as_str(), "bash" | "pwsh") || bounded_web_output {
-                output.text
-            } else {
-                tools::truncate(output.text)
-            };
+        message.text = if matches!(message.tool_name.as_str(), "bash" | "pwsh" | "exec")
+            || bounded_web_output
+        {
+            output.text
+        } else {
+            tools::truncate(output.text)
+        };
         message.images = if images { output.images } else { vec![] };
         message.structured = output.structured;
         message.tool_line_ranges = output.line_ranges;
@@ -570,11 +570,11 @@ impl Service {
         message.is_error = output.is_error;
         message.finished_at = Some(now());
         active.session.select(&active.selection);
-        active
-            .store
-            .save(&active.session)
+        data = self
+            .checkpoint_locked(data)
             .await
             .context("Cannot save tool result")?;
+        let active = data.as_mut().context("Agent unavailable")?;
         self.emit_message(message_index, &active.session.messages[message_index]);
         self.changed();
         log(
@@ -589,7 +589,6 @@ impl Service {
 }
 
 #[cfg(test)]
-#[path = "sandbox_test.rs"]
 mod sandbox_tests;
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use super::{
-    permissions::resolve,
+    paths::resolve,
     process::{ChildProcesses, isolate_command},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -20,7 +20,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod discovery;
+mod exec;
 mod feedback;
+mod search;
+pub(crate) mod validation;
 #[cfg(windows)]
 mod windows;
 
@@ -32,7 +35,7 @@ pub const TEXT_OUTPUT_LIMIT: usize = 16 * 1024;
 const TEXT_LINE_LIMIT: usize = 500;
 /// Only the native shell is advertised and accepted on each platform.
 pub const SHELL_TOOL: &str = if cfg!(windows) { "pwsh" } else { "bash" };
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ToolOutput {
     pub structured: Option<Value>,
     /// Actual read ranges or replacement ranges in the original file (1-based).
@@ -177,6 +180,14 @@ pub fn declarations() -> Value {
     declarations
         .as_array_mut()
         .unwrap()
+        .push(search::declaration());
+    declarations
+        .as_array_mut()
+        .unwrap()
+        .push(exec::declaration());
+    declarations
+        .as_array_mut()
+        .unwrap()
         .extend(super::service::background::declarations());
     declarations
 }
@@ -214,6 +225,8 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
         name if super::service::background::is_tool(name) => {
             super::service::background::validate(name, args)?;
         }
+        "search" => search::validate(args)?,
+        "exec" => exec::validate(args)?,
         "mcp" => super::mcp::validate_args(args)?,
         name if super::web::is_tool(name) => super::web::validate(name, args)?,
         _ => bail!("Unknown tool: {name}"),
@@ -280,6 +293,8 @@ pub(super) async fn execute_unlocked(
         },
         "write" => write(serde_json::from_value(args)?, cwd, home, cancel).await,
         "edit" => edit(serde_json::from_value(args)?, cwd, home, cancel).await,
+        "search" => search::execute(args, cwd, home, cancel).await,
+        "exec" => exec::execute(args, cwd, cancel).await,
         name if name == SHELL_TOOL => {
             let args: BashArgs = serde_json::from_value(args)?;
             ensure!(
@@ -445,7 +460,7 @@ pub(super) async fn lock_file(
     cancel: &CancellationToken,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
     ensure!(!cancel.is_cancelled(), "File access cancelled");
-    let key = super::permissions::canonical(path)?;
+    let key = super::paths::canonical(path)?;
     let lock = {
         // No user operation runs under this registry mutex. Recover its mapping
         // after poisoning without discarding locks still held by other callers.
@@ -474,7 +489,7 @@ pub(super) async fn lock_file(
         guard = lock.lock_owned() => guard,
     };
     ensure!(
-        super::file_identity::same_destination(&super::permissions::canonical(path)?, &key),
+        super::file_identity::same_destination(&super::paths::canonical(path)?, &key),
         "File target changed while waiting for its lock"
     );
     Ok(guard)
@@ -671,7 +686,7 @@ fn commit_file(
     write: impl FnOnce(&mut std::fs::File) -> Result<()>,
 ) -> Result<()> {
     ensure!(!cancel.is_cancelled(), "File write cancelled");
-    let target = super::permissions::canonical(path)?;
+    let target = super::paths::canonical(path)?;
     let parent = target.parent().context("Missing file parent")?;
     std::fs::create_dir_all(parent)?;
     let permissions = match std::fs::metadata(&target) {
@@ -792,7 +807,28 @@ fn shell_command(tool: &str, script: &str) -> Command {
 
 // Both shell tools share output bounds, deadlines and cancellation handling.
 async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<ToolOutput> {
-    let mut command = shell_command(SHELL_TOOL, &args.command);
+    let processes = ChildProcesses::current();
+    let _build_slot = processes.shell_slot(&args.command, cancel).await?;
+    run_command(
+        shell_command(SHELL_TOOL, &args.command),
+        args.timeout_duration(),
+        cwd,
+        cancel,
+        SHELL_TOOL,
+    )
+    .await
+}
+
+/// Shared sandbox, process ownership, output and exit-code handling for shell
+/// scripts and direct argv execution. Configure the sandbox before spawning.
+async fn run_command(
+    mut command: Command,
+    timeout: Duration,
+    cwd: &Path,
+    cancel: &CancellationToken,
+    label: &str,
+) -> Result<ToolOutput> {
+    ensure!(!cancel.is_cancelled(), "Command cancelled before start");
     command.current_dir(cwd);
     let (_sandbox, confined) = super::sandbox::configure_shell(&mut command, cwd)?;
     command
@@ -803,7 +839,7 @@ async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<
     isolate_command(&mut command);
     let mut child = command
         .spawn()
-        .with_context(|| format!("Cannot start {SHELL_TOOL}"))?;
+        .with_context(|| format!("Cannot start {label}"))?;
     let mut group =
         Some(ChildProcesses::current().register(child.id().context("Missing shell process ID")?)?);
     let mut stdout = child.stdout.take().context("Missing stdout")?;
@@ -813,7 +849,7 @@ async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<
     let mut err_buffer = [0u8; 8192];
     let mut out_done = false;
     let mut err_done = false;
-    let deadline = tokio::time::sleep(args.timeout_duration());
+    let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     let mut stopped = None;
     while !out_done || !err_done {
@@ -879,18 +915,14 @@ pub fn truncate(mut text: String) -> String {
     text
 }
 #[cfg(test)]
-#[path = "file_tools_test.rs"]
 mod file_tests;
 #[cfg(test)]
-#[path = "file_preview_test.rs"]
 mod preview_tests;
 
 #[cfg(test)]
-#[path = "tools_regression_test.rs"]
 mod regression_tests;
 
 #[cfg(all(test, unix))]
-#[path = "tools_tty_test.rs"]
 mod tty_tests;
 
 #[cfg(test)]
