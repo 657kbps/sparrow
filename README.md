@@ -6,7 +6,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 
 - **Terminal-native TUI** — Full-featured terminal interface built on Ratatui + Crossterm with keyboard shortcuts, Markdown rendering, and syntax highlighting.
 - **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and OpenAI Codex Responses, connecting to DeepSeek, OpenAI (including ChatGPT subscriptions), Xiaomi MiMo, and other providers.
-- **Built-in tools** — File operations (`read`, `write`, `edit`), shell execution (`bash` on Unix, `pwsh` on Windows), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned subagent/background-task management.
+- **Built-in tools** — File operations (`read`, `search`, `write`, `edit`), direct argument-array execution (`exec`), shell execution (`bash` on Unix, `pwsh` on Windows), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned subagent/background-task management.
 - **Subagents and background jobs** — Independent review, context-isolated research and bounded parallel work, with an optional durable task board and direct worker messaging. Run shell commands in the background; inspect and stop agents/jobs with `/tasks`.
 - **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), with OAuth login, automatic token refresh, and dynamic tool discovery.
 - **Write sandbox** — Workspace and temp writes run without prompts; out-of-boundary file writes and shell escalation require approval. A per-session Full Access toggle is available with a warning footer. Reads, network access, and MCP are not confined.
@@ -672,7 +672,19 @@ returns an `id` immediately; `wait_agent` collects compact statuses/previews and
 paths, `view_agent` reads instant statuses, summary lists, or pages reply/transcript,
 `prompt_agent` starts a follow-up turn, and `close_agent` stops the agent and releases its
 slot. `prompt_agent` requires an idle agent unless `interrupt: true` is supplied. Wait
-timeouts do **not** cancel the agent.
+timeouts do **not** cancel the agent. For task-bound workers, `interrupt: true`
+revokes the attempt after cleanup and returns `followup_sent: false`; inspect the
+artifacts, close the old worker, explicitly reopen its task and spawn a new attempt.
+Unbound workers may still interrupt and continue the same conversation.
+
+Workers have cumulative stop-loss budgets across followups: by default 128 tool
+calls, 64,000 reported output tokens and 900 seconds of lifetime (including idle
+and queue time). Override these with the optional `budget` object on `spawn_agent`
+(`max_tool_calls`, `max_output_tokens`, `timeout_seconds`). Exhaustion preserves
+partial artifacts and drains detached work; it is not success and does not trigger
+an automatic replacement. Token accounting depends on provider usage reports.
+At most two worker main-model requests run concurrently; foreground requests use
+an independent path. Prefer one full-project validation owner, not one per worker.
 
 Agents use `defaultSubagentModel` when configured, otherwise inherit the spawning
 session's current model/thinking selection; custom profiles keep their own
@@ -1257,6 +1269,16 @@ explicit shell command if in-place inode updates are required. The write boundar
 does not serialize external writers. A directory-sync
 error after replacement is reported, but cannot roll back the committed file.
 
+## Read-only session inspection
+
+`sparrow inspect /path/to/session.jsonl` prints local role/tool/usage statistics
+without restoring the session, connecting MCP or issuing a model request. It does
+not print conversation text by default. Add `--offset 300 --limit 10` for bounded
+message excerpts, optionally `--pattern 'cargo|checkpoint'` to filter text/tool
+names/arguments. Pages are limited to 50 messages and 512 text characters each;
+the current implementation decodes one snapshot locally (maximum file size 256 MiB),
+not a streaming index. Treat reported token sums as partial when usage is missing.
+
 ## Shell tools
 
 Sparrow exposes `bash` on Unix and `pwsh` on Windows; the other tool is hidden
@@ -1272,9 +1294,26 @@ Windows executables does not switch the tool to PowerShell. Native Windows
 processes use `pwsh` with PowerShell syntax and Windows paths. Arbitrary
 environment-variable values are not included in the prompt.
 
-Both accept `command`, an optional `timeout` in seconds (default 60), and
+For validation, prefer `exec({"program":"cargo","args":["test","--locked"]})`.
+It executes a program with literal arguments without a shell and shares sandbox,
+process ownership, cancellation and output limits with the shell tools. Its exit
+code cannot be masked by an outer pipeline; explicitly executing an interpreter
+can still mask errors inside that script. Common heavy build commands share one
+cancellable session-wide execution slot (best-effort classification, not a CPU or
+memory quota). Use `search` for bounded, read-only repository regex queries without
+shell access; inspect its skipped/unreadable/coverage fields before claiming a
+complete search. Validation reuse requires Cargo's resolved local inputs to stay
+within the session's working directory, which must also be the workspace root.
+External path dependencies, custom compiler/wrapper settings, nonempty Cargo
+configuration, or incomplete metadata disable reuse and the command executes
+normally.
+
+Both shell tools accept `command`, an optional `timeout` in seconds (default 60), and
 `background: true`. They share output limits and the `wait_background`,
-`view_background`, and `stop_background` controls. Background snapshots retain
+`view_background`, and `stop_background` controls. Only running commands consume
+execution capacity; at most 256 live/retained command records remain queryable,
+so persist important outputs as workspace artifacts before completed records are
+evicted. Background snapshots retain
 the actual platform tool name (`bash` or `pwsh`). On Unix, child commands run in
 isolated process groups. On Windows, children start suspended and are assigned
 to owned Job Objects before execution; cancellation and shutdown terminate the
@@ -1302,7 +1341,7 @@ For native Windows terminal input and multiline paste support, see
 
 ## Write sandbox and approvals
 
-Sparrow uses a workspace-write sandbox by default. `write`, `edit`, `bash`, and
+Sparrow uses a workspace-write sandbox by default. `write`, `edit`, `exec`, `bash`, and
 `pwsh` may change files under the session working-directory subtree and small
 temporary locations without prompting; the exact roots differ by tool. Reads are
 unrestricted and never prompt. Network access and MCP are not confined.
