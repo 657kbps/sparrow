@@ -55,7 +55,7 @@ use windows_sys::Win32::{
         AllocateAndInitializeSid,
         Authorization::{
             DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_FILE_OBJECT,
-            SE_KERNEL_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID,
+            SE_KERNEL_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, TRUSTEE_IS_SID,
             TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
         },
         CONTAINER_INHERIT_ACE, CreateRestrictedToken, DACL_SECURITY_INFORMATION,
@@ -114,6 +114,11 @@ const NO_PROPAGATE: u8 = NO_PROPAGATE_INHERIT_ACE as u8;
 const LOW_LABEL_ACE_TYPE: u8 = SYSTEM_MANDATORY_LABEL_ACE_TYPE as u8;
 const DRIVE_REMOTE: u32 = 4;
 const MAX_COMMAND_LINE: usize = 32_766;
+
+#[cfg(test)]
+use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
+
+mod acl_recovery;
 
 /// Replace the shell command with `sparrow --sparrow-sandbox-runner ... -- <argv>`.
 ///
@@ -238,26 +243,39 @@ fn run_confined(helper: &HelperArgs) -> Result<i32> {
         low_integrity.as_ptr(),
     )?;
 
-    secure_writable_root(
-        &workspace,
-        workspace_capability.as_ptr(),
-        everyone.as_ptr(),
-        low_integrity.as_ptr(),
-    )?;
-    if temp != workspace {
+    let mut workspace_acl = acl_recovery::Guard::enter(&workspace, || {
         secure_writable_root(
-            &temp,
-            temp_capability.as_ptr(),
+            &workspace,
+            workspace_capability.as_ptr(),
             everyone.as_ptr(),
             low_integrity.as_ptr(),
-        )?;
-    }
-    allow_null_device(null_capability.as_ptr());
+        )
+    })?;
+    let result = (|| -> Result<i32> {
+        if temp != workspace {
+            secure_writable_root(
+                &temp,
+                temp_capability.as_ptr(),
+                everyone.as_ptr(),
+                low_integrity.as_ptr(),
+            )?;
+        }
+        allow_null_device(null_capability.as_ptr());
 
-    let desktop = PrivateDesktop::new(workspace_capability.as_ptr(), low_integrity.as_ptr())?;
-    let program = resolve_program(&helper.program)?;
-    let mut command_line = build_command_line(program.as_os_str(), &helper.args)?;
-    launch_child(token.raw(), &mut command_line, &temp, &desktop)
+        let desktop = PrivateDesktop::new(workspace_capability.as_ptr(), low_integrity.as_ptr())?;
+        let program = resolve_program(&helper.program)?;
+        let mut command_line = build_command_line(program.as_os_str(), &helper.args)?;
+        launch_child(token.raw(), &mut command_line, &temp, &desktop)
+    })();
+    let cleanup = workspace_acl.finish();
+    match (result, cleanup) {
+        (Ok(code), Ok(())) => Ok(code),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
+            "Additionally failed to restore workspace ACL: {cleanup_error:#}"
+        ))),
+    }
 }
 
 /// The helper must be the Sparrow CLI itself so `main` can dispatch
@@ -688,9 +706,7 @@ fn secure_writable_root(
     let handle = directory.as_raw_handle() as HANDLE;
     inspect_writable_root(handle, path)?;
     verify_acl_capable_volume(handle, path)?;
-    ensure_low_label(handle, SE_FILE_OBJECT, low_integrity)?;
-    ensure_writable_dacl(handle, capability, everyone)?;
-    Ok(())
+    ensure_writable_root_security(handle, capability, everyone, low_integrity)
 }
 
 fn inspect_writable_root(handle: HANDLE, path: &Path) -> Result<()> {
@@ -832,7 +848,7 @@ fn ensure_low_label(
     let label_storage = low_label_acl(low_integrity)?;
     let label_acl = label_storage.as_ptr() as *const ACL;
     let code = unsafe {
-        SetSecurityInfo(
+        acl_recovery::set_security_info(
             handle,
             object_type,
             LABEL_SECURITY_INFORMATION,
@@ -876,30 +892,47 @@ fn low_label_acl(low_integrity: PSID) -> Result<Vec<u64>> {
     Ok(storage)
 }
 
-fn ensure_writable_dacl(handle: HANDLE, capability: PSID, everyone: PSID) -> Result<()> {
+fn ensure_writable_root_security(
+    handle: HANDLE,
+    capability: PSID,
+    everyone: PSID,
+    low_integrity: PSID,
+) -> Result<()> {
     let mut dacl: *mut ACL = null_mut();
+    let mut sacl: *mut ACL = null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     let code = unsafe {
         GetSecurityInfo(
             handle,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
             null_mut(),
             null_mut(),
             &mut dacl,
-            null_mut(),
+            &mut sacl,
             &mut descriptor,
         )
     };
     if code != ERROR_SUCCESS {
-        bail!("GetSecurityInfo(DACL) failed: {}", win32_error(code));
+        bail!(
+            "GetSecurityInfo(writable root) failed: {}",
+            win32_error(code)
+        );
     }
-    let descriptor = LocalMem::new(descriptor, "DACL descriptor");
+    let descriptor = LocalMem::new(descriptor, "writable root security descriptor");
     ensure!(
         !dacl.is_null(),
         "The sandbox writable root has no DACL; refusing to replace it"
     );
 
+    let has_label = !sacl.is_null()
+        && acl_has(
+            sacl,
+            LOW_LABEL_ACE_TYPE,
+            low_integrity,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+            REQUIRED_INHERIT,
+        )?;
     let has_grant = acl_has(
         dacl,
         ACCESS_ALLOWED_ACE_TYPE,
@@ -914,7 +947,7 @@ fn ensure_writable_dacl(handle: HANDLE, capability: PSID, everyone: PSID) -> Res
         FILE_DELETE_CHILD,
         REQUIRED_INHERIT,
     )?;
-    if has_grant && has_deny {
+    if has_label && has_grant && has_deny {
         drop(descriptor);
         return Ok(());
     }
@@ -934,9 +967,61 @@ fn ensure_writable_dacl(handle: HANDLE, capability: PSID, everyone: PSID) -> Res
             CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
         ));
     }
-    let result = apply_dacl_entries(handle, SE_FILE_OBJECT, dacl, &entries);
+
+    let merged_dacl = if entries.is_empty() {
+        None
+    } else {
+        let mut new_dacl: *mut ACL = null_mut();
+        let code = unsafe {
+            SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), dacl, &mut new_dacl)
+        };
+        if code != ERROR_SUCCESS {
+            bail!("SetEntriesInAclW failed: {}", win32_error(code));
+        }
+        ensure!(!new_dacl.is_null(), "SetEntriesInAclW returned a null DACL");
+        Some(LocalMem::new(new_dacl.cast(), "new DACL"))
+    };
+    let dacl_ptr = merged_dacl
+        .as_ref()
+        .map_or(dacl as *const ACL, |mem| mem.ptr() as *const ACL);
+
+    let label_storage = if has_label {
+        None
+    } else {
+        Some(low_label_acl(low_integrity)?)
+    };
+    let label_ptr = label_storage
+        .as_ref()
+        .map_or(null(), |storage| storage.as_ptr() as *const ACL);
+
+    // Always include DACL_SECURITY_INFORMATION alongside LABEL_SECURITY_INFORMATION:
+    // Win32 SetSecurityInfo with LABEL_SECURITY_INFORMATION alone strips INHERITED_ACE
+    // from the existing DACL.
+    let flags = DACL_SECURITY_INFORMATION
+        | if has_label {
+            0
+        } else {
+            LABEL_SECURITY_INFORMATION
+        };
+    let code = unsafe {
+        acl_recovery::set_security_info(
+            handle,
+            SE_FILE_OBJECT,
+            flags,
+            null_mut(),
+            null_mut(),
+            dacl_ptr,
+            label_ptr,
+        )
+    };
     drop(descriptor);
-    result
+    if code != ERROR_SUCCESS {
+        bail!(
+            "SetSecurityInfo(writable root) failed: {}",
+            win32_error(code)
+        );
+    }
+    Ok(())
 }
 
 fn allow_null_device(capability: PSID) {
@@ -1035,7 +1120,7 @@ fn apply_dacl_entries(
     ensure!(!new_dacl.is_null(), "SetEntriesInAclW returned a null DACL");
     let new_dacl = LocalMem::new(new_dacl.cast(), "new DACL");
     let code = unsafe {
-        SetSecurityInfo(
+        acl_recovery::set_security_info(
             handle,
             object_type,
             DACL_SECURITY_INFORMATION,
@@ -1538,7 +1623,6 @@ impl Drop for EnvironmentBlock {
 }
 
 #[cfg(test)]
-#[path = "windows_validation_test.rs"]
 mod validation_tests;
 
 #[cfg(test)]
@@ -2006,7 +2090,14 @@ exit 0
         // The capability SID and Low label must stay on the writable roots:
         // inheriting them through the junction or onto other outside objects
         // would silently widen the write boundary.
-        for path in [&outside, &secret, &junction.join("secret.txt")] {
+        for path in [
+            &outside,
+            &secret,
+            &junction.join("secret.txt"),
+            &workspace,
+            &workspace.join("sub"),
+            &nested,
+        ] {
             assert_no_capability_ace(path, workspace_capability.as_ptr());
             assert_no_capability_ace(path, temp_capability.as_ptr());
             assert_no_capability_ace(path, null_capability_sid().unwrap().as_ptr());
@@ -2173,5 +2264,203 @@ exit 0
         std::fs::create_dir(root.path().join("ordinary-dir")).unwrap();
         std::fs::remove_dir(root.path().join("ordinary-dir"))
             .expect("ordinary user must still delete directories under the workspace");
+    }
+
+    #[test]
+    fn acl_lease_restores_root_and_descendants_recovers_crashes_shares_concurrent_runs_and_refuses_external_edits()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let journal_dir = root.path().join("acl-journals");
+        let workspace = root.path().join("workspace");
+        let temp = root.path().join("temp");
+        let nested = workspace.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let existing = nested.join("existing.txt");
+        std::fs::write(&existing, "before").unwrap();
+        let created = nested.join("created-by-low.txt");
+
+        let workspace_canonical = std::fs::canonicalize(&workspace).unwrap();
+        let capability = workspace_capability_sid(&workspace_canonical).unwrap();
+        let everyone = everyone_sid().unwrap();
+        let low = low_integrity_sid().unwrap();
+
+        let before_root = acl_recovery::snapshot_path(&workspace_canonical).unwrap();
+        let before_nested = acl_recovery::snapshot_path(&nested).unwrap();
+        let before_existing = acl_recovery::snapshot_path(&existing).unwrap();
+
+        // 1. Real confined child writes both an existing file and a brand-new file;
+        //    on exit, root and descendants return to their pre-sandbox ACL and label.
+        let script = format!(
+            "$ErrorActionPreference='Stop'; Set-Content -LiteralPath '{}' -Value 'updated' -NoNewline; Set-Content -LiteralPath '{}' -Value 'created' -NoNewline",
+            powershell_literal(&existing),
+            powershell_literal(&created),
+        );
+        let helper = HelperArgs {
+            workspace: workspace.clone(),
+            temp: temp.clone(),
+            program: OsString::from("pwsh"),
+            args: vec![
+                OsString::from("-NoLogo"),
+                OsString::from("-NoProfile"),
+                OsString::from("-NonInteractive"),
+                OsString::from("-Command"),
+                OsString::from(script),
+            ],
+        };
+        assert_eq!(run_confined(&helper).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "updated");
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "created");
+        assert_eq!(
+            acl_recovery::snapshot_path(&workspace_canonical).unwrap(),
+            before_root
+        );
+        assert_eq!(acl_recovery::snapshot_path(&nested).unwrap(), before_nested);
+        assert_eq!(
+            acl_recovery::snapshot_path(&existing).unwrap(),
+            before_existing
+        );
+        for target in [&workspace_canonical, &nested, &existing, &created] {
+            assert_no_capability_ace(target, capability.as_ptr());
+            assert_no_low_label(target, low.as_ptr());
+        }
+
+        // 2. Concurrent leases in the same workspace keep sandbox permissions alive
+        //    until the last peer finishes, then restore cleanly.
+        let mut first = acl_recovery::Guard::enter_in(&journal_dir, &workspace_canonical, || {
+            secure_writable_root(
+                &workspace_canonical,
+                capability.as_ptr(),
+                everyone.as_ptr(),
+                low.as_ptr(),
+            )
+        })
+        .unwrap();
+        let mut second = acl_recovery::Guard::enter_in(&journal_dir, &workspace_canonical, || {
+            secure_writable_root(
+                &workspace_canonical,
+                capability.as_ptr(),
+                everyone.as_ptr(),
+                low.as_ptr(),
+            )
+        })
+        .unwrap();
+        assert_ne!(
+            acl_recovery::snapshot_path(&workspace_canonical).unwrap(),
+            before_root
+        );
+        let overlapping = acl_recovery::Guard::enter_in(&journal_dir, &nested, || {
+            panic!("overlapping root must be rejected before changing ACLs")
+        });
+        assert!(overlapping.is_err());
+        first.finish().unwrap();
+        assert_ne!(
+            acl_recovery::snapshot_path(&workspace_canonical).unwrap(),
+            before_root,
+            "still-running sibling helper must retain workspace ACL"
+        );
+        second.finish().unwrap();
+        assert_eq!(
+            acl_recovery::snapshot_path(&workspace_canonical).unwrap(),
+            before_root
+        );
+        assert!(
+            !acl_recovery::journal_path_in(&journal_dir, &workspace_canonical).exists(),
+            "cleanly restored journal must be retired"
+        );
+
+        // Reverse overlap order: a live child root also fences parent setup.
+        let mut nested_lease =
+            acl_recovery::Guard::enter_in(&journal_dir, &nested, || Ok(())).unwrap();
+        assert!(
+            acl_recovery::Guard::enter_in(&journal_dir, &workspace_canonical, || {
+                panic!("parent root must not mutate a live child lease")
+            })
+            .is_err()
+        );
+        nested_lease.finish().unwrap();
+
+        // 3. Simulated process crash leaves durable journal; next lease recovers cleanly.
+        let crashed = acl_recovery::Guard::enter_in(&journal_dir, &workspace_canonical, || {
+            secure_writable_root(
+                &workspace_canonical,
+                capability.as_ptr(),
+                everyone.as_ptr(),
+                low.as_ptr(),
+            )
+        })
+        .unwrap();
+        crashed.simulate_crash_leak_for_test();
+        assert!(acl_recovery::journal_path_in(&journal_dir, &workspace_canonical).exists());
+        assert_ne!(
+            acl_recovery::snapshot_path(&workspace_canonical).unwrap(),
+            before_root
+        );
+        let mut recovered =
+            acl_recovery::Guard::enter_in(&journal_dir, &workspace_canonical, || Ok(())).unwrap();
+        recovered.finish().unwrap();
+        assert_eq!(
+            acl_recovery::snapshot_path(&workspace_canonical).unwrap(),
+            before_root
+        );
+
+        // 4. External ACL modifications after a crash are never overwritten.
+        let crashed = acl_recovery::Guard::enter_in(&journal_dir, &workspace_canonical, || {
+            secure_writable_root(
+                &workspace_canonical,
+                capability.as_ptr(),
+                everyone.as_ptr(),
+                low.as_ptr(),
+            )
+        })
+        .unwrap();
+        crashed.simulate_crash_leak_for_test();
+        let extra_sid = temp_capability_sid(&workspace_canonical).unwrap();
+        {
+            let dir = open_for_security(&workspace_canonical);
+            let mut dacl = null_mut();
+            let mut sd = null_mut();
+            assert_eq!(
+                unsafe {
+                    GetSecurityInfo(
+                        dir.as_raw_handle() as HANDLE,
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        &mut dacl,
+                        null_mut(),
+                        &mut sd,
+                    )
+                },
+                ERROR_SUCCESS
+            );
+            let _sd = LocalMem::new(sd, "external edit sd");
+            let dir_write = OpenOptions::new()
+                .access_mode(READ_CONTROL | WRITE_DAC)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&workspace_canonical)
+                .unwrap();
+            let entries = [grant_entry(extra_sid.as_ptr(), FILE_GENERIC_READ, 0)];
+            apply_dacl_entries(
+                dir_write.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                dacl,
+                &entries,
+            )
+            .unwrap();
+        }
+        let external_sddl = acl_recovery::snapshot_path(&workspace_canonical).unwrap();
+        let conflict = acl_recovery::Guard::enter_in(&journal_dir, &workspace_canonical, || Ok(()));
+        assert!(
+            conflict.is_err(),
+            "external ACL edit must refuse automatic overwrite"
+        );
+        assert_eq!(
+            acl_recovery::snapshot_path(&workspace_canonical).unwrap(),
+            external_sddl
+        );
+        assert!(acl_recovery::journal_path_in(&journal_dir, &workspace_canonical).exists());
     }
 }

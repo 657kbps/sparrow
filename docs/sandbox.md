@@ -10,7 +10,7 @@ and to live subagents.
 | Tool | Writable without approval |
 | --- | --- |
 | `write`, `edit` | The session working-directory subtree and the operating-system temp directory (on Unix, including `/tmp`). |
-| `bash` / `pwsh` | The session working-directory subtree, a session-private temporary directory, and the platform null device. General OS temp is not writable to a confined shell. |
+| `bash` / `pwsh`, `exec` | The session working-directory subtree, a session-private temporary directory, and the platform null device. General OS temp is not writable to a confined command. |
 
 There is no implicit Git-root or parent-directory grant: a session started in a
 subdirectory can write only below that subdirectory, not its repository root.
@@ -32,7 +32,7 @@ Writes to any other location are outside the sandbox:
 
 ## Requesting one-call escalation
 
-`write`, `edit`, and the shell tool accept optional escalation arguments:
+`write`, `edit`, `exec`, and the shell tool accept optional escalation arguments:
 
 ```json
 {
@@ -96,19 +96,35 @@ approval prompts wait.
   outside the boundary. Local NTFS or ReFS is required for the writable roots;
   unsupported filesystems, UNC paths and network drives fail closed. Workspace
   capability ACEs are stable per root; the temporary-directory capability is
-  private to that session. Preparation permanently adds that inheritable ACE
-  and a Low mandatory label to the workspace root (they are required for the
-  Low-integrity shell to write and are inherited by new files). This is partial
-  file-effect enforcement, not complete process isolation: hard links,
-  filesystem metadata, and world-writable Low-integrity locations can have
-  effects beyond a pathname. A private desktop, a kill-on-close Job Object,
-  and a debug-object kill-on-debugger-exit fence own the process lifetime (the
-  latter closes the startup cancellation window, including for Store-installed
-  PowerShell). Shells can observe that they are being debugged; application
-  exceptions are still passed to their normal handlers. If confinement setup
-  fails, the command is refused rather than run without it. See the
-  [Windows validation matrix and ACL recovery boundaries](windows-validation.md)
-  for the actual tested environments, persistent effects and recovery limits.
+  private to that session. While a confined child runs, Sparrow holds a
+  workspace ACL lease under `~/.local/state/sparrow/acl/`: before applying the
+  workspace capability ACE, `Everyone` delete-child deny, and Low mandatory
+  label in one atomic `SetSecurityInfo` call, the helper records the
+  directory's file identity (`VolumeSerialNumber:FileIndex`) and canonical
+  pre-sandbox security descriptor under an exclusive `.ctl.lock` file and holds
+  a shared `.active.lock` handle for the child's lifetime. A root-coordination
+  lock rejects overlapping parent/child workspace leases until the other root's
+  live helpers and pending recovery journal are cleared; identical roots can
+  share a lease. When the last concurrent helper for that workspace exits,
+  Sparrow verifies that the current
+  descriptor still matches its committed sandbox image, restores the
+  pre-sandbox DACL and mandatory label (propagating inheritance cleanup to
+  unprotected descendants while preserving protected child DACLs), and retires
+  the journal. If a helper crashes or is terminated, the kernel drops its
+  `.active.lock` handle and the next sandbox run for that workspace recovers
+  automatically; if an external user or administrator changed the workspace ACL
+  outside the lease, recovery fails closed and retains the journal rather than
+  overwriting those permissions. This remains partial file-effect enforcement,
+  not complete process isolation: hard links, filesystem metadata, custom
+  explicit rules added to newly created files during the run, and
+  world-writable Low-integrity locations can have effects beyond a pathname. A
+  private desktop, a kill-on-close Job Object, and a debug-object
+  kill-on-debugger-exit fence own the process lifetime (the latter closes the
+  startup cancellation window, including for Store-installed PowerShell).
+  Shells can observe that they are being debugged; application exceptions are
+  still passed to their normal handlers. If confinement setup or ACL lease
+  verification fails, the command is refused rather than run without it; see
+  `src/core/sandbox/windows_validation_test.rs` for native regression coverage.
 - **Other platforms:** kernel-backed shell confinement is not supported. Shell
   commands fail closed unless Full Access is enabled, and `write`/`edit` still
   use the in-process path boundary and approvals described above.

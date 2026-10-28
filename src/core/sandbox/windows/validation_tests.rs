@@ -434,19 +434,21 @@ fn network_root_forms_are_rejected_before_running_a_child() {
 }
 
 #[test]
-fn helper_exit_does_not_undo_workspace_security_changes_or_grant_its_sibling() {
+fn helper_exit_restores_workspace_security_and_never_grants_its_sibling() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     let temp = root.path().join("private");
     let sibling = root.path().join("sibling");
-    for path in [&workspace, &temp, &sibling] {
+    let profile = root.path().join("profile");
+    for path in [&workspace, &temp, &sibling, &profile] {
         std::fs::create_dir(path).unwrap();
     }
     let original = Snapshot::read(&workspace);
     let sibling_original = Snapshot::read(&sibling);
     let capability = workspace_capability_sid(&workspace.canonicalize().unwrap()).unwrap();
+    let low = low_integrity_sid().unwrap();
     let mut child = StdCommand::new(helper_executable().unwrap());
-    child.args([
+    child.env("USERPROFILE", &profile).args([
         OsStr::new(RUNNER_ARG),
         OsStr::new("--workspace"),
         workspace.as_os_str(),
@@ -464,10 +466,10 @@ fn helper_exit_does_not_undo_workspace_security_changes_or_grant_its_sibling() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let persisted = Snapshot::read(&workspace);
+    let after = Snapshot::read(&workspace);
     assert!(
-        acl_has(
-            acl_pointer(&persisted.dacl),
+        !acl_has(
+            acl_pointer(&after.dacl),
             ACCESS_ALLOWED_ACE_TYPE,
             capability.as_ptr(),
             FILE_ALL_ACCESS,
@@ -475,7 +477,111 @@ fn helper_exit_does_not_undo_workspace_security_changes_or_grant_its_sibling() {
         )
         .unwrap()
     );
-    sibling_original.assert_matches(&sibling);
-    original.restore(&workspace);
+    assert!(
+        after.label.is_empty()
+            || !acl_has(
+                acl_pointer(&after.label),
+                LOW_LABEL_ACE_TYPE,
+                low.as_ptr(),
+                SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+                0
+            )
+            .unwrap()
+    );
     original.assert_matches(&workspace);
+    sibling_original.assert_matches(&sibling);
+}
+
+#[test]
+fn abruptly_killed_helper_recovers_workspace_acl_on_next_sandbox_run() {
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let temp = root.path().join("private");
+    let profile = root.path().join("profile");
+    for path in [&workspace, &temp, &profile] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let original = Snapshot::read(&workspace);
+    let canonical = workspace.canonicalize().unwrap();
+    let capability = workspace_capability_sid(&canonical).unwrap();
+    let journal =
+        acl_recovery::journal_path_in(&profile.join(".local/state/sparrow/acl"), &canonical);
+
+    let mut crashed = StdCommand::new(helper_executable().unwrap())
+        .env("USERPROFILE", &profile)
+        .args([
+            OsStr::new(RUNNER_ARG),
+            OsStr::new("--workspace"),
+            workspace.as_os_str(),
+            OsStr::new("--temp"),
+            temp.as_os_str(),
+            OsStr::new("--"),
+            OsStr::new("powershell.exe"),
+            OsStr::new("-NoLogo"),
+            OsStr::new("-NoProfile"),
+            OsStr::new("-NonInteractive"),
+            OsStr::new("-Command"),
+            OsStr::new("Start-Sleep -Seconds 30"),
+        ])
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = Snapshot::read(&workspace);
+        if journal.exists()
+            && acl_has(
+                acl_pointer(&state.dacl),
+                ACCESS_ALLOWED_ACE_TYPE,
+                capability.as_ptr(),
+                FILE_ALL_ACCESS,
+                REQUIRED_INHERIT,
+            )
+            .unwrap()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for sandbox helper to widen workspace ACL"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Hard-kill the helper with TerminateProcess so Drop / finish() cannot run.
+    crashed.kill().unwrap();
+    let _ = crashed.wait().unwrap();
+    assert!(
+        journal.exists(),
+        "hard-killed helper must leave its durable ACL recovery journal"
+    );
+
+    let recovery = StdCommand::new(helper_executable().unwrap())
+        .env("USERPROFILE", &profile)
+        .args([
+            OsStr::new(RUNNER_ARG),
+            OsStr::new("--workspace"),
+            workspace.as_os_str(),
+            OsStr::new("--temp"),
+            temp.as_os_str(),
+            OsStr::new("--"),
+            OsStr::new("cmd.exe"),
+            OsStr::new("/d"),
+            OsStr::new("/c"),
+            OsStr::new("exit 0"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        recovery.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovery.stderr)
+    );
+    original.assert_matches(&workspace);
+    assert!(
+        !journal.exists(),
+        "cleanly recovered ACL journal must be retired"
+    );
 }

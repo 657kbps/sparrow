@@ -11,6 +11,8 @@ use std::{
 };
 use tokio::process::Command;
 
+#[cfg(any(windows, test))]
+mod acl_journal;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]
@@ -26,7 +28,7 @@ pub(crate) struct Sandbox {
 impl Sandbox {
     pub(crate) fn new(workspace: &Path) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            workspace: super::permissions::canonical(workspace)
+            workspace: super::paths::canonical(workspace)
                 .context("Cannot resolve sandbox workspace")?,
             temp: tempfile::Builder::new()
                 .prefix("sparrow-sandbox-")
@@ -45,7 +47,7 @@ impl Sandbox {
         !self.full_access.fetch_xor(true, Ordering::AcqRel)
     }
     pub(crate) fn allows_write(&self, target: &Path) -> Result<bool> {
-        let target = super::permissions::canonical(target)?;
+        let target = super::paths::canonical(target)?;
         for root in [&self.workspace, &std::env::temp_dir()] {
             let root =
                 std::fs::canonicalize(root).context("Cannot resolve sandbox writable root")?;
@@ -117,7 +119,7 @@ pub(crate) fn configure_shell(command: &mut Command, cwd: &Path) -> Result<(Arc<
 /// Elevation is available only on effectful built-ins and is stripped before
 /// their strict argument deserialization. Read and opaque MCP schemas never gain it.
 pub(crate) fn take_escalation(tool: &str, args: &mut serde_json::Value) -> Result<Option<String>> {
-    if !matches!(tool, "write" | "edit" | "bash" | "pwsh") {
+    if !matches!(tool, "write" | "edit" | "bash" | "pwsh" | "exec") {
         return Ok(None);
     }
     let object = args
