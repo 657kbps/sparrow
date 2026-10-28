@@ -1,7 +1,8 @@
 use super::*;
 
-#[path = "collaboration_review_test.rs"]
 mod review_tests;
+
+mod delivery_tests;
 
 fn brief() -> Brief {
     Brief {

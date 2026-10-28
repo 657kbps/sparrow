@@ -38,7 +38,6 @@ pub struct Change {
     pub removed: Vec<String>,
 }
 #[cfg(test)]
-#[path = "context_test.rs"]
 mod tests;
 
 impl Session {

@@ -1,7 +1,7 @@
 //! IO driver for Rig's AgentRun. Only Rig decides whether to call the model,
 //! dispatch tools, or finish. Session is the durable conversation authority;
 //! request snapshots apply Sparrow's context/compaction policy at each boundary.
-use super::{Service, sync_model_context};
+use super::{Service, budget, sync_model_context};
 use crate::core::{
     config::Selection,
     model,
@@ -74,11 +74,11 @@ impl Service {
                     &agents,
                     &self.shared.tool_scope,
                 )? {
-                    active
-                        .store
-                        .save(&active.session)
-                        .await
-                        .context("Cannot save context changes before manual compaction")?;
+                    drop(
+                        self.checkpoint_locked(data)
+                            .await
+                            .context("Cannot save context changes before manual compaction")?,
+                    );
                 }
             }
             return self
@@ -86,7 +86,10 @@ impl Service {
                 .await;
         }
         let timeouts = config.agent.timeouts();
-        let mut run = AgentRun::new(prompt).max_turns(usize::MAX);
+        let mut run = AgentRun::new(prompt)
+            .max_turns(usize::MAX)
+            .max_consecutive_malformed_tool_calls(2);
+        let mut invalid_tool_turns = 0usize;
         loop {
             ensure!(!cancel.is_cancelled(), "Generation cancelled");
             match run.next_step()? {
@@ -98,6 +101,7 @@ impl Service {
                     return Ok(());
                 }
                 AgentRunStep::CallModel { turn, .. } => {
+                    self.check_budget().await?;
                     if let Some(worker) = &self.shared.collaboration_worker {
                         ensure!(
                             !worker.paused.load(std::sync::atomic::Ordering::Relaxed),
@@ -117,15 +121,35 @@ impl Service {
                             &agents,
                             &self.shared.tool_scope,
                         )? {
-                            active
-                                .store
-                                .save(&active.session)
-                                .await
-                                .context("Cannot save MCP context changes")?;
+                            drop(
+                                self.checkpoint_locked(data)
+                                    .await
+                                    .context("Cannot save MCP context changes")?,
+                            );
                         }
                     }
                     self.compact(&selection, &provider, &config, cancel, false)
                         .await?;
+                    // Bound remote work independently of live worker slots.
+                    // The foreground never waits for a child model permit.
+                    let queued_at = Instant::now();
+                    let worker_slot = if self.shared.permission_parent.is_some() {
+                        Some(tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => anyhow::bail!("Worker model queue cancelled"),
+                            slot = self.shared.worker_model_slots.clone().acquire_owned() => slot.context("Worker model queue closed")?,
+                        })
+                    } else {
+                        None
+                    };
+                    if worker_slot.is_some() {
+                        crate::logging::log(
+                            crate::logging::Level::Debug,
+                            "Worker model slot acquired",
+                            serde_json::json!({"queueMs":queued_at.elapsed().as_millis()}),
+                        );
+                    }
+                    self.check_budget().await?;
                     let (body, at) = {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
@@ -136,8 +160,9 @@ impl Service {
                             &agents,
                             &self.shared.tool_scope,
                         )? {
-                            active.store.save(&active.session).await?;
+                            data = self.checkpoint_locked(data).await?;
                         }
+                        let active = data.as_mut().context("Agent unavailable")?;
                         let estimate =
                             model::ContextEstimate::new(&active.session, &selection, &provider);
                         ensure!(
@@ -149,7 +174,13 @@ impl Service {
                                 || estimate.tokens() < selection.model.effective_context_window(),
                             "Context is full; start a new session or enable compaction"
                         );
-                        let body = model::request(&active.session, &selection, &provider);
+                        let mut body = model::request(&active.session, &selection, &provider);
+                        if let Some(budget) = &self.shared.budget {
+                            let used = budget::output_tokens(&active.session);
+                            body.max_output_tokens = body
+                                .max_output_tokens
+                                .min(budget.limits.max_output_tokens.saturating_sub(used));
+                        }
                         let mut message = Message::assistant();
                         message.context_usage = Some(estimate.measurement());
                         let at = active.session.messages.len();
@@ -235,8 +266,25 @@ impl Service {
                             }
                         })
                         .await?;
-                    // The Rig service has already rejected truncation/invalid JSON.
+                    drop(worker_slot);
+                    // The Rig service has already rejected truncation and invalid
+                    // finish reasons. Complete malformed calls get bounded feedback.
                     // Rig validates the actual advertised tool names for this attempt.
+                    // Count the whole response, not only Rig's unresolved calls:
+                    // a skipped unknown peer otherwise hides malformed arguments
+                    // from the SDK's consecutive-malformed counter.
+                    let invalid = response
+                        .tool_calls()
+                        .any(|call| call.function.invalid_arguments.is_some());
+                    invalid_tool_turns = if invalid {
+                        invalid_tool_turns.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    ensure!(
+                        invalid_tool_turns <= 2,
+                        "Model tool-call repair limit exhausted after two corrective followups; no tools in the invalid batch were executed"
+                    );
                     let mut outcome = run.model_response(ModelTurn::from_response_parts(
                         &response,
                         names.clone(),
@@ -261,13 +309,16 @@ impl Service {
                     let active = data.as_mut().context("Agent unavailable")?;
                     active.session.messages[at].finished_at = Some(now());
                     active.session.select(&active.selection);
-                    active
-                        .store
-                        .save(&active.session)
+                    data = self
+                        .checkpoint_locked(data)
                         .await
                         .context("Cannot save model response before executing tools")?;
+                    let active = data.as_mut().context("Agent unavailable")?;
                     self.emit_message(at, &active.session.messages[at]);
                     self.changed();
+                    if let Some(budget) = &self.shared.budget {
+                        budget.check(&active.session)?;
+                    }
                 }
                 AgentRunStep::CallTools { calls } => {
                     let first = self
@@ -280,7 +331,32 @@ impl Service {
                         .session
                         .messages
                         .len();
-                    if calls.iter().any(|call| call.preresolved_result.is_some()) {
+                    if calls
+                        .iter()
+                        .any(|call| call.tool_call.function.invalid_arguments.is_some())
+                    {
+                        // One malformed call invalidates the entire batch: never
+                        // execute a valid peer while the model repairs its turn.
+                        let mut data = self.shared.data.lock().await;
+                        let active = data.as_mut().context("Agent unavailable")?;
+                        for call in &calls {
+                            let timestamp = now();
+                            active.session.messages.push(Message {
+                                role: "tool".into(), tool_call_id: call.tool_call.id.to_string(),
+                                tool_name: call.tool_call.function.name.to_string(), is_error: true,
+                                text: "No tools in this batch were executed: at least one call had malformed/non-object JSON arguments. Reissue a complete JSON object for each intended call. Do not repeat previously executed side effects.".into(),
+                                started_at: timestamp, finished_at: Some(timestamp), ..Message::default()
+                            });
+                        }
+                        data = self.checkpoint_locked(data).await?;
+                        let active = data.as_mut().context("Agent unavailable")?;
+                        for (index, message) in
+                            active.session.messages.iter().enumerate().skip(first)
+                        {
+                            self.emit_message(index, message);
+                        }
+                        self.changed();
+                    } else if calls.iter().any(|call| call.preresolved_result.is_some()) {
                         // Rig skips all peers when any call is invalid. Persist all
                         // feedback without dispatching tools or asking permissions.
                         let feedback = calls
@@ -296,7 +372,8 @@ impl Service {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
                         active.session.messages.extend(feedback);
-                        active.store.save(&active.session).await?;
+                        data = self.checkpoint_locked(data).await?;
+                        let active = data.as_mut().context("Agent unavailable")?;
                         for (index, message) in
                             active.session.messages.iter().enumerate().skip(first)
                         {

@@ -21,6 +21,19 @@ pub(crate) struct Options {
 }
 #[derive(Subcommand)]
 pub(crate) enum Subcommands {
+    /// Inspect a local snapshot without restoring it or printing the full conversation.
+    Inspect {
+        path: std::path::PathBuf,
+        /// Zero-based message index; omit for statistics only.
+        #[arg(long)]
+        offset: Option<usize>,
+        /// Maximum page size (1..=50); text excerpts are limited to 512 characters.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u8).range(1..=50))]
+        limit: u8,
+        /// Optional bounded regex over message text and tool names/arguments.
+        #[arg(long, requires = "offset")]
+        pattern: Option<String>,
+    },
     /// Manage authentication for configured MCP servers (no model setup needed).
     Mcp {
         #[command(subcommand)]
@@ -51,6 +64,32 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inspection_is_read_only_statistics_by_default_and_bounds_pages() {
+        let options = Options::try_parse_from(["sparrow", "inspect", "snapshot.jsonl"]).unwrap();
+        assert!(matches!(
+            options.command,
+            Some(Subcommands::Inspect {
+                offset: None,
+                limit: 10,
+                ..
+            })
+        ));
+        for arguments in [
+            vec!["sparrow", "inspect", "snapshot.jsonl", "--limit", "51"],
+            vec![
+                "sparrow",
+                "inspect",
+                "snapshot.jsonl",
+                "--pattern",
+                "secret",
+            ],
+            vec!["sparrow", "--acp", "inspect", "snapshot.jsonl"],
+        ] {
+            assert!(Options::try_parse_from(arguments).is_err());
+        }
+    }
+
     #[test]
     fn startup_modes_and_conflicts() {
         let options = Options::try_parse_from(["sparrow"]).unwrap();

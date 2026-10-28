@@ -24,35 +24,20 @@ fn message_text(content: &Value) -> String {
         })
         .unwrap_or_default()
 }
-#[path = "compaction_test.rs"]
 mod compaction_test;
-#[path = "completion_test.rs"]
 mod completion_test;
-#[path = "dynamic_tools_test.rs"]
 mod dynamic_tools_test;
-#[path = "invalid_tools_test.rs"]
 mod invalid_tools_test;
-#[path = "mcp_prompt_service_test.rs"]
 mod mcp_prompt_service_test;
-#[path = "network_retry_test.rs"]
 mod network_retry_test;
-#[path = "persistence_test.rs"]
 mod persistence_test;
-#[path = "prompts_test.rs"]
 mod prompts_test;
-#[path = "reload_test.rs"]
 mod reload_test;
-#[path = "responses_test.rs"]
 mod responses_test;
-#[path = "rewind_test.rs"]
 mod rewind_test;
-#[path = "skills_service_test.rs"]
 mod skills_service_test;
-#[path = "steer_test.rs"]
 mod steer_test;
-#[path = "tool_batch_test.rs"]
 mod tool_batch_test;
-#[path = "worktree_test.rs"]
 mod worktree_test;
 async fn state(service: &Service) -> crate::protocol::AgentState {
     service.state().await.unwrap()

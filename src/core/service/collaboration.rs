@@ -80,6 +80,7 @@ impl Service {
         let mut result = hub.execute(actor.clone(), cwd.clone(), command).await?;
         if let Some((since, offset, limit)) = sync
             && wait > 0
+            && result["cursor_reset"].is_null()
             && result["events"].as_array().is_some_and(Vec::is_empty)
         {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
@@ -185,7 +186,7 @@ impl Service {
     /// Insert a durable context boundary, never a fake user message. The cursor
     /// advances only in the same session checkpoint that stores its exact payload.
     pub(super) async fn deliver_collaboration(&self) -> Result<()> {
-        let (hub, actor, cursor, brief_revision) = {
+        let (hub, actor, cursor, brief_revision, previous_payload) = {
             let data = self.shared.data.lock().await;
             let active = data.as_ref().context("Agent unavailable")?;
             let actor = match &self.shared.collaboration_worker {
@@ -199,9 +200,13 @@ impl Service {
                 actor,
                 previous.map_or(0, |c| c.cursor),
                 previous.map_or(0, |c| c.brief_revision),
+                previous.map(|c| c.payload.clone()),
             )
         };
-        let Some(delivery) = hub.delivery(&actor, cursor, brief_revision).await? else {
+        let Some(delivery) = hub
+            .delivery_with_context(&actor, cursor, brief_revision, previous_payload.as_deref())
+            .await?
+        else {
             return Ok(());
         };
         let context = CollaborationContext {
@@ -216,21 +221,37 @@ impl Service {
                 serde_json::to_string(&delivery)?
             ),
         };
-        let mut data = self.shared.data.lock().await;
-        let active = data.as_mut().context("Agent unavailable")?;
-        if delivery["workspace"].as_str() != Some(active.session.cwd.as_str()) {
-            return Ok(());
-        }
-        let at = active.session.messages.len();
-        active.session.context_changes.push(Change {
-            at,
-            collaboration: Some(context),
-            ..Change::default()
-        });
-        if let Err(error) = active.store.save(&active.session).await {
-            active.session.context_changes.pop();
+        let (id, change_index, receipt) = {
+            let mut data = self.shared.data.lock().await;
+            let active = data.as_mut().context("Agent unavailable")?;
+            if delivery["workspace"].as_str() != Some(active.session.cwd.as_str()) {
+                return Ok(());
+            }
+            let at = active.session.messages.len();
+            active.session.context_changes.push(Change {
+                at,
+                collaboration: Some(context),
+                ..Change::default()
+            });
+            let change_index = active.session.context_changes.len() - 1;
+            let receipt = active.store.checkpoint(&active.session);
+            (active.session.id.clone(), change_index, receipt)
+        };
+        if let Err(error) = receipt.wait().await {
+            let mut data = self.shared.data.lock().await;
+            if let Some(active) = data.as_mut()
+                && active.session.id == id
+                && active.session.context_changes.len() == change_index + 1
+            {
+                active.session.context_changes.pop();
+            }
             return Err(error).context("Cannot checkpoint collaboration delivery");
         }
+        let data = self.shared.data.lock().await;
+        ensure!(
+            data.as_ref().is_some_and(|active| active.session.id == id),
+            "Session replaced during collaboration checkpoint"
+        );
         Ok(())
     }
 
@@ -333,6 +354,25 @@ impl Service {
         });
         tokio::spawn(future);
     }
+    /// Stop execution before publishing an available lease. In particular the
+    /// lifetime timer must not let a replacement bind while old file tools are
+    /// still draining. Pausing also prevents message-driven continuations.
+    pub(super) async fn interrupt_worker(&self, reason: &str) -> Result<()> {
+        if let Some(worker) = &self.shared.collaboration_worker {
+            worker
+                .paused
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.shared.job_cancel.lock().unwrap().cancel();
+        let cancelled = self.cancel().await;
+        let drained = self.stop_background().await;
+        cancelled?;
+        drained?;
+        self.revoke_collaboration(reason).await?;
+        self.task_changed();
+        Ok(())
+    }
+
     pub(super) async fn revoke_collaboration(&self, reason: &str) -> Result<()> {
         if let Some(worker) = &self.shared.collaboration_worker {
             worker

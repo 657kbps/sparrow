@@ -1,7 +1,6 @@
 //! Prepare immutable snapshots, run a Rig backend without the session lock,
 //! then validate and persist before installing the authoritative checkpoint.
 #[cfg(test)]
-#[path = "compaction_test.rs"]
 mod tests;
 
 use super::Service;
@@ -124,7 +123,7 @@ impl Service {
             let mut history = pending
                 .active_checkpoint()
                 .map_or_else(Vec::new, |checkpoint| checkpoint.replacement.clone());
-            history.extend_from_slice(&pending.messages[pending.first_kept..]);
+            history.extend(pending.messages.iter().skip(pending.first_kept).cloned());
             let request = model::compaction_request(
                 &pending,
                 selection,

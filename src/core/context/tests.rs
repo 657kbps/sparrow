@@ -7,7 +7,7 @@ use crate::core::{
 
 fn fixture() -> Session {
     let models: Models =
-        serde_json::from_str(include_str!("../../tests/fixtures/models.json")).unwrap();
+        serde_json::from_str(include_str!("../../../tests/fixtures/models.json")).unwrap();
     Session::new(
         std::path::Path::new("/tmp"),
         &models.default_selection(&Config::default()).unwrap(),
@@ -300,7 +300,8 @@ fn legacy_workspace_history_keeps_known_directories_without_inventing_branches()
         Message::assistant(),
         Message::user("second".into()),
         Message::assistant(),
-    ];
+    ]
+    .into();
     session.cwd = "/worktree".into();
     session.git_branch = Some("current".into());
     session.workspace_changes.push(WorkspaceChange {
@@ -363,7 +364,7 @@ fn legacy_sessions_use_current_instructions_without_inventing_history() {
 async fn recovery_preserves_context_change_positions_and_grammar_metadata() {
     let home = tempfile::tempdir().unwrap();
     let models: Models =
-        serde_json::from_str(include_str!("../../tests/fixtures/models.json")).unwrap();
+        serde_json::from_str(include_str!("../../../tests/fixtures/models.json")).unwrap();
     let mut session = Session::new(
         home.path(),
         &models.default_selection(&Config::default()).unwrap(),

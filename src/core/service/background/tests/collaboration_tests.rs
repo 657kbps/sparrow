@@ -45,6 +45,106 @@ async fn submit(service: &Service, child: &Service, id: &str) {
     tool(child, TOOL, json!({"action":"update","task_id":id,"attempt_id":task["task"]["attempt_id"],"task_revision":task["task"]["revision"],"brief_revision":task["brief_revision"],"status":"submitted","summary":"Inspected; no defect found","evidence":["src/core/model.rs:29"]})).await;
 }
 #[tokio::test]
+async fn interruption_keeps_the_attempt_owned_until_detached_work_drains() {
+    let (_home, service, _requests, server) = fixture(json!({"*":"allow"})).await;
+    tool(
+        &service,
+        TOOL,
+        json!({"action":"create","brief":brief_json()}),
+    )
+    .await;
+    let task_id = create(&service, "drain before handoff").await;
+    let (_id, child) = start(&service, &task_id).await;
+    let cancel = CancellationToken::new();
+    let stopped = cancel.clone();
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    let (send, result) = watch::channel(None);
+    let job = tokio::spawn(async move {
+        stopped.cancelled().await;
+        let _ = gate.await;
+        let _ = send.send(Some(Arc::new(ToolOutput::text("drained".into()))));
+    });
+    child
+        .shared
+        .background
+        .insert(
+            "slow-cleanup".into(),
+            Arc::new(Task {
+                name: String::new(),
+                description: String::new(),
+                kind: Kind::Shell {
+                    cancel: cancel.clone(),
+                    result,
+                    job: Mutex::new(Some(job)),
+                },
+            }),
+        )
+        .unwrap();
+    let stopping = child.clone();
+    let interrupt = tokio::spawn(async move { stopping.interrupt_worker("test interrupt").await });
+    tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+        .await
+        .unwrap();
+    let during = tool(
+        &service,
+        TOOL,
+        json!({"action":"get_task","task_id":task_id}),
+    )
+    .await;
+    assert!(
+        during["task"]["attempt_id"].is_string(),
+        "ownership was released while old side effects could still run"
+    );
+    release.send(()).unwrap();
+    interrupt.await.unwrap().unwrap();
+    let after = tool(
+        &service,
+        TOOL,
+        json!({"action":"get_task","task_id":task_id}),
+    )
+    .await;
+    assert!(after["task"]["attempt_id"].is_null());
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn interrupt_revokes_an_idle_bound_attempt_without_sending_followup() {
+    let (_home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    tool(
+        &service,
+        TOOL,
+        json!({"action":"create","brief":brief_json()}),
+    )
+    .await;
+    let task = create(&service, "interrupt idle worker").await;
+    let (id, child) = start(&service, &task).await;
+    let before = requests.lock().await.len();
+    let result = tool(
+        &service,
+        "prompt_agent",
+        json!({"id":id,"interrupt":true,"message":"not delivered"}),
+    )
+    .await;
+    assert_eq!(result["followup_sent"], false);
+    assert!(result["next_action"].as_str().unwrap().contains("reopen"));
+    let record = tool(&service, TOOL, json!({"action":"get_task","task_id":task})).await;
+    assert!(record["task"]["attempt_id"].is_null());
+    assert!(
+        child
+            .shared
+            .collaboration_worker
+            .as_ref()
+            .unwrap()
+            .paused
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    assert_eq!(before, requests.lock().await.len());
+    service.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn pending_submission_is_reviewable_on_the_next_natural_turn() {
     let (_home, service, requests, server) = fixture(json!({"*":"allow"})).await;
     tool(

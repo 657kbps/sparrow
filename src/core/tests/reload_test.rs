@@ -2,7 +2,6 @@ use super::super::{config, session::Store};
 use super::*;
 use std::{path::Path, time::Duration};
 #[cfg(unix)]
-#[path = "reload_mcp_test.rs"]
 mod mcp_test;
 
 async fn read(home: &Path, name: &str) -> Value {

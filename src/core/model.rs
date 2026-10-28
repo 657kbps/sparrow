@@ -655,8 +655,10 @@ impl ContextEstimate {
         let mut projected = projection(session, selection, provider, selection.model.max_tokens);
         let source = context_source(selection, provider);
         let malformed_media = selection.model.input.iter().any(|input| input == "image")
-            && session.messages[session.first_kept..]
+            && session
+                .messages
                 .iter()
+                .skip(session.first_kept)
                 .chain(
                     session
                         .active_checkpoint()
@@ -968,14 +970,10 @@ impl ContextEstimate {
 }
 
 #[cfg(test)]
-#[path = "model/collaboration_test.rs"]
 mod collaboration_tests;
 #[cfg(test)]
-#[path = "model/image_transport_test.rs"]
 mod image_transport_tests;
 #[cfg(test)]
-#[path = "model/rig_regression_test.rs"]
 mod regression_tests;
 #[cfg(test)]
-#[path = "model/rig_test.rs"]
 mod tests;

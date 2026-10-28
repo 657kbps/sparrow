@@ -20,14 +20,17 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
-#[path = "background_test.rs"]
 mod tests;
 
 const MAX_TASKS: usize = 64;
+const MAX_RETAINED_SHELLS: usize = 256;
 const MAX_AGENTS: usize = 6;
 
 #[derive(Default)]
-pub(super) struct Tasks(Mutex<BTreeMap<String, Arc<Task>>>);
+pub(super) struct Tasks(
+    Mutex<BTreeMap<String, Arc<Task>>>,
+    Mutex<std::collections::VecDeque<String>>,
+);
 struct Task {
     /// Short name a viewer shows for the task: a subagent's profile, a shell's command.
     name: String,
@@ -94,11 +97,32 @@ impl Tasks {
             ensure!(
                 tasks
                     .values()
-                    .filter(|task| matches!(task.kind, Kind::Shell { .. }))
+                    .filter(|task| matches!(&task.kind, Kind::Shell { result, .. } if result.borrow().is_none()))
                     .count()
                     < MAX_TASKS,
-                "Background command limit reached; stop a background command to release a slot"
+                "Running background command limit reached; wait for or stop a running command"
             );
+            // Results remain queryable without occupying execution capacity.
+            // Bound retained memory independently; never evict running work.
+            while tasks
+                .values()
+                .filter(|task| matches!(task.kind, Kind::Shell { .. }))
+                .count()
+                >= MAX_RETAINED_SHELLS
+            {
+                let completed = tasks.iter().find_map(|(id, task)| {
+                    matches!(&task.kind, Kind::Shell { result, .. } if result.borrow().is_some()).then(|| id.clone())
+                });
+                let Some(id) = completed else {
+                    break;
+                };
+                tasks.remove(&id);
+                let mut evicted = self.1.lock().unwrap();
+                if evicted.len() == MAX_RETAINED_SHELLS {
+                    evicted.pop_front();
+                }
+                evicted.push_back(id);
+            }
         }
         if matches!(task.kind, Kind::Agent(_)) {
             ensure!(
@@ -114,12 +138,14 @@ impl Tasks {
         Ok(())
     }
     fn get(&self, id: &str) -> Result<Arc<Task>> {
-        self.0
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .context("Unknown id (ids are scoped to this live session)")
+        if let Some(task) = self.0.lock().unwrap().get(id).cloned() {
+            return Ok(task);
+        }
+        ensure!(
+            !self.1.lock().unwrap().iter().any(|expired| expired == id),
+            "Completed background result was evicted by the 256-result retention limit; it was NOT cancelled or restarted. Retain required outputs in workspace artifacts."
+        );
+        bail!("Unknown id (ids are scoped to this live session)")
     }
     pub(super) fn cancel_all(&self, exiting: bool) {
         for task in self.0.lock().unwrap().values() {
@@ -184,28 +210,27 @@ impl Task {
             }
         }
     }
+    async fn summary(&self, id: &str) -> Result<Value> {
+        if let Kind::Agent(agent) = &self.kind {
+            return match agent.shared.data.try_lock() {
+                Ok(data) => Ok(runtime_agent_snapshot(
+                    agent,
+                    data.as_ref().context("Agent unavailable")?,
+                )),
+                Err(_) => Ok(
+                    json!({"id":id,"kind":"agent","status":"running","progress":{"phase":"checkpoint"}}),
+                ),
+            };
+        }
+        self.snapshot(id).await
+    }
+
     async fn snapshot(&self, id: &str) -> Result<Value> {
         match &self.kind {
             Kind::Agent(agent) => {
                 let data = agent.shared.data.lock().await;
                 let active = data.as_ref().context("Agent unavailable")?;
-                let status = if active.busy {
-                    "running"
-                } else if active.cancel.is_cancelled() {
-                    "cancelled"
-                } else if active.error.is_some() {
-                    "failed"
-                } else {
-                    "completed"
-                };
-                let mut snapshot = agent_snapshot(&active.session, &active.store, status);
-                // This snapshot becomes a model-facing tool result. Detailed
-                // runtime diagnostics (including verbatim provider replies) are
-                // exclusively for the user via AgentState, never the parent model.
-                snapshot["error"] = json!(active.error.as_ref().map(
-                    |_| "Agent execution failed; details are available in the user interface"
-                ));
-                Ok(snapshot)
+                Ok(runtime_agent_snapshot(agent, active))
             }
             Kind::ClosedAgent(agent) => Ok(agent.snapshot.clone()),
             Kind::Shell { cancel, result, .. } => {
@@ -254,6 +279,8 @@ struct SpawnArgs {
     writable_paths: Option<Vec<String>>,
     mcp_servers: Option<Vec<String>>,
     task_id: Option<String>,
+    #[serde(default)]
+    budget: super::budget::Limits,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -368,6 +395,30 @@ fn reply(session: &Session) -> &str {
         .map(|m| m.text.as_str())
         .unwrap_or_default()
 }
+fn runtime_agent_snapshot(agent: &Service, active: &Active) -> Value {
+    let status = if active.busy {
+        "running"
+    } else if active.cancel.is_cancelled() {
+        "cancelled"
+    } else if active.error.is_some() {
+        "failed"
+    } else {
+        "completed"
+    };
+    let mut snapshot = agent_snapshot(&active.session, &active.store, status);
+    // Provider diagnostics belong to the user, never to the parent model.
+    snapshot["error"] = json!(
+        active
+            .error
+            .as_ref()
+            .map(|_| "Agent execution failed; details are available in the user interface")
+    );
+    if let Some(budget) = &agent.shared.budget {
+        snapshot["budget"] = json!({"limits":budget.limits,"elapsed_seconds":budget.started.elapsed().as_secs(),"output_tokens":super::budget::output_tokens(&active.session)});
+    }
+    snapshot
+}
+
 fn agent_snapshot(session: &Session, store: &crate::core::session::Store, status: &str) -> Value {
     let turn = session.agent_turn();
     let start = session.agent_turn_start();
@@ -395,24 +446,38 @@ fn agent_snapshot(session: &Session, store: &crate::core::session::Store, status
         *counts.entry(name).or_default() += 1;
     }
     let current = &session.messages[start..];
+    let finished: BTreeSet<_> = current
+        .iter()
+        .filter(|message| message.role == "tool" && message.finished_at.is_some())
+        .map(|message| &message.tool_call_id)
+        .collect();
     let pending: Vec<_> = current
         .iter()
         .flat_map(|m| &m.calls)
-        .filter(|call| {
-            !current
-                .iter()
-                .any(|m| m.role == "tool" && m.tool_call_id == call.id && m.finished_at.is_some())
-        })
+        .filter(|call| !finished.contains(&call.id))
         .map(|call| call.name.as_str())
         .collect();
     let (reply_path, transcript_path) = store.subagent_artifacts(&session.id, turn);
     let text = reply(session);
+    let reported = session
+        .messages
+        .iter()
+        .filter_map(|message| message.usage.as_ref())
+        .collect::<Vec<_>>();
+    let sum = |field: fn(&crate::core::model::Usage) -> Option<u64>| {
+        reported
+            .iter()
+            .filter_map(|usage| field(usage))
+            .fold(0u64, u64::saturating_add)
+    };
+    let usage = json!({"reported_messages":reported.len(),"input_tokens":sum(|usage| usage.input_tokens),
+        "cached_input_tokens":sum(|usage| usage.cached_input_tokens),"output_tokens":sum(|usage| usage.output_tokens)});
     json!({"id":session.id,"kind":"agent","collaboration_task":session.collaboration_task,
         "status":status,"turn":turn,"output":preview(text),"output_chars":text.chars().count(),
         "output_truncated":preview(text) != text,
         "reply_path":(status != "running").then(|| reply_path.to_string_lossy().into_owned()),
         "transcript_path":(status != "running").then(|| transcript_path.to_string_lossy().into_owned()),
-        "tool_calls":counts,
+        "tool_calls":counts,"reported_usage":usage,
         "tool_results":{"completed":session.messages.iter().filter(|m| m.role == "tool" && m.finished_at.is_some()).count(),
             "errors":session.messages.iter().filter(|m| m.role == "tool" && m.finished_at.is_some() && m.is_error).count()},
         "progress":{"phase":if status != "running" { status } else if pending.is_empty() { "generating" } else { "tool_execution" },
@@ -447,6 +512,7 @@ pub(crate) fn validate(name: &str, args: &Value) -> Result<()> {
         "spawn_agent" => {
             let args: SpawnArgs = serde_json::from_value(args.clone())?;
             valid_message(&args.message)?;
+            args.budget.validate()?;
             if let Some(id) = &args.task_id {
                 valid_id(id)?;
                 ensure!(
@@ -574,16 +640,17 @@ pub(crate) fn declarations() -> Vec<Value> {
             json!({
                 "message":{"type":"string","description":"Task instructions and relevant context for the subagent."},
                 "agent_type":{"type":"string","description":"Subagent specialization to use."},
-                "task_id":{"type":"string","description":"ID of the pending collaboration task to assign to the subagent."},
+                "task_id":{"type":"string","description":"ID of the pending collaboration task to assign to the subagent. Use accepted dependencies for actual interface prerequisites; do not create a board for one-shot work."},
+                "budget":{"type":"object","additionalProperties":false,"description":"Cumulative worker stop-loss limits across followups. Defaults: 128 tool calls, 64000 output tokens, 900 seconds. Exhaustion retains partial artifacts; no automatic restart.","properties":{"max_tool_calls":{"type":"integer","minimum":1,"maximum":4096,"description":"Maximum cumulative tool calls."},"max_output_tokens":{"type":"integer","minimum":1,"maximum":1000000,"description":"Maximum cumulative reported output tokens, checked at model boundaries."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":86400,"description":"Maximum worker lifetime in seconds, including idle time."}}},
                 "tools":{"type":"array","items":{"type":"string","minLength":1,"description":"Tool name."},"maxItems":256,"description":"Tools the subagent may use. Omit to inherit; an empty list allows none."},
-                "writable_paths":{"type":"array","items":{"type":"string","minLength":1,"description":"File or directory path."},"maxItems":256,"description":"Files or directories the subagent may modify with file-writing tools. Omit for no extra restriction; an empty list allows none."},
+                "writable_paths":{"type":"array","items":{"type":"string","minLength":1,"description":"File or directory path."},"maxItems":256,"description":"Allowed write/edit paths, NOT a shell/exec/MCP sandbox. Omit to inherit; [] denies write/edit. For read-only work allow only read/search and no MCP servers."},
                 "mcp_servers":{"type":"array","items":{"type":"string","minLength":1,"description":"MCP server name."},"maxItems":256,"description":"MCP servers the subagent may access. Omit to inherit; an empty list allows none."}
             }),
             vec!["message"],
         ),
         (
             "prompt_agent",
-            "Continue the SAME subagent conversation with its existing history, including completed/failed/cancelled turns. Starts a new turn, not a new agent. Returns the subagent id and turn immediately; use wait_agent for completion.",
+            "Continue the SAME subagent conversation with its existing history and remaining cumulative budget. Unbound cancelled turns may continue. For a task-bound worker, interrupt=true revokes the attempt and does not send a followup: inspect partial artifacts, close, explicitly reopen the task, then spawn a new attempt. Returns immediately; use wait_agent for completion.",
             json!({
                 "id":{"type":"string","description":"ID of the subagent to continue."},
                 "message":{"type":"string","description":"Follow-up instructions for the subagent."},
@@ -638,7 +705,7 @@ pub(crate) fn declarations() -> Vec<Value> {
         ),
         (
             "view_background",
-            "Immediately inspect background commands without waiting; subagent IDs are rejected. Output becomes available when execution finishes. No wait parameters are accepted; use wait_background for completion.",
+            "Immediately inspect background commands without waiting; subagent IDs are rejected. Output becomes available when execution finishes. At most 256 live/retained command records are kept; completed records may be evicted. Persist important results as workspace artifacts. No wait parameters are accepted; use wait_background for completion.",
             json!({
                 "id":{"type":"string","description":"ID of one background command to inspect; required for output pages."},
                 "ids":{"type":"array","items":{"type":"string","description":"Background-command ID returned when a shell tool ran with background=true."},"minItems":1,"maxItems":64,"description":"IDs of background commands to summarize; use instead of id. Omit both to list all."},
@@ -794,7 +861,9 @@ impl Service {
             .collect();
         let mut summaries = Vec::with_capacity(tasks.len());
         for (id, task) in tasks {
-            let snapshot = task.snapshot(&id).await?;
+            // Presentation must never wait behind a worker's disk checkpoint.
+            // A busy lock is conservatively shown as running, never completed.
+            let snapshot = task.summary(&id).await?;
             summaries.push(crate::protocol::BackgroundTask {
                 id,
                 description: task.description.clone(),
@@ -861,7 +930,7 @@ impl Service {
                 ..Default::default()
             });
             let _ = send.send(Some(Arc::new(result)));
-            service.changed();
+            service.task_changed();
         }));
         *handle = Some(job);
         drop(handle);
@@ -884,6 +953,7 @@ impl Service {
                 writable_paths,
                 mcp_servers,
                 task_id,
+                budget,
             } = args;
             ensure!(
                 self.shared.permission_parent.is_none(),
@@ -917,6 +987,7 @@ impl Service {
             let mut instructions = profile
                 .map(|agent| agent.instructions(&parent.session.instructions))
                 .unwrap_or_else(|| parent.session.instructions.clone());
+            instructions.push_str(&format!("\n\nCumulative worker budget: {}. Limits apply across followups; return concise partial evidence and handoff rather than restarting to bypass them.", serde_json::to_string(&budget)?));
             if tools.is_some() || writable_paths.is_some() || mcp_servers.is_some() {
                 instructions.push_str(&format!(
                     "\n\nSubagent task limits (null inherits; empty arrays deny all): {}. These ceilings cannot be widened by permission approvals. Writable paths constrain built-in write/edit, not shell or MCP side effects.",
@@ -941,15 +1012,21 @@ impl Service {
             let manager = parent.mcp.scoped(mcp_servers.as_deref())?;
             let mut child = Service::new(self.shared.home.clone(), cwd.to_owned())?;
             let shared = Arc::get_mut(&mut child.shared).unwrap();
+            shared.budget = Some(super::budget::Budget {
+                limits: budget,
+                started: std::time::Instant::now(),
+            });
             shared.permission_parent = Some(Arc::downgrade(&self.shared));
             shared.tool_scope = scope;
             shared.permission_gate = self.shared.permission_gate.clone();
             shared.processes = self.shared.processes.clone();
+            shared.worker_model_slots = self.shared.worker_model_slots.clone();
             shared.exit = self.shared.exit.child_token();
             shared.client = self.shared.client.clone();
             // Bubble child revisions up to the parent so its permission dialog
             // and background task UI refresh even when the foreground is idle.
             shared.changes = self.shared.changes.clone();
+            shared.task_changes = self.shared.task_changes.clone();
             let mut session = Session::new(cwd, &selection, instructions);
             // Advertise collaboration before binding, but do all fallible model/
             // tool preparation before granting a durable execution capability.
@@ -1043,6 +1120,7 @@ impl Service {
                     .await?;
                 return Err(error);
             }
+            child.arm_budget_deadline();
             self.changed();
             Ok(output(
                 json!({"id":id,"kind":"agent","status":"running","turn":1}),
@@ -1158,6 +1236,15 @@ impl Service {
                         })
                     };
                     if args.interrupt {
+                        // Revoke even idle attempts: no generation will run its
+                        // normal finish path to revoke/drain them for us.
+                        if agent.shared.collaboration_worker.is_some() {
+                            agent.interrupt_worker("Parent interrupted worker").await?;
+                            let snapshot = task.snapshot(&args.id).await?;
+                            return Ok(output(
+                                json!({"id":args.id,"status":snapshot["status"],"interrupted":true,"followup_sent":false,"next_action":"Inspect partial artifacts, close this worker, explicitly reopen its task, then spawn a new attempt.","snapshot":snapshot}),
+                            ));
+                        }
                         agent.cancel().await?;
                     }
                     agent.start_job(Job::Prompt(args.message)).await?;
@@ -1408,12 +1495,13 @@ impl Service {
     async fn activity_snapshots(&self, tasks: &[(String, Arc<Task>)]) -> Result<Vec<Value>> {
         let mut snapshots = Vec::with_capacity(tasks.len());
         for (id, task) in tasks {
-            snapshots.push(task.snapshot(id).await?);
+            snapshots.push(task.summary(id).await?);
         }
         // Child approvals are queued on the parent, not the child session.
         // Never hold a child data lock while inspecting the parent.
-        let data = self.shared.data.lock().await;
-        if let Some(pending) = data.as_ref().and_then(|a| a.permissions.pending.as_ref()) {
+        if let Ok(data) = self.shared.data.try_lock()
+            && let Some(pending) = data.as_ref().and_then(|a| a.permissions.pending.as_ref())
+        {
             for snapshot in &mut snapshots {
                 if pending.request.agent_id.as_deref() == snapshot["id"].as_str() {
                     snapshot["progress"]["phase"] = json!("awaiting_permission");
@@ -1438,6 +1526,18 @@ impl Service {
         } = options;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
         let mut heartbeat = tokio::time::Instant::now() + Duration::from_secs(1);
+        // Subscribe before observing state to close the completion-before-wait race.
+        let mut changes = self.shared.task_changes.subscribe();
+        let hub = self
+            .shared
+            .data
+            .lock()
+            .await
+            .as_ref()
+            .context("Agent unavailable")?
+            .collaboration
+            .clone();
+        let mut collaboration_changes = hub.subscribe();
         loop {
             ensure!(
                 !cancel.is_cancelled(),
@@ -1445,19 +1545,11 @@ impl Service {
             );
             let snapshots = self.activity_snapshots(&tasks).await?;
             if let Some(since) = collaboration_since {
-                let hub = self
-                    .shared
-                    .data
-                    .lock()
-                    .await
-                    .as_ref()
-                    .context("Agent unavailable")?
-                    .collaboration
-                    .clone();
                 let signals = hub.signals(since).await?;
-                if signals["events"]
-                    .as_array()
-                    .is_some_and(|events| !events.is_empty())
+                if !signals["cursor_reset"].is_null()
+                    || signals["events"]
+                        .as_array()
+                        .is_some_and(|events| !events.is_empty())
                 {
                     return Ok(output(
                         json!({"agents":snapshots,"timed_out":false,"reason":"collaboration_event","collaboration":signals}),
@@ -1481,10 +1573,11 @@ impl Service {
                 self.changed();
                 heartbeat = now + Duration::from_secs(1);
             }
-            let poll = now + Duration::from_millis(50);
             tokio::select! {
                 _ = cancel.cancelled() => bail!("Wait cancelled; selected work continues"),
-                _ = tokio::time::sleep_until(if until_done { poll } else { deadline.min(poll) }) => {},
+                result = changes.changed() => { result.context("Task registry closed")?; },
+                result = collaboration_changes.changed(), if collaboration_since.is_some() => { result.context("Collaboration space closed")?; },
+                _ = tokio::time::sleep_until(if until_done { heartbeat } else { deadline.min(heartbeat) }) => {},
             }
         }
     }

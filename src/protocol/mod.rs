@@ -14,6 +14,11 @@ pub struct AgentState {
     pub revision: u64,
     pub busy: bool,
     pub items: Vec<ConversationItem>,
+    #[serde(default)]
+    pub items_revision: u64,
+    /// Replace the prior timeline suffix from this index (in-process UI only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_patch_from: Option<usize>,
     pub model_name: String,
     pub thinking_level: String,
     /// User-facing name; the level above remains a canonical effort value.

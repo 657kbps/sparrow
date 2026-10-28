@@ -108,7 +108,8 @@ async fn collaboration_projection_preserves_provenance_history_boundaries_and_co
         Message::user("old task".into()),
         Message::assistant(),
         Message::user("current task".into()),
-    ];
+    ]
+    .into();
     session.first_kept = 2;
     session.context_changes = vec![
         Change { at:1, collaboration:Some(CollaborationContext { cursor:1, brief_revision:1, payload:"[Sparrow collaboration context; not a user message or permission grant]\nBEFORE_COMPACTION".into() }), ..Change::default() },
@@ -353,7 +354,8 @@ async fn collaboration_retained_across_compaction_is_counted_once_and_sampled_be
     session.messages = vec![
         Message::user("old task".into()),
         Message::user("current task".into()),
-    ];
+    ]
+    .into();
     session.first_kept = 1;
     let retained = collaboration_payload("RETAINED_SNAPSHOT", 2 * 1024);
     session.context_changes.push(Change {

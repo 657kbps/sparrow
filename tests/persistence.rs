@@ -88,24 +88,67 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
         !path.parent().unwrap().join("runs").exists(),
         "AgentRun must not duplicate saved history"
     );
-    // The first line is the summary header; the snapshot follows it.
-    let snapshot = saved_text.split_once('\n').unwrap().1;
+    // The first line is the summary header; the base snapshot follows it, and
+    // mid-turn checkpoints are durably appended as epoch-linked WAL delta frames.
+    let (header_line, snapshot) = saved_text.split_once('\n').unwrap();
+    let header: Value = serde_json::from_str(header_line).unwrap();
+    let epoch = header["journalEpoch"]
+        .as_str()
+        .expect("base snapshot must carry journalEpoch");
     let saved: Value = serde_json::from_str(snapshot).unwrap();
-    let messages = &saved["record"]["messages"];
-    assert_eq!(messages.as_array().unwrap().len(), 3);
-    let text_ref = messages[0]["body"]["text"].as_u64().unwrap() as usize;
-    assert_eq!(saved["payloads"][text_ref], "record an effect");
-    assert_eq!(messages[1]["body"]["content"]["kind"], "native");
+    let mut messages: Vec<(Value, Value)> = saved["record"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .map(|message| (message, saved["payloads"].clone()))
+        .collect();
+    let wal_path = path.with_extension("wal");
+    if wal_path.is_file() {
+        let wal_text = std::fs::read_to_string(&wal_path).unwrap();
+        let mut previous_digest = String::new();
+        for (expected_sequence, line) in (1u64..).zip(wal_text.lines()) {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(frame["epoch"], epoch);
+            assert_eq!(frame["sequence"].as_u64(), Some(expected_sequence));
+            assert_eq!(frame["previous"].as_str(), Some(previous_digest.as_str()));
+            previous_digest = frame["digest"].as_str().unwrap().to_owned();
+            assert!(!previous_digest.is_empty());
+
+            let delta: Value = serde_json::from_str(frame["payload"].as_str().unwrap()).unwrap();
+            let length = delta["length"].as_u64().unwrap() as usize;
+            messages.truncate(length);
+            let indices = delta["indices"].as_array().unwrap();
+            let carrier = &delta["carrier"];
+            let changed = carrier["record"]["messages"].as_array().unwrap();
+            assert_eq!(indices.len(), changed.len());
+            for (index, message) in indices.iter().zip(changed.iter()) {
+                let index = index.as_u64().unwrap() as usize;
+                let entry = (message.clone(), carrier["payloads"].clone());
+                if index == messages.len() {
+                    messages.push(entry);
+                } else {
+                    messages[index] = entry;
+                }
+            }
+            assert_eq!(messages.len(), length);
+        }
+    }
+    assert_eq!(messages.len(), 3);
+    let text_ref = messages[0].0["body"]["text"].as_u64().unwrap() as usize;
+    assert_eq!(messages[0].1[text_ref], "record an effect");
+    assert_eq!(messages[1].0["body"]["content"]["kind"], "native");
     assert!(
-        saved["payloads"]
+        messages[1]
+            .1
             .as_array()
             .unwrap()
             .iter()
             .any(|value| value == "effect-call")
     );
-    assert_eq!(messages[2]["body"]["call_id"], "effect-call");
-    assert!(messages[2]["metadata"]["finished_at"].is_number());
-    assert_eq!(messages[2]["body"]["is_error"], false);
+    assert_eq!(messages[2].0["body"]["call_id"], "effect-call");
+    assert!(messages[2].0["metadata"]["finished_at"].is_number());
+    assert_eq!(messages[2].0["body"]["is_error"], false);
 
     let mut resumed = Core::start(home.path()).await;
     resumed

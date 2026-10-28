@@ -70,7 +70,8 @@ async fn summary_metadata_keeps_workspace_provenance_in_chronological_order() {
             text: "OLD_OBSERVATION in relative.txt".into(),
             ..Message::assistant()
         },
-    ];
+    ]
+    .into();
     // An instruction update at the same boundary must not suppress metadata.
     session.sync_instructions("UPDATED_FOREGROUND_INSTRUCTIONS".into());
     session

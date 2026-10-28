@@ -6,7 +6,6 @@ use super::*;
 use std::collections::VecDeque;
 
 #[cfg(test)]
-#[path = "summary_test.rs"]
 mod tests;
 
 const SYSTEM_PROMPT: &str = include_str!("../../../assets/compact-system-prompt.md");

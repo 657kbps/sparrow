@@ -8,16 +8,14 @@ use crate::{
 };
 use axum::{Json, Router, routing::post};
 
-#[path = "background_output_test.rs"]
 mod output_tests;
 
-#[path = "batch_close_test.rs"]
 mod batch_close_tests;
 
-#[path = "wait_agent_test.rs"]
 mod wait_agent_tests;
 
-#[path = "collaboration_integration_test.rs"]
+mod optimization_tests;
+
 mod collaboration_tests;
 
 /// Legacy fixture steering: rules no longer reach config. A mutator whose
@@ -138,6 +136,15 @@ async fn fixture_with_config(
                     {"index":0,"id":"auto-submit","type":"function","function":{"name":"agent_collab","arguments":arguments}},
                     {"index":1,"id":"late-write","type":"function","function":{"name":"write","arguments":"{\"path\":\"auto-should-not-exist\",\"content\":\"bad\"}"}}
                 ]})
+            } else if text_parts.contains(&"malformed-always") || text_parts.contains(&"malformed-mixed") || (last["role"] != "tool" && prompt == "malformed-batch") {
+                let mut delta = json!({"tool_calls":[
+                    {"index":0,"id":format!("broken-{}", messages.len()),"type":"function","function":{"name":"write","arguments":"{\"path\":"}},
+                    {"index":1,"id":format!("peer-{}", messages.len()),"type":"function","function":{"name":"write","arguments":"{\"path\":\"malformed-peer-must-not-run\",\"content\":\"bad\"}"}}
+                ]});
+                if text_parts.contains(&"malformed-mixed") {
+                    delta["tool_calls"].as_array_mut().unwrap().push(json!({"index":2,"id":format!("unknown-{}",messages.len()),"type":"function","function":{"name":"not_an_advertised_tool","arguments":"{}"}}));
+                }
+                delta
             } else if last["role"] != "tool" && prompt == "write-file" {
                 json!({"tool_calls":[{"index":0,"id":"child-write","type":"function","function":{"name":"write","arguments":"{\"path\":\"child.txt\",\"content\":\"child output\"}"}}]})
             } else if last["role"] != "tool" && prompt == "hold" {

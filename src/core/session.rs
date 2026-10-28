@@ -11,7 +11,15 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod history;
+mod inspect;
+mod journal;
+mod projection;
 mod storage;
+mod writer;
+pub(crate) use inspect::inspect;
+#[cfg(test)]
+mod performance_test;
 
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -158,7 +166,7 @@ pub struct SessionRecord<M, C> {
     pub model: String,
     #[serde(rename = "thinkingLevel")]
     pub thinking_level: String,
-    pub messages: Vec<M>,
+    pub messages: history::History<M>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -191,6 +199,8 @@ pub struct SessionRecord<M, C> {
     pub context_generation: u64,
     #[serde(default)]
     pub notices: Vec<(usize, ConversationItem)>,
+    #[serde(skip)]
+    pub projection: projection::Projection,
 }
 fn is_zero(value: &usize) -> bool {
     *value == 0
@@ -218,9 +228,9 @@ impl Session {
             .find_map(|change| change.collaboration.as_ref())
     }
     pub fn ensure_message_ids(&mut self) {
-        for (index, message) in self.messages.iter_mut().enumerate() {
-            if message.id.is_empty() {
-                message.id = format!("{}-legacy-{index}", self.id);
+        for index in 0..self.messages.len() {
+            if self.messages[index].id.is_empty() {
+                self.messages[index].id = format!("{}-legacy-{index}", self.id);
             }
         }
     }
@@ -244,7 +254,7 @@ impl Session {
             provider: selection.provider.clone(),
             model: selection.model.id.clone(),
             thinking_level: selection.thinking.clone(),
-            messages: vec![],
+            messages: history::History::default(),
             title: None,
             instructions,
             initial_instructions: None,
@@ -259,6 +269,7 @@ impl Session {
             checkpoints: vec![],
             context_generation: 0,
             notices: vec![],
+            projection: projection::Projection::default(),
         }
     }
     fn workspace_at(&self, index: usize) -> Option<(usize, &super::context::Workspace)> {
@@ -410,25 +421,22 @@ impl Session {
             .find(|usage| usage.input_tokens.is_some_and(|input| input > 0))
             .and_then(super::model::Usage::cache_hit_rate)
     }
+    #[cfg(test)]
     pub fn items(&self) -> Vec<ConversationItem> {
         self.items_with_notices(&[])
     }
 
     /// Merge runtime-only notices for display without changing persisted history.
+    #[cfg(test)]
     pub fn items_with_notices(
         &self,
         transient: &[(usize, ConversationItem)],
     ) -> Vec<ConversationItem> {
-        let mut items = Vec::with_capacity(self.messages.len() + transient.len());
-        for (index, message) in self.messages.iter().enumerate() {
-            for (_, notice) in self
-                .notices
-                .iter()
-                .chain(transient)
-                .filter(|(at, _)| *at == index)
-            {
-                items.push(notice.clone());
-            }
+        self.projected(transient, None).2
+    }
+    fn render_range(&self, start: usize, end: usize) -> Vec<ConversationItem> {
+        let mut items = Vec::new();
+        for (index, message) in self.messages.iter().enumerate().take(end).skip(start) {
             match message.role.as_str() {
                 "user" => items.push(item(
                     ItemKind::User,
@@ -512,7 +520,7 @@ impl Session {
                         );
                         tool.started_at = result.map(|m| m.started_at);
                         tool.finished_at = result.and_then(|m| m.finished_at);
-                        tool.output = result.map(Message::result_text);
+                        tool.output = result.map(|message| message.result_text());
                         tool.file_preview = result
                             .filter(|message| !message.is_error)
                             .and_then(|message| message.tool_file_preview.clone())
@@ -547,14 +555,6 @@ impl Session {
                 }
                 _ => {}
             }
-        }
-        for (_, notice) in self
-            .notices
-            .iter()
-            .chain(transient)
-            .filter(|(at, _)| *at == self.messages.len())
-        {
-            items.push(notice.clone());
         }
         items
     }
@@ -627,6 +627,23 @@ pub fn tool_command(name: &str, args: &Value) -> String {
     match name {
         "read" | "write" | "edit" => args["path"].as_str().unwrap_or("").into(),
         "bash" | "pwsh" => args["command"].as_str().unwrap_or("").into(),
+        "exec" => format!(
+            "{} {}",
+            args["program"].as_str().unwrap_or(""),
+            args["args"]
+                .as_array()
+                .map(|args| args
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" "))
+                .unwrap_or_default()
+        ),
+        "search" => format!(
+            "{}: {}",
+            args["path"].as_str().unwrap_or(""),
+            args["pattern"].as_str().unwrap_or("")
+        ),
         "web_search" => args["query"].as_str().unwrap_or("").into(),
         "web_fetch" => args["url"].as_str().unwrap_or("").into(),
         "mcp" => {
@@ -720,7 +737,7 @@ type WritePermit = Arc<tokio::sync::OwnedMutexGuard<()>>;
 /// the whole session snapshot on the second. Listing reads only the headers, so
 /// it never parses conversation history. Retired versions/extensions are left
 /// untouched and excluded from the catalog.
-const SESSION_FORMAT_VERSION: u32 = 3;
+const SESSION_FORMAT_VERSION: u32 = 4;
 const SESSION_EXTENSION: &str = "jsonl";
 const SESSION_FILE_SUFFIX: &str = ".jsonl";
 
@@ -738,6 +755,8 @@ struct SessionHeader {
     owner: String,
     title: String,
     updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_epoch: Option<String>,
 }
 impl SessionHeader {
     /// Derived from the same snapshot written behind it, so a header can never
@@ -750,6 +769,7 @@ impl SessionHeader {
             owner: session.owner.clone(),
             title: session.title(),
             updated_at: session.last_activity_at(),
+            journal_epoch: None,
         }
     }
     fn summary(&self) -> SessionSummary {
@@ -840,6 +860,9 @@ pub struct Store {
     cwd: String,
     shutdown: Option<CancellationToken>,
     writer_order: Arc<tokio::sync::Mutex<()>>,
+    track_latest: bool,
+    journal: Arc<journal::Journal>,
+    writer: Arc<writer::Writer>,
 }
 impl Store {
     pub fn new(home: &Path, cwd: &Path) -> Self {
@@ -856,6 +879,9 @@ impl Store {
             cwd,
             shutdown: None,
             writer_order: Arc::new(tokio::sync::Mutex::new(())),
+            track_latest: true,
+            journal: Arc::default(),
+            writer: Arc::default(),
         }
     }
     #[cfg(test)]
@@ -867,6 +893,16 @@ impl Store {
     /// appear in the normal session picker. They remain available for auditing.
     pub(super) fn for_subagent(mut self, parent: &str) -> Self {
         self.directory = self.directory.join("agents").join(parent);
+        // A worker's history cannot overwrite its parent's history. Do not
+        // serialize unrelated transcripts behind the parent's fsync queue.
+        // Clones of this worker Store still share its own write ordering.
+        self.writer_order = Arc::new(tokio::sync::Mutex::new(()));
+        // Children are reopened by explicit ID, never via a directory-wide
+        // latest pointer shared with their siblings. Avoid a redundant fsync
+        // and an inter-writer last-pointer race for every child checkpoint.
+        self.track_latest = false;
+        self.journal = Arc::default();
+        self.writer = Arc::default();
         self
     }
     /// Immutable per-turn exports, separate from the resumable session snapshot.
@@ -922,6 +958,7 @@ impl Store {
     // read/modify/write. Each worker owns a clone until its disk operation finishes,
     // so abandoning the request cannot release write ordering prematurely.
     async fn write_permit(&self) -> Result<WritePermit> {
+        let started = std::time::Instant::now();
         let lock = self.writer_order.clone().lock_owned();
         let permit = match &self.shutdown {
             Some(shutdown) => tokio::select! {
@@ -931,6 +968,11 @@ impl Store {
             },
             None => lock.await,
         };
+        crate::logging::log(
+            crate::logging::Level::Debug,
+            "Session writer acquired",
+            serde_json::json!({"queueMs":started.elapsed().as_millis()}),
+        );
         Ok(Arc::new(permit))
     }
     pub async fn save(&self, session: &Session) -> Result<()> {
@@ -952,11 +994,41 @@ impl Store {
     pub async fn save_rewound(&self, session: &Session) -> Result<()> {
         self.save_inner(session, None, true).await
     }
+    pub(super) fn checkpoint(&self, session: &Session) -> writer::Checkpoint {
+        self.enqueue(session, None, false)
+    }
+    fn enqueue(
+        &self,
+        session: &Session,
+        cancel: Option<&CancellationToken>,
+        force: bool,
+    ) -> writer::Checkpoint {
+        let (store, snapshot, cancel, shutdown) = (
+            self.clone(),
+            session.clone(),
+            cancel.cloned(),
+            self.shutdown.clone(),
+        );
+        self.writer.enqueue(shutdown, async move {
+            store
+                .save_direct(&snapshot, cancel.as_ref(), force, None)
+                .await
+        })
+    }
     async fn save_inner(
         &self,
         session: &Session,
         cancel: Option<&CancellationToken>,
         force: bool,
+    ) -> Result<()> {
+        self.enqueue(session, cancel, force).wait().await
+    }
+    async fn save_direct(
+        &self,
+        session: &Session,
+        cancel: Option<&CancellationToken>,
+        force: bool,
+        permit: Option<WritePermit>,
     ) -> Result<()> {
         ensure!(
             self.shutdown
@@ -975,7 +1047,10 @@ impl Store {
                 || (session.owner.is_empty() && same_store_directory(&session.cwd, &self.cwd)),
             "Session ownership directory mismatch"
         );
-        let permit = self.write_permit().await?;
+        let permit = match permit {
+            Some(permit) => permit,
+            None => self.write_permit().await?,
+        };
         tokio::fs::create_dir_all(&self.directory).await?;
         #[cfg(unix)]
         {
@@ -984,7 +1059,17 @@ impl Store {
                 .await?;
         }
         let pointer = self.directory.join("latest.json");
-        if cancel.is_some() {
+        let pointer_needs_update = if self.track_latest {
+            tokio::fs::read(&pointer)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
+                .as_deref()
+                != Some(session.id.as_str())
+        } else {
+            false
+        };
+        if cancel.is_some() && pointer_needs_update {
             // A worktree switch uses the snapshot as its commit point: no fallible
             // pointer write may follow it. Its pending snapshot already exists.
             atomic_json_guarded(
@@ -996,21 +1081,28 @@ impl Store {
             )
             .await?;
         }
-        atomic_session_guarded(
-            &self
-                .directory
+        let (journal, path, snapshot, commit_cancel, shutdown, owned_permit) = (
+            self.journal.clone(),
+            self.directory
                 .join(format!("{}.{SESSION_EXTENSION}", session.id)),
-            SessionHeader::of(session),
-            {
-                let snapshot = session.clone();
-                move || Ok(snapshot)
-            },
-            cancel,
-            self.shutdown.as_ref(),
-            Some(permit.clone()),
-        )
-        .await?;
-        if cancel.is_none() {
+            session.clone(),
+            cancel.cloned(),
+            self.shutdown.clone(),
+            permit.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let _permit = owned_permit;
+            journal.commit(
+                &path,
+                snapshot,
+                force || commit_cancel.is_some(),
+                commit_cancel.as_ref(),
+                shutdown.as_ref(),
+            )
+        })
+        .await
+        .context("Session WAL writer failed")??;
+        if cancel.is_none() && pointer_needs_update {
             // Preserve the existing pointer on ordinary snapshot-write failures.
             atomic_json_guarded(
                 &pointer,
@@ -1026,6 +1118,16 @@ impl Store {
     // Order the read with saves too: an abandoned worker may still be committing
     // history. Updating a title must preserve it and not move the latest pointer.
     pub async fn set_title(&self, id: &str, title: String) -> Result<()> {
+        let (store, id, shutdown) = (self.clone(), id.to_owned(), self.shutdown.clone());
+        self.writer
+            .enqueue(
+                shutdown,
+                async move { store.set_title_direct(&id, title).await },
+            )
+            .wait()
+            .await
+    }
+    async fn set_title_direct(&self, id: &str, title: String) -> Result<()> {
         ensure!(
             self.shutdown
                 .as_ref()
@@ -1038,19 +1140,20 @@ impl Store {
             return Ok(());
         }
         session.title = Some(title);
-        atomic_session_guarded(
-            &self.directory.join(format!("{id}.{SESSION_EXTENSION}")),
-            SessionHeader::of(&session),
-            move || Ok(session),
-            None,
-            self.shutdown.as_ref(),
-            Some(permit),
-        )
-        .await
+        let mut store = self.clone();
+        store.track_latest = false;
+        store.save_direct(&session, None, true, Some(permit)).await
     }
     /// Removes one snapshot and any latest pointer naming it. A missing file
     /// is not an error: deleting twice stays quiet.
     pub async fn delete(&self, id: &str) -> Result<()> {
+        let (store, id, shutdown) = (self.clone(), id.to_owned(), self.shutdown.clone());
+        self.writer
+            .enqueue(shutdown, async move { store.delete_direct(&id).await })
+            .wait()
+            .await
+    }
+    async fn delete_direct(&self, id: &str) -> Result<()> {
         ensure!(
             self.shutdown
                 .as_ref()
@@ -1066,7 +1169,10 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        self.journal.forget(id);
         remove_if_present(&self.directory.join(format!("{id}.{SESSION_EXTENSION}"))).await?;
+        remove_if_present(&self.directory.join(format!("{id}.wal"))).await?;
+        remove_if_present(&self.directory.join(format!("{id}.lock"))).await?;
         remove_if_present(&self.directory.join("runs").join(format!("{id}.json"))).await?;
         remove_if_present(&self.collaboration_path(id)).await?;
         if latest.as_deref() == Some(id) {
@@ -1097,8 +1203,11 @@ impl Store {
         // A restore is not new conversation activity. Repaired records retain the
         // last persisted timestamp instead of moving the session to the current date.
         let interrupted_at = session.last_activity_at();
-        for message in &mut session.messages {
-            if message.finished_at.is_none() && message.role != "user" {
+        for index in 0..session.messages.len() {
+            if session.messages[index].finished_at.is_none()
+                && session.messages[index].role != "user"
+            {
+                let message = &mut session.messages[index];
                 message.tokens = None;
                 message.context_usage = None;
                 message.finished_at = Some(interrupted_at);
@@ -1332,6 +1441,7 @@ async fn atomic_json_guarded<T: Serialize + Send + 'static>(
 }
 /// One JSON value per line: the summary header, then the session snapshot.
 /// The header stays small and independent so listing never decodes history.
+#[cfg(test)]
 async fn atomic_session_guarded<T: FnOnce() -> Result<Session> + Send + 'static>(
     path: &Path,
     header: SessionHeader,
@@ -1367,15 +1477,21 @@ where
     let path = path.to_owned();
     let cancel = cancel.cloned();
     let shutdown = shutdown.cloned();
+    let queued = std::time::Instant::now();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let started = std::time::Instant::now();
+        let queue_ms = queued.elapsed().as_millis();
         let mut file = tempfile::NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
         {
             let mut writer = std::io::BufWriter::new(&mut file);
             write(&mut writer)?;
             writer.flush()?;
         }
+        let encode_write_ms = started.elapsed().as_millis();
+        let syncing = std::time::Instant::now();
         file.as_file().sync_all()?;
+        crate::logging::log(crate::logging::Level::Debug, "Session snapshot written", serde_json::json!({"workerQueueMs":queue_ms,"encodeWriteMs":encode_write_ms,"fsyncMs":syncing.elapsed().as_millis()}));
         ensure!(
             shutdown.as_ref().is_none_or(|token| !token.is_cancelled()),
             "Session writer stopped for exit"
@@ -1446,18 +1562,17 @@ pub fn repair_calls(session: &mut Session, interrupted_at: u64) {
     }
 }
 pub(super) fn read_snapshot(path: &Path) -> Result<Session> {
-    let file = std::fs::File::open(path).context("Cannot read saved session")?;
-    let mut reader = std::io::BufReader::new(file);
-    let header = read_header_line(&mut reader)?;
-    ensure!(
-        header.format_version == SESSION_FORMAT_VERSION,
-        "Unsupported session format version; start a new session"
-    );
-    let snapshot: storage::StoredSession =
-        serde_json::from_reader(reader).context("Invalid session snapshot")?;
-    let session = snapshot.decode().context("Invalid session snapshot")?;
-    ensure!(session.id == header.id, "Invalid session identity");
-    Ok(session)
+    journal::consistent_read(path, |reader, header| {
+        ensure!(
+            matches!(header.format_version, 3 | SESSION_FORMAT_VERSION),
+            "Unsupported session format version; start a new session"
+        );
+        let snapshot: storage::StoredSession =
+            serde_json::from_reader(reader).context("Invalid session snapshot")?;
+        let session = snapshot.decode().context("Invalid session snapshot")?;
+        ensure!(session.id == header.id, "Invalid session identity");
+        journal::replay(path, header, session)
+    })
 }
 /// Read only the summary line, never the snapshot behind it.
 fn read_header(path: &Path) -> Result<SessionHeader> {
@@ -1495,10 +1610,10 @@ fn scan_headers(directory: &Path) -> Result<Vec<SessionHeader>> {
         else {
             continue;
         };
-        let Ok(header) = read_header(&entry.path()) else {
+        let Ok(header) = journal::catalog_header(&entry.path()) else {
             continue;
         };
-        if header.id == id && header.format_version == SESSION_FORMAT_VERSION {
+        if header.id == id && matches!(header.format_version, 3 | SESSION_FORMAT_VERSION) {
             headers.push(header);
         }
     }
@@ -1516,6 +1631,45 @@ mod tests {
     use super::*;
     use crate::core::config;
     use crate::core::test_support::configured_home;
+
+    #[tokio::test]
+    async fn worker_writers_are_independent_but_clones_keep_ordering() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path(), directory.path());
+        let child = store.clone().for_subagent("parent");
+        let clone = child.clone();
+        let _parent_permit = store.writer_order.lock().await;
+        let _child_permit = child
+            .writer_order
+            .try_lock()
+            .expect("worker blocked behind parent fsync");
+        assert!(clone.writer_order.try_lock().is_err());
+    }
+
+    #[tokio::test]
+    async fn child_checkpoints_do_not_write_a_shared_latest_pointer() {
+        let home = configured_home();
+        let (config, models) = config::load(home.path()).await.unwrap();
+        let mut parent = Session::new(
+            home.path(),
+            &models.default_selection(&config).unwrap(),
+            String::new(),
+        );
+        parent.messages.push(Message::user("parent".into()));
+        let store = Store::new(home.path(), home.path());
+        store.save(&parent).await.unwrap();
+        let child_store = store.clone().for_subagent(&parent.id);
+        let mut child = parent.clone();
+        child.parent_session_id = Some(parent.id.clone());
+        child.id = uuid::Uuid::new_v4().to_string();
+        child_store.save(&child).await.unwrap();
+        assert!(!child_store.directory.join("latest.json").exists());
+        assert_eq!(
+            child_store.load(Some(&child.id)).await.unwrap().unwrap().id,
+            child.id
+        );
+        assert_eq!(store.load(None).await.unwrap().unwrap().id, parent.id);
+    }
 
     #[test]
     fn shell_tool_titles_use_the_command() {
@@ -2468,7 +2622,8 @@ mod tests {
                 finished_at: Some(500),
                 ..Message::default()
             },
-        ];
+        ]
+        .into();
         let mut newer = Session::new(home.path(), &selection, String::new());
         newer.messages = vec![
             Message {
@@ -2483,7 +2638,8 @@ mod tests {
                 finished_at: Some(900),
                 ..Message::default()
             },
-        ];
+        ]
+        .into();
         let mut notice = item(ItemKind::Notice, "Context compaction failed".into());
         notice.status = Some("compactionError".into());
         notice.started_at = Some(1000);
@@ -2543,7 +2699,8 @@ mod tests {
                 }],
                 ..Message::default()
             },
-        ];
+        ]
+        .into();
         let mut notice = item(ItemKind::Notice, "Compacting context".into());
         notice.status = Some("compacting".into());
         notice.started_at = Some(1200);
@@ -2592,7 +2749,8 @@ mod tests {
                 tokens: Some(42),
                 ..Message::assistant()
             },
-        ];
+        ]
+        .into();
         session.first_kept = 2;
         session.summary = "old context".into();
         let mut notice = item(ItemKind::Notice, "Context compacted".into());
@@ -2631,7 +2789,8 @@ mod tests {
                 arguments: "{}".into(),
             }],
             ..Message::assistant()
-        }];
+        }]
+        .into();
         repair_calls(&mut session, 100);
         assert_eq!(session.messages[1].tool_call_id, "one");
         assert!(session.messages[1].is_error);
@@ -2776,5 +2935,166 @@ mod tests {
             &unc_slashes.to_string_lossy(),
             &unc_device.to_string_lossy()
         ));
+    }
+
+    #[tokio::test]
+    async fn snapshot_reader_retries_when_base_rotates_before_wal_replay() {
+        let home = configured_home();
+        let (config, models) = config::load(home.path()).await.unwrap();
+        let selection = models.default_selection(&config).unwrap();
+        let store = Store::new(home.path(), home.path());
+        let mut session = Session::new(home.path(), &selection, String::new());
+        session.messages.push(Message::user("base".into()));
+        store.save(&session).await.unwrap();
+        session.messages.push(Message::user("wal".into()));
+        store.save(&session).await.unwrap();
+        let path = store.snapshot_path_for_test(&session.id);
+        let journal = journal::Journal::default();
+        let mut attempts = 0;
+        let restored = journal::consistent_read(&path, |reader, header| {
+            attempts += 1;
+            if attempts == 1 {
+                // Reader already opened the old base; writer replaces it and
+                // retires the WAL before the reader gets around to replaying it.
+                journal.commit(&path, session.clone(), true, None, None)?;
+            }
+            let stored: storage::StoredSession = serde_json::from_reader(reader)?;
+            journal::replay(&path, header, stored.decode()?)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(restored.messages.len(), 2);
+        assert_eq!(restored.messages[1].text, "wal");
+    }
+
+    #[tokio::test]
+    async fn wal_appends_deltas_compacts_at_threshold_and_recovers_torn_tail_while_failing_closed_on_corrupt_frame()
+     {
+        use std::io::Write as _;
+
+        let home = configured_home();
+        let (config, models) = config::load(home.path()).await.unwrap();
+        let selection = models.default_selection(&config).unwrap();
+        let store = Store::new(home.path(), home.path());
+
+        let mut session = Session::new(home.path(), &selection, String::new());
+        session.messages.push(Message {
+            role: "user".into(),
+            text: "first prompt".into(),
+            started_at: 1_000,
+            ..Message::default()
+        });
+        store.save(&session).await.unwrap();
+
+        let base_path = store.directory.join(format!("{}.jsonl", session.id));
+        let wal_path = journal::sidecar(&base_path, "wal");
+        let latest_path = store.directory.join("latest.json");
+        let initial_base = std::fs::read(&base_path).unwrap();
+        let initial_latest = std::fs::read(&latest_path).unwrap();
+        assert!(!wal_path.exists());
+
+        // Steady-state message append writes only to .wal without rewriting base .jsonl.
+        session.messages.push(Message {
+            role: "assistant".into(),
+            text: "first reply".into(),
+            started_at: 1_100,
+            finished_at: Some(1_500),
+            tokens: Some(42),
+            ..Message::default()
+        });
+        store.save(&session).await.unwrap();
+        assert!(wal_path.exists());
+        assert_eq!(std::fs::read(&base_path).unwrap(), initial_base);
+        assert_eq!(std::fs::read(&latest_path).unwrap(), initial_latest);
+
+        // Catalog listing and offline `sparrow inspect` both observe WAL frames.
+        let listed = store.list().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].updated_at, 1_500.0);
+        let inspected = inspect::inspect(&base_path, None, 10, None).unwrap();
+        assert_eq!(inspected["messages"], 2);
+        assert_eq!(inspected["roles"]["assistant"], 1);
+
+        // A torn trailing WAL line (no newline) recovers prior frames and is
+        // truncated cleanly before the next append.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .unwrap();
+            file.write_all(br#"{"epoch":"torn","sequence":99"#).unwrap();
+            file.sync_all().unwrap();
+        }
+        let recovered = store.load(Some(&session.id)).await.unwrap().unwrap();
+        assert_eq!(recovered.messages.len(), 2);
+        assert_eq!(recovered.messages[1].text, "first reply");
+
+        session.messages.push(Message {
+            role: "user".into(),
+            text: "second prompt".into(),
+            started_at: 2_000,
+            ..Message::default()
+        });
+        store.save(&session).await.unwrap();
+        assert_eq!(std::fs::read(&base_path).unwrap(), initial_base);
+        let reloaded = store.load(Some(&session.id)).await.unwrap().unwrap();
+        assert_eq!(reloaded.messages.len(), 3);
+        assert_eq!(reloaded.messages[2].text, "second prompt");
+
+        // Fresh Store instance loads the WAL-replayed session and rotates to a new
+        // base epoch on its first save, retiring the old .wal cleanly.
+        let second_store = Store::new(home.path(), home.path());
+        let mut from_second = second_store.load(Some(&session.id)).await.unwrap().unwrap();
+        assert_eq!(from_second.messages.len(), 3);
+        from_second.messages.push(Message {
+            role: "assistant".into(),
+            text: "second reply".into(),
+            started_at: 2_100,
+            finished_at: Some(2_400),
+            ..Message::default()
+        });
+        second_store.save(&from_second).await.unwrap();
+        assert!(!wal_path.exists());
+        assert_ne!(std::fs::read(&base_path).unwrap(), initial_base);
+
+        // Exceeding MAX_RECORDS (64) compacts WAL back into base .jsonl automatically.
+        for step in 0..65u64 {
+            from_second.messages.push(Message {
+                role: "user".into(),
+                text: format!("step-{step}"),
+                started_at: 3_000 + step,
+                ..Message::default()
+            });
+            second_store.save(&from_second).await.unwrap();
+        }
+        assert!(
+            !wal_path.exists(),
+            "65th frame after base epoch must compact WAL back into base"
+        );
+        assert_eq!(
+            second_store
+                .load(Some(&session.id))
+                .await
+                .unwrap()
+                .unwrap()
+                .messages
+                .len(),
+            69
+        );
+
+        // Append two valid WAL frames, then corrupt the first complete frame:
+        // both load() and inspect_path() must fail closed rather than drop history.
+        for extra in ["frame-one", "frame-two"] {
+            from_second.messages.push(Message::user(extra.into()));
+            second_store.save(&from_second).await.unwrap();
+        }
+        assert!(wal_path.exists());
+        let wal_text = std::fs::read_to_string(&wal_path).unwrap();
+        let mut lines: Vec<String> = wal_text.lines().map(ToOwned::to_owned).collect();
+        assert_eq!(lines.len(), 2);
+        lines[0] = lines[0].replacen("frame-one", "tampered!", 1);
+        std::fs::write(&wal_path, format!("{}\n", lines.join("\n"))).unwrap();
+        assert!(second_store.load(Some(&session.id)).await.is_err());
+        assert!(inspect::inspect(&base_path, None, 10, None).is_err());
     }
 }

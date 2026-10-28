@@ -439,7 +439,8 @@ async fn local_compaction_uses_standalone_transcript_without_changing_thinking()
             finished_at: Some(now()),
             ..Message::assistant()
         },
-    ];
+    ]
+    .into();
     let id = saved.id.clone();
     let store = Store::new(home.path(), home.path());
     store.save(&saved).await.unwrap();
@@ -522,7 +523,8 @@ async fn provider_input_recovery_folds_the_prefix_instead_of_discarding_it() {
             ..Message::assistant()
         },
         Message::user("current task".into()),
-    ];
+    ]
+    .into();
     let request = model::compaction_request(&session, &selection, provider, 819);
     let summary = model::summarize(
         &reqwest::Client::new(),
@@ -563,7 +565,8 @@ async fn context_limited_summary_reserves_output_and_folds_every_entry_in_order(
             Message::user("EARLY_REQUIREMENT".into()),
             Message::user("MIDDLE_DECISION".into()),
             Message::user("CURRENT_TASK".into()),
-        ];
+        ]
+        .into();
         let original = serde_json::to_value(&session.messages).unwrap();
         let request = model::compaction_request(&session, &selection, provider, 8192);
         let summary = model::summarize(
@@ -788,7 +791,8 @@ async fn a_failed_late_fold_never_commits_a_partial_checkpoint() {
             "middle evidence ".repeat(1000)
         )),
         Message::user("CURRENT_TASK".into()),
-    ];
+    ]
+    .into();
     let original = serde_json::to_value(&saved.messages).unwrap();
     let store = Store::new(home.path(), home.path());
     store.save(&saved).await.unwrap();
@@ -846,7 +850,8 @@ async fn summary_at_model_output_cap_fails_without_discarding_input() {
     session.messages = vec![
         Message::user("old task".into()),
         Message::user("current task".into()),
-    ];
+    ]
+    .into();
     let request = model::compaction_request(&session, &selection, provider, 8192);
     let evaluations = AtomicUsize::new(0);
     let error = model::summarize(
@@ -888,7 +893,8 @@ async fn summary_partitioning_honors_cancellation_before_dispatch() {
         Message::user("old task".into()),
         Message::user("older progress".into()),
         Message::user("current task".into()),
-    ];
+    ]
+    .into();
     let request = model::compaction_request(&session, &selection, provider, 8192);
     let initial_count = request.inputs.len();
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -980,7 +986,8 @@ async fn zero_output_capacity_recovery_honors_cancellation() {
         Message::user("old task".into()),
         Message::user("older progress".into()),
         Message::user("current task".into()),
-    ];
+    ]
+    .into();
     let request = model::compaction_request(&session, &selection, provider, 819);
     let cancel = tokio_util::sync::CancellationToken::new();
     let evaluations = AtomicUsize::new(0);
@@ -1019,7 +1026,8 @@ async fn capacity_recovery_preserves_the_provider_input_retry_limit() {
     session.messages = vec![
         Message::user("old task ".repeat(16384)),
         Message::user("current task".into()),
-    ];
+    ]
+    .into();
     let request = model::compaction_request(&session, &selection, provider, 819);
     let error = model::summarize(
         &reqwest::Client::new(),
@@ -1076,7 +1084,8 @@ async fn incomplete_batch_summaries_preserve_the_authoritative_checkpoint() {
             finished_at: Some(now()),
             ..Message::assistant()
         },
-    ];
+    ]
+    .into();
     let request = model::compaction_request(
         &saved,
         &selection,
@@ -1144,7 +1153,8 @@ async fn cancelling_an_output_budget_retry_preserves_the_checkpoint() {
             finished_at: Some(now()),
             ..Message::assistant()
         },
-    ];
+    ]
+    .into();
     let store = Store::new(home.path(), home.path());
     store.save(&saved).await.unwrap();
     service
@@ -1223,7 +1233,8 @@ async fn legacy_summary_participates_in_single_handoff_without_cumulative_file_l
             finished_at: Some(now()),
             ..Message::assistant()
         },
-    ];
+    ]
+    .into();
     let id = saved.id.clone();
     let store = Store::new(home.path(), home.path());
     store.save(&saved).await.unwrap();

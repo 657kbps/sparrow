@@ -2,17 +2,16 @@
 //! Domain modules share the session lock so durable checkpoints, replacements,
 //! permission replies and background title commits retain their ordering.
 pub(crate) mod background;
+mod budget;
 mod collaboration;
 mod compaction;
 mod generation;
-#[path = "model_retry.rs"]
 mod model_retry;
 mod permissions;
 mod settings;
 mod subagent_scope;
 mod title_manager;
 mod tool_coordinator;
-#[path = "worktree_service.rs"]
 mod worktree_service;
 
 use self::{permissions::PermissionState, title_manager::TitleManager};
@@ -82,6 +81,8 @@ struct Shared {
     data: Mutex<Option<Active>>,
     operations: Arc<Mutex<()>>,
     changes: watch::Sender<u64>,
+    // Completion/lifecycle notifications are separate from token/UI refreshes.
+    task_changes: watch::Sender<u64>,
     settings_changes: watch::Sender<u64>,
     catalog_changes: watch::Sender<u64>,
     closing: AtomicBool,
@@ -95,6 +96,9 @@ struct Shared {
     permission_parent: Option<std::sync::Weak<Shared>>,
     tool_scope: subagent_scope::ToolScope,
     collaboration_worker: Option<collaboration::Worker>,
+    budget: Option<budget::Budget>,
+    budget_deadline: std::sync::Mutex<Option<budget::Deadline>>,
+    worker_model_slots: Arc<tokio::sync::Semaphore>,
     collaboration_wake: Mutex<()>,
 }
 #[derive(Clone)]
@@ -120,6 +124,7 @@ impl Service {
                 data: Mutex::new(None),
                 operations: Arc::new(Mutex::new(())),
                 changes,
+                task_changes: watch::channel(0).0,
                 settings_changes: watch::channel(0).0,
                 catalog_changes: watch::channel(0).0,
                 closing: AtomicBool::new(false),
@@ -132,6 +137,9 @@ impl Service {
                 permission_parent: None,
                 tool_scope: subagent_scope::ToolScope::default(),
                 collaboration_worker: None,
+                budget: None,
+                budget_deadline: std::sync::Mutex::new(None),
+                worker_model_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 collaboration_wake: Mutex::new(()),
                 client: reqwest::Client::builder()
                     .no_proxy()
@@ -183,6 +191,25 @@ impl Service {
         self.cancel().await?;
         self.stop_agents().await
     }
+    /// Reserve a FIFO commit while locked, await durable acknowledgement without
+    /// the session lock, then revalidate identity before touching live state.
+    async fn checkpoint_locked<'a>(
+        &'a self,
+        data: tokio::sync::MutexGuard<'a, Option<Active>>,
+    ) -> Result<tokio::sync::MutexGuard<'a, Option<Active>>> {
+        let active = data.as_ref().context("Agent unavailable")?;
+        let id = active.session.id.clone();
+        let receipt = active.store.checkpoint(&active.session);
+        drop(data);
+        receipt.wait().await?;
+        let data = self.shared.data.lock().await;
+        ensure!(
+            data.as_ref().is_some_and(|active| active.session.id == id),
+            "Session replaced during checkpoint; stale continuation rejected"
+        );
+        Ok(data)
+    }
+
     pub async fn history(&self) -> Result<Vec<Message>> {
         let data = self.shared.data.lock().await;
         Ok(data
@@ -190,7 +217,9 @@ impl Service {
             .context("Initialize the agent first")?
             .session
             .messages
-            .clone())
+            .iter()
+            .cloned()
+            .collect())
     }
     /// Exit must not wait for a session lock held by stalled I/O. The caller
     /// can fall back to its last state snapshot when the lock is unavailable.
@@ -219,87 +248,116 @@ impl Service {
     fn changed(&self) {
         mcp::changed(&self.shared.changes);
     }
+    fn task_changed(&self) {
+        mcp::changed(&self.shared.task_changes);
+        self.changed();
+    }
     pub async fn state(&self) -> Result<AgentState> {
-        let data = self.shared.data.lock().await;
-        let active = data.as_ref().context("Initialize the agent first")?;
-        // Keep task snapshots in the same session scope during replacement.
-        // Children release their own data lock before accessing the parent.
-        let mut background_tasks = self.background_summaries().await?;
-        if let Some(pending) = &active.permissions.pending {
-            for task in &mut background_tasks {
-                if pending.request.agent_id.as_deref() == Some(task.id.as_str())
-                    && let Some(progress) = &mut task.progress
-                {
-                    progress["phase"] = json!("awaiting_permission");
-                    progress["permission_tool"] = json!(pending.request.tool);
+        self.state_since(None).await
+    }
+    pub(crate) async fn state_since(&self, since: Option<(&str, u64)>) -> Result<AgentState> {
+        let started = Instant::now();
+        loop {
+            // Stamp the snapshot before collecting asynchronous components. A
+            // later notification must not be swallowed by UI revision deduplication.
+            let revision = *self.shared.changes.borrow();
+            let (session_id, hub) = {
+                let data = self.shared.data.lock().await;
+                let active = data.as_ref().context("Initialize the agent first")?;
+                (active.session.id.clone(), active.collaboration.clone())
+            };
+            // Never hold the foreground lock across another service/ledger await.
+            let mut background_tasks = self.background_summaries().await?;
+            let (collaboration, collaboration_error) = match hub.summary().await {
+                Ok(summary) => (summary, None),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "Cannot read collaboration state (not overwritten): {error}"
+                    )),
+                ),
+            };
+            let data = self.shared.data.lock().await;
+            let active = data.as_ref().context("Initialize the agent first")?;
+            if active.session.id != session_id {
+                continue;
+            }
+            if let Some(pending) = &active.permissions.pending {
+                for task in &mut background_tasks {
+                    if pending.request.agent_id.as_deref() == Some(task.id.as_str())
+                        && let Some(progress) = &mut task.progress
+                    {
+                        progress["phase"] = json!("awaiting_permission");
+                        progress["permission_tool"] = json!(pending.request.tool);
+                    }
                 }
             }
+            let since = since
+                .filter(|(id, _)| *id == active.session.id)
+                .map(|(_, revision)| revision);
+            let (items_revision, items_patch_from, items) =
+                active.session.projected(&active.retry_notices, since);
+            let state = AgentState {
+                collaboration,
+                background_tasks,
+                session_id: active.session.id.clone(),
+                session_title: active.session.title(),
+                cwd: active.session.cwd.clone(),
+                restored_input: active.session.restored_input.clone(),
+                revision,
+                busy: active.busy,
+                items,
+                items_revision,
+                items_patch_from,
+                model_name: active.selection.model.name.clone(),
+                thinking_level: active.selection.thinking.clone(),
+                thinking_label: active
+                    .selection
+                    .model
+                    .thinking_label(&active.selection.thinking)
+                    .into(),
+                context_window: active.selection.model.context_window,
+                context_tokens: active.session.tokens(),
+                cache_hit_rate: active.session.cache_hit_rate(),
+                error: active
+                    .error
+                    .clone()
+                    .or_else(|| active.directory_error.clone())
+                    .or(collaboration_error),
+                full_access: active.permissions.sandbox.full_access(),
+                permission_request: active
+                    .permissions
+                    .pending
+                    .as_ref()
+                    .map(|p| p.request.clone()),
+                mcp_servers: active.mcp.snapshots(),
+                prompts: active
+                    .prompts
+                    .iter()
+                    .map(|template| PromptCommand {
+                        name: template.command.clone(),
+                        description: template.description.clone(),
+                        argument_hint: template.argument_hint.clone(),
+                    })
+                    .collect(),
+                skills: active
+                    .skills
+                    .entries
+                    .iter()
+                    .map(|skill| PromptCommand {
+                        name: format!("{}{}", skills::COMMAND, skill.name),
+                        description: skill.description.clone(),
+                        argument_hint: None,
+                    })
+                    .collect(),
+            };
+            log(
+                Level::Debug,
+                "State projected",
+                json!({"durationMs":started.elapsed().as_millis(),"messages":active.session.messages.len(),"items":state.items.len(),"tasks":state.background_tasks.len()}),
+            );
+            return Ok(state);
         }
-        let (collaboration, collaboration_error) = match active.collaboration.summary().await {
-            Ok(summary) => (summary, None),
-            Err(error) => (
-                None,
-                Some(format!(
-                    "Cannot read collaboration state (not overwritten): {error}"
-                )),
-            ),
-        };
-        Ok(AgentState {
-            collaboration,
-            background_tasks,
-            session_id: active.session.id.clone(),
-            session_title: active.session.title(),
-            cwd: active.session.cwd.clone(),
-            restored_input: active.session.restored_input.clone(),
-            revision: *self.shared.changes.borrow(),
-            busy: active.busy,
-            items: if active.retry_notices.is_empty() {
-                active.session.items()
-            } else {
-                active.session.items_with_notices(&active.retry_notices)
-            },
-            model_name: active.selection.model.name.clone(),
-            thinking_level: active.selection.thinking.clone(),
-            thinking_label: active
-                .selection
-                .model
-                .thinking_label(&active.selection.thinking)
-                .into(),
-            context_window: active.selection.model.context_window,
-            context_tokens: active.session.tokens(),
-            cache_hit_rate: active.session.cache_hit_rate(),
-            error: active
-                .error
-                .clone()
-                .or_else(|| active.directory_error.clone())
-                .or(collaboration_error),
-            full_access: active.permissions.sandbox.full_access(),
-            permission_request: active
-                .permissions
-                .pending
-                .as_ref()
-                .map(|p| p.request.clone()),
-            mcp_servers: active.mcp.snapshots(),
-            prompts: active
-                .prompts
-                .iter()
-                .map(|template| PromptCommand {
-                    name: template.command.clone(),
-                    description: template.description.clone(),
-                    argument_hint: template.argument_hint.clone(),
-                })
-                .collect(),
-            skills: active
-                .skills
-                .entries
-                .iter()
-                .map(|skill| PromptCommand {
-                    name: format!("{}{}", skills::COMMAND, skill.name),
-                    description: skill.description.clone(),
-                    argument_hint: None,
-                })
-                .collect(),
-        })
     }
     // The same typed boundary is used by the in-process TUI and ACP adapter.
     pub async fn execute(&self, operation: Operation) -> Result<Response> {
@@ -513,6 +571,9 @@ impl Service {
         );
         let active = data.as_mut().context("Initialize the agent first")?;
         ensure!(!active.busy, "Wait for the active operation to finish");
+        if let Some(budget) = &self.shared.budget {
+            budget.check(&active.session)?;
+        }
         ensure!(
             active.directory_error.is_none(),
             "Working directory is unavailable; restore it or start a new session"
@@ -685,7 +746,7 @@ impl Service {
                 "provider":selection.provider,"model":selection.model.id,
                 "thinking":selection.thinking,"manualCompaction":manual_compaction,
             }));
-            let result = std::panic::AssertUnwindSafe(async {
+            let mut result = std::panic::AssertUnwindSafe(async {
                 if let Some(input) = worktree_input {
                     service.stop_background().await?;
                     service.create_worktree(&input, &cancel).await?;
@@ -695,6 +756,12 @@ impl Service {
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Generation task panicked")));
+            let budget_expired = service.shared.budget.as_ref().is_some_and(|budget| budget.started.elapsed().as_secs() >= budget.limits.timeout_seconds);
+            if budget_expired { result = Err(anyhow::anyhow!("Subagent time budget exhausted; partial results retained. Inspect side effects before taking over.")); }
+            if (budget_expired || result.as_ref().err().is_some_and(|error| error.to_string().starts_with("Subagent budget exhausted")))
+                && let Err(error) = service.stop_background().await {
+                result = Err(error.context("Cannot drain work after budget exhaustion"));
+            }
             let mut failure_stage = result.as_ref().err().map(|_| "run");
             let mut data = service.shared.data.lock().await;
             if let Some(active) = data.as_mut() {
@@ -703,7 +770,7 @@ impl Service {
                     service.fail_worktree(active, &result, cancel.is_cancelled());
                 }
                 if let Err(error) = &result
-                    && !cancel.is_cancelled()
+                    && (!cancel.is_cancelled() || budget_expired)
                     && !worktree_failed
                 {
                     log(
@@ -726,13 +793,20 @@ impl Service {
                 // A failure before creating an assistant message still has an end time.
                 if !manual_compaction
                     && !worktree_failed
+                    && active
+                        .session
+                        .messages
+                        .last()
+                        .is_some_and(|message| message.role == "user")
                     && let Some(message) = active.session.messages.last_mut()
-                    && message.role == "user"
                 {
                     message.finished_at = Some(finished_at);
                 }
-                for message in &mut active.session.messages {
-                    if message.role != "user" && message.finished_at.is_none() {
+                for index in 0..active.session.messages.len() {
+                    if active.session.messages[index].role != "user"
+                        && active.session.messages[index].finished_at.is_none()
+                    {
+                        let message = &mut active.session.messages[index];
                         message.tokens = None;
                         message.context_usage = None;
                         message.finished_at = Some(finished_at);
@@ -758,26 +832,40 @@ impl Service {
                     active.session.notices.push((active.session.messages.len(), worked));
                 }
                 active.session.select(&active.selection);
-                if !service.shared.exit.is_cancelled()
-                    && let Err(error) = active.store.save(&active.session).await
-                {
-                    failure_stage = Some("persistence");
-                    log(Level::Warn, "Generation final checkpoint failed", json!({"error":logging::error(&error)}));
-                    active.error = Some(format!("Cannot save session: {error}"));
-                }
-                if active.session.parent_session_id.is_some()
-                    && !service.shared.exit.is_cancelled()
-                    && let Err(error) = active.store.export_subagent(&active.session).await
-                {
-                    failure_stage = Some("export");
-                    log(Level::Warn, "Generation artifact export failed", json!({"error":logging::error(&error)}));
-                    active.error = Some(format!("Cannot export subagent artifacts: {error}"));
-                }
+                let final_save = (!service.shared.exit.is_cancelled())
+                    .then(|| active.store.checkpoint(&active.session));
+                let export_work = (active.session.parent_session_id.is_some()
+                    && !service.shared.exit.is_cancelled())
+                .then(|| (active.store.clone(), active.session.clone()));
                 for (index, message) in active.session.messages.iter().enumerate() {
                     service.emit_message(index, message);
                 }
+                drop(data);
+                if let Some(receipt) = final_save
+                    && let Err(error) = receipt.wait().await
+                {
+                    failure_stage = Some("persistence");
+                    log(Level::Warn, "Generation final checkpoint failed", json!({"error":logging::error(&error)}));
+                    if let Some(active) = service.shared.data.lock().await.as_mut()
+                        && active.session.id == session_id
+                    {
+                        active.error = Some(format!("Cannot save session: {error}"));
+                    }
+                }
+                if let Some((store, snapshot)) = export_work
+                    && let Err(error) = store.export_subagent(&snapshot).await
+                {
+                    failure_stage = Some("export");
+                    log(Level::Warn, "Generation artifact export failed", json!({"error":logging::error(&error)}));
+                    if let Some(active) = service.shared.data.lock().await.as_mut()
+                        && active.session.id == session_id
+                    {
+                        active.error = Some(format!("Cannot export subagent artifacts: {error}"));
+                    }
+                }
+            } else {
+                drop(data);
             }
-            drop(data);
             // A panic may have dropped a child's authorization future before
             // it removed its parent-visible dialog. Never clear sibling asks.
             if let Some(parent) = service.shared.permission_parent.as_ref().and_then(std::sync::Weak::upgrade) {
@@ -802,7 +890,7 @@ impl Service {
                 }
                 let _ = done.send(true);
             }
-            service.changed();
+            service.task_changed();
             log(
                 Level::Info,
                 "Generation finished",
@@ -1048,6 +1136,7 @@ impl Service {
         self.stop_background().await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
+        ensure!(!active.busy, "Wait for the active operation to finish");
         ensure!(
             !self.shared.closing.load(Ordering::Relaxed),
             "Core is shutting down"
@@ -1697,7 +1786,7 @@ wait
         let store = active.store.clone();
         let mut target = active.session.clone();
         target.id = uuid::Uuid::new_v4().to_string();
-        target.messages = vec![Message::user("target".into())];
+        target.messages = vec![Message::user("target".into())].into();
         store.save(&target).await.unwrap();
         store.save(&active.session).await.unwrap();
 
@@ -1740,5 +1829,75 @@ wait
         assert!(saved.title.is_none());
         let original = store.load(Some(&original_id)).await.unwrap().unwrap();
         assert_eq!(original.messages[0].text, "original");
+    }
+
+    #[tokio::test]
+    async fn state_remains_nonblocking_while_checkpoint_waits_on_locked_session_file() {
+        let home = crate::core::test_support::configured_home();
+        let service = Service::new(home.path().to_path_buf(), home.path().to_path_buf()).unwrap();
+        service.call("agent.initialize", json!({})).await.unwrap();
+
+        let (session_id, lock_path) = {
+            let mut data = service.shared.data.lock().await;
+            let active = data.as_mut().unwrap();
+            active
+                .session
+                .messages
+                .push(Message::user("initial".into()));
+            active.store.save(&active.session).await.unwrap();
+            let base = active.store.snapshot_path_for_test(&active.session.id);
+            (active.session.id.clone(), base.with_extension("lock"))
+        };
+
+        // Hold the OS file lock so the background FIFO session writer blocks in commit().
+        let held_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held_lock.lock().unwrap();
+
+        let checkpoint_service = service.clone();
+        let mut checkpoint_task = tokio::spawn(async move {
+            let mut data = checkpoint_service.shared.data.lock().await;
+            data.as_mut()
+                .unwrap()
+                .session
+                .messages
+                .push(Message::user("while-disk-stalled".into()));
+            let _guard = checkpoint_service.checkpoint_locked(data).await?;
+            anyhow::Ok(())
+        });
+
+        // Give the spawned task a brief moment to enqueue its checkpoint and drop `data`.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !checkpoint_task.is_finished(),
+            "checkpoint must still be waiting on the held OS file lock"
+        );
+
+        // `Service::state()` must NOT stall behind the blocked disk write.
+        let snapshot = tokio::time::timeout(Duration::from_millis(250), service.state())
+            .await
+            .expect("Service::state() blocked behind session disk write")
+            .unwrap();
+        assert_eq!(snapshot.session_id, session_id);
+        assert_eq!(snapshot.items.len(), 2);
+        assert_eq!(snapshot.items[1].text, "while-disk-stalled");
+
+        held_lock.unlock().unwrap();
+        drop(held_lock);
+        tokio::time::timeout(Duration::from_secs(5), &mut checkpoint_task)
+            .await
+            .expect("checkpoint did not finish after releasing OS file lock")
+            .unwrap()
+            .unwrap();
+
+        let fresh_store = Store::new(home.path(), home.path());
+        let persisted = fresh_store.load(Some(&session_id)).await.unwrap().unwrap();
+        assert_eq!(persisted.messages.len(), 2);
+        assert_eq!(persisted.messages[1].text, "while-disk-stalled");
     }
 }

@@ -531,7 +531,10 @@ fn checkpoints_reference_history_and_keep_truncation_views_and_rewind_versions()
     user.images = vec![json!({"image_url":{"url":"data:image/png;base64,retained-image"}})];
     session.messages.push(user);
     for generation in 1..=2 {
-        let mut retained = compaction::retained_users(&session.messages, 10000);
+        let mut retained = compaction::retained_users(
+            &session.messages.iter().cloned().collect::<Vec<_>>(),
+            10000,
+        );
         retained.push(Message::user(format!(
             "{}summary-{generation}{}",
             compaction::SUMMARY_PREFIX,
@@ -541,7 +544,8 @@ fn checkpoints_reference_history_and_keep_truncation_views_and_rewind_versions()
             .checkpoints
             .push(checkpoint(&session, generation, retained));
     }
-    let mut truncated = compaction::retained_users(&session.messages, 20);
+    let mut truncated =
+        compaction::retained_users(&session.messages.iter().cloned().collect::<Vec<_>>(), 20);
     truncated.push(Message::user(format!(
         "{}truncated-summary{}",
         compaction::SUMMARY_PREFIX,

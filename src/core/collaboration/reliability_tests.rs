@@ -195,8 +195,7 @@ fn ownership_compares_future_paths_without_changing_execution_permissions() {
         ownership_root(&root.path().join("missing/../new/file")).unwrap(),
         std::fs::canonicalize(root.path()).unwrap().join("new/file")
     );
-    let execution_path =
-        super::super::permissions::canonical(&root.path().join("missing/../new/file"));
+    let execution_path = super::super::paths::canonical(&root.path().join("missing/../new/file"));
     #[cfg(not(windows))]
     assert!(execution_path.is_err());
     // Win32 resolves missing/.. lexically before filesystem lookup. The

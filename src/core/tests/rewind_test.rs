@@ -4,7 +4,7 @@ use crate::protocol::ItemKind;
 
 fn session() -> Session {
     let models: crate::core::config::Models =
-        serde_json::from_str(include_str!("../../tests/fixtures/models.json")).unwrap();
+        serde_json::from_str(include_str!("../../../tests/fixtures/models.json")).unwrap();
     let provider = models.providers["deepseek"].clone();
     let selection = crate::core::config::Selection {
         provider: "deepseek".into(),
@@ -26,7 +26,8 @@ fn rewind_to_keeps_earlier_records_and_drops_the_ones_after_the_cut() {
         Message::assistant(),
         Message::user("second".into()),
         Message::assistant(),
-    ];
+    ]
+    .into();
     session.notices = vec![
         (0, item(ItemKind::Notice, "before first".into())),
         (2, item(ItemKind::Notice, "before second".into())),
@@ -61,7 +62,8 @@ fn rewind_to_preserves_current_instructions_at_the_cut() {
             Message::assistant(),
             Message::user("second".into()),
             Message::assistant(),
-        ];
+        ]
+        .into();
         session.sync_instructions("updated instructions".into());
         session.rewind_to(cut);
         assert_eq!(session.instructions_at(cut), "updated instructions");
@@ -135,7 +137,8 @@ fn rewind_to_resets_a_summary_that_would_describe_the_removed_turns() {
         Message::user("first".into()),
         Message::assistant(),
         Message::user("second".into()),
-    ];
+    ]
+    .into();
     session.first_kept = 1;
     session.summary = "summarized history".into();
     session.rewind_to(2);

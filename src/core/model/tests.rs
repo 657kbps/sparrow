@@ -43,8 +43,18 @@ fn native_remote_compaction_output_is_rejected() {
 }
 
 #[test]
-fn partial_arguments_never_execute() {
-    assert!(rig_backend::validate_response(&response("{\"path\":", RigFinish::ToolCalls)).is_err());
+fn complete_malformed_arguments_remain_available_for_error_feedback() {
+    let response = response("{\"path\":", RigFinish::ToolCalls);
+    rig_backend::validate_response(&response).unwrap();
+    assert!(
+        response
+            .tool_calls()
+            .next()
+            .unwrap()
+            .function
+            .invalid_arguments
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -133,7 +143,8 @@ async fn summary_projection_omits_agent_instructions_reasoning_and_native_state(
             ..Message::default()
         },
         Message::user("current task".into()),
-    ];
+    ]
+    .into();
     let request = compaction_request(&session, &selection, provider, 8192);
     let projected = format!("{:?}", request.inputs);
     assert!(!projected.contains("FOREGROUND_INSTRUCTIONS"));

@@ -351,7 +351,11 @@ where
             index,
             id: call.id.to_string(),
             name: call.function.name.to_string(),
-            arguments: serde_json::to_string(&call.function.arguments)?,
+            arguments: call
+                .function
+                .invalid_arguments
+                .clone()
+                .unwrap_or(serde_json::to_string(&call.function.arguments)?),
         })
         .await?;
     }
@@ -388,12 +392,9 @@ pub(super) fn validate_response(response: &CompletionResponse) -> Result<()> {
         }
         _ => bail!("Model response did not complete normally; tool calls were not executed"),
     }
-    ensure!(
-        response
-            .tool_calls()
-            .all(|call| call.function.invalid_arguments.is_none()),
-        "Incomplete or invalid tool arguments; tool calls were not executed"
-    );
+    // Complete turns with malformed arguments reach the coordinator only for
+    // bounded error feedback. It rejects the WHOLE batch before authorization.
+    // Truncation and abnormal finish reasons above remain terminal.
     let mut ids = std::collections::HashSet::new();
     for call in response.tool_calls() {
         ensure!(

@@ -51,6 +51,25 @@ async fn run_mcp_auth(home: &std::path::Path, action: &options::McpAction) -> Re
 
 pub(crate) async fn run() -> Result<()> {
     let options = Options::try_parse()?;
+    if let Some(options::Subcommands::Inspect {
+        path,
+        offset,
+        limit,
+        pattern,
+    }) = &options.command
+    {
+        let (path, offset, limit, pattern) =
+            (path.clone(), *offset, usize::from(*limit), pattern.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            crate::core::session::inspect(&path, offset, limit, pattern.as_deref())
+        })
+        .await??;
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer_pretty(&mut stdout, &result)?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
     let home = config::home()?;
     // Subscribe before filesystem I/O: configuration reads can block (for
     // example on a FIFO or disconnected mount), just like service initialization.

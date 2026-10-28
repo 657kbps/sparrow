@@ -619,8 +619,10 @@ impl StoredSession {
         let mut checkpoints = Vec::with_capacity(session.checkpoints.len());
         for checkpoint in std::mem::take(&mut session.checkpoints) {
             let boundary = checkpoint.boundary(&session)?;
-            let history = session.messages[..boundary]
+            let history = session
+                .messages
                 .iter()
+                .take(boundary)
                 .map(|message| (message.id.as_str(), message))
                 .collect();
             let replacement = checkpoint
@@ -637,8 +639,8 @@ impl StoredSession {
     }
     pub(super) fn decode(mut self) -> Result<Session> {
         let messages = std::mem::take(&mut self.record.messages)
-            .into_iter()
-            .map(|message| message.decode(&self.payloads))
+            .into_unique()
+            .map(|message| message?.decode(&self.payloads))
             .collect::<Result<Vec<_>>>()?;
         let mut checkpoints: Vec<ContextCheckpoint> =
             Vec::with_capacity(self.record.checkpoints.len());
@@ -679,7 +681,7 @@ impl StoredSession {
 impl<M, C> SessionRecord<M, C> {
     fn with_history<N, D>(self, messages: Vec<N>, checkpoints: Vec<D>) -> SessionRecord<N, D> {
         SessionRecord {
-            messages,
+            messages: messages.into(),
             checkpoints,
             id: self.id,
             parent_session_id: self.parent_session_id,
@@ -709,6 +711,7 @@ impl<M, C> SessionRecord<M, C> {
             compaction_details: self.compaction_details,
             context_generation: self.context_generation,
             notices: self.notices,
+            projection: super::projection::Projection::default(),
         }
     }
 }

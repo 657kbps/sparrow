@@ -4,7 +4,6 @@ use axum::{Router, body::Body, http::HeaderMap, routing::post};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 
-#[path = "runtime_notice_test.rs"]
 mod runtime_notice_tests;
 
 // Abort even when an assertion fails, rather than leaving a fixture listener alive.
@@ -283,7 +282,10 @@ async fn final_restatements_and_part_order_replace_provisional_text_everywhere()
         assert_eq!(restored.messages[1].text, expected_text);
         assert_eq!(restored.messages[1].reasoning, expected_reasoning);
         assert!(
-            !crate::core::compaction::serialize_conversation(&restored.messages).contains("draft")
+            !crate::core::compaction::serialize_conversation(
+                &restored.messages.iter().cloned().collect::<Vec<_>>()
+            )
+            .contains("draft")
         );
         let auxiliary = complete_text_output(
             &reqwest::Client::new(),

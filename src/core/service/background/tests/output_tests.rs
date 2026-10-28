@@ -882,7 +882,7 @@ fn view_agent_and_view_background_schemas_and_audit_counts() {
         ToolCall { name:"mcp".into(), arguments:json!({"server":"web","tool":"search"}).to_string(), ..Default::default() },
         ToolCall { name:"mcp".into(), arguments:json!({"tool":"web:search"}).to_string(), ..Default::default() },
         ToolCall { name:"mcp".into(), arguments:"{}".into(), ..Default::default() },
-    ], ..Default::default() }], ..serde_json::from_value::<Session>(json!({"id":id,"cwd":"/tmp","provider":"test","model":"test","thinkingLevel":"off","messages":[]})).unwrap() };
+    ], ..Default::default() }].into(), ..serde_json::from_value::<Session>(json!({"id":id,"cwd":"/tmp","provider":"test","model":"test","thinkingLevel":"off","messages":[]})).unwrap() };
     let snapshot = agent_snapshot(
         &session,
         &Store::new(Path::new("/tmp"), Path::new("/tmp")),

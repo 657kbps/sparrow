@@ -109,22 +109,39 @@ impl Service {
             &self.shared.titles.cancel,
         )
         .await?;
-        let mut data = self.shared.data.lock().await;
-        ensure!(
-            !self.shared.titles.cancel.is_cancelled(),
-            "Title generation cancelled"
-        );
-        let active = data.as_mut().context("Agent unavailable")?;
-        if active.session.id == work.id {
-            if active.session.title.is_none() {
-                active.session.title = Some(title);
-                if let Err(error) = active.store.save(&active.session).await {
-                    active.session.title = None;
+        let receipt = {
+            let mut data = self.shared.data.lock().await;
+            ensure!(
+                !self.shared.titles.cancel.is_cancelled(),
+                "Title generation cancelled"
+            );
+            let active = data.as_mut().context("Agent unavailable")?;
+            if active.session.id == work.id {
+                if active.session.title.is_some() {
+                    return Ok(());
+                }
+                active.session.title = Some(title.clone());
+                Some(active.store.checkpoint(&active.session))
+            } else {
+                None
+            }
+        };
+        match receipt {
+            Some(receipt) => {
+                if let Err(error) = receipt.wait().await {
+                    let mut data = self.shared.data.lock().await;
+                    if let Some(active) = data.as_mut()
+                        && active.session.id == work.id
+                        && active.session.title.as_deref() == Some(title.as_str())
+                    {
+                        active.session.title = None;
+                    }
                     return Err(error);
                 }
             }
-        } else {
-            work.store.set_title(&work.id, title).await?;
+            None => {
+                work.store.set_title(&work.id, title).await?;
+            }
         }
         self.changed();
         mcp::changed(&self.shared.catalog_changes);
@@ -133,5 +150,4 @@ impl Service {
 }
 
 #[cfg(test)]
-#[path = "../title_test.rs"]
 mod title_test;
