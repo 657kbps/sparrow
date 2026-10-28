@@ -8,28 +8,29 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin, Position, Rect},
     style::{Modifier, Style},
-    text::{Line, Span, Text},
+    text::{Line, Text},
     widgets::{Block, Clear, Paragraph, Wrap},
 };
 use ratatui_textarea::TextArea;
 use tokio::sync::mpsc;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum Choice {
     #[default]
     Yes,
-    Session,
+    FullAccess,
     No,
     Reason,
 }
 
-const CHOICES: [Choice; 4] = [Choice::Yes, Choice::Session, Choice::No, Choice::Reason];
+const CHOICES: [Choice; 4] = [Choice::Yes, Choice::FullAccess, Choice::No, Choice::Reason];
 
 impl Choice {
     fn letter(self) -> char {
         match self {
             Self::Yes => 'y',
-            Self::Session => 's',
+            Self::FullAccess => 'f',
             Self::No => 'n',
             Self::Reason => 'r',
         }
@@ -142,7 +143,7 @@ fn activate(app: &mut App, choice: Choice, commands: &mpsc::Sender<Command>) {
     app.permission.armed = None;
     match choice {
         Choice::Yes => submit(app, PermissionDecision::AllowOnce, None, commands),
-        Choice::Session => submit(app, PermissionDecision::AllowSession, None, commands),
+        Choice::FullAccess => submit(app, PermissionDecision::AllowSession, None, commands),
         Choice::No => submit(app, PermissionDecision::Deny, None, commands),
         Choice::Reason => {
             let mut editor = input::editor();
@@ -178,45 +179,75 @@ fn submit(
     }
 }
 
-fn details(request: &PermissionRequest) -> Text<'static> {
-    let mut lines = vec![Line::from(markdown::sanitize(&format!(
-        "tool         : {}",
-        request.tool
-    )))];
+/// Widest field label, so every colon in the detail block lines up.
+const FIELD_WIDTH: usize = "subagent".len();
+/// One operation may not push the choices off screen: show three rows at most.
+const INPUT_ROWS: usize = 3;
+
+fn field(label: &str, value: &str) -> String {
+    let label = format!("{label:<FIELD_WIDTH$}");
+    format!("{label}: {}", markdown::sanitize(value))
+}
+
+fn wrapped_rows(text: &str, width: u16) -> usize {
+    Paragraph::new(text.to_owned())
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1))
+}
+
+/// The operation input gets three wrapped rows; cut the rest at a grapheme
+/// boundary and mark it, keeping the label on the first row.
+fn input_text(input: &str, width: u16) -> String {
+    let text = field("input", input);
+    if wrapped_rows(&text, width) <= INPUT_ROWS {
+        return text;
+    }
+    let boundary = |count: usize| {
+        text.grapheme_indices(true)
+            .nth(count)
+            .map_or(text.len(), |(index, _)| index)
+    };
+    let (mut low, mut high) = (0, text.graphemes(true).count());
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        let candidate = format!("{}…", &text[..boundary(middle)]);
+        if wrapped_rows(&candidate, width) <= INPUT_ROWS {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    format!("{}…", &text[..boundary(low)])
+}
+
+fn details(request: &PermissionRequest, width: u16) -> Text<'static> {
+    let mut lines = Vec::new();
+    // The reason for crossing the sandbox boundary is the first thing to read;
+    // a blank row separates it from the operation it applies to.
+    if let Some(justification) = &request.justification {
+        let justification = markdown::sanitize(justification);
+        if !justification.trim().is_empty() {
+            let style = Theme::on(Role::Warning, Role::Input);
+            lines.extend(
+                justification
+                    .lines()
+                    .map(|line| Line::styled(line.to_owned(), style)),
+            );
+            lines.push(Line::from(""));
+        }
+    }
+    lines.push(Line::from(field("tool", &request.tool)));
     if let Some(agent) = &request.agent_id {
-        lines.push(Line::from(markdown::sanitize(&format!(
-            "subagent     : {agent}"
-        ))));
+        lines.push(Line::from(field("subagent", agent)));
     }
     // The raw operation is the whole story now: one approval covers exactly this
     // request, while opting into Full Access is a separate session-wide choice.
-    lines.extend(
-        Text::from(markdown::sanitize(&format!(
-            "input        : {}",
-            request.input
-        )))
-        .lines,
-    );
-    if let Some(justification) = &request.justification {
-        let justification = markdown::sanitize(justification);
-        for (index, line) in justification.split('\n').enumerate() {
-            let mut spans = vec![Span::raw(if index == 0 {
-                "justification: "
-            } else {
-                "               "
-            })];
-            spans.push(Span::styled(
-                line.to_owned(),
-                Theme::on(Role::Warning, Role::Input),
-            ));
-            lines.push(Line::from(spans));
-        }
-    }
+    lines.extend(Text::from(input_text(&request.input, width)).lines);
     Text::from(lines)
 }
 
-fn session_label() -> &'static str {
-    "Yes, enable Full Access for this session"
+fn full_access_label() -> &'static str {
+    "Yes, enable full access for this session"
 }
 
 /// Matches the selected slash menu row: a bright band with dark text.
@@ -227,7 +258,7 @@ fn selected_style() -> Style {
 fn options(app: &App) -> Text<'static> {
     let labels = [
         "Yes".to_owned(),
-        session_label().to_owned(),
+        full_access_label().to_owned(),
         "No".to_owned(),
         "No, provide reason".to_owned(),
     ];
@@ -249,16 +280,16 @@ fn options(app: &App) -> Text<'static> {
 
 fn hint(app: &App) -> String {
     if app.permission.reason_error {
-        "Enter a reason (1–4000 characters) · esc back".into()
+        "Enter a reason (1–4000 characters) · Esc back".into()
     } else if app.permission.reason.is_some() {
-        "enter deny with reason · shift+enter newline · esc back".into()
+        "Enter deny with reason · Shift+Enter newline · Esc back".into()
     } else if let Some(choice) = app.permission.armed {
         format!(
-            "Press {} again or enter to confirm · esc deny",
+            "Press {} again or Enter to confirm · Esc deny",
             choice.letter()
         )
     } else {
-        "↑/↓ move · enter confirm · esc deny · press a letter, then again to confirm\nPgUp/PgDn or mouse wheel: view details · Ctrl+C: cancel".into()
+        "↑/↓ move · Enter confirm · Esc deny\nPgUp/PgDn or mouse wheel: view details · Ctrl+C: cancel".into()
     }
 }
 
@@ -280,7 +311,7 @@ impl PermissionLayout {
             .as_ref()
             .expect("permission request required");
         let width = bounds.width.saturating_sub(HORIZONTAL_PADDING * 2).max(1);
-        let details = Paragraph::new(details(request)).wrap(Wrap { trim: false });
+        let details = Paragraph::new(details(request, width)).wrap(Wrap { trim: false });
         let options = options(app);
         let action_height = if let Some(reason) = &app.permission.reason {
             Paragraph::new(reason.lines().join("\n"))

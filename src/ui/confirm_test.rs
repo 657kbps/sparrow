@@ -74,14 +74,14 @@ fn delete_key_opens_a_centered_confirmation_for_the_selected_session() {
     assert!(text.contains("\"Second\""));
     assert!(text.contains("This cannot be undone."));
     assert!(text.contains("(y) Yes") && text.contains("(n) No"));
-    assert!(text.contains("enter confirm") && text.contains("esc cancel"));
+    assert!(text.contains("Enter confirm") && text.contains("Esc cancel"));
     // The list stays visible around the dialog.
     assert!(text.contains("First") && text.contains("Third"));
 
     // The hint sits one blank row below the options.
     let rows: Vec<&str> = text.lines().collect();
     assert!(rows[(area.y + 8) as usize].trim().is_empty());
-    assert!(rows[(area.y + 9) as usize].contains("enter confirm"));
+    assert!(rows[(area.y + 9) as usize].contains("Enter confirm"));
 
     // The selected option owns a full-width highlight band like the
     // permission dialog; the unselected one keeps the panel background.

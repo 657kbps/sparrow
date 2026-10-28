@@ -56,7 +56,7 @@ fn arrows_and_enter_confirm_the_selected_option_without_editing_or_submitting_th
     app.editor.insert_str("draft");
     app.handle(Event::Paste("ignored".into()), &tx);
     app.handle(key(KeyCode::Down), &tx);
-    assert_eq!(app.permission.selected, Choice::Session);
+    assert_eq!(app.permission.selected, Choice::FullAccess);
     app.handle(key(KeyCode::Enter), &tx);
     assert!(
         matches!(rx.try_recv().unwrap(), Command::RespondPermission {
@@ -78,7 +78,7 @@ fn arrows_and_enter_confirm_the_selected_option_without_editing_or_submitting_th
 
 #[test]
 fn submitted_decisions_close_the_popup_immediately_without_losing_retry_state() {
-    for choice in [Choice::Yes, Choice::Session, Choice::No, Choice::Reason] {
+    for choice in [Choice::Yes, Choice::FullAccess, Choice::No, Choice::Reason] {
         let (tx, mut rx) = mpsc::channel(8);
         let mut app = App::new(state(Some("one")));
         app.editor.insert_str("preserved draft");
@@ -138,7 +138,7 @@ fn a_closed_command_channel_keeps_the_permission_popup_open() {
 fn every_letter_selects_then_requires_the_same_letter_or_enter_to_confirm() {
     for (letter, decision) in [
         ('y', PermissionDecision::AllowOnce),
-        ('s', PermissionDecision::AllowSession),
+        ('f', PermissionDecision::AllowSession),
         ('n', PermissionDecision::Deny),
     ] {
         for confirm in [KeyCode::Char(letter), KeyCode::Enter] {
@@ -180,12 +180,20 @@ fn approval_shows_the_operation_input_and_optional_justification_without_rule_fr
     request.justification = Some("Writes outside the workspace".into());
     let (buffer, _) = draw(&mut app, 100, 40);
     let output = text(&buffer);
-    assert!(output.contains("tool         : bash"));
-    assert!(output.contains("subagent     : worker-1"));
-    assert!(output.contains("input        : {\"command\": \"git commit -m test\"}"));
-    assert!(output.contains("justification: Writes outside the workspace"));
+    assert!(output.contains("tool    : bash"));
+    assert!(output.contains("subagent: worker-1"));
+    assert!(output.contains("input   : {\"command\": \"git commit -m test\"}"));
+    assert!(output.contains("Writes outside the workspace"));
+    assert!(!output.contains("justification:"));
+    let justification = output.find("Writes outside the workspace").unwrap();
+    let tool = output.find("tool    : bash").unwrap();
+    assert!(justification < tool);
+    let y = (0..40)
+        .find(|&y| row(&buffer, y).contains("Writes outside"))
+        .unwrap();
+    assert!(row(&buffer, y + 1).trim().is_empty());
     assert_eq!(
-        warning_text(&buffer, "justification:"),
+        warning_text(&buffer, "Writes outside the workspace"),
         "Writes outside the workspace"
     );
     for obsolete in ["rule", "surface", "command      :", "full command"] {
@@ -202,7 +210,7 @@ fn approval_sanitizes_operation_input_and_justification_and_omits_absent_justifi
     let (buffer, _) = draw(&mut app, 100, 40);
     let output = text(&buffer);
     assert!(!output.contains('\u{1b}'));
-    assert!(output.contains("input        : remote:read"));
+    assert!(output.contains("input   : remote:read"));
     assert!(!output.contains("justification"));
 
     app.state.permission_request.as_mut().unwrap().justification =
@@ -210,7 +218,8 @@ fn approval_sanitizes_operation_input_and_justification_and_omits_absent_justifi
     let (buffer, _) = draw(&mut app, 100, 40);
     let output = text(&buffer);
     assert!(!output.contains('\u{1b}'));
-    assert!(output.contains("justification: outside"));
+    assert!(output.contains("outside"));
+    assert!(!output.contains("justification:"));
 }
 
 #[test]
@@ -221,7 +230,7 @@ fn selected_options_use_the_slash_menu_highlight_without_a_left_arrow() {
     let (bright, dark) = (selected.bg.unwrap(), selected.fg.unwrap());
     for label in [
         "(y) Yes",
-        "(s) Yes, enable Full Access for this session",
+        "(f) Yes, enable full access for this session",
         "(n) No",
         "(r) No, provide reason",
     ] {
@@ -255,8 +264,8 @@ fn selection_wraps_and_changing_options_or_requests_discards_armed_letters() {
     app.handle(key(KeyCode::Down), &tx);
     assert_eq!(app.permission.selected, Choice::Yes);
     app.handle(key(KeyCode::Char('y')), &tx);
-    app.handle(key(KeyCode::Char('s')), &tx);
-    assert_eq!(app.permission.armed, Some(Choice::Session));
+    app.handle(key(KeyCode::Char('f')), &tx);
+    assert_eq!(app.permission.armed, Some(Choice::FullAccess));
     assert!(rx.try_recv().is_err());
     app.handle(key(KeyCode::Down), &tx);
     assert_eq!(app.permission.selected, Choice::No);
@@ -400,9 +409,9 @@ fn bottom_overlay_keeps_the_transcript_and_directory_but_covers_the_editor_and_s
     for value in [
         "conversation stays visible",
         "Permission Required",
-        "tool         : bash",
-        "input        : {\"command\": \"git commit -m test\"}",
-        "(s) Yes, enable Full Access for this session",
+        "tool    : bash",
+        "input   : {\"command\": \"git commit -m test\"}",
+        "(f) Yes, enable full access for this session",
         "(r) No, provide reason",
         super::display::path_text("/test").as_ref(),
     ] {
@@ -440,10 +449,11 @@ fn sequential_requests_show_only_the_current_operation_and_reset_pending_confirm
     app.editor.insert_str("preserved draft");
     let (buffer, _) = draw(&mut app, 100, 40);
     let output = text(&buffer);
-    assert!(output.contains("tool         : write"));
-    assert!(output.contains("justification: Write outside the workspace"));
-    assert!(!output.contains("tool         : bash"));
-    app.handle(key(KeyCode::Char('s')), &tx);
+    assert!(output.contains("tool    : write"));
+    assert!(output.contains("Write outside the workspace"));
+    assert!(!output.contains("justification:"));
+    assert!(!output.contains("tool    : bash"));
+    app.handle(key(KeyCode::Char('f')), &tx);
     app.handle(key(KeyCode::Enter), &tx);
     assert!(
         matches!(rx.try_recv().unwrap(), Command::RespondPermission {
@@ -460,7 +470,7 @@ fn sequential_requests_show_only_the_current_operation_and_reset_pending_confirm
     assert_eq!(app.permission.armed, None);
     let (buffer, _) = draw(&mut app, 100, 40);
     let output = text(&buffer);
-    assert!(output.contains("tool         : bash"));
+    assert!(output.contains("tool    : bash"));
     assert!(!output.contains("outside.txt"));
     assert!(!output.contains("Write outside the workspace"));
     app.handle(key(KeyCode::Char('y')), &tx);
@@ -484,7 +494,7 @@ fn small_windows_keep_a_details_row_and_page_without_skipping_hidden_lines() {
     app.handle(key(KeyCode::PageDown), &tx);
     let (buffer, _) = draw(&mut app, 20, 12);
     assert_eq!(app.permission.scroll, 1);
-    assert!(text(&buffer).contains("bash"));
+    assert!(text(&buffer).contains("input"));
     app.handle(key(KeyCode::PageUp), &tx);
     assert_eq!(app.permission.scroll, 0);
     app.handle(key(KeyCode::Char('r')), &tx);
@@ -498,7 +508,8 @@ fn long_content_grows_the_overlay_then_scrolls_details_without_hiding_the_option
     let mut app = App::new(state(Some("one")));
     draw(&mut app, 100, 40);
     let short = app.permission.area.height;
-    app.state.permission_request.as_mut().unwrap().input = "long command detail\n".repeat(100);
+    app.state.permission_request.as_mut().unwrap().justification =
+        Some("long command detail\n".repeat(100));
     let (buffer, _) = draw(&mut app, 100, 40);
     assert!(app.permission.area.height > short);
     assert!(app.message_area.height > 0);
@@ -520,6 +531,25 @@ fn long_content_grows_the_overlay_then_scrolls_details_without_hiding_the_option
     assert_eq!(app.permission.scroll, 7);
     assert!(text(&buffer).contains("Permission Required"));
     assert!(text(&buffer).contains("(r) No, provide reason"));
+}
+
+#[test]
+fn long_input_is_capped_at_three_rows_with_an_ellipsis() {
+    for input in ["argument ".repeat(100), "line detail\n".repeat(100)] {
+        let mut app = App::new(state(Some("one")));
+        app.state.permission_request.as_mut().unwrap().input = input;
+        let (buffer, _) = draw(&mut app, 100, 60);
+        let start = (0..60)
+            .find(|&y| row(&buffer, y).contains("input   :"))
+            .unwrap();
+        let mut rows = 0;
+        while start + rows < 60 && !row(&buffer, start + rows).trim().is_empty() {
+            rows += 1;
+        }
+        assert_eq!(rows, 3);
+        assert!(row(&buffer, start + rows - 1).trim_end().ends_with('…'));
+        assert!(text(&buffer).contains("(r) No, provide reason"));
+    }
 }
 
 #[test]
@@ -579,6 +609,6 @@ fn resizing_and_non_bash_requests_keep_rendering_safe_and_sanitize_terminal_cont
         assert!(app.permission.area.right() <= width);
     }
     let (buffer, _) = draw(&mut app, 100, 40);
-    assert!(text(&buffer).contains("input        :"));
-    assert!(text(&buffer).contains("enable Full Access for this session"));
+    assert!(text(&buffer).contains("input   :"));
+    assert!(text(&buffer).contains("enable full access for this session"));
 }

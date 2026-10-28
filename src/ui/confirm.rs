@@ -13,7 +13,7 @@ use ratatui::{
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-const HINT: &str = "↑/↓ move · enter confirm · esc cancel";
+const HINT: &str = "↑/↓ move · Enter confirm · Esc cancel";
 const OPTIONS: [&str; 2] = ["(y) Yes", "(n) No"];
 /// Content rows before the option rows inside the dialog.
 const OPTIONS_ROW: u16 = 5;
