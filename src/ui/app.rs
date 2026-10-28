@@ -376,7 +376,98 @@ impl App {
         }
     }
 
-    fn set_state(&mut self, state: AgentState, action: Option<Action>) {
+    fn set_state(&mut self, mut state: AgentState, action: Option<Action>) {
+        let patch_from = if let Some(from) = state.items_patch_from.take() {
+            if state.session_id != self.state.session_id || from > self.state.items.len() {
+                self.state.error = Some("Timeline patch is out of sync; reload the session".into());
+                return;
+            }
+            Some(from)
+        } else {
+            None
+        };
+        let (from, old_tail) = match patch_from {
+            Some(from) => {
+                // Move the unchanged prefix in O(1) without cloning historical items.
+                let old_tail = self.state.items.split_off(from);
+                let mut merged = std::mem::take(&mut self.state.items);
+                merged.append(&mut state.items);
+                state.items = merged;
+                (from, Some(old_tail))
+            }
+            None => (0, None),
+        };
+        let (
+            new_tail_users,
+            old_tail_users,
+            worktree_created,
+            worktree_errors,
+            old_worktree_boundary,
+        ) = {
+            let old_slice: &[ConversationItem] =
+                old_tail.as_deref().unwrap_or(self.state.items.as_slice());
+            let new_tail_users = state.items[from..]
+                .iter()
+                .filter(|item| item.kind == ItemKind::User)
+                .count();
+            let old_tail_users = old_slice
+                .iter()
+                .filter(|item| item.kind == ItemKind::User)
+                .count();
+            let new_session = state.session_id != self.state.session_id;
+            let worktree_created =
+                state.items[from..]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(offset, item)| {
+                        (!new_session
+                            && item.kind == ItemKind::Notice
+                            && item.status.as_deref() == Some("worktreeCreated")
+                            && !state.items[..from].contains(item)
+                            && !old_slice.contains(item))
+                        .then_some(from + offset)
+                    });
+            let mut worktree_errors = Vec::new();
+            if !new_session && action != Some(Action::Session) {
+                for (offset, item) in state.items[from..].iter().enumerate() {
+                    if item.kind == ItemKind::Notice
+                        && item.status.as_deref() == Some("worktreeError")
+                        && old_slice.get(offset) != Some(item)
+                    {
+                        worktree_errors
+                            .push(item.output.as_deref().unwrap_or(&item.text).to_owned());
+                    }
+                }
+            }
+            let old_worktree_boundary = if worktree_created.is_some()
+                && state.items[..from]
+                    .iter()
+                    .chain(old_slice.iter())
+                    .any(|item| item.kind == ItemKind::User)
+            {
+                old_slice
+                    .iter()
+                    .rposition(|item| item.kind != ItemKind::Notice)
+                    .map(|offset| from + offset + 1)
+                    .or_else(|| {
+                        state.items[..from]
+                            .iter()
+                            .rposition(|item| item.kind != ItemKind::Notice)
+                            .map(|index| index + 1)
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            (
+                new_tail_users,
+                old_tail_users,
+                worktree_created,
+                worktree_errors,
+                old_worktree_boundary,
+            )
+        };
+        let mut full_invalidate = patch_from.is_none();
         let prompt_accepted = matches!(
             action,
             Some(Action::Prompt | Action::QueuedPrompt | Action::Compact)
@@ -391,19 +482,10 @@ impl App {
                     action,
                     Some(Action::Prompt | Action::QueuedPrompt | Action::Session | Action::Rewind)
                 )
-                || state
-                    .items
-                    .iter()
-                    .filter(|item| item.kind == ItemKind::User)
-                    .count()
-                    > self
-                        .state
-                        .items
-                        .iter()
-                        .filter(|item| item.kind == ItemKind::User)
-                        .count())
+                || new_tail_users > old_tail_users)
         {
             self.pending_message = None;
+            full_invalidate = true;
         }
         if new_session {
             self.pending_draft = None;
@@ -414,25 +496,10 @@ impl App {
         {
             self.esc.disarm_abort();
         }
-        let worktree_created = state.items.iter().position(|item| {
-            !new_session
-                && item.kind == ItemKind::Notice
-                && item.status.as_deref() == Some("worktreeCreated")
-                && !self.state.items.contains(item)
-        });
-        if !new_session && action != Some(Action::Session) {
-            for (index, item) in state.items.iter().enumerate() {
-                if item.kind == ItemKind::Notice
-                    && item.status.as_deref() == Some("worktreeError")
-                    && self.state.items.get(index) != Some(item)
-                {
-                    // The core notice already supplies the transcript message.
-                    // Notify without adding a duplicate local diagnostic.
-                    self.notifications.push(Notification::error(
-                        item.output.as_deref().unwrap_or(&item.text),
-                    ));
-                }
-            }
+        for error in worktree_errors {
+            // The core notice already supplies the transcript message.
+            // Notify without adding a duplicate local diagnostic.
+            self.notifications.push(Notification::error(&error));
         }
         if let Some(request) = &state.permission_request
             && (new_session
@@ -533,23 +600,11 @@ impl App {
             self.working.begin(super::display::now_ms());
         } else {
             if let Some(created_index) = worktree_created {
+                full_invalidate = true;
                 // Remove preparation messages at the current boundary, but
                 // keep diagnostics from established conversation turns (even
                 // errors anchored after the last reply).
-                let boundary = if self
-                    .state
-                    .items
-                    .iter()
-                    .any(|item| item.kind == ItemKind::User)
-                {
-                    self.state
-                        .items
-                        .iter()
-                        .rposition(|item| item.kind != ItemKind::Notice)
-                        .map_or(0, |index| index + 1)
-                } else {
-                    0
-                };
+                let boundary = old_worktree_boundary;
                 self.diagnostics.retain(|message| {
                     message.after < boundary || (boundary > 0 && !message.worktree_preparation)
                 });
@@ -566,19 +621,8 @@ impl App {
                 self.selection.clear();
                 self.scroll_from_bottom = 0;
             }
-            if action == Some(Action::Rewind)
-                || state
-                    .items
-                    .iter()
-                    .filter(|item| item.kind == ItemKind::User)
-                    .count()
-                    < self
-                        .state
-                        .items
-                        .iter()
-                        .filter(|item| item.kind == ItemKind::User)
-                        .count()
-            {
+            if action == Some(Action::Rewind) || new_tail_users < old_tail_users {
+                full_invalidate = true;
                 // Rewinding truncates the conversation: local errors anchored
                 // behind the new end described the turns that were removed. An
                 // anchor at the boundary stays, as the core keeps its own notices
@@ -596,7 +640,10 @@ impl App {
             // A streamed/temporary item can disappear in a later snapshot.
             // Keep existing diagnostics in order, before any future items.
             for message in self.diagnostics.iter_mut().chain(self.help.iter_mut()) {
-                message.after = message.after.min(state.items.len());
+                if message.after > state.items.len() {
+                    message.after = state.items.len();
+                    full_invalidate = true;
+                }
             }
         }
         if self.state.cwd != state.cwd {
@@ -613,10 +660,19 @@ impl App {
             self.editor = editor();
             self.insert_paste(input);
         }
-        self.working
-            .observe(&self.state, &state, super::display::now_ms());
+        self.working.observe_from(
+            self.state.busy,
+            old_tail.as_deref().unwrap_or(self.state.items.as_slice()),
+            &state,
+            from,
+            super::display::now_ms(),
+        );
         self.state = state;
-        self.cache.invalidate();
+        if new_session || full_invalidate {
+            self.cache.invalidate();
+        } else {
+            self.cache.invalidate_from(from);
+        }
         if let Some(error) = new_error {
             self.record_scoped_error(error, false);
         }

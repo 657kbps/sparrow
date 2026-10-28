@@ -263,18 +263,30 @@ impl Working {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn observe(&mut self, previous: &AgentState, next: &AgentState, now: u64) {
-        if !previous.busy && next.busy {
+        self.observe_from(previous.busy, &previous.items, next, 0, now);
+    }
+
+    pub(super) fn observe_from(
+        &mut self,
+        previous_busy: bool,
+        previous_tail: &[crate::protocol::ConversationItem],
+        next: &AgentState,
+        from: usize,
+        now: u64,
+    ) {
+        if !previous_busy && next.busy {
             // Every turn restarts both animations from the spinner's first frame.
             self.begin(now);
             return;
         }
         // Change once per message, not on every streamed token or tool output update.
-        let new_message = next.items.iter().enumerate().any(|(index, item)| {
+        let new_message = next.items[from..].iter().enumerate().any(|(offset, item)| {
             matches!(
                 item.kind,
                 ItemKind::Thinking | ItemKind::Assistant | ItemKind::ToolCall
-            ) && previous.items.get(index).is_none_or(|old| {
+            ) && previous_tail.get(offset).is_none_or(|old| {
                 old.kind != item.kind || (old.text.is_empty() && !item.text.is_empty())
             })
         });

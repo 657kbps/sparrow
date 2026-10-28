@@ -27,6 +27,7 @@ pub(super) struct TranscriptCache {
     ends: Vec<usize>,
     active: Vec<usize>,
     dirty: bool,
+    dirty_from: usize,
     total: usize,
     viewport: usize,
     /// Transcript budget including input and temporary menu reservations, so
@@ -53,6 +54,16 @@ impl TranscriptCache {
     /// or scrolling. No repeated comparisons of the entire history on idle frames.
     pub fn invalidate(&mut self) {
         self.dirty = true;
+        self.dirty_from = 0;
+    }
+
+    pub fn invalidate_from(&mut self, item_index: usize) {
+        if self.dirty {
+            self.dirty_from = self.dirty_from.min(item_index);
+        } else {
+            self.dirty = true;
+            self.dirty_from = item_index;
+        }
     }
 
     pub fn update_with_local_messages<'a>(
@@ -122,7 +133,14 @@ impl TranscriptCache {
         let day_changed = self.day != day;
         let mut first_changed = self.blocks.len();
         if self.dirty || !same || self.width != width || day_changed {
-            let items = display_items(&state.items, diagnostics, transient);
+            let item_from = if !same || self.width != width || day_changed {
+                0
+            } else {
+                self.dirty_from
+            };
+            let (items, display_from) =
+                display_items_with_offset(&state.items, diagnostics, transient, item_from);
+            let start_from = display_from.min(self.blocks.len()).min(items.len());
             self.expanded.retain(|index| {
                 items.get(*index).is_some_and(|item| {
                     (item.kind == ItemKind::Thinking
@@ -134,8 +152,9 @@ impl TranscriptCache {
                         })
                 })
             });
-            first_changed = self.update_blocks(&items, width, now, day_changed);
+            first_changed = self.update_blocks(&items, start_from, width, now, day_changed);
             self.dirty = false;
+            self.dirty_from = 0;
         }
         for &index in &self.active {
             self.blocks[index].update_clock(now);
@@ -184,13 +203,15 @@ impl TranscriptCache {
     fn update_blocks(
         &mut self,
         items: &[&ConversationItem],
+        start_from: usize,
         width: u16,
         now: u64,
         day_changed: bool,
     ) -> usize {
         let mut first_changed = self.blocks.len().min(items.len());
-        self.active.clear();
-        for (index, &item) in items.iter().enumerate() {
+        self.active.retain(|&index| index < start_from);
+        for (offset, &item) in items[start_from..].iter().enumerate() {
+            let index = start_from + offset;
             if (item.status.as_deref() == Some("running")
                 && matches!(
                     item.kind,
@@ -410,31 +431,62 @@ fn resting_limit(height: usize, total: usize) -> usize {
     }
 }
 
-/// Merge temporary UI messages for rendering only, without mutating the core snapshot.
+fn visible_item(item: &ConversationItem) -> bool {
+    item.kind != ItemKind::Notice
+        || !matches!(
+            item.status.as_deref(),
+            Some("creatingWorktree" | "worktreeCreated")
+        )
+}
+
+#[cfg(test)]
 fn display_items<'a>(
     items: &'a [ConversationItem],
     diagnostics: &'a [LocalMessage],
     transient: impl IntoIterator<Item = &'a LocalMessage>,
 ) -> Vec<&'a ConversationItem> {
+    display_items_with_offset(items, diagnostics, transient, 0).0
+}
+
+/// Merge temporary UI messages for rendering only, without mutating the core snapshot.
+fn display_items_with_offset<'a>(
+    items: &'a [ConversationItem],
+    diagnostics: &'a [LocalMessage],
+    transient: impl IntoIterator<Item = &'a LocalMessage>,
+    item_from: usize,
+) -> (Vec<&'a ConversationItem>, usize) {
     let mut messages: Vec<_> = diagnostics.iter().chain(transient).collect();
     messages.sort_by_key(|message| message.after);
+    let clamped_from = item_from.min(items.len());
     let mut display = Vec::with_capacity(items.len() + messages.len());
     let mut start = 0;
+    let mut display_from = None;
     for message in messages {
         let end = message.after.min(items.len());
-        display.extend(&items[start..end]);
-        display.push(&message.item);
+        if display_from.is_none() && end >= clamped_from {
+            display.extend(
+                items[start..clamped_from]
+                    .iter()
+                    .filter(|i| visible_item(i)),
+            );
+            display_from = Some(display.len());
+            start = clamped_from;
+        }
+        display.extend(items[start..end].iter().filter(|i| visible_item(i)));
+        if visible_item(&message.item) {
+            display.push(&message.item);
+        }
         start = end;
     }
-    display.extend(&items[start..]);
-    // Creation has a dedicated fullscreen view; successful notices remain stored,
-    // but neither status belongs in the visible conversation.
-    display.retain(|item| {
-        item.kind != ItemKind::Notice
-            || !matches!(
-                item.status.as_deref(),
-                Some("creatingWorktree" | "worktreeCreated")
-            )
-    });
-    display
+    if display_from.is_none() {
+        display.extend(
+            items[start..clamped_from]
+                .iter()
+                .filter(|i| visible_item(i)),
+        );
+        display_from = Some(display.len());
+        start = clamped_from;
+    }
+    display.extend(items[start..].iter().filter(|i| visible_item(i)));
+    (display, display_from.unwrap_or(0))
 }

@@ -80,16 +80,21 @@ impl Request {
 struct PollState {
     revision: Option<(String, u64)>,
     error: Option<String>,
+    items_cursor: Option<(String, u64)>,
 }
 
 impl PollState {
     fn state_update(&mut self, state: AgentState, action: Option<Action>) -> Option<Update> {
         let revision = (state.session_id.clone(), state.revision);
-        let changed = self.revision.as_ref() != Some(&revision);
+        let items_cursor = (state.session_id.clone(), state.items_revision);
+        let changed = self.revision.as_ref() != Some(&revision)
+            || self.items_cursor.as_ref() != Some(&items_cursor);
         self.revision = Some(revision);
         if let Some(action) = action {
+            self.items_cursor = Some(items_cursor);
             Some(Update::Applied(action, state))
         } else if changed || self.error.is_some() {
+            self.items_cursor = Some(items_cursor);
             Some(Update::State(state))
         } else {
             None
@@ -98,7 +103,19 @@ impl PollState {
 
     async fn request(&mut self, service: &Service, request: Request) -> Option<Update> {
         let operation = format!("{:?}", std::mem::discriminant(&request.operation));
-        match service.execute(request.operation).await {
+        let result = if matches!(request.operation, Operation::State) {
+            service
+                .state_since(
+                    self.items_cursor
+                        .as_ref()
+                        .map(|(id, revision)| (id.as_str(), *revision)),
+                )
+                .await
+                .map(|state| Response::State(Box::new(state)))
+        } else {
+            service.execute(request.operation).await
+        };
+        match result {
             Ok(response) => {
                 let update = match response {
                     Response::Sessions(sessions) => Some(Update::Sessions(sessions)),
@@ -116,6 +133,7 @@ impl PollState {
     }
 
     fn failure(&mut self, method: &str, action: Option<Action>, message: String) -> Option<Update> {
+        self.items_cursor = None;
         if action.is_none() && self.error.as_ref() == Some(&message) {
             return None;
         }
@@ -160,7 +178,17 @@ pub(crate) async fn run_worker(
                 }
                 continue;
             },
-            result = changes.changed() => { if result.is_err() { break; } None },
+            result = changes.changed() => {
+                if result.is_err() { break; }
+                // Coalesce all workers' streaming revisions into one UI frame.
+                // This bounds projection frequency as well as channel backlog.
+                tokio::select! {
+                    _ = updates.closed() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(33)) => {},
+                }
+                changes.borrow_and_update();
+                None
+            },
             result = catalog_changes.changed() => {
                 if result.is_err() { break; }
                 Some(Command::ListSessions)

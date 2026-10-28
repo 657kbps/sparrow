@@ -1002,3 +1002,83 @@ fn read_without_file_preview_and_mcp_exclude_border_from_selection() {
         Some("mcp result 1\nmcp result 2")
     );
 }
+
+#[test]
+fn incremental_state_patch_preserves_prefix_message_block_allocations() {
+    let mut app = app();
+    let initial_items: Vec<ConversationItem> = (0..20)
+        .flat_map(|turn| {
+            [
+                item("user", &format!("question number {turn} with unique text")),
+                item(
+                    "assistant",
+                    &format!("answer number {turn} with **markdown** formatting"),
+                ),
+            ]
+        })
+        .collect();
+    let mut first_state = app.state.clone();
+    first_state.items = initial_items;
+    app.update(crate::ui::Update::State(first_state));
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+    assert_eq!(app.cache.blocks.len(), 40);
+
+    let before_ptrs: Vec<(usize, usize)> = app
+        .cache
+        .blocks
+        .iter()
+        .map(|block| {
+            (
+                block.item.text.as_ptr() as usize,
+                block.body.lines.as_ptr() as usize,
+            )
+        })
+        .collect();
+
+    // Deliver a tail-only patch appending item #40 (`items_patch_from = Some(40)`).
+    let mut delta_state = app.state.clone();
+    delta_state.busy = true;
+    delta_state.items_patch_from = Some(40);
+    delta_state.items = vec![item("assistant", "streaming tail chunk 1")];
+    app.update(crate::ui::Update::State(delta_state));
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+
+    assert_eq!(app.state.items.len(), 41);
+    assert_eq!(app.cache.blocks.len(), 41);
+    for (idx, &(text_ptr, lines_ptr)) in before_ptrs.iter().enumerate() {
+        assert_eq!(
+            app.cache.blocks[idx].item.text.as_ptr() as usize,
+            text_ptr,
+            "historical ConversationItem {idx} was unexpectedly cloned"
+        );
+        assert_eq!(
+            app.cache.blocks[idx].body.lines.as_ptr() as usize,
+            lines_ptr,
+            "historical MessageBlock {idx} was unexpectedly re-rendered"
+        );
+    }
+
+    // Mutate only item #40 via another tail-only patch (`items_patch_from = Some(40)`).
+    let mut update_tail = app.state.clone();
+    update_tail.items_patch_from = Some(40);
+    update_tail.items = vec![item("assistant", "streaming tail chunk 1 + chunk 2")];
+    app.update(crate::ui::Update::State(update_tail));
+    terminal.draw(|f| render::render(f, &mut app)).unwrap();
+
+    assert_eq!(app.cache.blocks.len(), 41);
+    assert_eq!(app.state.items[40].text, "streaming tail chunk 1 + chunk 2");
+    for (idx, &(text_ptr, lines_ptr)) in before_ptrs.iter().enumerate() {
+        assert_eq!(
+            app.cache.blocks[idx].item.text.as_ptr() as usize,
+            text_ptr,
+            "historical ConversationItem {idx} changed on streaming tail update"
+        );
+        assert_eq!(
+            app.cache.blocks[idx].body.lines.as_ptr() as usize,
+            lines_ptr,
+            "historical MessageBlock {idx} re-rendered on streaming tail update"
+        );
+    }
+}
