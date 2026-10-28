@@ -1,8 +1,8 @@
 //! MCP OAuth wire behavior belongs to rmcp. Sparrow owns explicit login, the
 //! loopback callback and a private, atomic, cross-process coordinated cache.
 use super::{
-    mcp::Definition,
-    mcp_oauth_http::{ClientRegistration, OAuthHttp, RegistrationCapture},
+    Definition,
+    oauth_http::{ClientRegistration, OAuthHttp, RegistrationCapture},
 };
 use anyhow::{Context, Result, ensure};
 use oauth2::TokenResponse;
@@ -125,7 +125,7 @@ async fn callback_listener(oauth: &OAuthConfig) -> Result<(TcpListener, String)>
 }
 
 fn configured_secret(oauth: &OAuthConfig) -> Result<Option<String>> {
-    super::config::credential(oauth.client_secret.as_deref())
+    crate::core::config::credential(oauth.client_secret.as_deref())
         .context("Cannot resolve MCP OAuth clientSecret")
 }
 
@@ -273,7 +273,7 @@ impl Store {
     }
 
     pub(super) async fn lock(&self) -> Result<std::fs::File> {
-        super::auth::lock(&self.path).await
+        crate::core::auth::lock(&self.path).await
     }
 }
 fn store_error(_: impl std::fmt::Display) -> AuthError {
@@ -878,5 +878,4 @@ async fn callback(
 }
 
 #[cfg(test)]
-#[path = "mcp_auth_test.rs"]
 mod tests;

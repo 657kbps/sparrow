@@ -621,7 +621,6 @@ fn page_output(
 }
 
 #[cfg(test)]
-#[path = "web_test.rs"]
 mod tests;
 
 #[cfg(test)]

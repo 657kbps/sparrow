@@ -15,6 +15,16 @@ Sparrow — a terminal-native AI coding assistant in Rust.
 - Add or update tests for behavior changes.
 - Do not edit `Cargo.lock` manually; let Cargo update it when dependencies change.
 
+## File organization
+
+- Organize files by responsibility and module ownership. Put related implementations and tests under their owning module; keep shared modules at the nearest common parent. Name modules for what they actually do.
+- Prefer `foo.rs` as a module entry point and `foo/` for its child modules. Existing `foo/mod.rs` entry points are valid; do not move them solely to enforce a uniform spelling. Avoid creating a directory containing only `mod.rs` for a leaf module.
+- A directory containing only a test file is valid: `foo.rs` plus `foo/tests.rs` keeps implementation and substantial tests separate. Do not add child modules or move the entry point just to increase the directory's file count.
+- Keep small unit tests inline under `#[cfg(test)]`. Larger suites can use `#[cfg(test)] mod tests;` with `foo/tests.rs`, or `foo/tests/mod.rs` and focused child suites. Keep crate-internal tests that span modules in a suitable parent module's `tests/` directory; project-root `tests/` is for integration tests compiled separately from the application.
+- Match physical file locations to Rust module ownership and prefer default module lookup. Use `#[path]` only for a concrete layout requirement, not to reach misplaced source or test files.
+- Split implementation when responsibilities or dependencies justify it. Consider production code and test code separately when judging file size. File counts, line counts and directory symmetry alone are not reasons to split or move files.
+- Keep layout refactors separate from behavior changes. Preserve existing work, test registration, conditional compilation, visibility and embedded asset/fixture targets; update imports and relative paths, then run checks relevant to the move, including affected platform module paths.
+
 ## Prompt cache stability
 
 - Cache-prefix stability takes priority over where a runtime reminder appears. Keep system prompts/instructions byte-stable during an active agent run: do not prepend, append, rewrite or reorder them for collaboration state, task IDs, revisions, progress, timestamps or other dynamic runtime feedback.

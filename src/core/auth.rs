@@ -227,5 +227,4 @@ pub async fn login(
 }
 
 #[cfg(test)]
-#[path = "auth_test.rs"]
 mod tests;

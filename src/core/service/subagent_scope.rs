@@ -1,7 +1,7 @@
 //! Immutable task-level ceilings, independent of interactive permission grants.
 //! Path ceilings cover built-in file writes, not opaque shell or MCP effects.
 use crate::core::{
-    permissions,
+    paths,
     registry::{Declaration, Target},
 };
 use anyhow::{Context, Result, ensure};
@@ -47,7 +47,7 @@ impl ToolScope {
                 paths
                     .into_iter()
                     .map(|path| {
-                        permissions::canonical(&permissions::resolve(&path, cwd, home))
+                        paths::canonical(&paths::resolve(&path, cwd, home))
                             .context("Cannot resolve subagent writable path")
                     })
                     .collect::<Result<Vec<_>>>()
@@ -80,7 +80,7 @@ impl ToolScope {
         if matches!(name, "write" | "edit")
             && let Some(roots) = &self.writable_paths
         {
-            let path = permissions::canonical(&permissions::resolve(
+            let path = paths::canonical(&paths::resolve(
                 args["path"].as_str().context("Missing path")?,
                 cwd,
                 home,

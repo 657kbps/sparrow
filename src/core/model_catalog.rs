@@ -201,5 +201,4 @@ pub fn compose(overrides: &Value) -> Result<Models> {
 }
 
 #[cfg(test)]
-#[path = "model_catalog_test.rs"]
 mod tests;

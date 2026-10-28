@@ -5,7 +5,6 @@ use super::*;
 use rig_core::message::{AssistantContent, AssistantMessage};
 
 #[cfg(test)]
-#[path = "context_usage_test.rs"]
 mod tests;
 
 pub(super) fn image_bytes(image: &types::Image) -> u64 {

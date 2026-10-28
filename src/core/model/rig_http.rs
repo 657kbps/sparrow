@@ -167,5 +167,4 @@ impl HttpClientExt for TimedClient {
 }
 
 #[cfg(test)]
-#[path = "rig_http_test.rs"]
 mod tests;

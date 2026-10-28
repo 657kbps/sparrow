@@ -1,3 +1,6 @@
+mod auth;
+mod oauth_http;
+
 use super::tools::ToolOutput;
 use super::{
     process::{ChildProcesses, ProcessGroup, isolate_command},
@@ -47,7 +50,7 @@ pub(crate) struct Definition {
     pub transport: Option<String>,
     pub headers: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub oauth: Option<super::mcp_auth::OAuthConfig>,
+    pub oauth: Option<auth::OAuthConfig>,
     pub disabled: bool,
 }
 impl Default for Definition {
@@ -136,7 +139,7 @@ struct DefinitionPatch {
     transport: Option<Option<String>>,
     headers: Option<BTreeMap<String, String>>,
     #[serde(deserialize_with = "double_option")]
-    oauth: Option<Option<super::mcp_auth::OAuthConfig>>,
+    oauth: Option<Option<auth::OAuthConfig>>,
     disabled: Option<bool>,
 }
 impl DefinitionPatch {
@@ -352,7 +355,7 @@ impl Manager {
                     "Invalid MCP URL scheme"
                 );
             }
-            super::mcp_auth::validate(&definition)?;
+            auth::validate(&definition)?;
             // The maintained Rust SDK implements Streamable HTTP, not deprecated SSE.
             ensure!(
                 definition.transport.as_deref() != Some("sse") || definition.disabled,
@@ -664,7 +667,7 @@ impl Manager {
         let entry = self.entry(name)?;
         tokio::time::timeout(
             Duration::from_secs(300),
-            super::mcp_auth::login(&self.home, name, &entry.definition, notify),
+            auth::login(&self.home, name, &entry.definition, notify),
         )
         .await
         .context("MCP OAuth login timed out after five minutes")?
@@ -672,7 +675,7 @@ impl Manager {
     }
     pub(crate) async fn logout(&self, name: &str) -> Result<()> {
         let entry = self.entries.get(name).context("Unknown MCP server")?;
-        super::mcp_auth::logout(&self.home, name, &entry.definition).await
+        auth::logout(&self.home, name, &entry.definition).await
     }
     async fn connect(&self, entry: &Entry) -> Result<RunningService<RoleClient, ()>> {
         let definition = &entry.definition;
@@ -719,7 +722,7 @@ impl Manager {
             .reinit_on_expired_session(false)
             .max_sse_event_size(2 * 1024 * 1024);
             let name = entry.snapshot.lock().unwrap().name.clone();
-            if let Some(auth) = super::mcp_auth::cached(&self.home, &name, definition).await? {
+            if let Some(auth) = auth::cached(&self.home, &name, definition).await? {
                 // Do not apply the OAuth endpoint timeout to long-lived SSE streams.
                 let http = reqwest::Client::builder()
                     .no_proxy()
@@ -1105,13 +1108,10 @@ fn replace_tools(entry: &Entry, tools: Vec<Tool>) {
 }
 
 #[cfg(test)]
-#[path = "mcp_output_test.rs"]
 mod output_tests;
 #[cfg(test)]
-#[path = "mcp_prompt_test.rs"]
 mod prompt_tests;
 #[cfg(test)]
-#[path = "mcp_registry_test.rs"]
 mod registry_tests;
 
 #[cfg(test)]

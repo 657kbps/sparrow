@@ -26,9 +26,7 @@ use std::{
 /// Prefix of the explicit `/skill:name` activation command.
 pub const COMMAND: &str = "/skill:";
 
-/// The user-level skill root beside the configuration. The permission system
-/// pre-allows reading it (see `core::permissions`), so the spelling lives here
-/// only once.
+/// The user-level skill root beside the configuration.
 pub fn user_root(home: &Path) -> PathBuf {
     home.join(".config/sparrow/skills")
 }
@@ -63,7 +61,6 @@ const SKIPPED_DIRECTORIES: &[&str] = &[
 ];
 
 #[cfg(test)]
-#[path = "skills_test.rs"]
 mod tests;
 
 /// One discovered skill. Bundled scripts, references and assets stay on disk

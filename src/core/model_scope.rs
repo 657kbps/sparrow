@@ -143,5 +143,4 @@ pub(super) fn resolve(models: &Models, config: &Config) -> Result<Vec<Selection>
 }
 
 #[cfg(test)]
-#[path = "model_scope_test.rs"]
 mod tests;

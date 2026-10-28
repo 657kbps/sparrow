@@ -211,7 +211,6 @@ pub(super) async fn prepare(
 }
 
 #[cfg(test)]
-#[path = "images_test.rs"]
 mod image_tests;
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use super::{
     config::Timeouts,
-    model, permissions,
+    model, paths,
     process::{ChildProcesses, isolate_command},
     session::atomic_json,
 };
@@ -222,9 +222,9 @@ pub(super) async fn outside_workspaces(
     target: &Path,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let real = permissions::canonical(target)?;
+    let real = paths::canonical(target)?;
     for workspace in workspaces(cwd, cancel).await? {
-        let workspace = permissions::canonical(&workspace)?;
+        let workspace = paths::canonical(&workspace)?;
         ensure!(
             !real.starts_with(&workspace),
             "Worktree destination is inside a repository workspace: {}",
@@ -313,7 +313,7 @@ pub(super) async fn occupied(
     Ok(workspaces(cwd, cancel)
         .await?
         .iter()
-        .any(|p| permissions::canonical(p).is_ok_and(|p| p == path)))
+        .any(|p| paths::canonical(p).is_ok_and(|p| p == path)))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -521,7 +521,6 @@ async fn branch_name(
 }
 
 #[cfg(test)]
-#[path = "worktree_generation_test.rs"]
 mod generation_tests;
 
 #[cfg(all(test, windows))]
