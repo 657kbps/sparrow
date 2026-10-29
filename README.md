@@ -48,6 +48,53 @@ cargo build --release --locked
 Windows and WSL are separate runtimes: a Linux build running inside WSL still
 uses Bash, while the native Windows executable uses PowerShell.
 
+To install the checked-out version on `PATH`, run:
+
+```powershell
+cargo install --path . --locked
+```
+
+Keep `--locked` when building or installing Sparrow. `cargo install` otherwise
+resolves dependencies again instead of using the versions in `Cargo.lock`.
+For example, an unlocked installation can select a newer `aws-lc-sys` and `cc`
+than a successful `cargo build --release --locked`, so the two commands can
+exercise different native TLS library builds.
+
+If Windows reports `LINK : fatal error LNK1104: cannot open file
+'...\\Temp\\lnk{...}.tmp'` while building `aws-lc-sys` or `onig_sys`, use:
+
+```powershell
+.\scripts\build-windows.ps1
+# Or build and install on PATH:
+.\scripts\build-windows.ps1 -Install
+```
+
+The script sets `TEMP` and `TMP` to `target\native-build-temp` for the Cargo
+command and restores their previous values afterward. This gets the build past
+MSVC temporary-file failures caused by legacy Windows sandbox permissions.
+Keeping `--locked` alone does not resolve that failure.
+
+Sparrow 0.11.1 and earlier left sandbox ACLs and inheritable Low integrity
+labels on the workspace. Executables built there can consequently run at Low
+integrity and fail to write to the normal user temporary directory. Upgrading
+does not reconstruct a missing pre-sandbox permissions journal. Stop older
+Sparrow instances, then use the newly installed executable from outside that
+workspace to repair the recognized legacy policy:
+
+```powershell
+sparrow repair-windows-sandbox C:\Users\you\dev\sparrow
+```
+
+The repair saves the current root descriptor under
+`~/.local/state/sparrow/acl/legacy-backup-*.json`, removes only the exact legacy
+Sparrow root grant, delete-child deny and Low label, and propagates inheritance
+cleanup. Other access rules and protected child DACLs are preserved. It cannot
+reconstruct a custom mandatory label overwritten before journaling existed;
+restore that from your own permissions backup if applicable. New sandbox runs
+reject an unjournaled legacy policy instead of adopting it as their baseline.
+After repair, ordinary `cargo build --release --locked` works with the normal
+temporary directory again.
+
 ### Configuration
 
 On first interactive run (when `models.json` is missing), Sparrow opens a setup

@@ -114,8 +114,16 @@ approval prompts wait.
   `.active.lock` handle and the next sandbox run for that workspace recovers
   automatically; if an external user or administrator changed the workspace ACL
   outside the lease, recovery fails closed and retains the journal rather than
-  overwriting those permissions. This remains partial file-effect enforcement,
-  not complete process isolation: hard links, filesystem metadata, custom
+  overwriting those permissions. Releases through 0.11.1 did not journal or
+  restore these workspace changes. A complete unjournaled legacy root policy is
+  rejected before setup, rather than saved as the new baseline. After stopping
+  older instances, `sparrow repair-windows-sandbox <workspace>` backs up the
+  observed root descriptor and removes the exact workspace capability grant,
+  delete-child deny and Low label, propagating cleanup to unprotected children.
+  The repair uses the same root coordination and compare-before-restore journal;
+  custom access rules are retained. A mandatory label overwritten by an old
+  release cannot be reconstructed without a pre-sandbox backup. This remains
+  partial file-effect enforcement, not complete process isolation: hard links, filesystem metadata, custom
   explicit rules added to newly created files during the run, and
   world-writable Low-integrity locations can have effects beyond a pathname. A
   private desktop, a kill-on-close Job Object, and a debug-object
@@ -124,7 +132,7 @@ approval prompts wait.
   Shells can observe that they are being debugged; application exceptions are
   still passed to their normal handlers. If confinement setup or ACL lease
   verification fails, the command is refused rather than run without it; see
-  `src/core/sandbox/windows_validation_test.rs` for native regression coverage.
+  `src/core/sandbox/windows/validation_tests.rs` for native regression coverage.
 - **Other platforms:** kernel-backed shell confinement is not supported. Shell
   commands fail closed unless Full Access is enabled, and `write`/`edit` still
   use the in-process path boundary and approvals described above.
