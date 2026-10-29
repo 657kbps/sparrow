@@ -43,15 +43,19 @@ legacy consoles or hosts which do not send it.
 
 ## Images and newlines
 
-Use **Alt+V** to paste an image in native Windows Terminal. Its default Ctrl+V
-and Ctrl+Shift+V bindings run the terminal's text-paste action before Sparrow
-can receive the shortcut; image-only clipboard contents may send nothing.
-Alt+V asks Sparrow to read the system clipboard directly. Ctrl+V remains
-supported when the host forwards that key to the application.
+Use **Ctrl+V** to paste text or an image.
+
+In Windows Terminal (and other terminals with bracketed paste enabled), pressing
+Ctrl+V when the clipboard holds an image emits an empty bracketed paste sequence
+(`\x1b[200~\x1b[201~`) because the terminal cannot serialize bitmap data into
+text. Sparrow detects this empty paste sequence and reads the system clipboard
+directly, without requiring any custom keybindings or changes to Windows Terminal
+settings. Terminals that forward raw `Ctrl+V` key events directly also trigger
+the same clipboard read.
 
 Encoded PNG/JPEG/GIF/WebP images retain their original bytes. If only native
-Windows bitmap formats are offered, Sparrow uses the clipboard library's
-native DIB/DIBV5 reader and saves a PNG file in the temporary directory.
+Windows bitmap formats are offered (such as Win+Shift+S screenshots), Sparrow
+uses its native DIB/DIBV5 reader and saves a PNG file in the temporary directory.
 The resulting path is inserted into the draft and waits for explicit submission.
 
 **Shift+Enter** inserts a newline using native VK_RETURN key metadata. The

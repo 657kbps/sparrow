@@ -23,7 +23,7 @@ use windows_sys::Win32::{
         Console::{
             ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
             ENABLE_VIRTUAL_TERMINAL_INPUT, FlushConsoleInputBuffer, GetConsoleMode, INPUT_RECORD,
-            KEY_EVENT, SHIFT_PRESSED, WriteConsoleInputW,
+            KEY_EVENT, LEFT_CTRL_PRESSED, SHIFT_PRESSED, WriteConsoleInputW,
         },
         Threading::CREATE_NEW_CONSOLE,
     },
@@ -204,6 +204,28 @@ fn native_console_paste_waits_for_explicit_enter_and_restores_mode() {
                 "Paste left stray Enter or delimiter events"
             );
 
+            // Windows Terminal represents an image-only Ctrl+V paste as an
+            // empty bracketed paste sequence (\x1b[200~\x1b[201~). Sparrow
+            // recognizes this empty paste and reads the system clipboard image.
+            inject(&input, "\x1b[200~\x1b[201~");
+            let empty_paste = tokio::time::timeout(Duration::from_secs(3), events.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(empty_paste, Event::Paste("".into()));
+            app.handle(empty_paste, &tx);
+            assert!(app.clipboard_paste_pending);
+            app.finish_clipboard_paste(Ok(crate::ui::ClipboardPaste::Text(
+                " screenshot.png".into(),
+            )));
+            assert_eq!(app.editor.lines().join("\n"), "first\n第二行😀\n\nthird\n screenshot.png");
+            assert!(rx.try_recv().is_err(), "Empty paste must not submit");
+            for _ in 0.." screenshot.png".chars().count() {
+                app.handle(key(KeyCode::Backspace, KeyModifiers::NONE), &tx);
+            }
+            assert_eq!(app.editor.lines().join("\n"), "first\n第二行😀\n\nthird\n");
+
             // A supplementary character arrives as UTF-16 pairs on both press
             // and release. Even interleaved halves must produce only one press.
             let before = app.editor.expanded_text();
@@ -238,6 +260,23 @@ fn native_console_paste_waits_for_explicit_enter_and_restores_mode() {
             assert_eq!(app.editor.expanded_text(), format!("{before}😀"));
             app.handle(key(KeyCode::Backspace, KeyModifiers::NONE), &tx);
             assert_eq!(app.editor.expanded_text(), before);
+
+            // With the terminal's text-paste binding unbound, native Ctrl+V
+            // reaches Sparrow and requests a clipboard read exactly once.
+            for down in [true, false] {
+                inject_records(&input, "\u{16}", 0x56, LEFT_CTRL_PRESSED, down);
+                let event = tokio::time::timeout(Duration::from_secs(3), events.next())
+                    .await.unwrap().unwrap().unwrap();
+                let Event::Key(paste) = event else { panic!("Expected Ctrl+V") };
+                assert_eq!(paste.code, KeyCode::Char('v'));
+                assert_eq!(paste.modifiers, KeyModifiers::CONTROL);
+                assert_eq!(paste.kind, if down { KeyEventKind::Press } else { KeyEventKind::Release });
+                app.handle(Event::Key(paste), &tx);
+                assert_eq!(app.clipboard_paste_pending, down);
+                app.clipboard_paste_pending = false;
+            }
+            assert_eq!(app.editor.expanded_text(), before);
+            assert!(rx.try_recv().is_err(), "Ctrl+V must not submit");
 
             // Native Shift+Enter retains modifiers on press AND release with
             // hybrid parser active. It inserts a newline without submitting the draft.

@@ -26,13 +26,6 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
         }
         return false;
     }
-    // Windows Terminal normally consumes Ctrl+V as text paste. Alt+V reaches
-    // Sparrow and can read native clipboard images as well as text.
-    #[cfg(windows)]
-    if key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::ALT {
-        app.request_clipboard_paste();
-        return false;
-    }
     // Queue navigation takes precedence over history, submission and permission keys.
     if matches!(app.screen, Screen::Conversation) {
         if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
@@ -96,6 +89,10 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
                     return false;
                 }
                 KeyCode::Char('d') => return request_exit(app, key),
+                KeyCode::Char('v') if app.permission.reason.is_some() => {
+                    app.request_clipboard_paste();
+                    return false;
+                }
                 _ => {}
             }
         }

@@ -659,7 +659,6 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 | `Ctrl+↑`                  | Cancel task and send first queued message |
 | `Shift+Enter` / `Ctrl+J` | New line                          |
 | `Ctrl+V`                  | Paste text or image               |
-| `Alt+V` (Windows)         | Paste text or image in Windows Terminal |
 | `Ctrl+C`                  | Copy and clear input              |
 | `↑` / `↓`                | Input history                     |
 | `Ctrl+P`                  | Switch model                      |

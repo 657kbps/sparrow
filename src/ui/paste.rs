@@ -30,7 +30,7 @@ pub(super) fn normalize_newlines(text: &str) -> String {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub(super) enum Paste {
+pub(crate) enum Paste {
     Text(String),
     UnsupportedImage,
 }
@@ -57,7 +57,7 @@ pub(crate) fn run_clipboard_helper() -> ExitCode {
 
 /// A separate process can be killed even when a native clipboard call never returns.
 /// Dropping this future (including on TUI exit) kills the child, not just its waiter.
-pub(super) async fn read() -> Result<Paste> {
+pub(crate) async fn read() -> Result<Paste> {
     let executable = std::env::current_exe().context("Cannot locate clipboard helper")?;
     let mut command = Command::new(executable);
     command.arg(CLIPBOARD_HELPER_ARG);

@@ -25,9 +25,8 @@ fn item(kind: &str, text: &str) -> ConversationItem {
     serde_json::from_value(serde_json::json!({"kind":kind,"text":text})).unwrap()
 }
 
-#[cfg(windows)]
 #[test]
-fn alt_v_requests_clipboard_paste_for_normal_and_queued_drafts() {
+fn ctrl_v_requests_clipboard_paste_for_normal_and_queued_drafts() {
     let (tx, mut rx) = mpsc::channel(8);
     for queued in [false, true] {
         let mut app = app();
@@ -38,7 +37,7 @@ fn alt_v_requests_clipboard_paste_for_normal_and_queued_drafts() {
             app.edit_queued();
         }
         app.handle(
-            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT)),
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
             &tx,
         );
         assert!(app.clipboard_paste_pending);
@@ -50,10 +49,107 @@ fn alt_v_requests_clipboard_paste_for_normal_and_queued_drafts() {
     let mut app = app();
     app.queue.expanded = true;
     app.handle(
-        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT)),
+        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
         &tx,
     );
     assert!(!app.clipboard_paste_pending);
+
+    let mut permission = super::render_test::app();
+    permission.editor.insert_str("draft");
+    permission.state.permission_request = Some(
+        serde_json::from_value(serde_json::json!({"id":"one","tool":"bash","input":"pwd"}))
+            .unwrap(),
+    );
+    permission.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        &tx,
+    );
+    assert!(!permission.clipboard_paste_pending);
+    permission.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+        &tx,
+    );
+    permission.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+        &tx,
+    );
+    permission.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        &tx,
+    );
+    assert!(permission.clipboard_paste_pending);
+    permission.finish_clipboard_paste(Ok(super::paste::Paste::Text(
+        " use cargo\r\nnot shell ".into(),
+    )));
+    assert_eq!(permission.editor.expanded_text(), "draft");
+    permission.handle(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        &tx,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::RespondPermission { reason: Some(reason), .. } if reason == "use cargo\nnot shell"
+    ));
+}
+
+#[test]
+fn empty_bracketed_paste_triggers_clipboard_image_read() {
+    let (tx, mut rx) = mpsc::channel(8);
+    // 1. Normal conversation editor
+    let mut app = app();
+    app.editor.insert_str("look at ");
+    app.handle(Event::Paste("".into()), &tx);
+    assert!(app.clipboard_paste_pending);
+    app.finish_clipboard_paste(Ok(super::paste::Paste::Text(
+        "C:/temp/screenshot.png".into(),
+    )));
+    assert_eq!(app.editor.expanded_text(), "look at C:/temp/screenshot.png");
+    assert!(rx.try_recv().is_err(), "Paste must not submit");
+
+    // 2. Non-empty text paste inserts directly without clipboard read
+    app.handle(Event::Paste(" extra text".into()), &tx);
+    assert!(!app.clipboard_paste_pending);
+    assert_eq!(
+        app.editor.expanded_text(),
+        "look at C:/temp/screenshot.png extra text"
+    );
+
+    // 3. Queued message editor
+    let mut queued_app = super::render_test::app();
+    queued_app.editor.insert_str("queued draft");
+    queued_app.enqueue_input();
+    queued_app.queue.expanded = true;
+    queued_app.edit_queued();
+    queued_app.handle(Event::Paste("".into()), &tx);
+    assert!(queued_app.clipboard_paste_pending);
+    queued_app.finish_clipboard_paste(Ok(super::paste::Paste::Text(" image.png".into())));
+    assert_eq!(queued_app.editor.expanded_text(), "queued draft image.png");
+
+    // 4. Permission reason editor
+    let mut permission_app = super::render_test::app();
+    permission_app.state.permission_request = Some(
+        serde_json::from_value(serde_json::json!({"id":"two","tool":"write","input":"target"}))
+            .unwrap(),
+    );
+    permission_app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+        &tx,
+    );
+    permission_app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+        &tx,
+    );
+    permission_app.handle(Event::Paste("".into()), &tx);
+    assert!(permission_app.clipboard_paste_pending);
+    permission_app.finish_clipboard_paste(Ok(super::paste::Paste::Text("see reason.png".into())));
+    permission_app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        &tx,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::RespondPermission { reason: Some(reason), .. } if reason == "see reason.png"
+    ));
 }
 
 #[test]

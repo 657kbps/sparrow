@@ -933,6 +933,10 @@ impl App {
             && !self.is_shell_view()
             && (!self.queue.expanded || self.queue.editing.is_some())
             && !self.input_pending()
+            && self.rewind.is_none()
+            && self.worktree_creation().is_none()
+            && (self.state.permission_request.is_none()
+                || (!self.permission.pending && self.permission.reason.is_some()))
         {
             self.clipboard_paste_pending = true;
         }
@@ -954,10 +958,29 @@ impl App {
             }
             return;
         }
+        if self.state.permission_request.is_some() {
+            if !self.permission.pending
+                && let Some(reason) = &mut self.permission.reason
+            {
+                match result {
+                    Ok(super::paste::Paste::Text(text)) => {
+                        reason.insert_str(super::paste::normalize_newlines(&text));
+                        self.permission.reason_error = false;
+                    }
+                    Ok(super::paste::Paste::UnsupportedImage) => {
+                        self.show_notice("Unsupported image format", std::time::Instant::now());
+                    }
+                    Err(error) => self.record_error(format!("Cannot paste clipboard: {error:#}")),
+                }
+            }
+            return;
+        }
         if !matches!(self.screen, Screen::Conversation)
             || self.is_shell_view()
             || (self.queue.expanded && self.queue.editing.is_none())
             || self.input_pending()
+            || self.rewind.is_some()
+            || self.worktree_creation().is_some()
         {
             return;
         }
@@ -982,7 +1005,9 @@ impl App {
             Event::Paste(text)
                 if self.state.permission_request.is_some() && !self.permission.pending =>
             {
-                if let Some(reason) = &mut self.permission.reason {
+                if text.is_empty() {
+                    self.request_clipboard_paste();
+                } else if let Some(reason) = &mut self.permission.reason {
                     reason.insert_str(super::paste::normalize_newlines(&text));
                     self.permission.reason_error = false;
                 }
@@ -995,7 +1020,11 @@ impl App {
                     && self.state.permission_request.is_none()
                     && self.worktree_creation().is_none() =>
             {
-                self.insert_paste(&text);
+                if text.is_empty() {
+                    self.request_clipboard_paste();
+                } else {
+                    self.insert_paste(&text);
+                }
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 return super::keyboard::handle(self, key, commands);

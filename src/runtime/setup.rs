@@ -54,6 +54,7 @@ impl Drop for Guard {
 
 enum Action {
     Edit,
+    Paste,
     Choose,
     Discover,
 }
@@ -138,6 +139,11 @@ impl Form {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(text) = self.text() {
                     text.clear();
+                }
+            }
+            KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.text().is_some() {
+                    return Action::Paste;
                 }
             }
             KeyCode::Char(c)
@@ -381,6 +387,19 @@ pub(super) async fn run(home: &Path) -> Result<Outcome> {
         };
         match action {
             Action::Edit => continue,
+            Action::Paste => {
+                match crate::ui::read_clipboard().await {
+                    Ok(crate::ui::ClipboardPaste::Text(text)) => {
+                        form.paste(&text);
+                        error.clear();
+                    }
+                    Ok(crate::ui::ClipboardPaste::UnsupportedImage) => {
+                        error = "Unsupported image format".into();
+                    }
+                    Err(problem) => error = format!("Cannot paste clipboard: {problem:#}"),
+                }
+                continue;
+            }
             Action::Choose => {
                 match choose_provider(&mut terminal, &mut events, &presets, &mut chosen, true)
                     .await?
@@ -525,6 +544,16 @@ mod tests {
         form.paste("secret");
         assert!(form.items().iter().all(|row| !row.text.contains("secret")));
         assert!(matches!(form.key(KeyCode::Enter.into()), Action::Discover));
+        assert!(matches!(
+            form.key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            Action::Paste
+        ));
+        form.field = 2;
+        assert!(matches!(
+            form.key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            Action::Edit
+        ));
+        form.field = 3;
         form.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert!(form.key.is_empty());
     }

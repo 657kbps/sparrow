@@ -115,7 +115,7 @@ fn narrow_help_uses_stacked_rows_and_tiny_windows_render_safely() {
     let keys = content
         .lines
         .iter()
-        .position(|line| line.to_string().starts_with("Ctrl+V"))
+        .position(|line| line.to_string() == "Ctrl+V")
         .unwrap();
     assert_eq!(content.lines[keys + 1].to_string(), "  Paste text or image");
     let wide = help::content(76);
