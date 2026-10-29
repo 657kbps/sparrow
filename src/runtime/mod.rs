@@ -51,6 +51,20 @@ async fn run_mcp_auth(home: &std::path::Path, action: &options::McpAction) -> Re
 
 pub(crate) async fn run() -> Result<()> {
     let options = Options::try_parse()?;
+    #[cfg(windows)]
+    if let Some(options::Subcommands::RepairWindowsSandbox { path }) = &options.command {
+        let path = path.clone();
+        let backup =
+            tokio::task::spawn_blocking(move || crate::core::sandbox::repair_legacy(&path))
+                .await??;
+        use std::io::Write;
+        writeln!(
+            std::io::stdout().lock(),
+            "Legacy sandbox permissions repaired. Previous descriptor saved to {}",
+            backup.display()
+        )?;
+        return Ok(());
+    }
     if let Some(options::Subcommands::Inspect {
         path,
         offset,

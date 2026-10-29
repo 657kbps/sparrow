@@ -493,6 +493,106 @@ fn helper_exit_restores_workspace_security_and_never_grants_its_sibling() {
 }
 
 #[test]
+fn legacy_policy_is_rejected_as_a_baseline_and_explicit_repair_cleans_descendants() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let nested = workspace.join("target");
+    std::fs::create_dir_all(&nested).unwrap();
+    let existing = nested.join("existing.txt");
+    std::fs::write(&existing, "before").unwrap();
+    let canonical = workspace.canonicalize().unwrap();
+    let anonymous = allocate_sid(&SECURITY_NT_AUTHORITY, &[7]).unwrap();
+    let root_file = security_file(&canonical, true);
+    let root_state = Snapshot::read(&canonical);
+    apply_dacl_entries(
+        root_file.as_raw_handle() as HANDLE,
+        SE_FILE_OBJECT,
+        acl_pointer(&root_state.dacl),
+        &[deny_entry(anonymous.as_ptr(), FILE_GENERIC_READ, 0)],
+    )
+    .unwrap();
+    let protected = workspace.join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    let mut child_policy = Snapshot::read(&protected);
+    child_policy.protected = true;
+    child_policy.restore(&protected);
+    let protected_before = acl_recovery::snapshot_path(&protected).unwrap();
+    let original = acl_recovery::snapshot_path(&canonical).unwrap();
+    let original_child = acl_recovery::snapshot_path(&existing).unwrap();
+    let capability = workspace_capability_sid(&canonical).unwrap();
+    let everyone = everyone_sid().unwrap();
+    let low = low_integrity_sid().unwrap();
+    // Pre-journal releases applied this policy without a Guard or before image.
+    secure_writable_root(
+        &canonical,
+        capability.as_ptr(),
+        everyone.as_ptr(),
+        low.as_ptr(),
+    )
+    .unwrap();
+    let created = nested.join("created.exe");
+    std::fs::write(&created, "new artifact").unwrap();
+    let contaminated = acl_recovery::snapshot_path(&canonical).unwrap();
+    let rejected = acl_recovery::Guard::enter_in(&root.path().join("journals"), &canonical, || {
+        panic!("must reject before setup")
+    });
+    assert!(
+        rejected
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("repair-windows-sandbox")
+    );
+    assert_eq!(
+        acl_recovery::snapshot_path(&canonical).unwrap(),
+        contaminated
+    );
+    let backup = repair_legacy(&canonical).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
+    assert_eq!(saved["descriptor"], contaminated);
+    assert_eq!(acl_recovery::snapshot_path(&canonical).unwrap(), original);
+    assert_eq!(
+        acl_recovery::snapshot_path(&existing).unwrap(),
+        original_child
+    );
+    assert_eq!(
+        acl_recovery::snapshot_path(&protected).unwrap(),
+        protected_before
+    );
+    let created_state = Snapshot::read(&created);
+    assert!(
+        !acl_has(
+            acl_pointer(&created_state.dacl),
+            ACCESS_ALLOWED_ACE_TYPE,
+            capability.as_ptr(),
+            FILE_ALL_ACCESS,
+            0
+        )
+        .unwrap()
+    );
+    assert!(created_state.label.is_empty());
+    // A subsequent normal sandbox lease must restore the clean baseline.
+    let mut lease =
+        acl_recovery::Guard::enter_in(&root.path().join("journals"), &canonical, || {
+            secure_writable_root(
+                &canonical,
+                capability.as_ptr(),
+                everyone.as_ptr(),
+                low.as_ptr(),
+            )
+        })
+        .unwrap();
+    lease.finish().unwrap();
+    assert_eq!(acl_recovery::snapshot_path(&canonical).unwrap(), original);
+    assert!(
+        repair_legacy(&canonical).is_err(),
+        "clean or custom policies must not be reset"
+    );
+    std::fs::remove_file(backup).unwrap();
+}
+
+#[test]
 fn abruptly_killed_helper_recovers_workspace_acl_on_next_sandbox_run() {
     use std::time::{Duration, Instant};
 

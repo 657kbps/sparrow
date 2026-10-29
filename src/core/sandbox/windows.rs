@@ -119,6 +119,7 @@ const MAX_COMMAND_LINE: usize = 32_766;
 use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
 
 mod acl_recovery;
+pub(crate) use acl_recovery::repair_legacy;
 
 /// Replace the shell command with `sparrow --sparrow-sandbox-runner ... -- <argv>`.
 ///

@@ -378,6 +378,115 @@ pub(super) fn journal_path_in(journal_dir: &Path, workspace: &Path) -> PathBuf {
     journal_dir.join(format!("{key}.json"))
 }
 
+/// Recognize only the complete, explicit root policy installed by pre-journal
+/// Sparrow. Never infer an original descriptor from arbitrary Low labels.
+fn legacy_clean_image(workspace: &Path, text: &str) -> Result<Option<String>> {
+    let mut image: CanonicalImage = serde_json::from_str(text)?;
+    let capability = workspace_capability_sid(workspace)?;
+    let everyone = everyone_sid()?;
+    let low = low_integrity_sid()?;
+    let matches = |ace: &[u8], kind: u8, mask: u32, sid: PSID| {
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        ace.len() == 8 + sid_len
+            && ace[0] == kind
+            && ace[1] == REQUIRED_INHERIT
+            && u32::from_le_bytes(ace[4..8].try_into().unwrap()) == mask
+            && unsafe { EqualSid(ace[8..].as_ptr() as PSID, sid) != 0 }
+    };
+    let Some(dacl) = image.dacl.as_mut() else {
+        return Ok(None);
+    };
+    let grant = |ace: &Vec<u8>| {
+        matches(
+            ace,
+            ACCESS_ALLOWED_ACE_TYPE,
+            FILE_ALL_ACCESS,
+            capability.as_ptr(),
+        )
+    };
+    let deny = |ace: &Vec<u8>| {
+        matches(
+            ace,
+            ACCESS_DENIED_ACE_TYPE,
+            FILE_DELETE_CHILD,
+            everyone.as_ptr(),
+        )
+    };
+    if dacl.iter().filter(|ace| grant(ace)).count() != 1
+        || dacl.iter().filter(|ace| deny(ace)).count() != 1
+        || image.label.len() != 1
+        || !matches(
+            &image.label[0],
+            LOW_LABEL_ACE_TYPE,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+            low.as_ptr(),
+        )
+    {
+        return Ok(None);
+    }
+    dacl.retain(|ace| !grant(ace) && !deny(ace));
+    image.label.clear();
+    Ok(Some(serde_json::to_string(&image)?))
+}
+
+/// Explicit migration for old releases which left no before-image journal.
+/// Preserve the observed descriptor in a durable backup before removing only
+/// the recognized Sparrow root rules and label. Normal leases must not silently
+/// adopt this contaminated policy as their pre-sandbox baseline.
+pub(crate) fn repair_legacy(workspace: &Path) -> Result<PathBuf> {
+    let workspace = canonical_directory(workspace, "legacy sandbox workspace")?;
+    let directory = OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&workspace)?;
+    let handle = directory.as_raw_handle() as HANDLE;
+    inspect_writable_root(handle, &workspace)?;
+    verify_acl_capable_volume(handle, &workspace)?;
+    let journal_dir = default_journal_dir()?;
+    let journal_path = journal_path_in(&journal_dir, &workspace);
+    let _topology = coordinate_root(&journal_dir, &workspace, &journal_path)?;
+    let mut control = ControlLease::open(journal_path.clone(), file_identity(handle)?)?;
+    ensure!(
+        ActiveShare::no_live_peers_under_control(&journal_path)?,
+        "Workspace has live sandbox helpers; stop them before repairing permissions"
+    );
+    if control.has_pending_changes() {
+        control.recover(
+            || snapshot(handle),
+            |before, current| is_uncommitted_sandbox_mutation(&workspace, before, current),
+            |before| restore(handle, before),
+        )?;
+    }
+    let before = snapshot(handle)?;
+    let clean = legacy_clean_image(&workspace, &before)?
+        .context("Workspace does not have the complete legacy Sparrow ACL signature; refusing to change permissions")?;
+    let backup = journal_dir.join(format!("legacy-backup-{}.json", uuid::Uuid::new_v4()));
+    let mut stage = tempfile::NamedTempFile::new_in(&journal_dir)?;
+    serde_json::to_writer(
+        &mut stage,
+        &serde_json::json!({"workspace":workspace,"identity":file_identity(handle)?,"descriptor":before}),
+    )?;
+    use std::io::Write;
+    stage.write_all(b"\n")?;
+    stage.as_file().sync_all()?;
+    stage.persist(&backup).map_err(|error| error.error)?;
+    // Journal the intended clean baseline and the verified legacy image, so a
+    // crash during migration uses the same compare-before-restore protocol.
+    ensure!(
+        snapshot(handle)? == before,
+        "Workspace permissions changed while preparing repair"
+    );
+    control.begin_mutation(clean)?;
+    control.commit_mutation(before)?;
+    control.recover(
+        || snapshot(handle),
+        |before, current| is_uncommitted_sandbox_mutation(&workspace, before, current),
+        |before| restore(handle, before),
+    )?;
+    Ok(backup)
+}
+
 pub(super) struct Guard {
     workspace: PathBuf,
     directory: std::fs::File,
@@ -427,6 +536,15 @@ impl Guard {
         {
             let _ = active_share.release();
             return Err(error);
+        }
+
+        if sole_holder && !control.has_pending_changes() {
+            ensure!(
+                legacy_clean_image(workspace, &snapshot(handle)?)?.is_none(),
+                "Legacy Sparrow sandbox permissions remain on {}. Stop older Sparrow instances, then run: sparrow repair-windows-sandbox \"{}\"",
+                workspace.display(),
+                workspace.display()
+            );
         }
 
         SETUP_LEASE.with(|slot| -> Result<()> {

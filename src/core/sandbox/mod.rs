@@ -18,7 +18,7 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::run_helper;
+pub(crate) use windows::{repair_legacy, run_helper};
 
 pub(crate) struct Sandbox {
     pub(crate) workspace: PathBuf,

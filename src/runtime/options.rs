@@ -21,6 +21,9 @@ pub(crate) struct Options {
 }
 #[derive(Subcommand)]
 pub(crate) enum Subcommands {
+    /// Remove recognized pre-journal Sparrow sandbox rules, backing up the current descriptor first.
+    #[cfg(windows)]
+    RepairWindowsSandbox { path: std::path::PathBuf },
     /// Inspect a local snapshot without restoring it or printing the full conversation.
     Inspect {
         path: std::path::PathBuf,
