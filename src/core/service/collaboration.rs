@@ -354,17 +354,24 @@ impl Service {
         });
         tokio::spawn(future);
     }
-    /// Stop execution before publishing an available lease. In particular the
-    /// lifetime timer must not let a replacement bind while old file tools are
-    /// still draining. Pausing also prevents message-driven continuations.
+    /// Stop execution and drain file tools before making the lease available
+    /// to a replacement. Pausing also prevents message-driven continuations.
     pub(super) async fn interrupt_worker(&self, reason: &str) -> Result<()> {
         if let Some(worker) = &self.shared.collaboration_worker {
             worker
                 .paused
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        self.shared.job_cancel.lock().unwrap().cancel();
-        let cancelled = self.cancel().await;
+        // Interrupting an idle attempt still drains detached work without
+        // rewriting a turn which already completed or failed as cancelled.
+        let running = self
+            .shared
+            .data
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|active| active.busy);
+        let cancelled = if running { self.cancel().await } else { Ok(()) };
         let drained = self.stop_background().await;
         cancelled?;
         drained?;

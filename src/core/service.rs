@@ -2,7 +2,6 @@
 //! Domain modules share the session lock so durable checkpoints, replacements,
 //! permission replies and background title commits retain their ordering.
 pub(crate) mod background;
-mod budget;
 mod collaboration;
 mod compaction;
 mod generation;
@@ -96,11 +95,106 @@ struct Shared {
     permission_parent: Option<std::sync::Weak<Shared>>,
     tool_scope: subagent_scope::ToolScope,
     collaboration_worker: Option<collaboration::Worker>,
-    budget: Option<budget::Budget>,
-    budget_deadline: std::sync::Mutex<Option<budget::Deadline>>,
     worker_model_slots: Arc<tokio::sync::Semaphore>,
     collaboration_wake: Mutex<()>,
+    // File tasks retain this lease and their path lock if a generation aborts.
+    file_operations: Arc<tokio::sync::RwLock<()>>,
 }
+/// A dropped generation future must never leave a live session marked busy.
+/// A separate recovery task survives abort/unwind of the generation itself.
+struct JobCompletionGuard {
+    recovery: Option<(Service, watch::Sender<bool>)>,
+}
+impl JobCompletionGuard {
+    fn new(service: Service, done: watch::Sender<bool>) -> Self {
+        Self {
+            recovery: Some((service, done)),
+        }
+    }
+    fn disarm(&mut self) {
+        self.recovery = None;
+    }
+}
+impl Drop for JobCompletionGuard {
+    fn drop(&mut self) {
+        let Some((service, done)) = self.recovery.take() else {
+            return;
+        };
+        // Drop runs after the generation's held locks and nested futures have
+        // unwound. Do not block that unwind on asynchronous recovery.
+        tokio::spawn(async move {
+            service.shared.job_cancel.lock().unwrap().cancel();
+            let error = "Generation task terminated unexpectedly; partial results retained";
+            // Stop owned work before publishing a terminal status. Keep the
+            // partial transcript/export contract used by successful endings.
+            let cleanup = service.stop_background().await;
+            // File commits outlive a dropped tool future. Wait for their leases
+            // before releasing collaboration ownership or advertising failure.
+            drop(service.shared.file_operations.write().await);
+            if let Err(failure) = service
+                .finish_collaboration(false, Some(error.into()))
+                .await
+            {
+                log(
+                    Level::Warn,
+                    "Generation recovery collaboration cleanup failed",
+                    json!({"error":logging::error(&failure)}),
+                );
+            }
+            service.clear_generation_permission().await;
+            let mut data = service.shared.data.lock().await;
+            let snapshot = if let Some(active) = data.as_mut() {
+                let finished = now();
+                for message in &mut active.session.messages {
+                    if message.finished_at.is_none() {
+                        message.finished_at = Some(finished);
+                        if message.role == "tool" {
+                            message.text = "Tool execution interrupted".into();
+                            message.is_error = true;
+                        }
+                    }
+                }
+                repair_calls(&mut active.session, finished);
+                Some((active.store.clone(), active.session.clone()))
+            } else {
+                None
+            };
+            drop(data);
+            if let Some((store, session)) = snapshot {
+                let saved = store.save(&session).await;
+                let exported = if session.parent_session_id.is_some() {
+                    store.export_subagent(&session).await
+                } else {
+                    Ok(())
+                };
+                for failure in [cleanup, saved, exported]
+                    .into_iter()
+                    .filter_map(Result::err)
+                {
+                    log(
+                        Level::Warn,
+                        "Generation recovery cleanup failed",
+                        json!({"error":logging::error(&failure)}),
+                    );
+                }
+            }
+            let mut data = service.shared.data.lock().await;
+            if let Some(active) = data.as_mut() {
+                active.error = Some(error.into());
+                active.busy = false;
+                service.emit(Event::Finished {
+                    cancelled: false,
+                    error: active.error.clone(),
+                });
+            }
+            drop(data);
+            done.send_replace(true);
+            service.task_changed();
+            log(Level::Warn, "Generation lifecycle interrupted", json!({}));
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct Service {
     shared: Arc<Shared>,
@@ -137,10 +231,9 @@ impl Service {
                 permission_parent: None,
                 tool_scope: subagent_scope::ToolScope::default(),
                 collaboration_worker: None,
-                budget: None,
-                budget_deadline: std::sync::Mutex::new(None),
                 worker_model_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 collaboration_wake: Mutex::new(()),
+                file_operations: Arc::new(tokio::sync::RwLock::new(())),
                 client: reqwest::Client::builder()
                     .no_proxy()
                     .pool_max_idle_per_host(1)
@@ -571,9 +664,6 @@ impl Service {
         );
         let active = data.as_mut().context("Initialize the agent first")?;
         ensure!(!active.busy, "Wait for the active operation to finish");
-        if let Some(budget) = &self.shared.budget {
-            budget.check(&active.session)?;
-        }
         ensure!(
             active.directory_error.is_none(),
             "Working directory is unavailable; restore it or start a new session"
@@ -738,6 +828,8 @@ impl Service {
             "parentSessionId": active.session.parent_session_id,
             "generationId": uuid::Uuid::new_v4().to_string(),
         });
+        // Construct before spawn so aborting an unpolled future also recovers.
+        let mut completion_guard = JobCompletionGuard::new(service.clone(), done.clone());
         let job = tokio::spawn(self.shared.processes.clone().scope(logging::scope(trace, async move {
             let started = Instant::now();
             let started_at = now();
@@ -746,7 +838,7 @@ impl Service {
                 "provider":selection.provider,"model":selection.model.id,
                 "thinking":selection.thinking,"manualCompaction":manual_compaction,
             }));
-            let mut result = std::panic::AssertUnwindSafe(async {
+            let result = std::panic::AssertUnwindSafe(async {
                 if let Some(input) = worktree_input {
                     service.stop_background().await?;
                     service.create_worktree(&input, &cancel).await?;
@@ -756,12 +848,6 @@ impl Service {
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Generation task panicked")));
-            let budget_expired = service.shared.budget.as_ref().is_some_and(|budget| budget.started.elapsed().as_secs() >= budget.limits.timeout_seconds);
-            if budget_expired { result = Err(anyhow::anyhow!("Subagent time budget exhausted; partial results retained. Inspect side effects before taking over.")); }
-            if (budget_expired || result.as_ref().err().is_some_and(|error| error.to_string().starts_with("Subagent budget exhausted")))
-                && let Err(error) = service.stop_background().await {
-                result = Err(error.context("Cannot drain work after budget exhaustion"));
-            }
             let mut failure_stage = result.as_ref().err().map(|_| "run");
             let mut data = service.shared.data.lock().await;
             if let Some(active) = data.as_mut() {
@@ -770,7 +856,7 @@ impl Service {
                     service.fail_worktree(active, &result, cancel.is_cancelled());
                 }
                 if let Err(error) = &result
-                    && (!cancel.is_cancelled() || budget_expired)
+                    && !cancel.is_cancelled()
                     && !worktree_failed
                 {
                     log(
@@ -866,15 +952,7 @@ impl Service {
             } else {
                 drop(data);
             }
-            // A panic may have dropped a child's authorization future before
-            // it removed its parent-visible dialog. Never clear sibling asks.
-            if let Some(parent) = service.shared.permission_parent.as_ref().and_then(std::sync::Weak::upgrade) {
-                let mut data = parent.data.lock().await;
-                if let Some(active) = data.as_mut()
-                    && active.permissions.pending.as_ref().is_some_and(|pending| pending.request.agent_id.as_deref() == Some(&session_id)) {
-                    active.permissions.pending = None;
-                }
-            }
+            service.clear_generation_permission().await;
             if !manual_compaction
                 && let Err(error) = service.finish_collaboration(cancel.is_cancelled(), result.as_ref().err().map(ToString::to_string)).await {
                 let mut data = service.shared.data.lock().await;
@@ -890,6 +968,7 @@ impl Service {
                 }
                 let _ = done.send(true);
             }
+            completion_guard.disarm();
             service.task_changed();
             log(
                 Level::Info,

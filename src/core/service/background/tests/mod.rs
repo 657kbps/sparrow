@@ -12,6 +12,7 @@ mod output_tests;
 
 mod batch_close_tests;
 
+mod failure_wait_tests;
 mod wait_agent_tests;
 
 mod optimization_tests;
@@ -145,6 +146,14 @@ async fn fixture_with_config(
                     delta["tool_calls"].as_array_mut().unwrap().push(json!({"index":2,"id":format!("unknown-{}",messages.len()),"type":"function","function":{"name":"not_an_advertised_tool","arguments":"{}"}}));
                 }
                 delta
+            } else if text_parts.contains(&"many-reads") && messages.iter().filter(|message| message["role"] == "tool").count() < 129 {
+                let completed = messages.iter().filter(|message| message["role"] == "tool").count();
+                let end = if completed == 0 { 64 } else { 129 };
+                let calls = (completed..end).enumerate().map(|(index, call)| json!({
+                    "index":index,"id":format!("read-{call}"),"type":"function",
+                    "function":{"name":"read","arguments":json!({"path":"read-target.txt"}).to_string()}
+                })).collect::<Vec<_>>();
+                json!({"tool_calls":calls})
             } else if last["role"] != "tool" && prompt == "write-file" {
                 json!({"tool_calls":[{"index":0,"id":"child-write","type":"function","function":{"name":"write","arguments":"{\"path\":\"child.txt\",\"content\":\"child output\"}"}}]})
             } else if last["role"] != "tool" && prompt == "hold" {
@@ -1585,7 +1594,7 @@ async fn platform_shell_background_reports_native_tool_and_command() {
     assert_eq!(waited["timed_out"], false);
     let done = tool(&service, "view_background", json!({"id":id})).await;
     assert_eq!(done["backgrounds"][0]["kind"], tools::SHELL_TOOL);
-    assert_eq!(done["backgrounds"][0]["status"], "completed");
+    assert_eq!(done["backgrounds"][0]["status"], "completed", "{done}");
     assert_eq!(
         done["backgrounds"][0]["output"].as_str().unwrap().trim(),
         "shell-result"

@@ -5,16 +5,17 @@ use futures_util::StreamExt;
 use std::convert::Infallible;
 use tokio::sync::Notify;
 
-const PROGRESS: &str = "I have an initial finding; checking it before concluding.";
-const FINAL_REPLY: &str = "Verified final report.";
+pub(super) const PROGRESS: &str = "I have an initial finding; checking it before concluding.";
+pub(super) const FINAL_REPLY: &str = "Verified final report.";
 
 #[derive(Clone, Default)]
-struct StreamGates {
-    tool_call: Arc<Notify>,
-    final_reply: Arc<Notify>,
+pub(super) struct StreamGates {
+    pub(super) tool_call: Arc<Notify>,
+    pub(super) final_reply: Arc<Notify>,
+    pub(super) truncate: Arc<std::sync::atomic::AtomicBool>,
 }
 
-async fn progress_fixture() -> (
+pub(super) async fn progress_fixture() -> (
     tempfile::TempDir,
     Service,
     StreamGates,
@@ -36,7 +37,10 @@ async fn progress_fixture() -> (
                     .iter()
                     .any(|message| message["role"] == "tool");
                 let (text, delta, reason, gate) = if after_tools {
-                    (FINAL_REPLY, json!({}), "stop", gates.final_reply)
+                    let finish = if gates.truncate.load(std::sync::atomic::Ordering::Relaxed) { "length" } else { "stop" };
+                    (FINAL_REPLY, json!({}), finish, gates.final_reply)
+                } else if gates.truncate.load(std::sync::atomic::Ordering::Relaxed) {
+                    (PROGRESS, json!({}), "length", gates.tool_call)
                 } else {
                     let command = if cfg!(windows) {
                         "Set-Content -NoNewline wait-agent-tool-started -Value ready; while (-not (Test-Path wait-agent-tool-release)) { Start-Sleep -Milliseconds 10 }; [Console]::Write('checked')"
@@ -85,7 +89,7 @@ async fn progress_fixture() -> (
     (home, service, gates, server)
 }
 
-async fn start_progress_agent(service: &Service) -> String {
+pub(super) async fn start_progress_agent(service: &Service) -> String {
     let id = tool(
         service,
         "spawn_agent",
@@ -102,7 +106,7 @@ async fn start_progress_agent(service: &Service) -> String {
     id
 }
 
-async fn assert_still_waiting(waiter: &mut tokio::task::JoinHandle<Result<ToolOutput>>) {
+pub(super) async fn assert_still_waiting(waiter: &mut tokio::task::JoinHandle<Result<ToolOutput>>) {
     assert!(
         tokio::time::timeout(Duration::from_millis(150), waiter)
             .await

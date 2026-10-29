@@ -214,7 +214,6 @@ impl Task {
         if let Kind::Agent(agent) = &self.kind {
             return match agent.shared.data.try_lock() {
                 Ok(data) => Ok(runtime_agent_snapshot(
-                    agent,
                     data.as_ref().context("Agent unavailable")?,
                 )),
                 Err(_) => Ok(
@@ -230,7 +229,7 @@ impl Task {
             Kind::Agent(agent) => {
                 let data = agent.shared.data.lock().await;
                 let active = data.as_ref().context("Agent unavailable")?;
-                Ok(runtime_agent_snapshot(agent, active))
+                Ok(runtime_agent_snapshot(active))
             }
             Kind::ClosedAgent(agent) => Ok(agent.snapshot.clone()),
             Kind::Shell { cancel, result, .. } => {
@@ -279,8 +278,6 @@ struct SpawnArgs {
     writable_paths: Option<Vec<String>>,
     mcp_servers: Option<Vec<String>>,
     task_id: Option<String>,
-    #[serde(default)]
-    budget: super::budget::Limits,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -395,13 +392,13 @@ fn reply(session: &Session) -> &str {
         .map(|m| m.text.as_str())
         .unwrap_or_default()
 }
-fn runtime_agent_snapshot(agent: &Service, active: &Active) -> Value {
+fn runtime_agent_snapshot(active: &Active) -> Value {
     let status = if active.busy {
         "running"
-    } else if active.cancel.is_cancelled() {
-        "cancelled"
     } else if active.error.is_some() {
         "failed"
+    } else if active.cancel.is_cancelled() {
+        "cancelled"
     } else {
         "completed"
     };
@@ -413,8 +410,13 @@ fn runtime_agent_snapshot(agent: &Service, active: &Active) -> Value {
             .as_ref()
             .map(|_| "Agent execution failed; details are available in the user interface")
     );
-    if let Some(budget) = &agent.shared.budget {
-        snapshot["budget"] = json!({"limits":budget.limits,"elapsed_seconds":budget.started.elapsed().as_secs(),"output_tokens":super::budget::output_tokens(&active.session)});
+    // This locally generated error has no provider payload or secrets. Give
+    // the parent an actionable reason without exposing arbitrary diagnostics.
+    if active.error.as_deref() == Some(&super::model::OutputTokenLimit.to_string()) {
+        snapshot["failure_reason"] = json!("output_token_limit");
+        snapshot["next_action"] = json!(
+            "Inspect partial artifacts and the model's per-response output limit. Reduce response scope or thinking level, or adjust the model output configuration before continuing. Truncated tool calls were not executed."
+        );
     }
     snapshot
 }
@@ -512,7 +514,6 @@ pub(crate) fn validate(name: &str, args: &Value) -> Result<()> {
         "spawn_agent" => {
             let args: SpawnArgs = serde_json::from_value(args.clone())?;
             valid_message(&args.message)?;
-            args.budget.validate()?;
             if let Some(id) = &args.task_id {
                 valid_id(id)?;
                 ensure!(
@@ -641,7 +642,6 @@ pub(crate) fn declarations() -> Vec<Value> {
                 "message":{"type":"string","description":"Task instructions and relevant context for the subagent."},
                 "agent_type":{"type":"string","description":"Subagent specialization to use."},
                 "task_id":{"type":"string","description":"ID of the pending collaboration task to assign to the subagent. Use accepted dependencies for actual interface prerequisites; do not create a board for one-shot work."},
-                "budget":{"type":"object","additionalProperties":false,"description":"Cumulative worker stop-loss limits across followups. Defaults: 128 tool calls, 64000 output tokens, 900 seconds. Exhaustion retains partial artifacts; no automatic restart.","properties":{"max_tool_calls":{"type":"integer","minimum":1,"maximum":4096,"description":"Maximum cumulative tool calls."},"max_output_tokens":{"type":"integer","minimum":1,"maximum":1000000,"description":"Maximum cumulative reported output tokens, checked at model boundaries."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":86400,"description":"Maximum worker lifetime in seconds, including idle time."}}},
                 "tools":{"type":"array","items":{"type":"string","minLength":1,"description":"Tool name."},"maxItems":256,"description":"Tools the subagent may use. Omit to inherit; an empty list allows none."},
                 "writable_paths":{"type":"array","items":{"type":"string","minLength":1,"description":"File or directory path."},"maxItems":256,"description":"Allowed write/edit paths, NOT a shell/exec/MCP sandbox. Omit to inherit; [] denies write/edit. For read-only work allow only read/search and no MCP servers."},
                 "mcp_servers":{"type":"array","items":{"type":"string","minLength":1,"description":"MCP server name."},"maxItems":256,"description":"MCP servers the subagent may access. Omit to inherit; an empty list allows none."}
@@ -650,7 +650,7 @@ pub(crate) fn declarations() -> Vec<Value> {
         ),
         (
             "prompt_agent",
-            "Continue the SAME subagent conversation with its existing history and remaining cumulative budget. Unbound cancelled turns may continue. For a task-bound worker, interrupt=true revokes the attempt and does not send a followup: inspect partial artifacts, close, explicitly reopen the task, then spawn a new attempt. Returns immediately; use wait_agent for completion.",
+            "Continue the SAME subagent conversation with its existing history. Unbound cancelled turns may continue. For a task-bound worker, interrupt=true revokes the attempt and does not send a followup: inspect partial artifacts, close, explicitly reopen the task, then spawn a new attempt. Returns immediately; use wait_agent for completion.",
             json!({
                 "id":{"type":"string","description":"ID of the subagent to continue."},
                 "message":{"type":"string","description":"Follow-up instructions for the subagent."},
@@ -953,7 +953,6 @@ impl Service {
                 writable_paths,
                 mcp_servers,
                 task_id,
-                budget,
             } = args;
             ensure!(
                 self.shared.permission_parent.is_none(),
@@ -987,7 +986,6 @@ impl Service {
             let mut instructions = profile
                 .map(|agent| agent.instructions(&parent.session.instructions))
                 .unwrap_or_else(|| parent.session.instructions.clone());
-            instructions.push_str(&format!("\n\nCumulative worker budget: {}. Limits apply across followups; return concise partial evidence and handoff rather than restarting to bypass them.", serde_json::to_string(&budget)?));
             if tools.is_some() || writable_paths.is_some() || mcp_servers.is_some() {
                 instructions.push_str(&format!(
                     "\n\nSubagent task limits (null inherits; empty arrays deny all): {}. These ceilings cannot be widened by permission approvals. Writable paths constrain built-in write/edit, not shell or MCP side effects.",
@@ -1012,10 +1010,6 @@ impl Service {
             let manager = parent.mcp.scoped(mcp_servers.as_deref())?;
             let mut child = Service::new(self.shared.home.clone(), cwd.to_owned())?;
             let shared = Arc::get_mut(&mut child.shared).unwrap();
-            shared.budget = Some(super::budget::Budget {
-                limits: budget,
-                started: std::time::Instant::now(),
-            });
             shared.permission_parent = Some(Arc::downgrade(&self.shared));
             shared.tool_scope = scope;
             shared.permission_gate = self.shared.permission_gate.clone();
@@ -1120,7 +1114,6 @@ impl Service {
                     .await?;
                 return Err(error);
             }
-            child.arm_budget_deadline();
             self.changed();
             Ok(output(
                 json!({"id":id,"kind":"agent","status":"running","turn":1}),

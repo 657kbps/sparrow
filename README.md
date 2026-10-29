@@ -725,12 +725,10 @@ revokes the attempt after cleanup and returns `followup_sent: false`; inspect th
 artifacts, close the old worker, explicitly reopen its task and spawn a new attempt.
 Unbound workers may still interrupt and continue the same conversation.
 
-Workers have cumulative stop-loss budgets across followups: by default 128 tool
-calls, 64,000 reported output tokens and 900 seconds of lifetime (including idle
-and queue time). Override these with the optional `budget` object on `spawn_agent`
-(`max_tool_calls`, `max_output_tokens`, `timeout_seconds`). Exhaustion preserves
-partial artifacts and drains detached work; it is not success and does not trigger
-an automatic replacement. Token accounting depends on provider usage reports.
+Workers have no cumulative tool-call, execution-time or output-token limits.
+They can continue across followups until explicitly interrupted, closed or the
+session shuts down. Reported token usage remains available for inspection, and
+each response uses the configured model output limit.
 At most two worker main-model requests run concurrently; foreground requests use
 an independent path. Prefer one full-project validation owner, not one per worker.
 

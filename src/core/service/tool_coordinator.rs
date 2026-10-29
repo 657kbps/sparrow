@@ -403,7 +403,7 @@ impl Service {
             // the coordinator's data lock inside concurrently polled tool futures.
             let cwd = &prepared.cwd;
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
-            let _file_guard = match prepared.file_target() {
+            let file_guard = match prepared.file_target() {
                 Some(path) => Some(tools::lock_file(path, cancel).await?),
                 None => None,
             };
@@ -491,6 +491,30 @@ impl Service {
                     ),
                 )
                 .await
+            } else if matches!(prepared.name.as_str(), "write" | "edit") {
+                // Keep both the path lock and operation lease in an independent
+                // task. Aborting the generation must not detach a blocking commit
+                // from its lock or let recovery release task ownership early.
+                let lease = self.shared.file_operations.clone().read_owned().await;
+                let cwd = cwd.clone();
+                let home = self.shared.home.clone();
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    let _lease = lease;
+                    let _file_guard = file_guard;
+                    tools::execute_verified(
+                        &prepared.name,
+                        prepared.args,
+                        &cwd,
+                        &home,
+                        &cancel,
+                        images,
+                        prepared.permission.target.clone(),
+                    )
+                    .await
+                })
+                .await
+                .context("File operation task failed")?
             } else {
                 tools::execute_verified(
                     &prepared.name,

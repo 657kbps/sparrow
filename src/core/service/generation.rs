@@ -1,7 +1,7 @@
 //! IO driver for Rig's AgentRun. Only Rig decides whether to call the model,
 //! dispatch tools, or finish. Session is the durable conversation authority;
 //! request snapshots apply Sparrow's context/compaction policy at each boundary.
-use super::{Service, budget, sync_model_context};
+use super::{Service, sync_model_context};
 use crate::core::{
     config::Selection,
     model,
@@ -101,7 +101,6 @@ impl Service {
                     return Ok(());
                 }
                 AgentRunStep::CallModel { turn, .. } => {
-                    self.check_budget().await?;
                     if let Some(worker) = &self.shared.collaboration_worker {
                         ensure!(
                             !worker.paused.load(std::sync::atomic::Ordering::Relaxed),
@@ -149,7 +148,6 @@ impl Service {
                             serde_json::json!({"queueMs":queued_at.elapsed().as_millis()}),
                         );
                     }
-                    self.check_budget().await?;
                     let (body, at) = {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
@@ -174,13 +172,7 @@ impl Service {
                                 || estimate.tokens() < selection.model.effective_context_window(),
                             "Context is full; start a new session or enable compaction"
                         );
-                        let mut body = model::request(&active.session, &selection, &provider);
-                        if let Some(budget) = &self.shared.budget {
-                            let used = budget::output_tokens(&active.session);
-                            body.max_output_tokens = body
-                                .max_output_tokens
-                                .min(budget.limits.max_output_tokens.saturating_sub(used));
-                        }
+                        let body = model::request(&active.session, &selection, &provider);
                         let mut message = Message::assistant();
                         message.context_usage = Some(estimate.measurement());
                         let at = active.session.messages.len();
@@ -316,9 +308,6 @@ impl Service {
                     let active = data.as_mut().context("Agent unavailable")?;
                     self.emit_message(at, &active.session.messages[at]);
                     self.changed();
-                    if let Some(budget) = &self.shared.budget {
-                        budget.check(&active.session)?;
-                    }
                 }
                 AgentRunStep::CallTools { calls } => {
                     let first = self

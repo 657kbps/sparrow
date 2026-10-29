@@ -1,5 +1,54 @@
-//! Regression tests for bounded collaboration overhead and safe stop-loss.
+//! Regression tests for collaboration scheduling and worker lifecycle.
 use super::*;
+
+#[test]
+fn spawn_schema_and_runtime_reject_removed_budget_parameter() {
+    let spawn = declarations()
+        .into_iter()
+        .find(|tool| tool["function"]["name"] == "spawn_agent")
+        .unwrap();
+    let schema = jsonschema::validator_for(&spawn["function"]["parameters"]).unwrap();
+    let args = json!({"message":"task"});
+    assert!(schema.is_valid(&args));
+    assert!(validate("spawn_agent", &args).is_ok());
+    for budget in [
+        json!({}),
+        json!({"max_tool_calls":128}),
+        json!({"timeout_seconds":900}),
+        json!({"max_output_tokens":64_000}),
+    ] {
+        let args = json!({"message":"task","budget":budget});
+        assert!(!schema.is_valid(&args));
+        assert!(validate("spawn_agent", &args).is_err());
+    }
+}
+
+#[tokio::test]
+async fn worker_can_execute_more_than_128_tools_and_continue() {
+    let (home, service, _requests, server) = fixture(json!({"*":"allow"})).await;
+    tokio::fs::write(home.path().join("read-target.txt"), "evidence")
+        .await
+        .unwrap();
+    let id = tool(&service, "spawn_agent", json!({"message":"many-reads"})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first = tool(&service, "wait_agent", json!({"ids":[id]})).await;
+    assert_eq!(first["agents"][0]["status"], "completed", "{first}");
+    assert_eq!(first["agents"][0]["tool_calls"]["read"], 129);
+    assert_eq!(first["agents"][0]["tool_results"]["errors"], 0);
+    let followup = dispatch(
+        &service,
+        "prompt_agent",
+        json!({"id":id,"message":"continue"}),
+    )
+    .await;
+    assert!(!followup.is_error, "{}", followup.text);
+    let result = tool(&service, "wait_agent", json!({"ids":[id]})).await;
+    assert_eq!(result["agents"][0]["status"], "completed");
+    service.close().await.unwrap();
+    server.abort();
+}
 
 #[tokio::test]
 async fn model_queue_is_shared_by_children_but_does_not_block_the_parent() {
@@ -33,14 +82,9 @@ async fn model_queue_is_shared_by_children_but_does_not_block_the_parent() {
 }
 
 #[tokio::test]
-async fn idle_worker_lifetime_deadline_drains_detached_work() {
+async fn idle_worker_has_no_lifetime_deadline_and_close_drains_detached_work() {
     let (_home, service, _requests, server) = fixture(json!({"*":"allow"})).await;
-    let id = tool(
-        &service,
-        "spawn_agent",
-        json!({"message":"answer","budget":{"timeout_seconds":1}}),
-    )
-    .await["id"]
+    let id = tool(&service, "spawn_agent", json!({"message":"answer"})).await["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -72,9 +116,22 @@ async fn idle_worker_lifetime_deadline_drains_detached_work() {
             }),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), cancel.cancelled())
-        .await
-        .expect("idle worker escaped lifetime budget");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(86_401)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    assert!(
+        !cancel.is_cancelled(),
+        "idle worker was automatically stopped"
+    );
+    let waited = tool(&service, "wait_agent", json!({"ids":[id]})).await;
+    assert_eq!(waited["agents"][0]["status"], "completed");
+    assert!(waited["agents"][0].get("budget").is_none());
+    tool(&service, "close_agent", json!({"id":id})).await;
+    assert!(
+        cancel.is_cancelled(),
+        "explicit close left detached work running"
+    );
     service.close().await.unwrap();
     server.abort();
 }
@@ -213,33 +270,56 @@ async fn parent_state_does_not_wait_for_a_worker_checkpoint_lock() {
 }
 
 #[tokio::test]
-async fn output_budget_retains_partial_reply_and_blocks_unapproved_followup() {
-    let (_home, service, _requests, server) = fixture(json!({"*":"allow"})).await;
-    let id = tool(
-        &service,
-        "spawn_agent",
-        json!({"message":"answer","budget":{"max_output_tokens":1}}),
-    )
-    .await["id"]
+async fn cumulative_output_usage_does_not_limit_worker_followups_or_model_output() {
+    let (_home, service, requests, server) = fixture(json!({"*":"allow"})).await;
+    let id = tool(&service, "spawn_agent", json!({"message":"answer"})).await["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let result = tool(&service, "wait_agent", json!({"ids":[id]})).await;
-    assert_eq!(result["agents"][0]["status"], "failed");
-    assert!(
-        result["agents"][0]["reply_path"]
-            .as_str()
-            .is_some_and(|path| Path::new(path).is_file())
-    );
-    assert_eq!(result["agents"][0]["budget"]["output_tokens"], 5);
-    let retry = dispatch(
+    let first = tool(&service, "wait_agent", json!({"ids":[id]})).await;
+    assert_eq!(first["agents"][0]["status"], "completed");
+    let task = service.shared.background.get(&id).unwrap();
+    let Kind::Agent(child) = &task.kind else {
+        panic!("Expected worker")
+    };
+    {
+        let mut data = child.shared.data.lock().await;
+        let active = data.as_mut().unwrap();
+        active
+            .session
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .unwrap()
+            .usage
+            .as_mut()
+            .unwrap()
+            .output_tokens = Some(2_000_000);
+    }
+    let followup = dispatch(
         &service,
         "prompt_agent",
         json!({"id":id,"message":"continue"}),
     )
     .await;
-    assert!(retry.is_error);
-    assert!(retry.text.contains("budget exhausted"), "{}", retry.text);
+    assert!(!followup.is_error, "{}", followup.text);
+    let result = tool(&service, "wait_agent", json!({"ids":[id]})).await;
+    assert_eq!(result["agents"][0]["status"], "completed");
+    assert_eq!(
+        result["agents"][0]["reported_usage"]["output_tokens"],
+        2_000_005
+    );
+    assert!(result["agents"][0].get("budget").is_none());
+    let bodies = requests.lock().await;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["max_tokens"], bodies[1]["max_tokens"]);
+    assert!(
+        bodies[1]["max_tokens"]
+            .as_u64()
+            .is_some_and(|limit| limit > 0)
+    );
+    drop(bodies);
     service.close().await.unwrap();
     server.abort();
 }

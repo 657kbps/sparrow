@@ -32,6 +32,41 @@ pub(super) struct PendingPermission {
     reply: oneshot::Sender<PermissionReply>,
 }
 impl Service {
+    /// A dropped authorization future cannot run its cancellation branch.
+    /// Clear only this generation's approval, preserving other workers' asks.
+    pub(super) async fn clear_generation_permission(&self) {
+        let id = {
+            let mut data = self.shared.data.lock().await;
+            let Some(active) = data.as_mut() else { return };
+            if active
+                .permissions
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.request.agent_id.is_none())
+            {
+                active.permissions.pending = None;
+            }
+            active.session.id.clone()
+        };
+        if let Some(parent) = self
+            .shared
+            .permission_parent
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            let mut data = parent.data.lock().await;
+            if let Some(active) = data.as_mut()
+                && active
+                    .permissions
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.request.agent_id.as_deref() == Some(&id))
+            {
+                active.permissions.pending = None;
+            }
+        }
+    }
+
     pub(crate) async fn pending_permission(&self) -> Result<Option<(String, PermissionRequest)>> {
         let data = self.shared.data.lock().await;
         let active = data.as_ref().context("Initialize the agent first")?;
