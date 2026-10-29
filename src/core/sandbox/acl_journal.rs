@@ -271,7 +271,11 @@ pub(super) fn coordinate_root(
         .lock()
         .context("Cannot coordinate ACL workspace roots")?;
     let normalized = |path: &Path| {
-        let text = path.to_string_lossy().into_owned();
+        // A canonical Windows path carries the \\?\ prefix, while a caller
+        // can supply the same root without it. Compare resolved paths so a
+        // nested lease cannot bypass coordination using the other spelling.
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let text = resolved.to_string_lossy().into_owned();
         PathBuf::from(if cfg!(windows) {
             text.to_lowercase()
         } else {
