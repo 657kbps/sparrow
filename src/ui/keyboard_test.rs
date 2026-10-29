@@ -25,6 +25,37 @@ fn item(kind: &str, text: &str) -> ConversationItem {
     serde_json::from_value(serde_json::json!({"kind":kind,"text":text})).unwrap()
 }
 
+#[cfg(windows)]
+#[test]
+fn alt_v_requests_clipboard_paste_for_normal_and_queued_drafts() {
+    let (tx, mut rx) = mpsc::channel(8);
+    for queued in [false, true] {
+        let mut app = app();
+        app.editor.insert_str("draft");
+        if queued {
+            app.enqueue_input();
+            app.queue.expanded = true;
+            app.edit_queued();
+        }
+        app.handle(
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT)),
+            &tx,
+        );
+        assert!(app.clipboard_paste_pending);
+        assert_eq!(app.editor.expanded_text(), "draft");
+        app.finish_clipboard_paste(Ok(super::paste::Paste::Text(" image.png".into())));
+        assert_eq!(app.editor.expanded_text(), "draft image.png");
+        assert!(rx.try_recv().is_err(), "Paste must not submit");
+    }
+    let mut app = app();
+    app.queue.expanded = true;
+    app.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT)),
+        &tx,
+    );
+    assert!(!app.clipboard_paste_pending);
+}
+
 #[test]
 fn ctrl_y_toggles_full_access_idle_busy_and_in_a_permission_popup_but_ignores_repeats() {
     use crossterm::event::KeyEventKind;

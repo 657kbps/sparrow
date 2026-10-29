@@ -3,7 +3,7 @@
 //! the developer's console and other tests. No PowerShell process is needed.
 use super::*;
 use crossterm::{
-    event::{DisableBracketedPaste, EnableBracketedPaste, EventStream},
+    event::{DisableBracketedPaste, EnableBracketedPaste, EventStream, KeyEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode},
 };
@@ -23,7 +23,7 @@ use windows_sys::Win32::{
         Console::{
             ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
             ENABLE_VIRTUAL_TERMINAL_INPUT, FlushConsoleInputBuffer, GetConsoleMode, INPUT_RECORD,
-            KEY_EVENT, WriteConsoleInputW,
+            KEY_EVENT, SHIFT_PRESSED, WriteConsoleInputW,
         },
         Threading::CREATE_NEW_CONSOLE,
     },
@@ -65,6 +65,10 @@ fn mode(input: &OwnedHandle) -> u32 {
 }
 
 fn inject(input: &OwnedHandle, text: &str) {
+    inject_records(input, text, 0, 0, true);
+}
+
+fn inject_records(input: &OwnedHandle, text: &str, vk: u16, modifiers: u32, down: bool) {
     let records: Vec<_> = text
         .encode_utf16()
         .map(|ch| {
@@ -76,8 +80,10 @@ fn inject(input: &OwnedHandle, text: &str) {
             // arrives as character-bearing records with no virtual-key code.
             unsafe {
                 let key = &mut record.Event.KeyEvent;
-                key.bKeyDown = 1;
+                key.bKeyDown = i32::from(down);
                 key.wRepeatCount = 1;
+                key.wVirtualKeyCode = vk;
+                key.dwControlKeyState = modifiers;
                 key.uChar.UnicodeChar = ch;
             }
             record
@@ -154,7 +160,7 @@ fn native_console_paste_waits_for_explicit_enter_and_restores_mode() {
     enable_raw_mode().unwrap();
     let mut output = Vec::new();
     execute!(output, EnableBracketedPaste).unwrap();
-    assert_ne!(mode(&input) & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
+    assert_eq!(mode(&input) & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
     assert_eq!(output, b"\x1b[?2004h");
     // Discard console-creation focus/resize records before the reader starts.
     // SAFETY: only this child owns this console; no input reader exists yet.
@@ -178,15 +184,18 @@ fn native_console_paste_waits_for_explicit_enter_and_restores_mode() {
                     .is_err(),
                 "Incomplete paste leaked a key event"
             );
+            // Some hosts retain key metadata during paste. A shifted CR
+            // within the pending paste must remain payload, never a newline key.
+            inject_records(&input, "\r", 0x0D, SHIFT_PRESSED, true);
             inject(&input, "third\n\x1b[201~");
             let pasted = tokio::time::timeout(Duration::from_secs(3), events.next())
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert_eq!(pasted, Event::Paste("first\r\n第二行😀\rthird\n".into()));
+            assert_eq!(pasted, Event::Paste("first\r\n第二行😀\r\rthird\n".into()));
             app.handle(pasted, &tx);
-            assert_eq!(app.editor.lines().join("\n"), "first\n第二行😀\nthird\n");
+            assert_eq!(app.editor.lines().join("\n"), "first\n第二行😀\n\nthird\n");
             assert!(rx.try_recv().is_err(), "Pasting must never submit");
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), events.next())
@@ -194,6 +203,62 @@ fn native_console_paste_waits_for_explicit_enter_and_restores_mode() {
                     .is_err(),
                 "Paste left stray Enter or delimiter events"
             );
+
+            // A supplementary character arrives as UTF-16 pairs on both press
+            // and release. Even interleaved halves must produce only one press.
+            let before = app.editor.expanded_text();
+            {
+                let units: Vec<_> = "😀".encode_utf16().collect();
+                let records: Vec<_> = units.into_iter().flat_map(|unit| {
+                    [true, false].map(|down| {
+                        let mut record = INPUT_RECORD { EventType: KEY_EVENT as u16, ..INPUT_RECORD::default() };
+                        // SAFETY: EventType selects the initialized KeyEvent member.
+                        unsafe {
+                            let key = &mut record.Event.KeyEvent;
+                            key.bKeyDown = i32::from(down);
+                            key.wRepeatCount = 1;
+                            key.wVirtualKeyCode = 0xE7; // VK_PACKET
+                            key.uChar.UnicodeChar = unit;
+                        }
+                        record
+                    })
+                }).collect();
+                let mut written = 0;
+                // SAFETY: initialized records and a live isolated console handle.
+                assert_ne!(unsafe { WriteConsoleInputW(input.as_raw_handle(), records.as_ptr(), records.len() as u32, &mut written) }, 0);
+                assert_eq!(written as usize, records.len());
+            }
+            for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+                let event = tokio::time::timeout(Duration::from_secs(3), events.next()).await.unwrap().unwrap().unwrap();
+                let Event::Key(character) = event else { panic!("Expected native emoji") };
+                assert_eq!(character.code, KeyCode::Char('😀'));
+                assert_eq!(character.kind, kind);
+                app.handle(Event::Key(character), &tx);
+            }
+            assert_eq!(app.editor.expanded_text(), format!("{before}😀"));
+            app.handle(key(KeyCode::Backspace, KeyModifiers::NONE), &tx);
+            assert_eq!(app.editor.expanded_text(), before);
+
+            // Native Shift+Enter retains modifiers on press AND release with
+            // hybrid parser active. It inserts a newline without submitting the draft.
+            for down in [true, false] {
+                inject_records(&input, "\r", 0x0D, SHIFT_PRESSED, down);
+                let event = tokio::time::timeout(Duration::from_secs(3), events.next())
+                    .await.unwrap().unwrap().unwrap();
+                let Event::Key(shift_enter) = event else { panic!("Expected Shift+Enter") };
+                assert_eq!(shift_enter.code, KeyCode::Enter);
+                assert_eq!(shift_enter.modifiers, KeyModifiers::SHIFT, "down={down}, event={shift_enter:?}");
+                assert_eq!(shift_enter.kind, if down { KeyEventKind::Press } else { KeyEventKind::Release });
+                app.handle(Event::Key(shift_enter), &tx);
+            }
+            // A configured CSI-u Shift+Enter binding also works.
+            inject(&input, "\x1b[13;2u");
+            let event = tokio::time::timeout(Duration::from_secs(3), events.next())
+                .await.unwrap().unwrap().unwrap();
+            assert_eq!(event, key(KeyCode::Enter, KeyModifiers::SHIFT));
+            app.handle(event, &tx);
+            assert_eq!(app.editor.expanded_text(), "first\n第二行😀\n\nthird\n\n\n");
+            assert!(rx.try_recv().is_err(), "Shift+Enter must never submit");
 
             // Ordinary VT navigation and Ctrl shortcuts still decode as keys.
             for (bytes, code, modifiers) in [
@@ -212,7 +277,7 @@ fn native_console_paste_waits_for_explicit_enter_and_restores_mode() {
                     app.handle(event, &tx);
                 }
             }
-            assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(text) if text == "first\n第二行😀\nthird\n"));
+            assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(text) if text == "first\n第二行😀\n\nthird\n\n\n"));
             assert!(rx.try_recv().is_err());
         });
 
@@ -238,14 +303,14 @@ fn native_console_paste_waits_for_explicit_enter_and_restores_mode() {
                 let mut broken = BrokenOutput {
                     fail_flush,
                     // Let the pre-enable flush succeed, then fail after the
-                    // WinAPI hook has already enabled VT input.
+                    // WinAPI hook has already selected native input.
                     successful_flushes: 1,
                 };
                 assert!(execute!(broken, EnableBracketedPaste).is_err());
             } else {
                 execute!(output, EnableBracketedPaste).unwrap();
             }
-            assert_ne!(mode(&input) & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
+            assert_eq!(mode(&input) & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
             let error = crate::ui::disable_bracketed_paste(&mut BrokenOutput {
                 fail_flush,
                 successful_flushes: 0,

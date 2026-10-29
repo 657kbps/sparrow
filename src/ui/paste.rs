@@ -125,8 +125,8 @@ async fn read_command(mut command: Command, limit: Duration) -> Result<Paste> {
     result.map_err(anyhow::Error::msg)
 }
 
-/// Request encoded clipboard buffers, never decoded pixels: the saved file is
-/// byte-for-byte identical to the offered image, including metadata/animation.
+/// Preserve encoded clipboard images, including metadata/animation. Windows
+/// screenshots may offer only native bitmaps; convert those to PNG as a fallback.
 fn read_clipboard() -> Result<Paste> {
     let clipboard = ClipboardContext::new()
         .map_err(anyhow::Error::from_boxed)
@@ -135,6 +135,16 @@ fn read_clipboard() -> Result<Paste> {
         .available_formats()
         .map_err(anyhow::Error::from_boxed)
         .context("Cannot list clipboard formats")?;
+    // clipboard-rs registers names in get_buffer(), which cannot read predefined
+    // CF_DIB/CF_DIBV5 identifiers. Read native formats by their numeric IDs.
+    #[cfg(windows)]
+    if !formats
+        .iter()
+        .any(|format| format_extension(format).is_some())
+        && let Some(paste) = read_bitmap(&std::env::temp_dir())?
+    {
+        return Ok(paste);
+    }
     contents(
         &formats,
         |format| {
@@ -145,6 +155,91 @@ fn read_clipboard() -> Result<Paste> {
         || clipboard.get_text().map_err(anyhow::Error::from_boxed),
         &std::env::temp_dir(),
     )
+}
+
+#[cfg(windows)]
+fn read_bitmap(directory: &Path) -> Result<Option<Paste>> {
+    use clipboard_win::{formats, get_clipboard, is_format_avail};
+    for format in [formats::CF_DIBV5, formats::CF_DIB] {
+        if is_format_avail(format) {
+            let dib: Vec<u8> = get_clipboard(formats::RawData(format))
+                .map_err(|error| anyhow::anyhow!("{error}"))
+                .context("Cannot read native clipboard bitmap")?;
+            return save_dib(&dib, directory).map(Some);
+        }
+    }
+    // Windows normally synthesizes DIB from CF_BITMAP, but keep an explicit
+    // GDI bitmap fallback for clipboard owners that expose only a bitmap handle.
+    if is_format_avail(formats::CF_BITMAP) {
+        let bmp: Vec<u8> = get_clipboard(formats::Bitmap)
+            .map_err(|error| anyhow::anyhow!("{error}"))
+            .context("Cannot read clipboard bitmap handle")?;
+        let image = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+            .context("Cannot decode clipboard bitmap")?;
+        return save_bitmap(&image, directory).map(Some);
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn save_dib(bytes: &[u8], directory: &Path) -> Result<Paste> {
+    // Supply an explicit BMP pixel offset: image's headerless decoder skips
+    // twelve extra bytes for V4/V5 bitfields, whose masks are inside the header.
+    let u32_at = |offset: usize| -> Result<u32> {
+        let field = bytes
+            .get(offset..offset + 4)
+            .context("Truncated clipboard DIB header")?;
+        Ok(u32::from_le_bytes(field.try_into()?))
+    };
+    let header = u32_at(0)? as usize;
+    if !matches!(header, 40 | 52 | 56 | 108 | 124) || bytes.len() < header {
+        bail!("Unsupported or truncated clipboard DIB header");
+    }
+    let bpp = u16::from_le_bytes(bytes[14..16].try_into()?);
+    let compression = u32_at(16)?;
+    let colors = match u32_at(32)? {
+        0 if bpp <= 8 => 1usize << bpp,
+        count => count as usize,
+    };
+    let masks = if header == 40 {
+        match compression {
+            3 => 12,
+            6 => 16,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let offset = colors
+        .checked_mul(4)
+        .and_then(|palette| header.checked_add(masks)?.checked_add(palette))
+        .filter(|offset| *offset <= bytes.len())
+        .context("Invalid clipboard DIB pixel offset")?;
+    let length = u32::try_from(
+        bytes
+            .len()
+            .checked_add(14)
+            .context("Clipboard DIB is too large")?,
+    )?;
+    let mut bmp = Vec::with_capacity(length as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&length.to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&u32::try_from(offset + 14)?.to_le_bytes());
+    bmp.extend_from_slice(bytes);
+    let image = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+        .context("Cannot decode clipboard bitmap pixels")?;
+    save_bitmap(&image, directory)
+}
+
+#[cfg(windows)]
+fn save_bitmap(image: &image::DynamicImage, directory: &Path) -> Result<Paste> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut png, image::ImageFormat::Png)
+        .context("Cannot encode clipboard bitmap as PNG")?;
+    save_image(png.get_ref(), "png", directory)
+        .map(|path| Paste::Text(path.to_string_lossy().into_owned()))
 }
 
 fn format_extension(format: &str) -> Option<&'static str> {
@@ -496,6 +591,56 @@ mod tests {
         );
         assert!(save_image(b"data", "png", &directory.path().join("missing")).is_err());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_bitmap_is_saved_as_png_with_pixels_and_alpha_intact() {
+        let directory = tempfile::tempdir().unwrap();
+        let pixels =
+            image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 128, 255, 64]).unwrap();
+        let bitmap = image::DynamicImage::ImageRgba8(pixels.clone());
+        let path = text(save_bitmap(&bitmap, directory.path()));
+        assert_eq!(Path::new(&path).extension().unwrap(), "png");
+        let encoded = std::fs::read(path).unwrap();
+        assert!(encoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(
+            image::load_from_memory(&encoded).unwrap().to_rgba8(),
+            pixels
+        );
+        assert!(save_bitmap(&bitmap, &directory.path().join("missing")).is_err());
+        // Exercise the same headerless DIB decoder used for native CF_DIBV5.
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        bitmap.write_to(&mut bmp, image::ImageFormat::Bmp).unwrap();
+        let path = text(save_dib(&bmp.get_ref()[14..], directory.path()));
+        assert_eq!(
+            image::load_from_memory(&std::fs::read(path).unwrap())
+                .unwrap()
+                .to_rgba8(),
+            pixels
+        );
+        assert!(save_dib(b"not a DIB", directory.path()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_24_bit_dib_decodes_bottom_up_rows_and_padding() {
+        let directory = tempfile::tempdir().unwrap();
+        // BITMAPINFOHEADER: width=1, height=2, planes=1, bpp=24, BI_RGB.
+        // Each three-byte BGR row has one padding byte; bottom row comes first.
+        let mut dib = vec![0u8; 40];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&2i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        dib.extend_from_slice(&[255, 0, 0, 0, 0, 0, 255, 0]);
+        let path = text(save_dib(&dib, directory.path()));
+        let png = image::load_from_memory(&std::fs::read(path).unwrap())
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(png.dimensions(), (1, 2));
+        assert_eq!(png.into_raw(), [255, 0, 0, 255, 0, 0, 255, 255]);
     }
 
     #[test]

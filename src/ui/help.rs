@@ -22,7 +22,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+↓", "Move last queued message to input"),
     ("Ctrl+↑", "Cancel task and send first queued message"),
     ("Shift+Enter / Ctrl+J", "New line"),
+    #[cfg(not(windows))]
     ("Ctrl+V", "Paste text or image"),
+    #[cfg(windows)]
+    ("Ctrl+V / Alt+V", "Paste text or image"),
     ("Ctrl+C", "Copy and clear input"),
     ("↑ / ↓", "Input history"),
     ("", ""),

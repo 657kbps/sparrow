@@ -56,6 +56,9 @@ rig-agent = { version = "=0.44.0", default-features = false }
 rig-reqwest = { version = "=0.44.0", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
+# Decode native DIB/DIBV5 clipboard images when no encoded image is offered.
+clipboard-win = "5.4.3"
+image = { version = "0.25.10", default-features = false, features = ["bmp"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Environment", "Win32_System_StationsAndDesktops", "Win32_System_IO", "Win32_Graphics_Gdi", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Diagnostics_Debug", "Win32_System_Pipes", "Win32_System_Console", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
 
 [dev-dependencies]
@@ -71,6 +74,6 @@ lto = "thin"
 # See vendor/tui-markdown/PATCHES.md.
 [patch.crates-io]
 tui-markdown = { path = "vendor/tui-markdown" }
-# Windows VT input + bracketed paste (upstream PR #1030). Pin this revision
-# until a crates.io release includes it; see docs/windows-input.md.
-crossterm = { git = "https://github.com/crossterm-rs/crossterm", rev = "94ed7154e35d24a2f643c61760e1eb05b8ca9e63" }
+# Windows VT input + bracketed paste (upstream PR #1030), with a local fix
+# retaining native Shift+Enter metadata; see vendor/crossterm/PATCHES.md.
+crossterm = { path = "vendor/crossterm" }
