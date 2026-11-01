@@ -74,13 +74,31 @@ fn round_trip(session: &Session) -> (String, Session) {
 }
 
 #[test]
-fn subagent_parent_identity_survives_disk_codec_round_trip() {
+fn legacy_collaboration_fields_are_ignored_by_disk_codec() {
     let mut session = fixture();
-    let parent = uuid::Uuid::new_v4().to_string();
-    session.parent_session_id = Some(parent.clone());
-    session.messages.push(Message::user("child task".into()));
-    let (_, restored) = round_trip(&session);
-    assert_eq!(restored.parent_session_id.as_deref(), Some(parent.as_str()));
+    session
+        .messages
+        .push(Message::user("ordinary history".into()));
+    let mut stored = serde_json::to_value(StoredSession::encode(session.clone()).unwrap()).unwrap();
+    stored["record"]["parent_session_id"] = json!("legacy-parent");
+    stored["record"]["collaboration_task"] = json!({"task_id":"legacy-task"});
+    stored["record"]["subagent_turn"] = json!(3);
+    stored["record"]["subagent_turn_start"] = json!(0);
+    stored["record"]["context_changes"] =
+        json!([{"at":1,"collaboration":{"cursor":1,"brief_revision":2,"payload":"legacy board"}}]);
+    let restored = serde_json::from_value::<StoredSession>(stored)
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(restored.messages[0].text, session.messages[0].text);
+    assert_eq!(restored.context_changes.len(), 1);
+    let encoded = serde_json::to_value(StoredSession::encode(restored).unwrap()).unwrap();
+    assert!(encoded["record"].get("parent_session_id").is_none());
+    assert!(
+        encoded["record"]["context_changes"][0]
+            .get("collaboration")
+            .is_none()
+    );
 }
 
 #[test]

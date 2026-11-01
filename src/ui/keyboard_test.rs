@@ -53,43 +53,6 @@ fn ctrl_v_requests_clipboard_paste_for_normal_and_queued_drafts() {
         &tx,
     );
     assert!(!app.clipboard_paste_pending);
-
-    let mut permission = super::render_test::app();
-    permission.editor.insert_str("draft");
-    permission.state.permission_request = Some(
-        serde_json::from_value(serde_json::json!({"id":"one","tool":"bash","input":"pwd"}))
-            .unwrap(),
-    );
-    permission.handle(
-        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
-        &tx,
-    );
-    assert!(!permission.clipboard_paste_pending);
-    permission.handle(
-        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
-        &tx,
-    );
-    permission.handle(
-        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
-        &tx,
-    );
-    permission.handle(
-        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
-        &tx,
-    );
-    assert!(permission.clipboard_paste_pending);
-    permission.finish_clipboard_paste(Ok(super::paste::Paste::Text(
-        " use cargo\r\nnot shell ".into(),
-    )));
-    assert_eq!(permission.editor.expanded_text(), "draft");
-    permission.handle(
-        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        &tx,
-    );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        Command::RespondPermission { reason: Some(reason), .. } if reason == "use cargo\nnot shell"
-    ));
 }
 
 #[test]
@@ -124,62 +87,6 @@ fn empty_bracketed_paste_triggers_clipboard_image_read() {
     assert!(queued_app.clipboard_paste_pending);
     queued_app.finish_clipboard_paste(Ok(super::paste::Paste::Text(" image.png".into())));
     assert_eq!(queued_app.editor.expanded_text(), "queued draft image.png");
-
-    // 4. Permission reason editor
-    let mut permission_app = super::render_test::app();
-    permission_app.state.permission_request = Some(
-        serde_json::from_value(serde_json::json!({"id":"two","tool":"write","input":"target"}))
-            .unwrap(),
-    );
-    permission_app.handle(
-        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
-        &tx,
-    );
-    permission_app.handle(
-        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
-        &tx,
-    );
-    permission_app.handle(Event::Paste("".into()), &tx);
-    assert!(permission_app.clipboard_paste_pending);
-    permission_app.finish_clipboard_paste(Ok(super::paste::Paste::Text("see reason.png".into())));
-    permission_app.handle(
-        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        &tx,
-    );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        Command::RespondPermission { reason: Some(reason), .. } if reason == "see reason.png"
-    ));
-}
-
-#[test]
-fn ctrl_y_toggles_full_access_idle_busy_and_in_a_permission_popup_but_ignores_repeats() {
-    use crossterm::event::KeyEventKind;
-    for (busy, permission) in [(false, false), (true, false), (true, true)] {
-        let (tx, mut rx) = mpsc::channel(8);
-        let mut app = app();
-        app.state.busy = busy;
-        if permission {
-            app.state.permission_request = Some(
-                serde_json::from_value(serde_json::json!({
-                    "id": "pending", "tool": "bash", "input": "pwd"
-                }))
-                .unwrap(),
-            );
-        }
-        let press = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
-        assert!(!app.handle(Event::Key(press), &tx));
-        assert!(matches!(rx.try_recv().unwrap(), Command::ToggleFullAccess));
-        assert_eq!(app.state.permission_request.is_some(), permission);
-        // Holding the shortcut and the release that follows must not send another
-        // command or leak into the permission reason editor.
-        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-            assert!(!app.handle(Event::Key(KeyEvent { kind, ..press }), &tx,));
-            assert!(rx.try_recv().is_err());
-        }
-        assert!(!app.handle(Event::Key(press), &tx));
-        assert!(matches!(rx.try_recv().unwrap(), Command::ToggleFullAccess));
-    }
 }
 
 #[test]

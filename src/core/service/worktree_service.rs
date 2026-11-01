@@ -265,7 +265,7 @@ impl Service {
             next.worktree_identity = Some(identity);
             next.sync_instructions(instructions);
             next.sync_mcp_catalog(manager.prompt_catalog());
-            next.sync_tools(available_tools(&active.config, &manager, &active.agents)?);
+            next.sync_tools(available_tools(&active.config, &manager)?);
             next.restored_input = None;
             next.workspace_changes.push(WorkspaceChange {
                 at: next.messages.len(),
@@ -281,7 +281,6 @@ impl Service {
             message.display_text = Some(input.into());
             let first_message = !next.messages.iter().any(|m| m.role == "user");
             next.messages.push(message);
-            let permissions = PermissionState::new(Path::new(&next.cwd))?;
             // This single snapshot commits directory, notice, model input and display text together.
             active.store.save_cancellable(&next, cancel).await.context(
                 "Cannot save completed worktree state; working directory was not switched",
@@ -291,7 +290,6 @@ impl Service {
             self.emit_message(index, &active.session.messages[index]);
             active.prompts = prompts;
             active.skills = skills;
-            active.permissions = permissions;
             active.directory_error = None;
             active.error = None;
             if first_message {

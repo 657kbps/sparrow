@@ -20,10 +20,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod discovery;
-mod exec;
 mod feedback;
 mod search;
-pub(crate) mod validation;
 #[cfg(windows)]
 mod windows;
 
@@ -111,9 +109,8 @@ impl BashArgs {
     }
 }
 pub fn definitions() -> Vec<super::registry::Declaration> {
-    // Built-in schemas are immutable. In particular the collaboration union is
-    // too large to rebuild for every projection/token estimate. Return deep
-    // clones so per-session catalogs and worker filters remain isolated.
+    // Built-in schemas are immutable. Cache them for projection/token estimates
+    // and return deep clones to keep per-session catalogs isolated.
     static DEFINITIONS: std::sync::LazyLock<Vec<super::registry::Declaration>> =
         std::sync::LazyLock::new(|| {
             declarations()
@@ -134,18 +131,18 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
     DEFINITIONS.clone()
 }
 pub fn declarations() -> Value {
-    let shell_description = "Run shell commands in the session workspace. By default, reads are unrestricted and writes are confined to the workspace and a private temporary directory. For necessary outside writes, request one-call escalation with sandbox_permissions and justification; never blindly replay a command after partial failure. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command. Use wait_background, view_background, and stop_background to manage background jobs. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.";
+    let shell_description = "Run shell commands in the session workspace. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command. Use wait_background, view_background, and stop_background to manage background jobs. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.";
     let mut declarations = json!([
         {"type":"function","function":{"name":"read","description":"Read text (first 500 lines/16 KiB), an image, or a sorted, nonrecursive directory page (up to 500 entries/16 KiB; at most 10,000 entries scanned). Use directory reads to discover paths rather than guessing. Child symlinks are listed, not followed. Prefer focused ranges for large files.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to read."},
             "offset":{"type":"integer","minimum":1,"description":"First text line or directory entry to read (1-based)."},
             "limit":{"type":"integer","minimum":1,"description":"Maximum number of text lines or directory entries to read (up to 500)."}
         },"required":["path"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions. Writes outside the session workspace and OS temp require user approval for this call.","parameters":{"type":"object","properties":{
+        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to create or replace."},
             "content":{"type":"string","description":"Complete file contents to write."}
         },"required":["path","content"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically. Writes outside the session workspace and OS temp require user approval for this call.","parameters":{"type":"object","properties":{
+        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to edit."},
             "edits":{"type":"array","description":"Non-overlapping text replacements to apply to the original file.","items":{"type":"object","properties":{
                 "oldText":{"type":"string","description":"Text to match exactly once in the original file."},
@@ -167,24 +164,10 @@ pub fn declarations() -> Value {
             "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum number of tools to return when listing or searching."}
         },"additionalProperties":false}}}
     ]);
-    for declaration in declarations.as_array_mut().unwrap() {
-        let function = &mut declaration["function"];
-        if matches!(
-            function["name"].as_str(),
-            Some("write" | "edit" | "bash" | "pwsh")
-        ) {
-            function["parameters"]["properties"]["sandbox_permissions"] = json!({"type":"string", "enum":["danger-full-access"], "description":"Request user approval to run this exact operation once without the write sandbox. Supply justification too. Never automatically repeat a failed command: inspect partial side effects first."});
-            function["parameters"]["properties"]["justification"] = json!({"type":"string", "minLength":1, "maxLength":4000, "description":"Why this operation needs writes outside the workspace/private shell temp. Required with sandbox_permissions."});
-        }
-    }
     declarations
         .as_array_mut()
         .unwrap()
         .push(search::declaration());
-    declarations
-        .as_array_mut()
-        .unwrap()
-        .push(exec::declaration());
     declarations
         .as_array_mut()
         .unwrap()
@@ -226,7 +209,6 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
             super::service::background::validate(name, args)?;
         }
         "search" => search::validate(args)?,
-        "exec" => exec::validate(args)?,
         "mcp" => super::mcp::validate_args(args)?,
         name if super::web::is_tool(name) => super::web::validate(name, args)?,
         _ => bail!("Unknown tool: {name}"),
@@ -276,7 +258,7 @@ pub(super) async fn execute_verified(
     execute_unlocked(name, args, cwd, home, cancel, accepts_images).await
 }
 // The service also uses this entry point after taking a file lock and checking
-// permissions under that lock. Do not acquire the same lock a second time.
+// the resolved target under that lock. Do not acquire the same lock a second time.
 pub(super) async fn execute_unlocked(
     name: &str,
     args: Value,
@@ -294,7 +276,6 @@ pub(super) async fn execute_unlocked(
         "write" => write(serde_json::from_value(args)?, cwd, home, cancel).await,
         "edit" => edit(serde_json::from_value(args)?, cwd, home, cancel).await,
         "search" => search::execute(args, cwd, home, cancel).await,
-        "exec" => exec::execute(args, cwd, cancel).await,
         name if name == SHELL_TOOL => {
             let args: BashArgs = serde_json::from_value(args)?;
             ensure!(
@@ -451,7 +432,7 @@ async fn read(
 }
 /// Serialize built-in accesses to one canonical path, including reads, so readers
 /// cannot observe an in-flight write. Missing ancestors and dangling symlinks use
-/// the same resolution as permissions. Hard links and external writers are not
+/// the same resolution as prepared file targets. Hard links and external writers are not
 /// covered; batch call order is enforced separately by the service coordinator.
 static FILE_MUTATIONS: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -514,7 +495,7 @@ async fn write(
     let path = resolve(&args.path, cwd, home);
     write_target(args, path, cancel).await
 }
-/// Write to the exact canonical target that permission checks verified under the
+/// Write to the exact canonical target that preparation verified under the
 /// file lock. Re-resolving the model-provided path here would follow a symlink
 /// retargeted between the check and the open.
 async fn write_target(
@@ -819,8 +800,7 @@ async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<
     .await
 }
 
-/// Shared sandbox, process ownership, output and exit-code handling for shell
-/// scripts and direct argv execution. Configure the sandbox before spawning.
+/// Process ownership, output and exit-code handling for shell scripts.
 async fn run_command(
     mut command: Command,
     timeout: Duration,
@@ -830,7 +810,6 @@ async fn run_command(
 ) -> Result<ToolOutput> {
     ensure!(!cancel.is_cancelled(), "Command cancelled before start");
     command.current_dir(cwd);
-    let (_sandbox, confined) = super::sandbox::configure_shell(&mut command, cwd)?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -884,9 +863,6 @@ async fn run_command(
         text.push_str(&format!("\nCommand exited with {status}"));
     }
     let failed = stopped.is_some() || !status.success();
-    if failed && confined {
-        text.push_str("\n[sandbox: workspace-write; writes outside the workspace/private temp are denied. If escalation is necessary, inspect partial side effects, then request this exact operation once with sandbox_permissions: danger-full-access and justification.]");
-    }
     Ok(ToolOutput {
         text,
         is_error: failed,
@@ -995,14 +971,11 @@ mod tests {
     #[test]
     fn cached_catalogs_are_deeply_isolated_between_sessions() {
         let original = definitions();
-        let mut worker = definitions();
-        let collab = worker
-            .iter_mut()
-            .find(|tool| tool.name == "agent_collab")
-            .unwrap();
-        collab.description = "worker-only description".into();
-        collab.parameters["oneOf"] = json!([]);
-        assert_ne!(worker, original);
+        let mut session = definitions();
+        let read = session.iter_mut().find(|tool| tool.name == "read").unwrap();
+        read.description = "session-only description".into();
+        read.parameters["properties"]["path"]["description"] = json!("changed");
+        assert_ne!(session, original);
         assert_eq!(definitions(), original);
     }
 

@@ -46,11 +46,6 @@ pub enum Input {
         removed: Vec<String>,
     },
     User(Vec<Content>),
-    /// Ephemeral, source-labelled runtime context at the request tail. This is
-    /// not a user turn or system instruction; never fold it into Instructions.
-    RuntimeNotice {
-        text: String,
-    },
     Assistant {
         text: String,
         reasoning: String,

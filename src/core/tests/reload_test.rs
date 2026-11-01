@@ -248,7 +248,6 @@ async fn invalid_reload_keeps_old_configuration_and_snapshot_untouched() {
     let models = read(home.path(), "models.json").await;
     for (file, value) in [
         ("config.json", "{".to_string()),
-        ("config.json", json!({"permissionTimeoutMs":0}).to_string()),
         (
             "config.json",
             json!({"auxiliaryModel":"invalid"}).to_string(),
@@ -284,70 +283,26 @@ async fn invalid_reload_keeps_old_configuration_and_snapshot_untouched() {
 }
 
 #[tokio::test]
-async fn reload_is_rejected_while_waiting_for_permission_and_retains_full_access_when_idle() {
-    let (home, service, _, server) = fixture("repeated-tool", json!({"*":"ask"})).await;
+async fn reload_is_rejected_while_busy() {
+    let (_home, service, mock, server) = fixture("slow", json!({})).await;
     service
-        .call("agent.prompt", json!({"text":"first"}))
+        .call("agent.prompt", json!({"text":"stay busy"}))
         .await
         .unwrap();
-    let pending = wait_permission(&service).await;
+    wait_requests(&mock, 1).await;
+    assert!(state(&service).await.busy);
+    let err = service
+        .call("agent.reload", json!({}))
+        .await
+        .err()
+        .expect("reload while busy must fail");
     assert!(
-        service
-            .call("agent.reload", json!({}))
-            .await
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("active operation")
+        err.to_string().to_lowercase().contains("active operation"),
+        "{err:#}"
     );
-    assert_eq!(
-        state(&service).await.permission_request.unwrap().id,
-        pending.id
-    );
-    service
-        .call(
-            "permission.respond",
-            json!({"id":pending.id,"decision":"allow_session"}),
-        )
-        .await
-        .unwrap();
-    assert!(state(&service).await.full_access);
+    service.call("agent.cancel", json!({})).await.unwrap();
     wait_idle(&service).await;
-    let mut cfg = read(home.path(), "config.json").await;
-    cfg["permissionTimeoutMs"] = json!(5000);
-    cfg["agent"] = json!({"requestTimeoutMs":5000});
-    write(home.path(), "config.json", &cfg).await;
     reload(&service).await;
-    assert!(
-        state(&service).await.full_access,
-        "A config reload keeps the live session at Full Access"
-    );
-    service
-        .call("agent.prompt", json!({"text":"second"}))
-        .await
-        .unwrap();
-    wait_idle(&service).await;
-    assert!(
-        state(&service).await.permission_request.is_none(),
-        "Full Access must persist across a config reload"
-    );
-    // A new session is a workspace boundary and resets Full Access.
-    service.call("session.new", json!({})).await.unwrap();
-    assert!(!state(&service).await.full_access);
-    service
-        .call("agent.prompt", json!({"text":"third"}))
-        .await
-        .unwrap();
-    let pending = wait_permission(&service).await;
-    service
-        .call(
-            "permission.respond",
-            json!({"id":pending.id,"decision":"deny"}),
-        )
-        .await
-        .unwrap();
-    wait_idle(&service).await;
-    assert!(state(&service).await.permission_request.is_none());
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;

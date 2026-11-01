@@ -104,7 +104,15 @@ fn atomic(
     }
     stage.as_file().sync_all()?;
     check(cancel, shutdown)?;
-    stage.persist(path).map_err(|error| error.error)?;
+    // `NamedTempFile::persist` replaces through MoveFileExW on Windows, which
+    // fails while a reader still holds the base open. `fs::rename` replaces the
+    // destination by handle, so concurrent readers keep working.
+    let (file, staged) = stage.keep()?;
+    drop(file);
+    if let Err(error) = std::fs::rename(&staged, path) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(error.into());
+    }
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())

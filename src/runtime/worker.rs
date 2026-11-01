@@ -28,22 +28,7 @@ impl Request {
             Some(Command::Compact) => (Operation::Compact, Some(Action::Compact)),
             Some(Command::Reload) => (Operation::Reload, Some(Action::Reload)),
             Some(Command::Cancel) => (Operation::Cancel, Some(Action::Selection)),
-            Some(Command::ToggleFullAccess) => {
-                (Operation::ToggleFullAccess, Some(Action::Selection))
-            }
             Some(Command::CancelTask(id)) => (Operation::CancelTask(id), Some(Action::Background)),
-            Some(Command::RespondPermission {
-                id,
-                decision,
-                reason,
-            }) => (
-                Operation::RespondPermission {
-                    id,
-                    decision,
-                    reason,
-                },
-                Some(Action::Permission),
-            ),
             Some(Command::SetMcpEnabled { server, enabled }) => (
                 Operation::SetMcpEnabled { server, enabled },
                 Some(Action::Mcp),
@@ -323,33 +308,6 @@ mod tests {
             PollState::default().state_update(state("one", 1), request.action),
             Some(Update::Applied(Action::Mcp, _))
         ));
-    }
-
-    #[test]
-    fn permission_responses_omit_absent_reasons_and_forward_provided_reasons() {
-        use crate::protocol::PermissionDecision;
-        let request = Request::from_command(Some(Command::RespondPermission {
-            id: "request".into(),
-            decision: PermissionDecision::AllowSession,
-            reason: None,
-        }));
-        assert!(matches!(
-            request.operation,
-            Operation::RespondPermission {
-                decision: PermissionDecision::AllowSession,
-                reason: None,
-                ..
-            }
-        ));
-        assert_eq!(request.action, Some(Action::Permission));
-        let request = Request::from_command(Some(Command::RespondPermission {
-            id: "request".into(),
-            decision: PermissionDecision::Deny,
-            reason: Some("Use cargo".into()),
-        }));
-        assert!(
-            matches!(request.operation, Operation::RespondPermission { decision: PermissionDecision::Deny, reason: Some(ref reason), .. } if reason == "Use cargo")
-        );
     }
 
     #[test]

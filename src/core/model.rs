@@ -37,12 +37,6 @@ fn system_prompt(session: &Session, at: usize) -> String {
     );
     prompt.push_str("\n\n");
     prompt.push_str(environment::prompt());
-    prompt.push_str("\n\n");
-    prompt.push_str(if session.parent_session_id.is_some() {
-        include_str!("../../assets/subagent-worker.md")
-    } else {
-        include_str!("../../assets/subagent-delegation.md")
-    });
     let catalog = session.mcp_catalog_at(at);
     if !catalog.is_empty() {
         let directory = serde_json::to_string(catalog).expect("Serializable MCP prompt directory");
@@ -140,17 +134,6 @@ fn projection_for(
             session.workspace_context_at(session.first_kept),
         )));
     }
-    // Carry the latest task snapshot across compaction without promoting member
-    // content to system instructions or manufacturing a user turn in history.
-    if let Some(context) = session
-        .context_changes
-        .iter()
-        .rev()
-        .filter(|change| change.at <= session.first_kept)
-        .find_map(|change| change.collaboration.as_ref())
-    {
-        input.push(Input::user(context.payload.clone()));
-    }
     let images = selection.model.input.iter().any(|input| input == "image");
     for index in session.first_kept..=session.messages.len() {
         let mut instructions_emitted = false;
@@ -170,11 +153,7 @@ fn projection_for(
                         workspace.cwd, workspace.git_branch.as_deref().unwrap_or("unknown"),
                     )));
                 }
-                if let Some(context) = &change.collaboration {
-                    input.push(Input::user(context.payload.clone()));
-                }
-                if change.collaboration.is_some()
-                    && change.instructions.is_none()
+                if change.instructions.is_none()
                     && change.mcp_catalog.is_none()
                     && change.workspace.is_none()
                     && change.added.is_empty()
@@ -234,51 +213,11 @@ fn projection_for(
             omit_images(item);
         }
     }
-    // Cache stability takes priority over reminder placement. Runtime feedback
-    // must not modify system instructions or any existing conversation input.
-    // Keep it ephemeral, source-labelled and last; summary/worker requests omit it.
-    if matches!(purpose, ProjectionPurpose::Conversation)
-        && session.parent_session_id.is_none()
-        && let Some(notice) = &session.collaboration_review_notice
-    {
-        input.push(Input::RuntimeNotice {
-            text: notice.clone(),
-        });
-    }
     let mut request = CompletionRequest::new(selection, provider, max_tokens);
     request.inputs = input;
     request.tools = session.tools_at(session.first_kept);
     request.cache_key = Some(session.id.clone());
     request
-}
-/// Collaboration payloads that `projection` emits, paired with their boundary:
-/// the latest snapshot retained across compaction, followed by every later
-/// delivery still inside the message timeline. Keep this partition aligned with
-/// `projection` so a payload is projected, measured and charged exactly once.
-fn collaboration_payloads<'a>(session: &'a Session) -> impl Iterator<Item = (&'a str, usize)> + 'a {
-    let snapshot = session
-        .context_changes
-        .iter()
-        .rev()
-        .filter(|change| change.at <= session.first_kept)
-        .find_map(|change| {
-            change
-                .collaboration
-                .as_ref()
-                .map(|context| (context.payload.as_str(), change.at))
-        });
-    snapshot.into_iter().chain(
-        session
-            .context_changes
-            .iter()
-            .filter(|change| change.at > session.first_kept && change.at <= session.messages.len())
-            .filter_map(|change| {
-                change
-                    .collaboration
-                    .as_ref()
-                    .map(|context| (context.payload.as_str(), change.at))
-            }),
-    )
 }
 pub fn request(session: &Session, selection: &Selection, provider: &Provider) -> CompletionRequest {
     let available = if selection.model.context_window == 0 {
@@ -676,14 +615,6 @@ impl ContextEstimate {
         } else {
             context_usage::request_tokens(&projected, &source)
         };
-        let runtime_tokens = projected
-            .inputs
-            .iter()
-            .filter_map(|input| match input {
-                Input::RuntimeNotice { text } => Some((text.len() as u64).div_ceil(4)),
-                _ => None,
-            })
-            .sum::<u64>();
         let content_revision = Self::content_revision(&projected);
         projected
             .inputs
@@ -743,13 +674,6 @@ impl ContextEstimate {
         if !session.summary.is_empty() {
             estimate.measurement.input_bytes += (session.summary.len() + 96) as u64;
         }
-        // `input_bytes` anchors a saved measurement to the same projected content.
-        // Collaboration is sent as user input, so account for every emitted payload
-        // exactly once. Deliveries after a sample stay measurable as a local tail
-        // instead of forcing a full re-estimate.
-        estimate.measurement.input_bytes += collaboration_payloads(session)
-            .map(|(payload, _)| payload.len() as u64)
-            .sum::<u64>();
         estimate.measurement.input_bytes += session.messages[session.first_kept..]
             .iter()
             .map(|message| estimate.message_bytes(message))
@@ -809,23 +733,7 @@ impl ContextEstimate {
                 estimate.estimated_tokens = None;
                 return estimate;
             };
-            // Collaboration is projected as one user text part, whose measured
-            // bytes are exactly its length, so unsampled payloads use the same
-            // bytes/4 fallback as unmeasured message text. Payloads at or before
-            // this boundary were part of the server prompt and are already in the
-            // total; charging them here would count them twice.
-            let unmeasured_collaboration = collaboration_payloads(session)
-                .filter(|(_, at)| *at > index)
-                .fold(0u64, |tokens, (payload, _)| {
-                    tokens.saturating_add((payload.len() as u64).div_ceil(4))
-                });
-            // A past server total may include a previous ephemeral notice. Do
-            // not subtract a guessed token count from measured usage. Conservatively
-            // retain that small overhead and charge the current tail once; notice
-            // changes must not invalidate the measured stable history wholesale.
-            let unmeasured = unmeasured_messages
-                .saturating_add(unmeasured_collaboration)
-                .saturating_add(runtime_tokens);
+            let unmeasured = unmeasured_messages;
             let total = message
                 .tokens
                 .filter(|tokens| *tokens > 0)
@@ -907,12 +815,7 @@ impl ContextEstimate {
         let items = request
             .inputs
             .iter()
-            .filter(|input| {
-                !matches!(
-                    input,
-                    Input::Instructions { .. } | Input::RuntimeNotice { .. }
-                )
-            })
+            .filter(|input| !matches!(input, Input::Instructions { .. }))
             .collect::<Vec<_>>();
         format!(
             "{:x}",
@@ -969,8 +872,6 @@ impl ContextEstimate {
     }
 }
 
-#[cfg(test)]
-mod collaboration_tests;
 #[cfg(test)]
 mod image_transport_tests;
 #[cfg(test)]

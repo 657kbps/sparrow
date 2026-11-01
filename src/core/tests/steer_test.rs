@@ -106,35 +106,3 @@ async fn steer_cancels_tool_batch_repairs_history_and_does_not_start_waiting_too
     server.abort();
     let _ = server.await;
 }
-
-#[tokio::test]
-async fn steer_cancels_permission_wait_and_rejects_stale_permission_replies() {
-    let (home, service, _, server) = fixture("tool", json!({"*":"ask"})).await;
-    service
-        .call("agent.prompt", json!({"text":"old task"}))
-        .await
-        .unwrap();
-    let request = wait_permission(&service).await;
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        service.call("agent.steer", json!({"text":"answer instead"})),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    wait_idle(&service).await;
-    assert!(state(&service).await.permission_request.is_none());
-    assert!(!home.path().join("created.txt").exists());
-    assert!(
-        service
-            .call(
-                "permission.respond",
-                json!({"id":request.id,"decision":"allow_once"})
-            )
-            .await
-            .is_err()
-    );
-    service.close().await.unwrap();
-    server.abort();
-    let _ = server.await;
-}

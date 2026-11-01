@@ -57,14 +57,12 @@ struct State {
 pub(super) struct ChildProcesses {
     state: Arc<Mutex<State>>,
     heavy_jobs: Arc<tokio::sync::Semaphore>,
-    pub(crate) validations: Arc<super::tools::validation::Cache>,
 }
 impl Default for ChildProcesses {
     fn default() -> Self {
         Self {
             state: Arc::default(),
             heavy_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
-            validations: Arc::default(),
         }
     }
 }

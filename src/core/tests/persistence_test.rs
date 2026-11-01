@@ -44,15 +44,32 @@ async fn prompt_is_saved_before_acknowledgement_even_while_model_hangs() {
 }
 
 #[tokio::test]
-async fn tool_intentions_are_saved_before_permission_waits() {
-    let (home, service, mock, server) = fixture("tool", json!({"*":"ask"})).await;
+async fn tool_intentions_are_saved_before_waiting_for_the_file_lock() {
+    let (home, service, mock, server) = fixture("tool", json!({})).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let guard = super::super::tools::lock_file(&home.path().join("created.txt"), &cancel)
+        .await
+        .unwrap();
     service
         .call("agent.prompt", json!({"text":"create file"}))
         .await
         .unwrap();
-    wait_permission(&service).await;
-    let saved = snapshot(home.path(), &service).await;
-    assert_eq!(saved.messages.len(), 2);
+    // The file lock below keeps the write blocked, so the durable tool intention
+    // must appear while the file does not exist and the turn is still running.
+    let saved = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let saved = snapshot(home.path(), &service).await;
+            if saved.messages.len() == 3 {
+                break saved;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(saved.messages.len(), 3);
+    assert_eq!(saved.messages[2].role, "tool");
+    assert!(saved.messages[2].finished_at.is_none());
     assert_eq!(saved.messages[1].calls[0].id, "test-call");
     assert_eq!(saved.messages[1].calls[0].name, "write");
     assert!(saved.messages[1].finished_at.is_some());
@@ -66,6 +83,8 @@ async fn tool_intentions_are_saved_before_permission_waits() {
         .unwrap();
     assert_eq!(recovered.messages.len(), 3);
     assert!(recovered.messages[2].is_error);
+    service.call("agent.cancel", json!({})).await.unwrap();
+    drop(guard);
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;
@@ -130,32 +149,6 @@ async fn tool_success_and_failure_are_saved_before_the_next_request() {
         server.abort();
         let _ = server.await;
     }
-}
-
-#[tokio::test]
-async fn denied_tool_result_is_saved_before_the_next_request() {
-    let (home, service, mock, server) = fixture("tool-checkpoint", json!({"*":"ask"})).await;
-    service
-        .call("agent.prompt", json!({"text":"create file"}))
-        .await
-        .unwrap();
-    let pending = wait_permission(&service).await;
-    service
-        .call(
-            "permission.respond",
-            json!({"id":pending.id,"decision":"deny"}),
-        )
-        .await
-        .unwrap();
-    wait_request(&mock, 2).await;
-    let saved = snapshot(home.path(), &service).await;
-    assert!(state(&service).await.busy);
-    assert!(saved.messages[2].is_error);
-    assert!(saved.messages[2].text.contains("Permission denied by user"));
-    assert!(!home.path().join("created.txt").exists());
-    service.close().await.unwrap();
-    server.abort();
-    let _ = server.await;
 }
 
 #[tokio::test]
@@ -236,57 +229,4 @@ async fn failed_batch_result_save_stops_queued_calls_and_drains_running_calls() 
     assert!(service.close().await.is_err());
     server.abort();
     let _ = server.await;
-}
-
-#[tokio::test]
-async fn failed_tool_checkpoint_stops_execution_and_continuation() {
-    for decision in ["allow_once", "deny"] {
-        let (home, service, mock, server) = fixture("tool", json!({"*":"ask"})).await;
-        service
-            .call("agent.prompt", json!({"text":"create file"}))
-            .await
-            .unwrap();
-        let pending = wait_permission(&service).await;
-        let path = snapshot_path(home.path(), &state(&service).await.session_id);
-        // Make atomic replacement fail without deleting the recoverable snapshot.
-        tokio::fs::rename(&path, path.with_extension("backup"))
-            .await
-            .unwrap();
-        tokio::fs::create_dir(&path).await.unwrap();
-        service
-            .call(
-                "permission.respond",
-                json!({"id":pending.id,"decision":decision}),
-            )
-            .await
-            .unwrap();
-        // An approval can encounter another permission surface; no file mutation
-        // occurs until all surfaces have been approved.
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let current = state(&service).await;
-                if !current.busy {
-                    break;
-                }
-                if let Some(pending) = current.permission_request {
-                    service
-                        .call(
-                            "permission.respond",
-                            json!({"id":pending.id,"decision":decision}),
-                        )
-                        .await
-                        .unwrap();
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(state(&service).await.error.is_some(), "{decision}");
-        assert!(!home.path().join("created.txt").exists(), "{decision}");
-        assert_eq!(mock.count.load(Ordering::Relaxed), 1, "{decision}");
-        assert!(service.close().await.is_err(), "{decision}");
-        server.abort();
-        let _ = server.await;
-    }
 }

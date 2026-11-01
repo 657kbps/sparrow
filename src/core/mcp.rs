@@ -414,31 +414,6 @@ impl Manager {
             processes: ChildProcesses::current(),
         }))
     }
-    /// A per-agent directory view. Connections and discovery caches remain shared,
-    /// but every gateway action and direct alias resolves only within this view.
-    pub(crate) fn scoped(self: &Arc<Self>, servers: Option<&[String]>) -> Result<Arc<Self>> {
-        let Some(servers) = servers else {
-            return Ok(self.clone());
-        };
-        let mut entries = BTreeMap::new();
-        for name in servers {
-            let entry = self
-                .entries
-                .get(name)
-                .context("Unknown subagent MCP server")?;
-            entries.insert(name.clone(), entry.clone());
-        }
-        Ok(Arc::new(Self {
-            entries,
-            cwd: self.cwd.clone(),
-            home: self.home.clone(),
-            timeout: self.timeout,
-            idle: self.idle,
-            changes: self.changes.clone(),
-            closing: self.closing.clone(),
-            processes: self.processes.clone(),
-        }))
-    }
     pub fn snapshots(&self) -> Vec<McpServerState> {
         self.entries
             .values()
@@ -1593,68 +1568,6 @@ done
             assert!(message.contains(expected), "{message}");
         }
     }
-    #[tokio::test]
-    async fn scoped_directory_filters_shared_discovery_and_direct_aliases() {
-        let home = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        write_json(
-            &home.path().join(".config/sparrow/mcp.json"),
-            &json!({
-                "mcpServers":{
-                    "allowed":{"url":"http://127.0.0.1:1/mcp"},
-                    "blocked":{"url":"http://127.0.0.1:1/mcp"}
-                }
-            }),
-        )
-        .await;
-        let manager = Manager::load(home.path(), project.path(), watch::channel(0).0)
-            .await
-            .unwrap();
-        let view = manager.scoped(Some(&["allowed".into()])).unwrap();
-        let tool: Tool =
-            serde_json::from_value(json!({"name":"example", "inputSchema":{"type":"object"}}))
-                .unwrap();
-        // Discovery by another agent can expose tools globally after this view
-        // was created. Only aliases from an allowed server may become visible.
-        manager
-            .expose(&[
-                ("allowed".into(), tool.clone()),
-                ("blocked".into(), tool.clone()),
-            ])
-            .unwrap();
-        for entry in manager.entries.values() {
-            entry.tools.lock().unwrap().push(tool.clone());
-        }
-        assert_eq!(manager.declarations().len(), 2);
-        assert_eq!(view.declarations().len(), 1);
-        let allowed = view.declarations().remove(0);
-        assert!(view.resolve_call(&allowed.name, &json!({})).is_ok());
-        let blocked = manager.declarations().into_iter().find(|declaration|
-            matches!(&declaration.target, Target::Mcp { server, .. } if server == "blocked")).unwrap();
-        assert!(view.resolve_call(&blocked.name, &json!({})).is_err());
-        assert_eq!(
-            view.prompt_catalog()
-                .iter()
-                .map(|server| server.name.as_str())
-                .collect::<Vec<_>>(),
-            ["allowed"]
-        );
-        assert!(view.scoped(Some(&["blocked".into()])).is_err());
-        assert!(manager.scoped(Some(&["missing".into()])).is_err());
-        let empty = manager.scoped(Some(&[])).unwrap();
-        assert!(empty.snapshots().is_empty());
-        assert!(empty.declarations().is_empty());
-        assert!(empty.prompt_catalog().is_empty());
-        assert!(
-            empty
-                .execute(json!({"connect":"allowed"}), &CancellationToken::new())
-                .await
-                .is_err()
-        );
-        assert!(Arc::ptr_eq(&manager, &manager.scoped(None).unwrap()));
-        manager.close().await;
-    }
-
     #[tokio::test]
     async fn unknown_fields_are_tolerated_in_global_and_project_configs() {
         let home = tempfile::tempdir().unwrap();

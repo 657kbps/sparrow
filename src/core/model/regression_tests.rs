@@ -4,8 +4,6 @@ use axum::{Router, body::Body, http::HeaderMap, routing::post};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 
-mod runtime_notice_tests;
-
 // Abort even when an assertion fails, rather than leaving a fixture listener alive.
 struct Server(tokio::task::JoinHandle<()>);
 impl Drop for Server {

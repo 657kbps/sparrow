@@ -393,7 +393,6 @@ fn all_builtin_tool_parameters_have_concise_generic_descriptions() {
             let normalized = description.to_lowercase();
             for term in [
                 "sparrow",
-                "defaultsubagentmodel",
                 "thinkinglevelmap",
                 "linux",
                 "windows",

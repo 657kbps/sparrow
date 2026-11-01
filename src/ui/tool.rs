@@ -112,17 +112,7 @@ fn control_family(tool_name: &str) -> Option<&'static str> {
             .iter()
             .any(|name| tool_name.eq_ignore_ascii_case(name))
     };
-    if any(&[
-        "spawn_agent",
-        "prompt_agent",
-        "wait_agent",
-        "view_agent",
-        "close_agent",
-    ]) {
-        Some("Subagent")
-    } else if any(&["agent_collab"]) {
-        Some("Collaboration")
-    } else if any(&["wait_background", "view_background", "stop_background"]) {
+    if any(&["wait_background", "view_background", "stop_background"]) {
         Some("Background")
     } else {
         None
@@ -533,16 +523,6 @@ mod tests {
     #[test]
     fn control_tools_are_titled_by_family_action_and_target_without_underscores() {
         for (name, args, label) in [
-            ("spawn_agent", json!({"message":"Do the thing"}), "Subagent"),
-            (
-                "prompt_agent",
-                json!({"id":"a","message":"Do the thing"}),
-                "Subagent",
-            ),
-            ("wait_agent", json!({"ids":["a","b"]}), "Subagent"),
-            ("view_agent", json!({"id":"a"}), "Subagent"),
-            ("close_agent", json!({"id":"a"}), "Subagent"),
-            ("close_agent", json!({"ids":["a","b"]}), "Subagent"),
             ("wait_background", json!({"id":"a"}), "Background"),
             ("view_background", json!({}), "Background"),
             ("stop_background", json!({"id":"a"}), "Background"),
@@ -557,38 +537,6 @@ mod tests {
                 heading(&item, true, 80, 100).to_string(),
                 format!("- {}", &collapsed[2..])
             );
-        }
-        // A spawn without a profile names the default one before the prompt.
-        let mut item = item("success");
-        item.tool_name = Some("spawn_agent".into());
-        item.command = Some(crate::core::session::tool_command(
-            "spawn_agent",
-            &json!({"message":"Fix the failing test in src/core/service.rs."}),
-        ));
-        assert_eq!(
-            heading(&item, false, 80, 100).to_string(),
-            "+ Subagent spawn::general >> Fix the failing test in src/core/service.rs."
-        );
-    }
-
-    #[test]
-    fn batch_close_heading_brackets_multiple_subagent_ids() {
-        let mut item = item("success");
-        item.tool_name = Some("close_agent".into());
-        item.command = Some(crate::core::session::tool_command(
-            "close_agent",
-            &json!({"ids":["agent-a","agent-b"]}),
-        ));
-        assert_eq!(
-            heading(&item, false, 80, 100).to_string(),
-            "+ Subagent close::[agent-a, agent-b]"
-        );
-        assert_eq!(
-            heading(&item, true, 80, 100).to_string(),
-            "- Subagent close::[agent-a, agent-b]"
-        );
-        for width in 0..40 {
-            assert!(heading(&item, false, width, 100).width() <= usize::from(width));
         }
     }
 

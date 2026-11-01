@@ -1,5 +1,4 @@
-//! Shared path resolution for the write sandbox and task-level ceilings.
-//! There are no configurable tool/command rules; reads are unrestricted.
+//! Shared path resolution and canonical file targets.
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 

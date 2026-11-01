@@ -129,7 +129,6 @@ async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit()
         let snapshot = state(&service).await;
         assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
         // MCP tools are opaque and run without an approval prompt.
-        assert!(snapshot.permission_request.is_none());
         assert_eq!(requests.lock().await.len(), correction_turn + 2);
         assert_eq!(calls.lock().await.len(), 1);
         assert!(!marker.exists());

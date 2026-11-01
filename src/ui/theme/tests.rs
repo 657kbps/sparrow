@@ -502,24 +502,6 @@ fn explicit_hex_colors_are_exact_on_all_palettes_and_never_corrected() {
 }
 
 #[test]
-fn full_access_has_an_independent_warning_colored_recipe() {
-    let defaults = Recipes::default();
-    assert_eq!(defaults.recipe(Role::FullAccess, true).base, Base::Ansi(11));
-    assert_eq!(defaults.recipe(Role::FullAccess, true).contrast, 4.5);
-    assert_eq!(defaults.recipe(Role::FullAccess, false).base, Base::Inherit);
-
-    let recipes = merged(r##"{"colors":{"fullAccess":{"foreground":"#123456"}}}"##);
-    assert_eq!(
-        style(Role::FullAccess, &Palette::default(), &recipes).fg,
-        Some(Color::Rgb(18, 52, 86))
-    );
-    assert_eq!(
-        recipes.recipe(Role::Warning, true),
-        defaults.recipe(Role::Warning, true)
-    );
-}
-
-#[test]
 fn recipe_overrides_merge_partially_and_can_disable_correction() {
     let recipes = merged(
         r##"{"colors":{"input":{"background":{"mix":0.15}},"warning":{"foreground":{"contrast":0}}}}"##,

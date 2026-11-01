@@ -7,7 +7,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::{Command, event::Event, terminal::SetTitle};
 
-use crate::protocol::{AgentState, ItemKind, PermissionRequest};
+use crate::protocol::{AgentState, ItemKind};
 
 // Leave room for titles, metadata, base64 expansion and tmux wrapping below 2 KiB.
 const MAX_BODY_BYTES: usize = 1024;
@@ -55,26 +55,6 @@ impl Notification {
 
     pub fn error(error: &str) -> Self {
         Self::new("An error occurred", [error])
-    }
-
-    pub fn permission(request: &PermissionRequest) -> Self {
-        // Shell requests carry their command as JSON input. Other tools show the
-        // operation input directly; the approval dialog holds the full detail.
-        if request.tool == "bash" || request.tool == "pwsh" {
-            let parsed = serde_json::from_str::<serde_json::Value>(&request.input).ok();
-            if let Some(command) = parsed
-                .as_ref()
-                .and_then(|input| input.get("command"))
-                .and_then(|value| value.as_str())
-            {
-                return Self::new("Permission required", [command]);
-            }
-            return Self::new("Permission required", [request.input.as_str()]);
-        }
-        Self::new(
-            "Permission required",
-            [request.tool.as_str(), request.input.as_str()],
-        )
     }
 
     fn new<'a>(title: &'static str, parts: impl IntoIterator<Item = &'a str>) -> Self {
@@ -440,9 +420,8 @@ mod tests {
             "\x1b]9;An error occurred: Connection lost\x1b\\"
         );
         assert_eq!(
-            Protocol::Osc777
-                .notification(&Notification::new("Permission required", ["git status"])),
-            "\x1b]777;notify;Permission required;git status\x1b\\"
+            Protocol::Osc777.notification(&Notification::new("Complete", ["git status"])),
+            "\x1b]777;notify;Complete;git status\x1b\\"
         );
     }
 
@@ -649,24 +628,6 @@ mod tests {
             Protocol::Kitty
                 .notification(&notification)
                 .ends_with("p=body:e=1;\x1b\\")
-        );
-    }
-
-    #[test]
-    fn permission_previews_extract_shell_commands_and_show_operation_input_otherwise() {
-        let request: PermissionRequest = serde_json::from_value(serde_json::json!({
-            "id": "first", "tool": "bash", "input": "{\"command\":\"git status\"}"
-        }))
-        .unwrap();
-        assert_eq!(Notification::permission(&request).body, "git status");
-        let mut raw = request.clone();
-        raw.input = "raw command".into();
-        assert_eq!(Notification::permission(&raw).body, "raw command");
-        raw.tool = "write".into();
-        raw.input = "{\"path\":\"src/main.rs\"}".into();
-        assert_eq!(
-            Notification::permission(&raw).body,
-            "write {\"path\":\"src/main.rs\"}"
         );
     }
 
@@ -986,7 +947,7 @@ mod tests {
         for notification in [
             Notification::new("Complete", ["Reply"]),
             Notification::error("failure"),
-            Notification::new("Permission required", ["git status"]),
+            Notification::new("Complete", ["git status"]),
         ] {
             integration
                 .notify(&mut UnusedWriter, &notification)

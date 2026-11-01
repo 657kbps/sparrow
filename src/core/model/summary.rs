@@ -20,7 +20,7 @@ pub fn compaction_request(
     provider: &Provider,
     max_tokens: u64,
 ) -> CompletionRequest {
-    // Reuse the canonical projection's checkpoint, collaboration and timeline
+    // Reuse the canonical projection's checkpoint and timeline
     // partition, but do not replay its executable instructions or native state.
     let projected = projection_for(
         session,
@@ -62,7 +62,7 @@ pub fn compaction_request(
 fn transcript_entry(input: Input) -> Option<String> {
     match input {
         Input::Instructions { text, .. } if text.starts_with("[Recorded workspace") => Some(text),
-        Input::Instructions { .. } | Input::RuntimeNotice { .. } => None, // Neither policy nor ephemeral feedback is transcript data.
+        Input::Instructions { .. } => None, // Policy is not transcript data.
         Input::User(parts) => Some(format!(
             "[User]\n{}",
             parts

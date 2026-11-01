@@ -47,14 +47,13 @@ impl Service {
         manual_compaction: bool,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let (provider, config, manager, agents, prompt) = {
+        let (provider, config, manager, prompt) = {
             let data = self.shared.data.lock().await;
             let active = data.as_ref().context("Agent unavailable")?;
             (
                 active.models.providers[&selection.provider].clone(),
                 active.config.clone(),
                 active.mcp.clone(),
-                active.agents.clone(),
                 active
                     .session
                     .messages
@@ -67,13 +66,7 @@ impl Service {
             {
                 let mut data = self.shared.data.lock().await;
                 let active = data.as_mut().context("Agent unavailable")?;
-                if sync_model_context(
-                    &mut active.session,
-                    &config,
-                    &manager,
-                    &agents,
-                    &self.shared.tool_scope,
-                )? {
+                if sync_model_context(&mut active.session, &config, &manager)? {
                     drop(
                         self.checkpoint_locked(data)
                             .await
@@ -93,33 +86,12 @@ impl Service {
         loop {
             ensure!(!cancel.is_cancelled(), "Generation cancelled");
             match run.next_step()? {
-                AgentRunStep::Done(_) => {
-                    // Derive pending review state at the turn boundary. The
-                    // next natural model call receives the advisory; never pay
-                    // for a forced continuation or replay tools just to remind.
-                    self.refresh_collaboration_review().await?;
-                    return Ok(());
-                }
+                AgentRunStep::Done(_) => return Ok(()),
                 AgentRunStep::CallModel { turn, .. } => {
-                    if let Some(worker) = &self.shared.collaboration_worker {
-                        ensure!(
-                            !worker.paused.load(std::sync::atomic::Ordering::Relaxed),
-                            "Collaboration attempt was stopped"
-                        );
-                        worker.hub.check_worker(&worker.actor, false).await?;
-                    }
-                    self.deliver_collaboration().await?;
-                    self.refresh_collaboration_review().await?;
                     {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
-                        if sync_model_context(
-                            &mut active.session,
-                            &config,
-                            &manager,
-                            &agents,
-                            &self.shared.tool_scope,
-                        )? {
+                        if sync_model_context(&mut active.session, &config, &manager)? {
                             drop(
                                 self.checkpoint_locked(data)
                                     .await
@@ -129,35 +101,10 @@ impl Service {
                     }
                     self.compact(&selection, &provider, &config, cancel, false)
                         .await?;
-                    // Bound remote work independently of live worker slots.
-                    // The foreground never waits for a child model permit.
-                    let queued_at = Instant::now();
-                    let worker_slot = if self.shared.permission_parent.is_some() {
-                        Some(tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => anyhow::bail!("Worker model queue cancelled"),
-                            slot = self.shared.worker_model_slots.clone().acquire_owned() => slot.context("Worker model queue closed")?,
-                        })
-                    } else {
-                        None
-                    };
-                    if worker_slot.is_some() {
-                        crate::logging::log(
-                            crate::logging::Level::Debug,
-                            "Worker model slot acquired",
-                            serde_json::json!({"queueMs":queued_at.elapsed().as_millis()}),
-                        );
-                    }
                     let (body, at) = {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
-                        if sync_model_context(
-                            &mut active.session,
-                            &config,
-                            &manager,
-                            &agents,
-                            &self.shared.tool_scope,
-                        )? {
+                        if sync_model_context(&mut active.session, &config, &manager)? {
                             data = self.checkpoint_locked(data).await?;
                         }
                         let active = data.as_mut().context("Agent unavailable")?;
@@ -258,7 +205,6 @@ impl Service {
                             }
                         })
                         .await?;
-                    drop(worker_slot);
                     // The Rig service has already rejected truncation and invalid
                     // finish reasons. Complete malformed calls get bounded feedback.
                     // Rig validates the actual advertised tool names for this attempt.
@@ -347,7 +293,7 @@ impl Service {
                         self.changed();
                     } else if calls.iter().any(|call| call.preresolved_result.is_some()) {
                         // Rig skips all peers when any call is invalid. Persist all
-                        // feedback without dispatching tools or asking permissions.
+                        // feedback without dispatching tools.
                         let feedback = calls
                             .iter()
                             .map(|call| {
@@ -381,7 +327,7 @@ impl Service {
                                 .expect("Serializable tool arguments"),
                             })
                             .collect();
-                        // Retain ordered permissions, conflict dependencies, safe
+                        // Retain conflict dependencies, safe
                         // cancellation and durable result writes for real tools.
                         self.execute_tools(intentions, &config, &manager, cancel, &selection.model)
                             .await?;

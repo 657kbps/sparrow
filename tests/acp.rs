@@ -1,4 +1,4 @@
-//! Wire-level ACP turns, reverse permission requests, cancellation and replay.
+//! Wire-level ACP turns, cancellation and replay.
 mod common;
 use common::{Core, SHELL_TOOL, SHELL_WRITE_EFFECT, isolate_tokio_cmd};
 use serde_json::{Value, json};
@@ -18,24 +18,28 @@ struct Fixture {
     server: tokio::task::JoinHandle<()>,
 }
 impl Fixture {
-    /// A session whose first model response calls the platform shell tool with
-    /// explicit one-call escalation, so it asks for permission before it runs.
+    /// A session whose first model response calls the platform shell tool.
     async fn new(tools: bool) -> Self {
         let call = tools.then(|| {
             (
                 SHELL_TOOL.to_owned(),
                 json!({
-                    "command": SHELL_WRITE_EFFECT,
-                    "sandbox_permissions": "danger-full-access",
-                    "justification": "exercise reverse approval for an explicit shell escalation"
+                    "command": SHELL_WRITE_EFFECT
                 })
                 .to_string(),
             )
         });
         Self::with_first_call(call).await
     }
-    /// A session whose first model response reads a skill file. Reads are
-    /// unrestricted, so the turn needs no reverse permission request.
+    /// A session whose first model response writes a file.
+    async fn write_file(path: &std::path::Path, content: &str) -> Self {
+        let call = (
+            "write".to_owned(),
+            json!({"path": path, "content": content}).to_string(),
+        );
+        Self::with_first_call(Some(call)).await
+    }
+    /// A session whose first model response reads a skill file.
     async fn skill(path: &str) -> Self {
         let call = ("read".to_owned(), json!({"path": path}).to_string());
         Self::with_first_call(Some(call)).await
@@ -108,21 +112,8 @@ impl Drop for Fixture {
 fn prompt(id: &str, text: &str) -> Value {
     json!({"sessionId":id,"prompt":[{"type":"text","text":text}]})
 }
-async fn permission(core: &mut Core, turn: u64) -> Value {
-    loop {
-        let event = core.read().await;
-        assert!(
-            event["id"] != turn || event.get("method").is_some(),
-            "prompt returned before permission: {event}"
-        );
-        if event["method"] == "session/request_permission" {
-            return event;
-        }
-        core.events.push(event);
-    }
-}
 #[tokio::test]
-async fn official_sdk_client_can_initialize_prompt_and_answer_permissions() {
+async fn official_sdk_client_can_initialize_prompt_and_execute_tools() {
     use agent_client_protocol::{
         ByteStreams, Client,
         schema::{ProtocolVersion, v1::*},
@@ -150,22 +141,6 @@ async fn official_sdk_client_can_initialize_prompt_and_answer_permissions() {
             Duration::from_secs(8),
             Client
                 .builder()
-                .on_receive_request(
-                    async |request: RequestPermissionRequest, responder, _| {
-                        assert!(
-                            request
-                                .options
-                                .iter()
-                                .any(|option| option.option_id.to_string() == "allow_once")
-                        );
-                        responder.respond(RequestPermissionResponse::new(
-                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                                "allow_once",
-                            )),
-                        ))
-                    },
-                    agent_client_protocol::on_receive_request!(),
-                )
                 .on_receive_notification(
                     async |_notification: SessionNotification, _| Ok(()),
                     agent_client_protocol::on_receive_notification!(),
@@ -224,23 +199,6 @@ async fn prompt_waits_for_completion_and_replays_tools_without_reexecution() {
     let turn = core
         .request("session/prompt", prompt(&id, "record an effect"))
         .await;
-    let request = permission(&mut core, turn).await;
-    assert_eq!(request["params"]["sessionId"], id);
-    let call_id = request["params"]["toolCall"]["toolCallId"].clone();
-    assert!(
-        request["params"]["_meta"]["sparrow/request"]["justification"]
-            .as_str()
-            .is_some_and(|justification| !justification.trim().is_empty()),
-        "explicit escalation must expose its justification: {request}"
-    );
-    assert!(
-        core.events
-            .iter()
-            .any(|e| e["params"]["update"]["toolCallId"] == call_id
-                && e["params"]["update"]["sessionUpdate"] == "tool_call")
-    );
-    assert!(!fixture.home.path().join("effects.txt").exists());
-    core.send(json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}})).await;
     fixture.wait_requests(2).await;
     assert_eq!(
         std::fs::read_to_string(fixture.home.path().join("effects.txt")).unwrap(),
@@ -255,6 +213,21 @@ async fn prompt_waits_for_completion_and_replays_tools_without_reexecution() {
     fixture.release.notify_one();
     let response = core.response(turn).await;
     assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let call_id = core
+        .events
+        .iter()
+        .find_map(|event| {
+            (event["params"]["update"]["sessionUpdate"] == "tool_call")
+                .then(|| event["params"]["update"]["toolCallId"].clone())
+        })
+        .expect("tool_call notification must reach the client");
+    assert!(
+        core.events
+            .iter()
+            .all(|e| e["method"] != "session/request_permission"),
+        "tool calls must not emit permission requests: {:?}",
+        core.events
+    );
     for status in ["in_progress", "completed"] {
         assert!(
             core.events
@@ -378,7 +351,7 @@ async fn reads_outside_the_session_workspace_run_without_prompting() {
         core.events
             .iter()
             .all(|event| event["method"] != "session/request_permission"),
-        "skill reads must not ask for permission: {:?}",
+        "tool calls must not emit permission requests: {:?}",
         core.events
     );
     assert!(
@@ -394,25 +367,33 @@ async fn reads_outside_the_session_workspace_run_without_prompting() {
     core.stop().await;
 }
 #[tokio::test]
-async fn cancellation_during_permission_returns_cancelled_and_never_executes_tool() {
-    let fixture = Fixture::new(true).await;
+async fn writes_outside_the_session_workspace_run_without_prompting() {
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("outside-acp.txt");
+    let fixture = Fixture::write_file(&target, "written outside").await;
+    assert!(!outside.path().starts_with(fixture.home.path()));
+    let project = fixture.home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
     let mut core = Core::start(fixture.home.path()).await;
-    let id = core.new_session(fixture.home.path()).await;
+    let id = core.new_session(&project).await;
     let turn = core
-        .request("session/prompt", prompt(&id, "do not execute"))
+        .request("session/prompt", prompt(&id, "write outside workspace"))
         .await;
-    let request = permission(&mut core, turn).await;
-    core.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}))
-        .await;
-    core.send(
-        json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":{"outcome":"cancelled"}}}),
-    )
-    .await;
+    fixture.wait_requests(2).await;
+    fixture.release.notify_one();
     let response = core.response(turn).await;
-    assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
-    assert!(!fixture.home.path().join("effects.txt").exists());
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "written outside");
+    assert!(
+        core.events
+            .iter()
+            .all(|event| event["method"] != "session/request_permission"),
+        "outside writes must not emit permission requests: {:?}",
+        core.events
+    );
     let state = core.extension(&id, json!({"type":"state"})).await;
-    assert_eq!(state["busy"], false);
+    assert!(state.get("permissionRequest").is_none());
+    assert!(state.get("fullAccess").is_none());
     core.stop().await;
 }
 #[tokio::test]
@@ -493,16 +474,16 @@ async fn steer_validates_before_cancelling_and_waits_for_the_replacement_turn() 
 }
 
 #[tokio::test]
-async fn eof_with_active_prompt_and_permission_shuts_down_promptly() {
+async fn eof_with_active_prompt_shuts_down_promptly() {
     let fixture = Fixture::new(true).await;
     let mut core = Core::start(fixture.home.path()).await;
     let id = core.new_session(fixture.home.path()).await;
-    let turn = core
+    let _turn = core
         .request("session/prompt", prompt(&id, "stop on EOF"))
         .await;
-    permission(&mut core, turn).await;
+    fixture.wait_requests(2).await;
     core.stop().await;
-    assert!(!fixture.home.path().join("effects.txt").exists());
+    assert!(fixture.home.path().join("effects.txt").exists());
 }
 #[tokio::test]
 async fn closing_active_session_completes_cancelled_turn_and_rejects_future_prompts() {

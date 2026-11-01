@@ -18,7 +18,6 @@ pub struct PromptTemplate {
 pub(crate) const RESERVED_COMMANDS: &[&str] = &[
     "/compact",
     "/copy",
-    "/full-access",
     "/help",
     "/login",
     "/mcp",

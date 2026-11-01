@@ -48,7 +48,7 @@ impl Updates {
         }
         updates
     }
-    pub fn call_id(&self, raw: &str) -> String {
+    fn call_id(&self, raw: &str) -> String {
         self.calls
             .get(raw)
             .cloned()

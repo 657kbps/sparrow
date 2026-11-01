@@ -16,7 +16,6 @@ async fn incomplete_tool_responses_never_execute_without_completion() {
         wait_idle(&service).await;
         let snapshot = state(&service).await;
         assert!(snapshot.error.is_some(), "{mode}");
-        assert!(snapshot.permission_request.is_none());
         assert!(!home.path().join("created.txt").exists());
         let missing = mode.ends_with("missing-finish");
         assert_eq!(

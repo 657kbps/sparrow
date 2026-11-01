@@ -1,6 +1,4 @@
-pub(crate) mod agents;
 pub(crate) mod auth;
-pub(crate) mod collaboration;
 mod compaction;
 pub(crate) mod config;
 mod context;
@@ -18,7 +16,6 @@ mod process;
 pub(crate) mod prompts;
 pub(crate) mod provider_registry;
 pub(crate) mod registry;
-pub(crate) mod sandbox;
 mod service;
 pub(crate) mod session;
 mod settings;

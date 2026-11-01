@@ -5,40 +5,10 @@ use super::*;
 impl ToolOutput {
     pub(crate) fn failure(tool: &str, phase: &str, error: &anyhow::Error) -> Self {
         let message = crate::logging::redact(&error.to_string());
-        let (code, next) = if message.starts_with("SANDBOX_UNAVAILABLE") {
-            (
-                "sandbox_unavailable",
-                "The write sandbox could not be enforced, so the command was not run. Report the blocker, or explicitly request one-call escalation with sandbox_permissions and justification; never silently run unconfined.",
-            )
-        } else if message.starts_with("FS_SANDBOX_DENIED") {
-            (
-                "sandbox_denied",
-                "The prepared call is no longer allowed by the live write sandbox. Submit a new exact operation for approval only if still necessary; do not bypass the boundary with another tool.",
-            )
-        } else if message.starts_with("Permission confirmation timed out") {
-            (
-                "permission_timeout",
-                "The approval expired and the call was denied. Ask the user only if this operation is still necessary; do not retry unchanged in a loop.",
-            )
-        } else if message.starts_with("Permission denied")
-            || message.contains("outside the subagent")
-        {
-            (
-                "permission_denied",
-                "Respect the denial and task scope. Use an allowed alternative, or report the blocker; do not bypass the policy using another tool.",
-            )
-        } else if message.starts_with("Wait for the active operation") {
-            (
-                "agent_busy",
-                "Use wait_agent for this subagent, or explicitly request interrupt=true when interruption is intended. Do not assume the current turn finished.",
-            )
-        } else if message.starts_with("Subagent is closed")
-            || message.starts_with("Unknown id")
-            || message.starts_with("Unknown archived agent ID")
-        {
+        let (code, next) = if message.starts_with("Unknown id") {
             (
                 "invalid_handle",
-                "Inspect the session's current agents or background commands with the matching view tool. Closed agents cannot be prompted; do not guess or reuse a handle from another session.",
+                "Inspect the session's background commands with view_background. Do not guess or reuse a handle from another session.",
             )
         } else if tool == "edit"
             && (message.contains("oldText") || message == "Replacements overlap")
@@ -88,25 +58,10 @@ mod tests {
     fn feedback_preserves_errors_and_never_infers_retry_or_authority() {
         for (tool, error, expected) in [
             (
-                "bash",
-                anyhow::anyhow!("SANDBOX_UNAVAILABLE: no runner"),
-                "sandbox_unavailable",
-            ),
-            (
-                "write",
-                anyhow::anyhow!("FS_SANDBOX_DENIED: access changed"),
-                "sandbox_denied",
-            ),
-            (
                 "read",
                 anyhow::anyhow!(std::io::Error::from(std::io::ErrorKind::NotFound))
                     .context("Cannot read file"),
                 "path_not_found",
-            ),
-            (
-                "read",
-                anyhow::anyhow!("Permission denied by user"),
-                "permission_denied",
             ),
             (
                 "edit",
@@ -114,9 +69,9 @@ mod tests {
                 "edit_conflict",
             ),
             (
-                "prompt_agent",
-                anyhow::anyhow!("Wait for the active operation to finish"),
-                "agent_busy",
+                "view_background",
+                anyhow::anyhow!("Unknown id"),
+                "invalid_handle",
             ),
             (
                 "mcp",

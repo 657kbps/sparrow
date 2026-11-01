@@ -258,7 +258,6 @@ impl App {
             && self.state.error.is_none()
             && self.login.is_none()
             && !self.queue.paused
-            && self.state.permission_request.is_none()
             && self
                 .queue
                 .resume_at

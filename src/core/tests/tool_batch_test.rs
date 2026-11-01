@@ -23,7 +23,7 @@ async fn release_jobs(root: &Path) {
 }
 
 #[tokio::test]
-async fn malformed_call_ids_abort_the_batch_before_approval_or_side_effects() {
+async fn malformed_call_ids_abort_the_batch_before_side_effects() {
     for mode in ["batch-duplicate-id", "batch-empty-id"] {
         let (home, service, mock, server) = fixture(mode, json!({"*":"allow"})).await;
         service
@@ -33,7 +33,6 @@ async fn malformed_call_ids_abort_the_batch_before_approval_or_side_effects() {
         wait_idle(&service).await;
         let snapshot = state(&service).await;
         assert!(snapshot.error.as_deref().unwrap().contains("ID"));
-        assert!(snapshot.permission_request.is_none());
         assert!(!home.path().join("first.txt").exists());
         assert!(!home.path().join("second.txt").exists());
         assert_eq!(mock.count.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -215,74 +214,7 @@ async fn batches_larger_than_the_limit_bound_execution_and_remain_cancellable() 
 
 #[cfg(unix)]
 #[tokio::test]
-async fn outside_write_target_is_rechecked_after_approval_waits() {
-    // OS temp is a writable sandbox root, so use test-owned directories outside
-    // both the session workspace and the temp tree as escape targets.
-    let outside = tempfile::Builder::new()
-        .prefix("sparrow-sandbox-escape-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
-    let replacement = tempfile::Builder::new()
-        .prefix("sparrow-sandbox-replacement-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
-    let (home, service, _, server) = fixture("batch-stale-target", json!({"*":"allow"})).await;
-    // Start outside the workspace so the write itself needs one-call approval.
-    std::os::unix::fs::symlink(outside.path(), home.path().join("link")).unwrap();
-    service
-        .call("agent.prompt", json!({"text":"change an approved target"}))
-        .await
-        .unwrap();
-    let pending = wait_permission(&service).await;
-    assert_eq!(pending.tool, "write");
-    tokio::fs::rename(home.path().join("link"), home.path().join("old-link"))
-        .await
-        .unwrap();
-    std::os::unix::fs::symlink(replacement.path(), home.path().join("link")).unwrap();
-    service
-        .call(
-            "permission.respond",
-            json!({"id":pending.id,"decision":"allow_once"}),
-        )
-        .await
-        .unwrap();
-    // The original approval named a different outside target, so the retarget
-    // must be approved again instead of silently reusing the first grant.
-    let renewed = wait_permission(&service).await;
-    assert_eq!(renewed.tool, "write");
-    assert_ne!(renewed.id, pending.id);
-    service
-        .call(
-            "permission.respond",
-            json!({"id":renewed.id,"decision":"deny"}),
-        )
-        .await
-        .unwrap();
-    wait_idle(&service).await;
-    assert!(!outside.path().join("new.txt").exists());
-    assert!(!replacement.path().join("new.txt").exists());
-    let snapshot = state(&service).await;
-    assert_eq!(snapshot.error, None);
-    let tool = snapshot
-        .items
-        .iter()
-        .find(|item| item.tool_name.as_deref() == Some("write"))
-        .unwrap();
-    assert_eq!(tool.status.as_deref(), Some("error"));
-    assert!(
-        tool.output
-            .as_deref()
-            .unwrap()
-            .contains("Permission denied")
-    );
-    service.close().await.unwrap();
-    server.abort();
-    let _ = server.await;
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn permissions_are_rechecked_after_waiting_for_the_file_lock() {
+async fn write_target_changes_are_rejected_after_waiting_for_the_file_lock() {
     let outside = tempfile::tempdir().unwrap();
     let (home, service, _, server) = fixture(
         "batch-file-queue",

@@ -15,18 +15,7 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && request_exit(app, key);
     }
-    // Full Access is a session-wide switch and stays available while generating,
-    // while a permission popup owns the input, and while the queue is open.
-    if matches!(app.screen, Screen::Conversation)
-        && key.modifiers == KeyModifiers::CONTROL
-        && key.code == KeyCode::Char('y')
-    {
-        if key.kind == KeyEventKind::Press {
-            app.send(commands, Command::ToggleFullAccess);
-        }
-        return false;
-    }
-    // Queue navigation takes precedence over history, submission and permission keys.
+    // Queue navigation takes precedence over history and submission.
     if matches!(app.screen, Screen::Conversation) {
         if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
             app.toggle_queue(commands);
@@ -66,7 +55,7 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
             return false;
         }
     }
-    // Legacy queue controls also work while a tool is waiting for permission.
+    // Legacy queue controls remain available during generation.
     if matches!(app.screen, Screen::Conversation)
         && key.modifiers == KeyModifiers::CONTROL
         && matches!(key.code, KeyCode::Up | KeyCode::Down)
@@ -76,27 +65,6 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
             KeyCode::Up => app.send_first_queued(commands, true),
             _ => unreachable!(),
         }
-        return false;
-    }
-    if app.state.permission_request.is_some() {
-        if key.kind == KeyEventKind::Repeat && app.permission.reason.is_none() {
-            return false;
-        }
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('c') => {
-                    app.send(commands, Command::Cancel);
-                    return false;
-                }
-                KeyCode::Char('d') => return request_exit(app, key),
-                KeyCode::Char('v') if app.permission.reason.is_some() => {
-                    app.request_clipboard_paste();
-                    return false;
-                }
-                _ => {}
-            }
-        }
-        super::permission::handle(app, key, commands);
         return false;
     }
     if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -338,7 +306,6 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
                 | SlashAction::Help
                 | SlashAction::Rewind
                 | SlashAction::Login
-                | SlashAction::FullAccess
         )
     ) && !app.input_pending()
     {
@@ -359,7 +326,6 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
                 app.show_help();
                 true
             }
-            Some(SlashAction::FullAccess) => app.send(commands, Command::ToggleFullAccess),
             Some(SlashAction::Rewind) => super::rewind::open(app),
             _ => list_sessions(app, commands),
         };

@@ -120,7 +120,6 @@ async fn discovered_schema_tools_run_without_approval_persist_and_fall_back_afte
         })
         .await
         .unwrap();
-        assert!(state(&service).await.permission_request.is_none());
         if action == "disable" {
             service
                 .call("mcp.setEnabled", json!({"server":"server","enabled":false}))
@@ -134,7 +133,6 @@ async fn discovered_schema_tools_run_without_approval_persist_and_fall_back_afte
             "{:?}",
             state(&service).await.error
         );
-        assert!(state(&service).await.permission_request.is_none());
         assert_eq!(calls.lock().await.len(), 1);
         {
             let captured = requests.lock().await;

@@ -41,12 +41,6 @@ impl Service {
             "session.delete" => Operation::DeleteSession(string("id")),
             "model.cycle" => Operation::CycleModel,
             "thinking.cycle" => Operation::CycleThinking,
-            "sandbox.toggleFullAccess" => Operation::ToggleFullAccess,
-            "permission.respond" => Operation::RespondPermission {
-                id: string("id"),
-                decision: serde_json::from_value(params["decision"].clone())?,
-                reason: params["reason"].as_str().map(str::to_owned),
-            },
             "mcp.setEnabled" => Operation::SetMcpEnabled {
                 server: string("server"),
                 enabled: params["enabled"].as_bool().unwrap(),

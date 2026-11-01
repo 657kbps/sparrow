@@ -1,12 +1,8 @@
 //! ACP v1 is an external adapter; the engine and TUI retain domain types.
 mod config;
-mod permissions;
 mod updates;
 
-use crate::{
-    core::{Event, Operation, Service, auth, mcp, session::Store},
-    protocol::PermissionDecision,
-};
+use crate::core::{Event, Operation, Service, auth, mcp, session::Store};
 use agent_client_protocol::{
     Agent, ByteStreams, Client, ConnectionTo, Error,
     schema::{ProtocolVersion, v1::*},
@@ -37,7 +33,6 @@ struct Session {
     turn: Mutex<()>,
     closed: AtomicBool,
     config: Arc<config::ConfigUpdates>,
-    background_permissions: Arc<permissions::BackgroundPermissions>,
 }
 struct Server {
     home: PathBuf,
@@ -231,7 +226,6 @@ impl Server {
                 turn: Mutex::new(()),
                 closed: AtomicBool::new(false),
                 config: Arc::new(config::ConfigUpdates::default()),
-                background_permissions: Arc::new(permissions::BackgroundPermissions::default()),
             });
             self.sessions.lock().await.insert(id, session.clone());
             Ok(session)
@@ -248,7 +242,6 @@ impl Server {
     }
     async fn metadata(&self, session: &Session, cx: &ConnectionTo<Client>) -> AcpResult<()> {
         let state = session.service.state().await.map_err(domain_error)?;
-        self.background_permissions(session, &state.session_id, cx)?;
         let mut meta = Meta::new();
         meta.insert("sparrow/state".into(), json!({"cwd":state.cwd,"modelName":state.model_name,"thinkingLevel":state.thinking_level,"busy":state.busy,"cacheHitRate":state.cache_hit_rate}));
         notify(
@@ -343,7 +336,6 @@ impl Server {
             .execute(operation)
             .await
             .map_err(domain_error)?;
-        let permissions_done = CancellationToken::new();
         let result = async {
             self.metadata(session, &cx).await?;
             loop {
@@ -353,22 +345,18 @@ impl Server {
                     event = events.recv() => event.map_err(|error| Error::new(-32000, format!("Session event stream lost synchronization: {error}")))?,
                 };
                 for update in updates.event(&event) { notify(&cx, &id, update)?; }
-                match event {
-                    Event::Permission { call_id, request } if request.agent_id.is_none() => {
-                        permissions::request_permission(session.service.clone(), &id,
-                            updates.call_id(&call_id), request, permissions_done.clone(), &cx)?;
+                if let Event::Finished { cancelled, error } = event {
+                    self.metadata(session, &cx).await?;
+                    if cancelled {
+                        return Ok(PromptResponse::new(StopReason::Cancelled));
                     }
-                    Event::Finished { cancelled, error } => {
-                        self.metadata(session, &cx).await?;
-                        if cancelled { return Ok(PromptResponse::new(StopReason::Cancelled)); }
-                        if let Some(error) = error { return Err(Error::new(-32000, error)); }
-                        return Ok(PromptResponse::new(StopReason::EndTurn));
+                    if let Some(error) = error {
+                        return Err(Error::new(-32000, error));
                     }
-                    _ => {}
+                    return Ok(PromptResponse::new(StopReason::EndTurn));
                 }
             }
         }.await;
-        permissions_done.cancel();
         if result.is_err() {
             let _ = session.service.cancel_prompt().await;
         }
@@ -495,7 +483,6 @@ impl Server {
                 let session = self.session(&request.session_id).await?;
                 session.closed.store(true, Ordering::Release);
                 session.config.close();
-                session.background_permissions.close();
                 session.service.close().await.map_err(domain_error)?;
                 let _turn = session.turn.lock().await;
                 self.sessions
@@ -627,10 +614,7 @@ impl Server {
                 &result,
             )?)));
         }
-        let _turn = if matches!(
-            request.action,
-            ExtensionAction::CloseAgent { .. } | ExtensionAction::StopBackground { .. }
-        ) {
+        let _turn = if matches!(request.action, ExtensionAction::StopBackground { .. }) {
             None
         } else {
             Some(
@@ -648,7 +632,6 @@ impl Server {
             ExtensionAction::Reload => Operation::Reload,
             ExtensionAction::Compact => Operation::Compact,
             ExtensionAction::Rewind { index } => Operation::Rewind { index },
-            ExtensionAction::CloseAgent { id } => Operation::CloseAgent(id),
             ExtensionAction::StopBackground { id } => Operation::StopBackground(id),
             ExtensionAction::CycleModel => Operation::CycleModel,
             ExtensionAction::CycleThinking => Operation::CycleThinking,
@@ -714,7 +697,6 @@ enum ExtensionAction {
     Rewind { index: usize },
     CycleModel,
     CycleThinking,
-    CloseAgent { id: String },
     StopBackground { id: String },
     Steer { text: String },
     SetMcpEnabled { server: String, enabled: bool },

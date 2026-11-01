@@ -381,18 +381,12 @@ fn full_command_channel_keeps_the_queued_message_and_sessions_clear_the_queue() 
 }
 
 #[test]
-fn queue_list_replaces_history_navigation_and_can_steer_during_permission_waits() {
+fn queue_list_replaces_history_navigation_and_can_steer_during_generation() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();
     app.state.busy = true;
     queue(&mut app, &tx, "skip this tool");
     app.editor.insert_str("draft");
-    app.state.permission_request = Some(
-        serde_json::from_value(serde_json::json!({
-            "id": "permission", "tool": "bash", "input": "pwd"
-        }))
-        .unwrap(),
-    );
     open(&mut app, &tx);
     press(&mut app, &tx, KeyCode::Up, KeyModifiers::NONE);
     assert_eq!(app.editor.expanded_text(), "draft");

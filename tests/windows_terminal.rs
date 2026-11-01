@@ -206,6 +206,7 @@ fn create_isolated_environment(home: &Path, osc: bool) -> Vec<u16> {
             && !k.eq_ignore_ascii_case("TERM")
             && !k.eq_ignore_ascii_case("COLORTERM")
             && !k.eq_ignore_ascii_case("TMUX")
+            && !k.eq_ignore_ascii_case("NO_COLOR")
     });
 
     vars.insert(

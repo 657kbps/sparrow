@@ -127,7 +127,6 @@ impl Menu {
 pub(super) fn open(app: &mut App) -> bool {
     if !matches!(app.screen, Screen::Conversation)
         || app.input_pending()
-        || app.state.permission_request.is_some()
         || app.worktree_creation().is_some()
         || app.viewed_task.is_some()
         || app.queue.expanded
@@ -202,9 +201,7 @@ fn select(app: &mut App, commands: &mpsc::Sender<Command>) {
 }
 
 fn visible(app: &App) -> bool {
-    matches!(app.screen, Screen::Conversation)
-        && app.state.permission_request.is_none()
-        && !app.input_pending()
+    matches!(app.screen, Screen::Conversation) && !app.input_pending()
 }
 
 /// Bottom-anchored inside the region, with the same ten-entry height cap as

@@ -1,7 +1,6 @@
 {
   "defaultModel": "deepseek/deepseek-flash/off",
   "auxiliaryModel": null,
-  "defaultSubagentModel": null,
   "enabledModels": [],
   "defaultThinkingLevels": {
     "deepseek/deepseek-flash": "max"
@@ -18,6 +17,5 @@
     "enabled": true,
     "autoCompactTokenLimit": null,
     "summaryMaxTokens": 8192
-  },
-  "permissionTimeoutMs": 180000
+  }
 }

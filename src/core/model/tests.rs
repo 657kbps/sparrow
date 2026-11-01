@@ -628,63 +628,44 @@ async fn system_prompt_environment_survives_instruction_updates_and_projection()
 }
 
 #[tokio::test]
-async fn system_prompt_and_projection_include_subagent_delegation_guidelines() {
+async fn system_prompt_and_projection_include_workspace_and_tool_guidance() {
     let home = configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();
     let selection = models.default_selection(&config).unwrap();
     let provider = &models.providers[&selection.provider];
     let session = Session::new(home.path(), &selection, "Custom base instructions".into());
-
     let prompt = system_prompt(&session, 0);
-    assert!(prompt.contains("## Subagent delegation guidelines"));
-    assert!(
-        prompt
-            .contains("least privilege: explicitly specify tools, writable_paths, and mcp_servers")
-    );
-    assert!(prompt.contains("writable_paths restricts only built-in write/edit and does not sandbox shell or MCP side effects"));
-    assert!(prompt.contains("Verify prerequisites before spawning"));
-    assert!(prompt.contains("Child agents do not inherit conversation history"));
-    assert!(prompt.contains("Give a self-contained task: purpose, relevant context and inputs"));
-    assert!(prompt.contains("who runs validation"));
-    assert!(prompt.contains("Assign disjoint ownership"));
-    assert!(prompt.contains("do not edit the same files concurrently"));
-    for requirement in [
-        "Default to doing the work yourself",
-        "never use subagents when prohibited by the user",
-        "independent code review",
-        "independent research",
-        "parallel execution of genuinely independent tasks",
-        "parallelism is not a prerequisite",
-        "Do not assume the subagent is as capable as you",
-        "handoff, repeated exploration, validation, integration, and likely rework",
-        "Judge semantic impact, risk, and uncertainty, not file or line counts alone",
-        "codebase exploration",
-        "Permit zero findings",
-        "Small changes do not need routine subagent review unless explicitly requested",
-        "Keep the main work with the parent; do not offload the whole task or duplicate work",
-    ] {
-        assert!(
-            prompt.contains(requirement),
-            "Missing guideline: {requirement}"
-        );
-    }
-    assert!(!prompt.contains("Prefer parallel read-only exploration, review, and test triage"));
-    assert!(prompt.contains(
-        "The parent owns synthesis, integration, conflict resolution, and final validation"
-    ));
-    assert!(prompt.contains("concise, evidence-backed reports"));
-    assert!(prompt.contains("use wait_agent or wait_background when results are needed"));
-
+    assert!(prompt.contains(&session.cwd));
+    assert!(prompt.contains("Use read to inspect files"));
+    assert!(prompt.contains(environment::prompt()));
+    assert!(prompt.contains("Custom base instructions"));
     let req = projection(&session, &selection, provider, 8192);
-    let first_input = req.inputs.first().expect("Instructions input present");
-    match first_input {
-        Input::Instructions { text, .. } => {
-            assert!(text.contains("## Subagent delegation guidelines"));
-            assert!(text.contains("least privilege"));
-            assert!(text.contains("Default to doing the work yourself"));
-            assert!(text.contains("independent code review"));
-            assert!(text.contains("Custom base instructions"));
-        }
-        other => panic!("Expected Input::Instructions, got: {other:?}"),
-    }
+    assert!(
+        matches!(req.inputs.first(), Some(Input::Instructions { text, .. }) if text == &prompt)
+    );
+}
+
+#[tokio::test]
+async fn ignored_legacy_context_changes_leave_projection_unchanged() {
+    let home = configured_home();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, "rules".into());
+    session
+        .messages
+        .push(Message::user("ordinary history".into()));
+    let before = projection(&session, &selection, provider, 8192);
+    session.context_changes.push(
+        serde_json::from_value(json!({
+            "at":1, "collaboration":{"payload":"retired context"}
+        }))
+        .unwrap(),
+    );
+    let after = projection(&session, &selection, provider, 8192);
+    assert_eq!(
+        serde_json::to_value(&after.inputs).unwrap(),
+        serde_json::to_value(&before.inputs).unwrap()
+    );
+    assert_eq!(after.cache_key, before.cache_key);
 }

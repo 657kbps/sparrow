@@ -63,7 +63,7 @@ fn native_bytes(state: &ProviderState) -> Option<u64> {
 
 pub(super) fn input_bytes(input: &Input, origin: &super::super::compaction::Source) -> Option<u64> {
     let bytes = match input {
-        Input::Instructions { text, .. } | Input::RuntimeNotice { text } => text.len() as u64,
+        Input::Instructions { text, .. } => text.len() as u64,
         Input::User(parts) => parts.iter().fold(0u64, |bytes, part| {
             bytes.saturating_add(match part {
                 Content::Text(text) => text.len() as u64,

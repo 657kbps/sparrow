@@ -21,13 +21,13 @@ sparrow --acp
 ```
 
 - `src/core/operation.rs` 定义类型化操作和输入检查，核心不再按 RPC 方法字符串分发。
-- `src/core/events.rs` 定义模型内容增量、完整消息、权限请求和轮次完成事件。它不依赖 ACP 类型。
+- `src/core/events.rs` 定义模型内容增量、完整消息、工具调用和轮次完成事件。它不依赖 ACP 类型。
 - `src/protocol/mod.rs` 保留 Sparrow 内部状态与 TUI 类型，不是 ACP wire schema。
-- `src/acp/` 负责会话路由、协议语义、权限反向请求和消息转换。
+- `src/acp/` 负责会话路由、协议语义和消息转换。
 - `src/runtime/worker.rs` 保留 TUI 的进程内通信，不经过 stdio 或 JSON 编解码。
 - `src/core/test_support.rs` 仅在单元测试中编译，保留旧测试夹具的操作名称；它不是旧 RPC 服务或生产接口。
 
-每个 ACP 活动会话有独立的 Service、工作目录、模型选择、MCP 管理器和权限状态。不同会话可并行运行；同一会话同时只接受一个轮次。客户端必须使用响应中的 `sessionId` 路由后续操作。
+每个 ACP 活动会话有独立的 Service、工作目录、模型选择和 MCP 管理器。不同会话可并行运行；同一会话同时只接受一个轮次。客户端必须使用响应中的 `sessionId` 路由后续操作。
 
 ## 标准方法与能力
 
@@ -90,7 +90,7 @@ MCP 支持客户端提供的 stdio 和 Streamable HTTP 连接，不支持旧 SSE
 {"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"<session-id>","prompt":[{"type":"text","text":"解释这个项目"}]}}
 ```
 
-Sparrow 在轮次中发送 `session/update`，越界文件写入或显式 Shell 提权时向客户端调用 `session/request_permission`。读取不触发审批。客户端必须对权限请求的 ID 返回响应；可选项为 `allow_once`、`allow_session`、`deny`。`allow_once` 仅批准该次操作；`allow_session` 为当前会话开启 **Full Access**（包括该会话的子代理），不再保存规则级许可，也不修改配置。新建/恢复会话会重置为写沙箱。请求元数据仅包含工具、完整输入、可选的理由和子代理来源，不再包含命中的规则或命令片段。详见 [写沙箱与审批](sandbox.md)。
+Sparrow 在轮次中通过 `session/update` 发送流式内容、工具调用和状态更新。文件操作与 Shell 命令使用 Sparrow 进程的系统权限执行。
 
 轮次结束时才响应请求 3：
 
@@ -104,7 +104,7 @@ Sparrow 在轮次中发送 `session/update`，越界文件写入或显式 Shell 
 {"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"<session-id>"}}
 ```
 
-客户端同时应把待处理权限请求回应为 `{"outcome":{"outcome":"cancelled"}}`。取消确认是原 `session/prompt` 的 `stopReason: "cancelled"`，不是一个取消方法响应。
+取消确认是原 `session/prompt` 的 `stopReason: "cancelled"`，不是一个取消方法响应。
 
 ## Sparrow 扩展
 
@@ -116,8 +116,7 @@ Sparrow 在轮次中发送 `session/update`，越界文件写入或显式 Shell 
 
 | `action.type` | 额外字段 | 响应 |
 | --- | --- | --- |
-| `state` | 无 | 当前 Sparrow 状态快照，含 `backgroundTasks`（包含运行中任务与已关闭的子代理快照）；轮次进行中也可读取 |
-| `close_agent` | `id` | 关闭子代理，等待清理并释放 slot，在注册表中保留为 closed 快照；轮次进行中也可使用，类型安全 |
+| `state` | 无 | 当前 Sparrow 状态快照，含后台 shell 命令列表 `backgroundTasks`；轮次进行中也可读取 |
 | `stop_background` | `id` | 终止后台 shell 任务的进程组并从任务列表中完全移除；轮次进行中也可使用，类型安全 |
 | `steer` | `text` | 先取消旧轮次，再执行新轮次，完成后返回停止原因 |
 | `compact` | 无 | 手动压缩；完成后返回停止原因 |
@@ -128,44 +127,19 @@ Sparrow 在轮次中发送 `session/update`，越界文件写入或显式 Shell 
 | `set_mcp_enabled` | `server`, `enabled` | 更新后的状态 |
 | `discover_mcp` | `server` | 启动发现后的状态 |
 
-除 `state`、`steer`、`close_agent`、`stop_background` 外，这些操作要求会话没有活动轮次。`steer` 在取消旧轮次之前检查输入。回退改变 Sparrow 的历史，不存在对应的标准 ACP 历史删除通知；实现回退扩展的客户端应根据响应中的状态重建本地历史显示。
+除 `state`、`steer`、`stop_background` 外，这些操作要求会话没有活动轮次。`steer` 在取消旧轮次之前检查输入。回退改变 Sparrow 的历史，不存在对应的标准 ACP 历史删除通知；实现回退扩展的客户端应根据响应中的状态重建本地历史显示。
 
-`session_info_update._meta["sparrow/state"]` 附带模型名称、推理等级、工作目录、busy 和缓存命中率。权限请求的 `_meta["sparrow/request"]` 包含 Sparrow 的规则和权限范围说明。客户端拒绝权限时，可以在权限响应的 `_meta["sparrow/reason"]` 提供 1–4000 个 UTF-16 单元的理由；该扩展不是授权依据。
+`session_info_update._meta["sparrow/state"]` 附带模型名称、推理等级、工作目录、busy 和缓存命中率。
 
-## 子代理与后台任务
+## 后台 shell 命令
 
-`agent_collab` 为绑定任务的子代理提供持久化简报/看板、任务依赖、决策历史和定向消息。`state` 扩展的可选 `collaboration` 字段返回看板摘要；普通未启用协作的会话不增加该字段。`wait_agent.collaboration_since` 可选择在重要协作消息到达时提前返回，而不宣称执行完成。用户停止会同时撤销绑定任务（包括可能被消息唤醒的空闲执行者），冷恢复不自动重启。详细工具、权限和恢复协议见 [Subagent collaboration](subagent-collaboration.md)。
+模型通过 `bash`（Unix）或 `pwsh`（Windows）的 `background: true` 启动后台命令，立即获取标准 UUID 格式的 `id`。状态扩展的 `backgroundTasks` 提供命令 ID、种类、状态、描述与输出，供客户端展示。每会话最多同时运行 64 个后台命令。
 
-Sparrow 将长时间运行的工作严格划分为两个公开工具组，不存在通用任务工具或工具别名：
-- **子代理工具组**：`spawn_agent`、`prompt_agent`、`wait_agent`、`view_agent`、`close_agent`。
-- **后台命令工具组**：`bash`（带 `background: true`）、`wait_background`、`view_background`、`stop_background`。
+- `wait_background` 接收 `id` 或 `ids`（最多 64 个，不可同时指定），默认 `timeout_ms: 10000`、`mode: "any"`，支持 `mode: "all"`。`until_done: true` 无截止时间等待。响应包含 `backgrounds` 和 `timed_out`。超时或取消等待不会停止命令；等待期间每秒刷新状态 revision。
+- `view_background` 即时读取状态，不接受等待参数。默认摘要列表返回 `backgrounds`，每页最多 64 项，使用顶层 `offset`、`total_count`、`next_offset` 翻页。`limit` 只控制输出页。对单个 `id` 使用 `view: "output"`，通过 Unicode 字符 `offset`、`limit` 和 `page.next_offset` 分页读取保留输出（通常最多 500 行/16 KiB）。截断时 `full_output_path` 指向私有完整日志，可用 `read` 读取。
+- `stop_background` 接收单个 `id`，停止命令进程组、等待清理并从列表移除。客户端可在轮次进行中调用 `_sparrow/session` 的同名操作；未知 ID 返回错误。
 
-两类任务的 ID **绝不互通**，传错工具类型将直接报错。两组工具统一在参数中使用 `id` / `ids` 字段名，ID 为标准 UUID 字符串（无前缀）。内部共享的任务注册表与状态中的 `backgroundTasks` 仅为保留 TUI 与状态快照的底层实现细节，不是外部统一的概念或接口。
-
-模型可使用 `spawn_agent`、`prompt_agent` 管理独立子代理。子代理继承工作目录、指令、技能与权限，不继承主会话聊天记录；共享工作区文件，不能继续创建子代理或通过 `/worktree` 切换工作区。`spawn_agent` 立即返回子代理的 `id`。
-
-`defaultSubagentModel` 与 `auxiliaryModel` 使用相同的语法和解析/归一化规则：`provider/model` 或 `provider/model/thinkingLevel`，当模型 ID 包含斜杠时使用 `provider/<namespace/model>[/thinkingLevel]` 语法；提供方名称包含斜杠时同样用尖括号包裹，例如 `<provider/name>/<namespace/model>/high`。这些配置引用不解码 `%` 转义序列，ACP 模型选项值的百分号编码规则保持不变。末尾填写的 `thinkingLevel` 为规范等级（如 `high`，内置规范等级包括 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`），而非显示标签；`auxiliaryModel` 与配置的 `defaultModel` 同样支持此格式。不接受裸模型 ID。对默认/general 子代理，省略推理等级后缀时使用 `off`，独立于父会话的推理等级和模型默认值；整个设置未配置、为 `null`、空字符串或纯空白时，则继承当前主会话的模型/推理选择。启动或重载时，已失效的配置模型会被禁用并恢复继承，不支持的推理等级归一化为 `off`；语法格式错误会导致配置加载/重载报错。
-
-后缀推理等级（以及省略后缀时的 `off` 默认值）仅适用于默认/general 子代理，即未指定 `agent_type`，或指定 `general` 且没有匹配的自定义 profile。自定义 profile 显式指定的 `model` 优先；未指定模型的 profile 使用 `defaultSubagentModel`，但保留自身的推理/继承规则，不使用该后缀：显式 `thinking` 使用规范推理等级且必须受目标模型支持，省略时继承父会话的等级（若支持），否则使用目标模型的默认值。名为 `general` 的自定义 profile 也遵循这些规则。Profile 的模型语法支持精确的 `provider/model-id`（带斜杠的模型 ID 使用 `provider/<namespace/model>`，带斜杠的提供方名称使用 `<provider/name>/model`）或唯一匹配的裸模型 ID；未知或有歧义的 profile 模型仍报错。
-
-### 等待与即时查看
-
-两类工具分别提供专用的等待和即时查看工具，互不混用：
-
-- **子代理工具**：
-  - `wait_agent`：被动等待子代理。接收 `ids`（最多 6 个 subagent ID，必填且非空）。默认 `until_done: true`，无截止时间等待本轮完整结束（包括工具、最终回复和收尾），中途文本/思考/进度不会结束等待。默认 `mode: "any"`（支持 `"any"` 与 `"all"`）。显式设置 `until_done: false` 才使用 `timeout_ms`（默认 10000，最长 24 小时），否则忽略该超时参数。响应包含 `agents` 数组和 `timed_out` 布尔值（仅 wait 工具返回 `timed_out`）；超时返回的运行中输出是草稿，不代表完成。等待超时不会取消子代理。等待已关闭的 agent 会立即返回终态 `closed`。
-  - `view_agent`：**仅限即时读取**（不支持 `wait_ms`、`until_done`、`mode` 等等待参数）。传入 `{}`（或可选 `id` / `ids`，默认 `view: "summary"`）时以摘要方式列出当前会话注册表中的子代理（返回 `agents` 数组，包含运行中、已完成、失败、被中断及已关闭的子代理）。摘要列表单次最多返回 64 项，提供顶层 `offset`（基于 0 的条目索引）、`total_count`（完整条目总数）与 `next_offset`（下一页条目偏移，末尾为 null）；传入相同选择与 `offset=next_offset` 翻页。`limit` 仅控制内容页，不控制摘要返回数量。列表为实时快照，增删条目时偏移不保证稳定；已关闭 agent 仍保留且不占活跃 slot。查询单个 `id` 时，支持 `view: "reply" | "transcript"`，配合 `offset` 与 `limit`（Unicode 字符偏移与限制，默认/最大 4096 字符，遵循 `page.next_offset`）分页查阅 Markdown 回复或完整会话 transcript。
-  - `close_agent` 工具：接收 `{"id": "…"}` 或 `{"ids": ["…", "…"]}`（1–64 个不重复 UUID，二选一），停止子代理并等待清理，释放 slot。所有 ID 预先验证；`id` 返回单个快照，`ids` 按输入顺序返回 `agents` 数组，逐项报告清理错误且继续处理其余 agent。TUI 中多个 ID 使用 `[id1, id2]` 显示。`sparrow/session` 的同名扩展操作仍接收单个 `id`。核心父会话在活跃注册表中保留轻量 `ClosedAgent` 快照（无后台 `Service`），状态标记为 `closed`（UI/列表中显示为 `Closed`）。已关闭子代理不占 slot，其 transcript 为只读，可通过 `view_agent` 查阅；父会话恢复后也可通过 `view_agent` 读取归档。`prompt_agent` 无法重启已关闭的子代理。
-- **后台命令工具**：
-  - `wait_background`：被动等待后台 shell 命令。接收 `id` 或 `ids`（最多 64 个，二者不可同时传入）。默认 `timeout_ms: 10000`，默认 `mode: "any"`（支持 `"any"` 与 `"all"`）。`until_done: true` 表示无截止时间等待。响应包含 `backgrounds` 数组和 `timed_out` 布尔值。等待超时不会取消后台命令。
-  - `view_background`：**仅限即时读取**（不支持 `wait_ms`、`until_done`、`mode` 等等待参数）。传入 `{}`（或可选 `id` / `ids`，默认 `view: "summary"`）时以摘要方式列出当前会话注册表中的后台命令（返回 `backgrounds` 数组；单次最多返回 64 项，提供顶层条目 `offset`、`total_count` 与 `next_offset`，同样带 `offset=next_offset` 翻页，`limit` 不控制摘要条目数；列表为实时状态，增删命令时偏移不稳定）。查询单个 `id` 时，`view: "output"` 配合 `offset` 与 `limit`（Unicode 字符偏移与限制，遵循 `page.next_offset`）分页读取保留的 bash 输出（通常最多 500 行/16 KiB）。若输出被截断，`full_output_path` 指向私有完整日志文件。
-  - `stop_background`：`{"id": "…"}` 终止后台 shell 命令的进程组并等待清理，并从任务列表中完全移除。
-
-需要结果时优先使用 `wait_agent` 或 `wait_background` 单次等待，避免反复短轮询。取消等待不会取消底层任务。等待期间每秒刷新状态 revision（不是向模型流式发送中间 tool result），`backgroundTasks[].progress` 可供客户端展示阶段与计数。普通未绑定任务的 agent 在完成/失败/被中断后可用 `prompt_agent` 在同一历史中开始下一轮；`interrupt: true` 等待当前轮取消后追加纠正，不回滚文件。绑定协作任务的执行者遵循任务状态：提交后只允许显式只读澄清，已撤销的 attempt 必须关闭、重开任务并重新启动。详见 [后台任务语义](background-tasks.md)。
-
-主轮次结束不会停止后台任务；`session/cancel` 中止轮次时会中断该会话中所有正在运行的**子代理**（不限定为该轮创建），普通未绑定任务的空闲会话保留供后续输入；绑定任务的 attempt 即使空闲也会被撤销并清理其后台命令，避免被协作消息复活。父会话后台 shell 命令仍继续运行。`state` 扩展的 `backgroundTasks` 包含任务 ID、种类、状态、描述与输出，用于 TUI 和客户端状态显示。客户端可在轮次进行中通过类型安全的扩展操作清理任务：`close_agent`（关闭子代理，释放 slot，保留 `ClosedAgent` 快照）或 `stop_background`（终止 shell 进程组并从列表中移除）；也可以通过 `session/close` 清理全部任务。父会话替换、重载、回退、切换工作区和进程退出会清空活跃会话注册表（包括保留的快照）并停止全部运行中的后台任务；旧 ID 不能在重启后恢复运行，但恢复父会话后仍可通过 `view_agent` 从 session store 归档中读取子代理历史与导出产物。
-
-子代理的权限反向请求使用会话生命周期订阅，**主轮次结束后仍可能收到 `session/request_permission`**。`_meta["sparrow/request"].agentId` 标明来源，工具请求 ID 带子代理命名空间，避免与主轮次冲突。子代理的权限请求被取消时只拒绝该请求，不取消主轮次。子代理内容不混入主会话的文本流；结果通过管理工具或状态快照显式读取。
+前台轮次完成、`steer` 和 `session/cancel` 均保留后台 shell 命令。需要结果时使用 `wait_background`，避免反复短轮询。`session/close`、会话替换、重载、回退、切换工作区与进程退出会停止运行中的后台命令并清空活跃注册表。旧 ID 仅属于该活跃会话，恢复后不能重新连接或自动启动命令。详见 [后台任务语义](background-tasks.md)。
 
 ## 事件与退出
 
@@ -178,7 +152,7 @@ Sparrow 将长时间运行的工作严格划分为两个公开工具组，不存
 
 ## 验证
 
-`tests/acp.rs` 覆盖官方 Rust SDK 客户端互通（含配置选项）、权限反向请求、轮次完成时机、取消、并行会话、steer、断连与历史重放。`tests/acp_config.rs` 模拟客户端从标准字段读取模型列表，覆盖严格选择、会话隔离、重启恢复、重载/循环通知、轮次中切换以及空闲时后台目录更新。`tests/cli.rs` 覆盖协商、命令行、指定工作目录、会话目录与删除、MCP stdio 输出隔离。`tests/persistence.rs` 保留强制退出后不重复执行已完成工具的回归检查。
+`tests/acp.rs` 覆盖官方 Rust SDK 客户端互通（含配置选项）、工具调用更新、轮次完成时机、取消、并行会话、steer、断连与历史重放。`tests/acp_config.rs` 模拟客户端从标准字段读取模型列表，覆盖严格选择、会话隔离、重启恢复、重载/循环通知、轮次中切换以及空闲时后台目录更新。`tests/cli.rs` 覆盖协商、命令行、指定工作目录、会话目录与删除、MCP stdio 输出隔离。`tests/persistence.rs` 保留强制退出后不重复执行已完成工具的回归检查。
 
 参考：
 
@@ -187,5 +161,5 @@ Sparrow 将长时间运行的工作严格划分为两个公开工具组，不存
 - [会话设置](https://agentclientprotocol.com/protocol/session-setup)
 - [会话配置选项](https://agentclientprotocol.com/protocol/session-config-options)
 - [提问轮次](https://agentclientprotocol.com/protocol/prompt-turn)
-- [工具与权限](https://agentclientprotocol.com/protocol/tool-calls)
+- [工具调用](https://agentclientprotocol.com/protocol/tool-calls)
 - [官方 Rust SDK](https://github.com/agentclientprotocol/rust-sdk)

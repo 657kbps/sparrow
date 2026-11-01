@@ -70,14 +70,6 @@ fn project_with_source(
     for input in &request.inputs {
         match input {
             Input::Instructions { .. } => {}
-            Input::RuntimeNotice { text } => {
-                // Use ordinary source-labelled context, not System: Responses
-                // adapters may hoist System messages back into top instructions,
-                // invalidating the entire conversation's cached prefix.
-                messages.push(RigMessage::User {
-                    content: vec![UserContent::text(text)],
-                });
-            }
             Input::User(content) => {
                 let content = content
                     .iter()

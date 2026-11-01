@@ -312,8 +312,8 @@ mod tests {
         session.messages[3].finished_at = Some(2_100);
         session.messages[3].calls.push(ToolCall {
             id: "call-1".into(),
-            name: "exec".into(),
-            arguments: r#"{"program":"cargo","args":["check"]}"#.into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"cargo check"}"#.into(),
         });
         let (rev5, patch5, delta5) = session.projected(&[], Some(rev4));
         assert!(patch5.is_some());
@@ -323,7 +323,7 @@ mod tests {
         session.messages.push(Message {
             role: "tool".into(),
             tool_call_id: "call-1".into(),
-            tool_name: "exec".into(),
+            tool_name: "bash".into(),
             text: "Finished `dev` profile".into(),
             started_at: 2_100,
             finished_at: Some(2_200),

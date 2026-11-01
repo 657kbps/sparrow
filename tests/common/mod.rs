@@ -26,12 +26,6 @@ pub const SHELL_PARENT_READY: &str = if cfg!(windows) {
     "sleep 30 & printf ready > parent-ready; wait"
 };
 
-pub const SHELL_HOLD_CHILD: &str = if cfg!(windows) {
-    "Set-Content -Path 'child-ready' -Value 'ready'; while (-not (Test-Path -Path 'release-child')) { Start-Sleep -Milliseconds 10 }; Set-Content -Path 'leaked-child' -Value ''"
-} else {
-    "printf ready > child-ready; while [ ! -f release-child ]; do sleep 0.01; done; touch leaked-child"
-};
-
 pub fn isolate_tokio_cmd(cmd: &mut Command, home: &Path) {
     cmd.env("HOME", home)
         .env("USERPROFILE", home)

@@ -10,7 +10,7 @@
 2. 基线 `.jsonl` 第二行是 `{ "payloads": [...], "record": {...} }`。
 3. 稳态增量检查点追加到 `<session-id>.wal`：每行为带 `epoch`、递增 `sequence`、`previous` 链式摘要、SHA-256 `digest`、最新 `SessionHeader` 以及经 `StoredSession` 编码的变更消息 `Delta`。
 
-运行时消息列表使用写时复制 `History<Message>`（`src/core/session/history.rs`）。前台生成、工具结果、协作上下文与标题更新在持有会话锁时仅按 FIFO 顺序向 `Writer`（`src/core/session/writer.rs`）排入不可变 COW 快照，随后立即释放内存会话锁等待磁盘提交确认，`Service::state()` 不会被 `fsync` 阻塞。
+运行时消息列表使用写时复制 `History<Message>`（`src/core/session/history.rs`）。前台生成、工具结果与标题更新在持有会话锁时仅按 FIFO 顺序向 `Writer`（`src/core/session/writer.rs`）排入不可变 COW 快照，随后立即释放内存会话锁等待磁盘提交确认，`Service::state()` 不会被 `fsync` 阻塞。
 
 当同一 `journalEpoch` 连续追加未满 64 帧、WAL 体积在阈值内且压缩检查点列表未变化时，仅向 `.wal` 追加并 `fsync` 单帧（若 `latest.json` 已指向当前会话则跳过重写）；达到阈值、切换 Store 实例、修改检查点或执行强制保存时，在阻塞工作线程中通过私有临时文件、`sync_all` 和原子替换生成新的基线 `.jsonl`（旋转 `journalEpoch`）并清理旧 `.wal`。目录列表与 `sparrow inspect` 会重放当前 epoch 的有效 WAL 帧头部/增量；恢复时仅截断崩溃留下的未换行尾部残帧，任何完整但摘要/序号不合法的帧均严格拒绝加载（fail closed）。
 

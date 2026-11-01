@@ -1,5 +1,5 @@
 use super::{Action, App, Update, render_test::app, terminal_integration::Notification};
-use crate::protocol::{ConversationItem, PermissionRequest};
+use crate::protocol::ConversationItem;
 
 fn take(app: &mut App) -> Vec<Notification> {
     std::mem::take(&mut app.notifications)
@@ -13,17 +13,6 @@ fn complete(text: &str) -> Notification {
     let mut state = app().state;
     state.items = vec![item("assistant", text)];
     Notification::completed(&state)
-}
-
-fn permission(id: &str) -> PermissionRequest {
-    serde_json::from_value(serde_json::json!({
-        "id": id, "tool": "bash", "input": "git status",
-    }))
-    .unwrap()
-}
-
-fn permission_notice() -> Notification {
-    Notification::permission(&permission("any-id"))
 }
 
 #[test]
@@ -191,17 +180,6 @@ fn fast_repeated_failures_notify_each_turn_but_never_signal_completion() {
 }
 
 #[test]
-fn waiting_for_permission_is_not_a_completed_response_even_in_an_idle_snapshot() {
-    let mut app = app();
-    app.state.busy = true;
-    let mut state = app.state.clone();
-    state.busy = false;
-    state.permission_request = Some(permission("pending"));
-    app.update(Update::Applied(Action::Prompt, state));
-    assert_eq!(take(&mut app), [permission_notice()]);
-}
-
-#[test]
 fn session_changes_and_restored_history_do_not_signal_completion() {
     let mut app = app();
     app.state.busy = true;
@@ -212,42 +190,6 @@ fn session_changes_and_restored_history_do_not_signal_completion() {
     assert!(take(&mut app).is_empty());
     let mut restored = App::new(state);
     assert!(take(&mut restored).is_empty());
-}
-
-#[test]
-fn new_permissions_notify_once_per_request_even_while_model_remains_busy() {
-    let mut app = app();
-    let mut state = app.state.clone();
-    state.busy = true;
-    state.permission_request = Some(permission("first"));
-    app.update(Update::State(state.clone()));
-    assert_eq!(take(&mut app), [permission_notice()]);
-    state.revision += 1;
-    app.update(Update::State(state.clone()));
-    app.update(Update::Applied(Action::Permission, state.clone()));
-    assert!(take(&mut app).is_empty());
-    let mut next = permission("second");
-    next.input = "git diff".into();
-    state.permission_request = Some(next.clone());
-    app.update(Update::State(state.clone()));
-    assert_eq!(take(&mut app), [Notification::permission(&next)]);
-    state.permission_request = None;
-    app.update(Update::Applied(Action::Permission, state.clone()));
-    assert!(take(&mut app).is_empty());
-    state.busy = false;
-    app.update(Update::State(state));
-    assert_eq!(take(&mut app), [complete("")]);
-}
-
-#[test]
-fn startup_and_session_changes_notify_pending_permissions() {
-    let mut state = app().state;
-    state.permission_request = Some(permission("same-id"));
-    let mut app = App::new(state.clone());
-    assert_eq!(take(&mut app), [permission_notice()]);
-    state.session_id = "new-session".into();
-    app.update(Update::Applied(Action::Session, state));
-    assert_eq!(take(&mut app), [permission_notice()]);
 }
 
 #[test]
@@ -292,18 +234,4 @@ fn failed_operations_and_local_errors_notify_details_without_losing_the_draft() 
     state.error = Some("initial error".into());
     let mut initial = App::new(state);
     assert_eq!(take(&mut initial), [Notification::error("initial error")]);
-}
-
-#[test]
-fn pwsh_permissions_extract_command_from_json_input() {
-    let request: PermissionRequest = serde_json::from_value(serde_json::json!({
-        "id": "pwsh-req",
-        "tool": "pwsh",
-        "input": "{\"command\": \"Get-Process | Select-Object -First 5\"}",
-    }))
-    .unwrap();
-    let notification = Notification::permission(&request);
-    let mut plain = permission("expected");
-    plain.input = "Get-Process | Select-Object -First 5".into();
-    assert_eq!(notification, Notification::permission(&plain));
 }

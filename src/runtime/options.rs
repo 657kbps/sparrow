@@ -21,9 +21,6 @@ pub(crate) struct Options {
 }
 #[derive(Subcommand)]
 pub(crate) enum Subcommands {
-    /// Remove recognized pre-journal Sparrow sandbox rules, backing up the current descriptor first.
-    #[cfg(windows)]
-    RepairWindowsSandbox { path: std::path::PathBuf },
     /// Inspect a local snapshot without restoring it or printing the full conversation.
     Inspect {
         path: std::path::PathBuf,
@@ -105,6 +102,8 @@ mod tests {
         );
         assert!(Options::try_parse_from(["sparrow", "--acp"]).unwrap().acp);
         assert!(Options::try_parse_from(["sparrow", "--rpc"]).is_err());
+        assert!(Options::try_parse_from(["sparrow", "repair-windows-sandbox", "."]).is_err());
+        assert!(Options::try_parse_from(["sparrow", "--sparrow-sandbox-runner"]).is_err());
         assert!(Options::try_parse_from(["sparrow", "--new", "--resume"]).is_err());
         assert!(Options::try_parse_from(["sparrow", "--acp", "--resume"]).is_err());
         assert!(Options::try_parse_from(["sparrow", "--port", "1234"]).is_err());

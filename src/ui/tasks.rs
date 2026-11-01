@@ -1,5 +1,4 @@
-//! Compact, input-anchored activity picker. Queue, subagents and shell jobs
-//! share the same menu chrome; inspecting a child never switches core sessions.
+//! Compact, input-anchored activity picker for queued messages and shell jobs.
 use super::{
     App, Command, HORIZONTAL_PADDING, Screen,
     candidate_menu::CandidateMenu,
@@ -31,22 +30,19 @@ const CHROME_ROWS: usize = 5;
 pub(super) enum Tab {
     #[default]
     Queued,
-    Subagents,
     Shell,
 }
 impl Tab {
     fn index(self) -> usize {
         match self {
             Self::Queued => 0,
-            Self::Subagents => 1,
-            Self::Shell => 2,
+            Self::Shell => 1,
         }
     }
     /// The queue tab holds drafts, not background tasks. Shell accepts either
     /// platform's name so historical transcripts do not depend on the host OS.
     fn matches_kind(self, kind: &str) -> bool {
         match self {
-            Self::Subagents => kind == "agent",
             Self::Shell => kind == "bash" || kind == "pwsh",
             Self::Queued => false,
         }
@@ -55,8 +51,8 @@ impl Tab {
 #[derive(Default)]
 pub(super) struct Menu {
     pub(super) tab: Tab,
-    selected: [usize; 3],
-    scroll: [usize; 3],
+    selected: [usize; 2],
+    scroll: [usize; 2],
     show_inactive: bool,
     tabs: Vec<(Tab, Rect)>,
     close: Rect,
@@ -83,15 +79,13 @@ impl Menu {
         self.sync_filter(state, state, previous);
     }
     fn sync_filter(&mut self, old: &AgentState, new: &AgentState, old_inactive: bool) {
-        for tab in [Tab::Subagents, Tab::Shell] {
-            let index = tab.index();
-            let old = entries(old, tab, old_inactive);
-            let new = entries(new, tab, self.show_inactive);
-            self.selected[index] = old
-                .get(self.selected[index])
-                .and_then(|old| new.iter().position(|new| new.id == old.id))
-                .unwrap_or_else(|| self.selected[index].min(new.len().saturating_sub(1)));
-        }
+        let index = Tab::Shell.index();
+        let old = entries(old, Tab::Shell, old_inactive);
+        let new = entries(new, Tab::Shell, self.show_inactive);
+        self.selected[index] = old
+            .get(self.selected[index])
+            .and_then(|old| new.iter().position(|new| new.id == old.id))
+            .unwrap_or_else(|| self.selected[index].min(new.len().saturating_sub(1)));
     }
 }
 
@@ -103,7 +97,6 @@ pub(super) fn summary(app: &App) -> Option<String> {
         .iter()
         .filter(|task| task.status == "running")
         .count();
-    // The board is an internal model coordination surface, not user activity.
     // Only queued user input and running jobs belong in this summary.
     if queued > 0 && background == 0 {
         return Some(app.queue.heading());
@@ -136,21 +129,7 @@ pub(super) fn open_background(app: &mut App) {
     app.queue.expanded = true;
     let tasks = &app.state.background_tasks;
     let any = |tab: Tab| tasks.iter().any(|task| tab.matches_kind(&task.kind));
-    let running = |tab: Tab| {
-        tasks
-            .iter()
-            .any(|task| tab.matches_kind(&task.kind) && task.status == "running")
-    };
-    // Open the tab that has something to show, preferring work in flight over
-    // finished tasks, and fall back to the queue tab when there is no task at all:
-    // it is the only tab that can have content without background tasks.
-    app.tasks.tab = if running(Tab::Subagents) {
-        Tab::Subagents
-    } else if running(Tab::Shell) {
-        Tab::Shell
-    } else if any(Tab::Subagents) {
-        Tab::Subagents
-    } else if any(Tab::Shell) {
+    app.tasks.tab = if any(Tab::Shell) {
         Tab::Shell
     } else {
         Tab::Queued
@@ -177,15 +156,7 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
     match key.code {
         KeyCode::Esc => app.close_menu(commands),
         KeyCode::Tab | KeyCode::Right | KeyCode::BackTab | KeyCode::Left => {
-            let delta = if matches!(key.code, KeyCode::BackTab | KeyCode::Left)
-                || key.modifiers.contains(KeyModifiers::SHIFT)
-            {
-                2
-            } else {
-                1
-            };
-            app.tasks.tab =
-                [Tab::Queued, Tab::Subagents, Tab::Shell][(app.tasks.tab.index() + delta) % 3];
+            app.tasks.tab = [Tab::Queued, Tab::Shell][(app.tasks.tab.index() + 1) % 2];
         }
         KeyCode::Char('a') if ctrl => {
             let inactive = !app.tasks.show_inactive;
@@ -213,7 +184,7 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
         KeyCode::Enter if key.modifiers.is_empty() => {
             if app.tasks.tab == Tab::Queued {
                 app.edit_queued();
-            } else if app.tasks.tab == Tab::Subagents
+            } else if app.tasks.tab == Tab::Shell
                 && let Some(task) = entries(&app.state, app.tasks.tab, app.tasks.show_inactive)
                     .get(app.tasks.selected[app.tasks.tab.index()])
             {
@@ -410,14 +381,14 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // column kept before the close label already separates the two.
     let usable = labels_area.width.saturating_sub(inset);
     let labels = if usable >= 33 {
-        ["Queued messages", "Subagents", "Shell"]
+        ["Queued messages", "Shell"]
     } else if usable >= 20 {
-        ["Queue", "Agents", "Shell"]
+        ["Queue", "Shell"]
     } else {
-        ["Q", "A", "S"]
+        ["Q", "S"]
     };
     let mut x = labels_area.x + inset;
-    for (tab, text) in [Tab::Queued, Tab::Subagents, Tab::Shell]
+    for (tab, text) in [Tab::Queued, Tab::Shell]
         .into_iter()
         .zip(labels)
         .filter(|(tab, _)| usable >= 7 || *tab == app.tasks.tab)
@@ -493,10 +464,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     if !hints_area.is_empty() {
         let hint = if app.tasks.tab == Tab::Queued {
             "Enter edit · Alt+Enter steer · Tab / Left / Right switch tabs"
-        } else if app.tasks.tab == Tab::Subagents {
-            "Enter open · Del stop · Ctrl+A inactive · Tab / Left / Right switch tabs"
         } else {
-            "Del stop · Ctrl+A inactive · Tab / Left / Right switch tabs"
+            "Enter open · Del stop · Ctrl+A inactive · Tab / Left / Right switch tabs"
         };
         frame.render_widget(
             Paragraph::new(super::slash::fit_detail(
@@ -572,9 +541,7 @@ impl App {
         if !self.send(commands, Command::ViewTask(Some(id.clone()))) {
             return;
         }
-        // The menu stays up while a viewer is shown: it keeps owning the keys, so
-        // no input reaches the child and the editor keeps the main conversation's
-        // own draft.
+        // The menu owns the keys while viewing shell output, preserving the main draft.
         if self.viewed_task.is_none() {
             self.main_scroll = self.scroll_from_bottom;
         }
@@ -641,7 +608,7 @@ mod tests {
     }
     #[test]
     fn activity_menu_rejects_pastes_and_delayed_clipboard_results() {
-        for kind in ["agent", "bash", "pwsh"] {
+        for kind in ["bash", "pwsh"] {
             let mut app = render_test::app();
             app.state.background_tasks = vec![task("viewed", kind, "completed")];
             app.editor.insert_str("main draft");
@@ -703,7 +670,7 @@ mod tests {
 
     #[test]
     fn viewer_page_keys_scroll_transcript_without_changing_task_selection() {
-        for kind in ["agent", "bash", "pwsh"] {
+        for kind in ["bash", "pwsh"] {
             let mut app = render_test::app();
             app.state.background_tasks = vec![
                 task("first", kind, "running"),
@@ -758,20 +725,17 @@ mod tests {
     }
 
     #[test]
-    fn viewer_alt_up_and_down_jump_between_child_messages() {
-        for kind in ["agent", "bash", "pwsh"] {
+    fn viewer_alt_up_and_down_jump_between_view_messages() {
+        for kind in ["bash", "pwsh"] {
             let mut app = render_test::app();
             app.state.background_tasks = vec![task("viewed", kind, "running")];
             let (tx, mut rx) = mpsc::channel(8);
             open_background(&mut app);
-            if kind != "agent" {
-                app.tasks.tab = Tab::Shell;
-            }
             app.open_task("viewed".into(), &tx);
             rx.try_recv().unwrap();
-            let mut child = app.state.clone();
-            child.session_id = "viewed".into();
-            child.items = vec![
+            let mut view = app.state.clone();
+            view.session_id = "viewed".into();
+            view.items = vec![
                 item("user", "first user\nline\nline\nline"),
                 item("assistant", "first reply\n\nline\n\nline\n\nline\n\nline"),
                 item("user", "second user\nline\nline\nline"),
@@ -779,7 +743,7 @@ mod tests {
             ];
             app.update(Update::TaskView {
                 id: "viewed".into(),
-                state: Some(Box::new(child)),
+                state: Some(Box::new(view)),
             });
             let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
             terminal
@@ -787,7 +751,7 @@ mod tests {
                 .unwrap();
             let index = app.tasks.tab.index();
             let selected = app.tasks.selected[index];
-            // Alt+Up walks the child's own messages, starting from the bottom.
+            // Alt+Up walks the view's own messages, starting from the bottom.
             let mut scrolls = vec![app.scroll_from_bottom];
             for _ in 0..6 {
                 keyboard::handle(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), &tx);
@@ -816,7 +780,7 @@ mod tests {
             );
             assert_eq!(app.scroll_from_bottom, 0, "{kind}");
             // The jumps move the transcript only: the menu keeps its own state
-            // and no command reaches the child or the main session.
+            // and no command reaches the view or the main session.
             assert_eq!(app.tasks.selected[index], selected, "{kind}");
             assert!(app.queue.expanded);
             assert!(rx.try_recv().is_err());
@@ -830,7 +794,7 @@ mod tests {
             item("user", "first user\nline\nline\nline"),
             item("assistant", "first reply\n\nline\n\nline\n\nline\n\nline"),
         ];
-        app.state.background_tasks = vec![task("agent", "agent", "running")];
+        app.state.background_tasks = vec![task("bash", "bash", "running")];
         let (tx, mut rx) = mpsc::channel(8);
         open_background(&mut app);
         let index = app.tasks.tab.index();
@@ -855,13 +819,13 @@ mod tests {
     fn switching_or_reopening_tasks_preserves_the_original_main_scroll() {
         let mut app = render_test::app();
         app.state.background_tasks = vec![
-            task("agent", "agent", "completed"),
+            task("bash", "bash", "completed"),
             task("shell", "bash", "completed"),
         ];
         app.scroll_from_bottom = 30;
         let (tx, mut rx) = mpsc::channel(8);
         open_background(&mut app);
-        for id in ["agent", "agent", "shell"] {
+        for id in ["bash", "bash", "shell"] {
             app.open_task(id.into(), &tx);
             assert!(
                 matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(viewed)) if viewed == id)
@@ -877,7 +841,7 @@ mod tests {
         // A later visit starts a fresh main-position snapshot.
         app.scroll_from_bottom = 12;
         open_background(&mut app);
-        app.open_task("agent".into(), &tx);
+        app.open_task("bash".into(), &tx);
         assert_eq!(app.main_scroll, 12);
         app.close_menu(&tx);
         assert_eq!(app.scroll_from_bottom, 12);
@@ -894,7 +858,7 @@ mod tests {
             ("cancelled", "Cancelled", Color::Indexed(3), Color::Reset),
             ("unknown", "unknown", Color::Reset, Color::Reset),
         ];
-        for kind in ["agent", "bash", "pwsh"] {
+        for kind in ["bash", "pwsh"] {
             let mut app = render_test::app();
             app.state.background_tasks = statuses
                 .iter()
@@ -978,7 +942,7 @@ mod tests {
 
     #[test]
     fn narrow_task_rows_keep_truncated_status_text_colored() {
-        for kind in ["agent", "bash", "pwsh"] {
+        for kind in ["bash", "pwsh"] {
             for (status, label, normal, highlighted) in [
                 ("running", "Running", Color::Indexed(6), Color::Reset),
                 ("completed", "Completed", Color::Indexed(2), Color::Reset),
@@ -1023,7 +987,7 @@ mod tests {
     #[test]
     fn summary_matches_requested_wording_and_active_counts() {
         let mut app = render_test::app();
-        app.state.background_tasks = vec![task("one", "agent", "running")];
+        app.state.background_tasks = vec![task("one", "bash", "running")];
         assert_eq!(summary(&app).as_deref(), Some("[+] 1 background task"));
         app.queue.messages.push_back(super::super::input::draft());
         app.state
@@ -1104,20 +1068,20 @@ mod tests {
         open_background(&mut app);
         // A finished shell job still belongs to the shell tab.
         assert!(app.tasks.tab == Tab::Shell);
-        app.state.background_tasks = vec![task("agent", "agent", "closed")];
+        app.state.background_tasks = vec![task("bash", "bash", "closed")];
         open_background(&mut app);
-        // A closed subagent opens on subagents tab but inactive is not automatically shown.
-        assert_eq!(app.tasks.tab, Tab::Subagents);
-        assert!(!app.tasks.show_inactive);
+        // Finished jobs open with the inactive filter enabled.
+        assert_eq!(app.tasks.tab, Tab::Shell);
+        assert!(app.tasks.show_inactive);
     }
 
     #[test]
     fn steering_the_last_queued_message_ends_the_menu_and_its_viewer_together() {
         let mut app = render_test::app();
-        app.state.background_tasks = vec![task("agent", "agent", "running")];
+        app.state.background_tasks = vec![task("bash", "bash", "running")];
         app.queue.messages.push_back(super::super::input::draft());
         let (tx, mut rx) = mpsc::channel(8);
-        app.open_task("agent".into(), &tx);
+        app.open_task("bash".into(), &tx);
         rx.try_recv().unwrap();
         // The queue tab is one key away, and steering from it must not leave the
         // viewer behind without the menu that owns its keys.
@@ -1133,59 +1097,10 @@ mod tests {
     }
 
     #[test]
-    fn tabs_open_live_conversations_and_escape_returns_with_the_main_draft() {
-        let mut app = render_test::app();
-        app.state.background_tasks = vec![
-            task("agent", "agent", "running"),
-            task("shell", "bash", "running"),
-        ];
-        app.editor.insert_str("main draft");
-        let (tx, mut rx) = mpsc::channel(8);
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-            &tx,
-        );
-        assert!(app.queue.expanded);
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(app.tasks.tab == Tab::Shell);
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
-            &tx,
-        );
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(id)) if id == "agent"));
-        let mut child = app.state.clone();
-        child.session_id = "agent".into();
-        child.items.clear();
-        app.update(Update::TaskView {
-            id: "agent".into(),
-            state: Some(Box::new(child)),
-        });
-        assert_eq!(app.conversation_state().session_id, "agent");
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(app.viewed_task.is_none());
-        assert_eq!(app.editor.expanded_text(), "main draft");
-        assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(None)));
-    }
-    #[test]
     fn ctrl_o_opens_the_background_picker_and_keeps_owning_the_viewer_keys() {
         let mut app = render_test::app();
         app.state.busy = false;
-        app.state.background_tasks = vec![task("agent", "agent", "running")];
+        app.state.background_tasks = vec![task("bash", "bash", "running")];
         let (tx, mut rx) = mpsc::channel(8);
         keyboard::handle(
             &mut app,
@@ -1193,22 +1108,22 @@ mod tests {
             &tx,
         );
         assert!(app.queue.expanded);
-        assert!(app.tasks.tab == Tab::Subagents);
+        assert!(app.tasks.tab == Tab::Shell);
         keyboard::handle(
             &mut app,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &tx,
         );
-        assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(id)) if id == "agent"));
-        let mut child = app.state.clone();
-        child.session_id = "agent".into();
-        child.busy = false;
+        assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(id)) if id == "bash"));
+        let mut view = app.state.clone();
+        view.session_id = "bash".into();
+        view.busy = false;
         app.update(Update::TaskView {
-            id: "agent".into(),
-            state: Some(Box::new(child)),
+            id: "bash".into(),
+            state: Some(Box::new(view)),
         });
-        // The viewer never outlives the menu, and the menu keeps every key: no
-        // child prompt can reach the child, the main input or the main queue.
+        // The viewer never outlives the menu, which keeps every key and protects
+        // the main input and queue while shell output is open.
         assert!(app.queue.expanded);
         for key in [KeyCode::Char('x'), KeyCode::Char('y'), KeyCode::Char('z')] {
             keyboard::handle(&mut app, KeyEvent::new(key, KeyModifiers::NONE), &tx);
@@ -1228,73 +1143,12 @@ mod tests {
     }
 
     #[test]
-    fn tab_selection_survives_updates_stop_is_local_and_removed_view_restores_main() {
-        let mut app = render_test::app();
-        app.state.background_tasks = vec![
-            task("a", "agent", "running"),
-            task("b", "agent", "running"),
-            task("shell", "bash", "completed"),
-        ];
-        app.editor.insert_str("main draft");
-        let (tx, mut rx) = mpsc::channel(8);
-        open_background(&mut app);
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-            &tx,
-        );
-        let mut next = app.state.clone();
-        next.background_tasks.swap(0, 1);
-        app.update(Update::State(next));
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(matches!(rx.try_recv().unwrap(), Command::CancelTask(id) if id == "b"));
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &tx,
-        );
-        rx.try_recv().unwrap();
-        let mut child = app.state.clone();
-        child.session_id = "b".into();
-        app.update(Update::TaskView {
-            id: "stale".into(),
-            state: Some(Box::new(child)),
-        });
-        assert_eq!(app.conversation_state().session_title, "Loading task…");
-        let mut next = app.state.clone();
-        next.background_tasks.retain(|task| task.id != "b");
-        app.update(Update::State(next));
-        assert!(app.viewed_task.is_none());
-        assert_eq!(app.editor.expanded_text(), "main draft");
-        open_background(&mut app);
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(entries(&app.state, app.tasks.tab, app.tasks.show_inactive).is_empty());
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-            &tx,
-        );
-        assert_eq!(
-            entries(&app.state, app.tasks.tab, app.tasks.show_inactive).len(),
-            1
-        );
-    }
-
-    #[test]
     fn toggling_inactive_entries_preserves_selected_task_identity() {
         let mut app = render_test::app();
         app.state.background_tasks = vec![
-            task("finished", "agent", "completed"),
-            task("first", "agent", "running"),
-            task("selected", "agent", "running"),
+            task("finished", "bash", "completed"),
+            task("first", "bash", "running"),
+            task("selected", "bash", "running"),
         ];
         let (tx, mut rx) = mpsc::channel(8);
         open_background(&mut app);
@@ -1303,19 +1157,19 @@ mod tests {
             KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
             &tx,
         );
-        assert_eq!(app.tasks.selected[Tab::Subagents.index()], 1);
+        assert_eq!(app.tasks.selected[Tab::Shell.index()], 1);
         keyboard::handle(
             &mut app,
             KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
             &tx,
         );
-        assert_eq!(app.tasks.selected[Tab::Subagents.index()], 2);
+        assert_eq!(app.tasks.selected[Tab::Shell.index()], 2);
         keyboard::handle(
             &mut app,
             KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
             &tx,
         );
-        assert_eq!(app.tasks.selected[Tab::Subagents.index()], 1);
+        assert_eq!(app.tasks.selected[Tab::Shell.index()], 1);
         keyboard::handle(
             &mut app,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -1328,9 +1182,9 @@ mod tests {
     fn expanded_menu_fills_the_band_gap_and_blends_below_like_the_input_panel() {
         let mut app = render_test::app();
         app.state.busy = true;
-        app.state.background_tasks = vec![task("agent", "agent", "running")];
+        app.state.background_tasks = vec![task("bash", "bash", "running")];
         open_background(&mut app);
-        assert!(app.tasks.tab == Tab::Subagents);
+        assert!(app.tasks.tab == Tab::Shell);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| render::render(frame, &mut app))
@@ -1390,13 +1244,13 @@ mod tests {
     }
 
     #[test]
-    fn main_acks_and_errors_leave_the_viewed_child_transcript_alone() {
+    fn main_acks_and_errors_leave_the_task_transcript_alone() {
         let mut app = render_test::app();
-        app.state.background_tasks = vec![task("agent", "agent", "running")];
-        app.editor.insert_str("submitted parent prompt");
+        app.state.background_tasks = vec![task("bash", "bash", "running")];
+        app.editor.insert_str("submitted main prompt");
         app.pending_prompt = true;
         let (tx, _rx) = mpsc::channel(8);
-        app.open_task("agent".into(), &tx);
+        app.open_task("bash".into(), &tx);
         app.update(Update::Applied(
             crate::ui::Action::Prompt,
             app.state.clone(),
@@ -1414,14 +1268,12 @@ mod tests {
 
     #[test]
     fn ctrl_d_only_confirms_exit_in_every_tasks_tab() {
-        for tab in [Tab::Queued, Tab::Subagents, Tab::Shell] {
+        for tab in [Tab::Queued, Tab::Shell] {
             for status in ["running", "completed", "closed", "empty"] {
                 let mut app = render_test::app();
                 if status != "empty" {
-                    app.state.background_tasks = vec![
-                        task("agent", "agent", status),
-                        task("shell", "bash", status),
-                    ];
+                    app.state.background_tasks =
+                        vec![task("bash", "bash", status), task("shell", "bash", status)];
                 }
                 app.editor.insert_str("main draft");
                 let (tx, mut rx) = mpsc::channel(8);
@@ -1448,7 +1300,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_menu_lists_commands_without_opening_a_view_and_can_stop_the_selection() {
+    fn shell_menu_opens_output_and_can_stop_the_selection() {
         for kind in ["bash", "pwsh"] {
             for status in ["running", "completed"] {
                 let mut app = render_test::app();
@@ -1456,7 +1308,6 @@ mod tests {
                 shell.description = "npm run dev -- --host".into();
                 app.state.background_tasks = vec![shell];
                 app.editor.insert_str("main draft");
-                let main_id = app.state.session_id.clone();
                 let (tx, mut rx) = mpsc::channel(8);
                 keyboard::handle(
                     &mut app,
@@ -1474,18 +1325,18 @@ mod tests {
                 let hint = row(buffer, app.tasks.list.bottom() + 1);
                 assert!(hint.contains("Del stop"), "{hint}");
                 assert!(!hint.contains("Ctrl+D"), "{hint}");
-                assert!(!hint.contains("Enter"), "{hint}");
-                let scroll = app.scroll_from_bottom;
+                assert!(hint.contains("Enter open"), "{hint}");
                 keyboard::handle(
                     &mut app,
                     KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                     &tx,
                 );
-                assert!(rx.try_recv().is_err());
-                assert!(app.viewed_task.is_none());
-                assert!(app.task_view.is_none());
-                assert_eq!(app.conversation_state().session_id, main_id);
-                assert_eq!(app.scroll_from_bottom, scroll);
+                assert!(
+                    matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(id)) if id == "shell")
+                );
+                assert_eq!(app.viewed_task.as_deref(), Some("shell"));
+                assert!(app.task_view.is_some());
+                assert_eq!(app.scroll_from_bottom, 0);
                 assert_eq!(app.editor.expanded_text(), "main draft");
                 assert!(app.queue.expanded);
                 assert!(!keyboard::handle(
@@ -1501,14 +1352,14 @@ mod tests {
     }
 
     #[test]
-    fn clicking_esc_closes_every_tab_and_returns_from_subagent_views() {
+    fn clicking_esc_closes_every_tab_and_returns_from_shell_views() {
         use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
-        for tab in [Tab::Queued, Tab::Subagents, Tab::Shell] {
+        for tab in [Tab::Queued, Tab::Shell] {
             for width in [5, 20, 80] {
                 for offset in 0..3 {
                     let mut app = render_test::app();
                     app.state.background_tasks = vec![
-                        task("agent", "agent", "running"),
+                        task("bash", "bash", "running"),
                         task("shell", "bash", "running"),
                     ];
                     app.editor.insert_str("main draft");
@@ -1516,8 +1367,8 @@ mod tests {
                     let (tx, mut rx) = mpsc::channel(8);
                     open_background(&mut app);
                     app.tasks.tab = tab;
-                    if tab == Tab::Subagents {
-                        app.open_task("agent".into(), &tx);
+                    if tab == Tab::Shell {
+                        app.open_task("bash".into(), &tx);
                         assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(_))));
                     }
                     let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
@@ -1541,7 +1392,7 @@ mod tests {
                     assert!(app.viewed_task.is_none());
                     assert!(app.task_view.is_none());
                     assert_eq!(app.editor.expanded_text(), "main draft");
-                    if tab == Tab::Subagents {
+                    if tab == Tab::Shell {
                         assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(None)));
                     }
                     assert!(rx.try_recv().is_err());
@@ -1565,19 +1416,19 @@ mod tests {
     }
 
     #[test]
-    fn global_session_operations_use_main_busy_state_not_observed_child_busy_state() {
+    fn global_session_operations_use_main_busy_state_not_observed_view_busy_state() {
         let mut app = render_test::app();
         app.state.busy = false;
-        app.state.background_tasks = vec![task("agent", "agent", "running")];
+        app.state.background_tasks = vec![task("bash", "bash", "running")];
         let (tx, mut rx) = mpsc::channel(8);
-        app.open_task("agent".into(), &tx);
+        app.open_task("bash".into(), &tx);
         rx.try_recv().unwrap();
-        let mut child = app.state.clone();
-        child.session_id = "agent".into();
-        child.busy = true;
+        let mut view = app.state.clone();
+        view.session_id = "bash".into();
+        view.busy = true;
         app.update(Update::TaskView {
-            id: "agent".into(),
-            state: Some(Box::new(child)),
+            id: "bash".into(),
+            state: Some(Box::new(view)),
         });
         app.request_session(&tx, Command::NewSession);
         assert!(matches!(rx.try_recv().unwrap(), Command::NewSession));
@@ -1593,11 +1444,11 @@ mod tests {
     #[test]
     fn reload_acknowledgement_clears_the_submitted_command_when_tasks_are_removed() {
         let mut app = render_test::app();
-        app.state.background_tasks = vec![task("agent", "agent", "running")];
+        app.state.background_tasks = vec![task("bash", "bash", "running")];
         app.editor.insert_str("/reload");
         app.pending_reload = true;
         let (tx, _rx) = mpsc::channel(8);
-        app.open_task("agent".into(), &tx);
+        app.open_task("bash".into(), &tx);
         let mut state = app.state.clone();
         state.background_tasks.clear();
         app.update(Update::Applied(crate::ui::Action::Reload, state));
@@ -1610,17 +1461,17 @@ mod tests {
     fn the_loading_placeholder_is_replaced_by_the_first_live_snapshot() {
         let mut app = render_test::app();
         app.state.busy = false;
-        app.state.background_tasks = vec![task("agent", "agent", "completed")];
+        app.state.background_tasks = vec![task("bash", "bash", "completed")];
         let (tx, mut rx) = mpsc::channel(8);
-        app.open_task("agent".into(), &tx);
+        app.open_task("bash".into(), &tx);
         rx.try_recv().unwrap();
         assert_eq!(app.conversation_state().session_title, "Loading task…");
-        let mut child = app.state.clone();
-        child.session_id = "agent".into();
-        child.session_title = "Reviewer".into();
+        let mut view = app.state.clone();
+        view.session_id = "bash".into();
+        view.session_title = "Reviewer".into();
         app.update(Update::TaskView {
-            id: "agent".into(),
-            state: Some(Box::new(child)),
+            id: "bash".into(),
+            state: Some(Box::new(view)),
         });
         assert_eq!(app.conversation_state().session_title, "Reviewer");
     }
@@ -1629,11 +1480,11 @@ mod tests {
     fn entering_task_view_disarms_deferred_main_abort() {
         let mut app = render_test::app();
         app.state.busy = true;
-        app.state.background_tasks = vec![task("agent", "agent", "running")];
+        app.state.background_tasks = vec![task("bash", "bash", "running")];
         let (tx, mut rx) = mpsc::channel(8);
         let now = std::time::Instant::now();
         app.escape(now);
-        app.open_task("agent".into(), &tx);
+        app.open_task("bash".into(), &tx);
         assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(_))));
         app.tick(now + super::super::rewind::TAP_WINDOW, &tx);
         assert!(rx.try_recv().is_err());
@@ -1643,7 +1494,7 @@ mod tests {
     fn collapsed_summary_is_right_aligned_above_input_and_narrow_tabs_remain_visible() {
         let mut app = render_test::app();
         app.state.background_tasks = vec![
-            task("agent", "agent", "running"),
+            task("bash", "bash", "running"),
             task("shell", "bash", "running"),
         ];
         app.queue.messages.push_back(super::super::input::draft());
@@ -1688,7 +1539,7 @@ mod tests {
                         .iter()
                         .filter(|(_, area)| area.width > 0)
                         .count(),
-                    3
+                    2
                 );
             }
         }
@@ -1697,18 +1548,18 @@ mod tests {
     #[test]
     fn viewer_caption_names_the_task_alone_without_covering_context_usage() {
         let mut app = render_test::app();
-        app.state.background_tasks = vec![task("agent", "agent", "running")];
+        app.state.background_tasks = vec![task("bash", "bash", "running")];
         let (tx, _rx) = mpsc::channel(8);
-        app.open_task("agent".into(), &tx);
-        let mut child = app.state.clone();
-        child.session_id = "agent".into();
-        child.items.clear();
-        child.session_title = "Security reviewer".into();
-        child.model_name = "gpt-5-codex".into();
-        child.thinking_level = "high".into();
+        app.open_task("bash".into(), &tx);
+        let mut view = app.state.clone();
+        view.session_id = "bash".into();
+        view.items.clear();
+        view.session_title = "Build output".into();
+        view.model_name = "gpt-5-codex".into();
+        view.thinking_level = "high".into();
         app.update(Update::TaskView {
-            id: "agent".into(),
-            state: Some(Box::new(child)),
+            id: "bash".into(),
+            state: Some(Box::new(view)),
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
@@ -1717,9 +1568,12 @@ mod tests {
         let screen = render_test::screen(&terminal);
         // The status row names the task where the model and thinking level sit in
         // the main conversation, and the context usage keeps its own columns.
-        assert!(screen.contains("Security reviewer"), "{screen}");
+        assert!(screen.contains("Build output"), "{screen}");
         assert!(!screen.contains("gpt-5-codex"), "{screen}");
-        assert!(!screen.contains("Esc: main"), "{screen}");
+        assert!(
+            screen.contains("Shell output (read-only) · Esc: main conversation"),
+            "{screen}"
+        );
     }
 
     #[test]
@@ -1727,7 +1581,7 @@ mod tests {
         for width in [1, 5, 20, 80] {
             for height in 1..=24 {
                 let mut app = render_test::app();
-                app.state.background_tasks = vec![task("agent", "agent", "running")];
+                app.state.background_tasks = vec![task("bash", "bash", "running")];
                 open_background(&mut app);
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal
@@ -1745,272 +1599,11 @@ mod tests {
                         .map(|cell| cell.symbol())
                         .collect::<String>();
                     assert!(text.contains("Queued messages"));
-                    assert!(text.contains("General: agent"));
+                    assert!(text.contains("General: bash"));
                     assert!(matches!(app.screen, Screen::Conversation));
                 }
             }
         }
-    }
-
-    #[test]
-    fn closed_subagents_are_inactive_and_hidden_by_default() {
-        let mut app = render_test::app();
-        app.state.background_tasks = vec![
-            task("run-agent", "agent", "running"),
-            task("closed-agent", "agent", "closed"),
-            task("done-agent", "agent", "completed"),
-            task("failed-agent", "agent", "failed"),
-            task("cancelled-agent", "agent", "cancelled"),
-            task("run-bash", "bash", "running"),
-            task("run-pwsh", "pwsh", "running"),
-            task("closed-bash", "bash", "closed"),
-            task("closed-pwsh", "pwsh", "closed"),
-        ];
-
-        // Default active-only filter: show_inactive is false.
-        // Closed subagent is inactive and hidden alongside completed/failed/cancelled.
-        let active_agents = entries(&app.state, Tab::Subagents, false);
-        let ids: Vec<&str> = active_agents.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["run-agent"]);
-
-        // Shell tab preserves existing active-only behavior (only "running" is visible for shell tasks).
-        let active_shell = entries(&app.state, Tab::Shell, false);
-        let shell_ids: Vec<&str> = active_shell.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(shell_ids, vec!["run-bash", "run-pwsh"]);
-
-        // When inactive is toggled on, all subagents are visible.
-        let all_agents = entries(&app.state, Tab::Subagents, true);
-        assert_eq!(all_agents.len(), 5);
-    }
-
-    #[test]
-    fn closed_subagent_renders_with_capitalized_label_and_cancelled_role() {
-        let (label_unselected, style_unselected) = task_status("closed", false);
-        assert_eq!(label_unselected, "Closed");
-        assert_eq!(style_unselected, Theme::overlay(Role::TaskCancelled));
-
-        let (label_selected, style_selected) = task_status("closed", true);
-        assert_eq!(label_selected, "Closed");
-        assert_eq!(style_selected, Theme::overlay(Role::TaskCancelledSelected));
-
-        let mut app = render_test::app();
-        app.state.background_tasks = vec![
-            task("running-agent", "agent", "running"),
-            task("closed-agent", "agent", "closed"),
-        ];
-        open_background(&mut app);
-        assert_eq!(app.tasks.tab, Tab::Subagents);
-        let (tx, _rx) = mpsc::channel(8);
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-            &tx,
-        );
-        assert!(app.tasks.show_inactive);
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal
-            .draw(|frame| render::render(frame, &mut app))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        let list = app.tasks.list;
-        let closed_row = row(buffer, list.y + 1);
-        assert!(closed_row.contains("General: closed-agent"));
-        assert!(closed_row.ends_with("Closed  "), "{closed_row}");
-    }
-
-    #[test]
-    fn selection_and_view_are_preserved_across_running_to_closed_update() {
-        let mut app = render_test::app();
-        app.state.background_tasks = vec![
-            task("agent-1", "agent", "running"),
-            task("agent-2", "agent", "running"),
-        ];
-        let (tx, mut rx) = mpsc::channel(8);
-        open_background(&mut app);
-        assert_eq!(app.tasks.tab, Tab::Subagents);
-
-        // Explicitly toggle inactive to ensure inactive subagents stay visible across transitions
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-            &tx,
-        );
-        assert!(app.tasks.show_inactive);
-
-        // Select the second subagent (agent-2)
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-            &tx,
-        );
-        let subagent_index = Tab::Subagents.index();
-        assert_eq!(app.tasks.selected[subagent_index], 1);
-
-        // Open/inspect the task view for agent-2
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(id)) if id == "agent-2"));
-        assert_eq!(app.viewed_task.as_deref(), Some("agent-2"));
-
-        // Simulate core updating agent-2 from running to closed
-        let mut next = app.state.clone();
-        next.background_tasks[1].status = "closed".into();
-        app.update(Update::State(next));
-
-        // The view and selection must both be preserved!
-        assert_eq!(app.viewed_task.as_deref(), Some("agent-2"));
-        assert_eq!(app.tasks.selected[subagent_index], 1);
-
-        // The task remains visible in the menu entries under inactive view
-        let subagent_entries = entries(&app.state, Tab::Subagents, app.tasks.show_inactive);
-        assert_eq!(subagent_entries.len(), 2);
-        assert_eq!(subagent_entries[1].id, "agent-2");
-        assert_eq!(subagent_entries[1].status, "closed");
-    }
-
-    #[test]
-    fn closed_subagent_enter_inspects_and_delete_does_not_repeat_cancel() {
-        let mut app = render_test::app();
-        app.state.background_tasks = vec![
-            task("closed-agent", "agent", "closed"),
-            task("running-agent", "agent", "running"),
-        ];
-        let (tx, mut rx) = mpsc::channel(8);
-        open_background(&mut app);
-        assert_eq!(app.tasks.tab, Tab::Subagents);
-        // Default active-only filter hides closed-agent; only running-agent is visible
-        assert!(!app.tasks.show_inactive);
-        assert_eq!(entries(&app.state, Tab::Subagents, false).len(), 1);
-        assert_eq!(
-            entries(&app.state, Tab::Subagents, false)[0].id,
-            "running-agent"
-        );
-
-        // Explicitly toggle inactive with Ctrl+A to reveal closed-agent
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-            &tx,
-        );
-        assert!(app.tasks.show_inactive);
-        assert_eq!(entries(&app.state, Tab::Subagents, true).len(), 2);
-        // Toggling preserves the running task's identity; select the newly
-        // revealed closed task explicitly before inspecting it.
-        assert_eq!(app.tasks.selected[Tab::Subagents.index()], 1);
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-            &tx,
-        );
-        assert_eq!(app.tasks.selected[Tab::Subagents.index()], 0);
-
-        // Enter on closed agent opens/inspects transcript
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(
-            matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(id)) if id == "closed-agent")
-        );
-        assert!(rx.try_recv().is_err());
-
-        // Delete key on closed agent must NOT send CancelTask
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(rx.try_recv().is_err());
-
-        // Move to running-agent and verify Delete still cancels running agents
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-            &tx,
-        );
-        assert_eq!(app.tasks.selected[Tab::Subagents.index()], 1);
-
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(matches!(rx.try_recv().unwrap(), Command::CancelTask(id) if id == "running-agent"));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn closed_only_subagents_do_not_automatically_show_inactive_until_ctrl_a() {
-        let mut app = render_test::app();
-        app.state.background_tasks = vec![
-            task("closed-1", "agent", "closed"),
-            task("closed-2", "agent", "closed"),
-        ];
-        let (tx, mut rx) = mpsc::channel(8);
-        open_background(&mut app);
-        // Tab lands on Subagents because subagent tasks exist
-        assert_eq!(app.tasks.tab, Tab::Subagents);
-        // Inactive subagents are NOT automatically enabled even when closed-only
-        assert!(!app.tasks.show_inactive);
-        // List is empty by default under active filter
-        assert!(entries(&app.state, Tab::Subagents, app.tasks.show_inactive).is_empty());
-
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal
-            .draw(|frame| render::render(frame, &mut app))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        // UI renders "No entries" placeholder
-        let list_row = row(buffer, app.tasks.list.y);
-        assert!(list_row.contains("No entries"), "{list_row}");
-
-        // Explicit Ctrl+A toggles inactive to true
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-            &tx,
-        );
-        assert!(app.tasks.show_inactive);
-        assert_eq!(
-            entries(&app.state, Tab::Subagents, app.tasks.show_inactive).len(),
-            2
-        );
-
-        // Enter opens the selected closed subagent
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(matches!(rx.try_recv().unwrap(), Command::ViewTask(Some(id)) if id == "closed-1"));
-
-        // Pressing Ctrl+A again toggles inactive back to false
-        keyboard::handle(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-            &tx,
-        );
-        assert!(!app.tasks.show_inactive);
-        assert!(entries(&app.state, Tab::Subagents, app.tasks.show_inactive).is_empty());
-    }
-
-    #[test]
-    fn collaboration_state_never_appears_in_the_activity_summary() {
-        let mut app = render_test::app();
-        assert_eq!(summary(&app), None);
-        app.state.collaboration = Some(serde_json::json!({"tasks":[
-            {"status":"accepted"}, {"status":"submitted"}, {"status":"running"},
-            {"status":"blocked"}, {"status":"failed"}, {"status":"interrupted"}
-        ]}));
-        assert_eq!(summary(&app), None);
-        app.state.background_tasks = vec![task("worker", "agent", "running")];
-        assert_eq!(summary(&app).as_deref(), Some("[+] 1 background task"));
-        app.queue.expanded = true;
-        assert!(summary(&app).unwrap().starts_with("[-]"));
     }
 
     #[test]

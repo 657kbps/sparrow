@@ -53,15 +53,7 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
     let mut terminal = draw(&mut app);
     let text = screen(&terminal);
     for name in [
-        "/new",
-        "/compact",
-        "/copy",
-        "/reload",
-        "/mcp",
-        "/resume",
-        "/rewind",
-        "/help",
-        "/full-access",
+        "/new", "/compact", "/copy", "/reload", "/mcp", "/resume", "/rewind", "/help",
     ] {
         assert!(text.contains(name));
     }
@@ -75,16 +67,8 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
     assert_eq!(
         names,
         [
-            "/compact",
-            "/copy",
-            "/full-access",
-            "/help",
-            "/login",
-            "/mcp",
-            "/new",
-            "/reload",
-            "/resume",
-            "/rewind"
+            "/compact", "/copy", "/help", "/login", "/mcp", "/new", "/reload", "/resume",
+            "/rewind", "/tasks"
         ]
     );
     let menu_row = text.lines().position(|line| line.contains("/new")).unwrap();
@@ -176,7 +160,7 @@ fn paging_moves_the_selection_and_spares_the_message_list() {
     press(&mut app, &tx, KeyCode::PageDown);
     assert_eq!(app.scroll_from_bottom, 0);
     press(&mut app, &tx, KeyCode::Tab);
-    assert_eq!(app.editor.lines(), &["/full-access"]);
+    assert_eq!(app.editor.lines(), &["/copy"]);
     assert!(rx.try_recv().is_err());
     // Without a candidate menu the keys scroll the message list again.
     press(&mut app, &tx, KeyCode::PageUp);
@@ -274,21 +258,6 @@ fn escape_still_cancels_generation_when_there_are_no_command_candidates() {
 }
 
 #[test]
-fn full_access_command_toggles_locally_even_while_busy_without_queueing_or_reaching_the_model() {
-    for busy in [false, true] {
-        let (tx, mut rx) = mpsc::channel(8);
-        let mut app = app();
-        app.state.busy = busy;
-        app.editor.insert_str("/full-access");
-        press(&mut app, &tx, KeyCode::Enter);
-        assert!(matches!(rx.try_recv().unwrap(), Command::ToggleFullAccess));
-        assert!(app.editor.lines().join("\n").is_empty());
-        assert!(app.queue.messages.is_empty());
-        assert!(!app.pending_prompt);
-    }
-}
-
-#[test]
 fn menu_is_hidden_for_plain_text_arguments_multiline_overlays_and_pending_input() {
     for text in ["hello /", "/compact later", "/new\n", " /new", "/unknown"] {
         let mut app = app();
@@ -307,14 +276,6 @@ fn menu_is_hidden_for_plain_text_arguments_multiline_overlays_and_pending_input(
         scroll: 0,
         rows: 0,
     };
-    assert!(!menu_shown(&mut app));
-    app.screen = Screen::Conversation;
-    app.state.permission_request = Some(
-        serde_json::from_value(serde_json::json!({
-            "id": "test", "tool": "bash", "input": "pwd"
-        }))
-        .unwrap(),
-    );
     assert!(!menu_shown(&mut app));
 }
 

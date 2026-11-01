@@ -14,7 +14,6 @@ fn state() -> AgentState {
         restored_input: None,
         revision: 0,
         busy: false,
-        full_access: false,
         items: vec![],
         model_name: "Model".into(),
         thinking_level: "off".into(),
@@ -23,12 +22,10 @@ fn state() -> AgentState {
         context_tokens: Some(0),
         cache_hit_rate: None,
         error: None,
-        permission_request: None,
         mcp_servers: vec![],
         prompts: vec![],
         skills: vec![],
         background_tasks: vec![],
-        collaboration: None,
     }
 }
 #[test]

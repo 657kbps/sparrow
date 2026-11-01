@@ -68,13 +68,11 @@ pub(crate) fn inspect(
                 "calls_truncated":message.calls.len() > 16}));
         }
     }
-    Ok(
-        json!({"id":session.id,"parent_session_id":session.parent_session_id,
+    Ok(json!({"id":session.id,
         "messages":session.messages.len(),"roles":roles,"tool_calls":tools,"first_kept":session.first_kept,
         "usage":{"reported_messages":reported,"reported_input_tokens":input,"reported_cached_input_tokens":cached,"reported_output_tokens":output},
         "page":page,"next_offset":next,
-        "notice":"Read-only statistics; absent usage is unknown, not zero cost. Cached tokens are included in input. Reasoning tokens are not added to output. No session restoration, MCP connection or model request was performed."}),
-    )
+        "notice":"Read-only statistics; absent usage is unknown, not zero cost. Cached tokens are included in input. Reasoning tokens are not added to output. No session restoration, MCP connection or model request was performed."}))
 }
 
 #[cfg(test)]

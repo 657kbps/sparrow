@@ -1,4 +1,4 @@
-use crate::protocol::{AgentState, PermissionDecision, SessionSummary};
+use crate::protocol::{AgentState, SessionSummary};
 
 /// Local UI/worker messages. Explicit acknowledgements never confuse polls with submitted input.
 pub(crate) enum Command {
@@ -18,11 +18,6 @@ pub(crate) enum Command {
     Cancel,
     CancelTask(String),
     ViewTask(Option<String>),
-    RespondPermission {
-        id: String,
-        decision: PermissionDecision,
-        reason: Option<String>,
-    },
     SetMcpEnabled {
         server: String,
         enabled: bool,
@@ -39,8 +34,6 @@ pub(crate) enum Command {
     },
     CycleModel,
     CycleThinking,
-    /// Toggle session-wide Full Access: skip the workspace-write sandbox.
-    ToggleFullAccess,
     Exit,
 }
 
@@ -54,7 +47,6 @@ pub(crate) enum Action {
     Session,
     Selection,
     Catalog,
-    Permission,
     Mcp,
     Background,
 }

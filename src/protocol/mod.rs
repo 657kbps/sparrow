@@ -31,10 +31,6 @@ pub struct AgentState {
     pub cache_hit_rate: Option<f64>,
     pub error: Option<String>,
     #[serde(default)]
-    pub permission_request: Option<PermissionRequest>,
-    #[serde(default)]
-    pub full_access: bool,
-    #[serde(default)]
     pub mcp_servers: Vec<McpServerState>,
     #[serde(default)]
     pub prompts: Vec<PromptCommand>,
@@ -43,9 +39,6 @@ pub struct AgentState {
     pub skills: Vec<PromptCommand>,
     #[serde(default)]
     pub background_tasks: Vec<BackgroundTask>,
-    /// Durable subagent board summary, available to TUI/ACP consumers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collaboration: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -56,7 +49,7 @@ pub struct BackgroundTask {
     pub status: String,
     pub description: String,
     pub output: String,
-    /// Observable phase/counters; the same bounded progress object returned by view_agent or view_background.
+    /// Observable phase/counters; the same bounded progress object returned by view_background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<serde_json::Value>,
 }
@@ -91,26 +84,6 @@ pub enum McpStatus {
     Failed,
     #[serde(other)]
     NotConnected,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PermissionRequest {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-    pub tool: String,
-    pub input: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub justification: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionDecision {
-    AllowOnce,
-    AllowSession,
-    Deny,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

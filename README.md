@@ -6,10 +6,9 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 
 - **Terminal-native TUI** — Full-featured terminal interface built on Ratatui + Crossterm with keyboard shortcuts, Markdown rendering, and syntax highlighting.
 - **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and OpenAI Codex Responses, connecting to DeepSeek, OpenAI (including ChatGPT subscriptions), Xiaomi MiMo, and other providers.
-- **Built-in tools** — File operations (`read`, `search`, `write`, `edit`), direct argument-array execution (`exec`), shell execution (`bash` on Unix, `pwsh` on Windows), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned subagent/background-task management.
-- **Subagents and background jobs** — Independent review, context-isolated research and bounded parallel work, with an optional durable task board and direct worker messaging. Run shell commands in the background; inspect and stop agents/jobs with `/tasks`.
+- **Built-in tools** — File operations (`read`, `search`, `write`, `edit`), shell execution (`bash` on Unix, `pwsh` on Windows), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned background shell task management (`wait_background`, `view_background`, `stop_background`).
+- **Background shell jobs** — Run shell commands in the background; wait on, inspect, and stop jobs with `wait_background`, `view_background`, `stop_background`, `Ctrl+O`, or `/tasks`.
 - **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), with OAuth login, automatic token refresh, and dynamic tool discovery.
-- **Write sandbox** — Workspace and temp writes run without prompts; out-of-boundary file writes and shell escalation require approval. A per-session Full Access toggle is available with a warning footer. Reads, network access, and MCP are not confined.
 - **Session management** — Automatically persists conversation history. Resume the last session with `--resume` or start a new one.
 - **Context compaction** — Automatically compacts context in long conversations, retaining recent content within the token budget.
 - **Thinking levels** — Per-model reasoning depth configuration (off / minimal / low / medium / high / max), switchable at runtime.
@@ -70,30 +69,9 @@ If Windows reports `LINK : fatal error LNK1104: cannot open file
 ```
 
 The script sets `TEMP` and `TMP` to `target\native-build-temp` for the Cargo
-command and restores their previous values afterward. This gets the build past
-MSVC temporary-file failures caused by legacy Windows sandbox permissions.
-Keeping `--locked` alone does not resolve that failure.
-
-Sparrow 0.11.1 and earlier left sandbox ACLs and inheritable Low integrity
-labels on the workspace. Executables built there can consequently run at Low
-integrity and fail to write to the normal user temporary directory. Upgrading
-does not reconstruct a missing pre-sandbox permissions journal. Stop older
-Sparrow instances, then use the newly installed executable from outside that
-workspace to repair the recognized legacy policy:
-
-```powershell
-sparrow repair-windows-sandbox C:\Users\you\dev\sparrow
-```
-
-The repair saves the current root descriptor under
-`~/.local/state/sparrow/acl/legacy-backup-*.json`, removes only the exact legacy
-Sparrow root grant, delete-child deny and Low label, and propagates inheritance
-cleanup. Other access rules and protected child DACLs are preserved. It cannot
-reconstruct a custom mandatory label overwritten before journaling existed;
-restore that from your own permissions backup if applicable. New sandbox runs
-reject an unjournaled legacy policy instead of adopting it as their baseline.
-After repair, ordinary `cargo build --release --locked` works with the normal
-temporary directory again.
+command and restores their previous values afterward. This gives MSVC a
+project-local temporary directory when the normal user temporary directory is
+unavailable. Keeping `--locked` alone does not resolve temporary-file failures.
 
 ### Configuration
 
@@ -144,7 +122,7 @@ system profile directory. Configuration, sessions, default logs, user themes, an
 UI home-path abbreviations all use that same home directory (explicit log-directory
 overrides still apply). The configuration files are:
 
-- **`config.json`** — Default model (`provider/model[/thinkingLevel]`), timeouts, approval timeout, and other global settings.
+- **`config.json`** — Default model (`provider/model[/thinkingLevel]`), timeouts, and other global settings.
 - **`models.json`** — Model providers, API endpoints, keys, and model definitions.
 
 The files `assets/config.example.json` and `assets/models.example.json` are
@@ -159,18 +137,18 @@ If only `config.json` is missing, normal loading creates global settings using a
 default model resolved from the existing catalog; reload uses those settings in
 memory without creating files. Existing configuration files are not rewritten.
 
-Model references in `defaultModel`, `defaultSubagentModel`, and `auxiliaryModel` use
+Model references in `defaultModel` and `auxiliaryModel` use
 strict `provider/model[/thinkingLevel]` (bare model IDs are not accepted; the thinking
 suffix can be omitted). Wrap provider names or model IDs containing slashes in angle brackets,
 for example `custom-provider/<deepseek/deepseek-flash>/high`, `<custom/provider>/model/low`,
 or `<custom/provider>/<namespace/model>/high`. Literal `%` sequences are not decoded in these
 configuration references; ACP model option values retain their existing percent-encoding rules.
-The old `defaultProvider`, `defaultThinkingLevel`, and `subagentModel` fields are no longer used.
+The old `defaultProvider` and `defaultThinkingLevel` fields are no longer used.
 
-Model identities in `defaultThinkingLevels` mapping keys, agent profile `model`
-fields, and `enabledModels` share the same component parser and bracketed syntax:
-`<provider/name>/<org/model>` or `magpie/<org/model>`. Profiles and `enabledModels`
-also accept bare `<org/model>` where unambiguous. Legacy unbracketed namespaced
+Model identities in `defaultThinkingLevels` mapping keys and `enabledModels`
+share the same component parser and bracketed syntax:
+`<provider/name>/<org/model>` or `magpie/<org/model>`. `enabledModels`
+also accepts bare `<org/model>` where unambiguous. Legacy unbracketed namespaced
 model IDs remain supported in identity contexts.
 
 Thinking settings use built-in values: `off`, `minimal`, `low`, `medium`, `high`,
@@ -183,7 +161,6 @@ For example:
 ```json
 {
   "defaultModel": "deepseek/deepseek-flash/high",
-  "defaultSubagentModel": "custom-provider/<deepseek/deepseek-flash>/low",
   "auxiliaryModel": "<custom/provider>/<namespace/model>/low",
   "defaultThinkingLevels": {
     "deepseek/deepseek-flash": "max",
@@ -195,7 +172,7 @@ For example:
 In a model definition in `models.json`, `thinkingLevelMap` maps those built-in keys
 to display labels, e.g. `{"off": "Thinking off", "high": "Thinking on"}`. A nonempty
 map lists the supported levels; `null` disables a key. Display labels appear in the
-UI and ACP option names, but configuration values, profile `thinking`, stored
+UI and ACP option names, but configuration values, stored
 selections, ACP option values, and provider requests always use the built-in values.
 
 Unknown fields in these files, including nested settings, are silently ignored.
@@ -310,9 +287,9 @@ and extended Markdown colors are configurable too:
 | Elements | Color roles |
 | --- | --- |
 | Activity summary and completed-turn notice | `taskSummary`, `worked` |
-| Text selected inside an editor (including approval justifications) | `inputSelection` |
+| Text selected inside an editor | `inputSelection` |
 | Added and removed text in edit previews (no change-marker prefixes or background bands) | `diffAdded`, `diffRemoved` |
-| Subagent and shell task status text | `taskRunning`, `taskCompleted`, `taskFailed`, `taskCancelled` |
+| Background shell task status text | `taskRunning`, `taskCompleted`, `taskFailed`, `taskCancelled` |
 | Status text on a selected task row | `taskRunningSelected`, `taskCompletedSelected`, `taskFailedSelected`, `taskCancelledSelected` |
 | Markdown heading metadata, YAML metadata and HTML | `markdownHeadingMeta`, `markdownMetadata`, `markdownHtml` |
 | Inline and display math | `markdownMathInline`, `markdownMathDisplay` |
@@ -600,7 +577,7 @@ On exit, Sparrow prints `Resume this session with: sparrow --resume <session-id>
 in the terminal, using the active session's ID. A new session with no sent
 messages does not print this hint.
 
-ACP clients initialize the connection, create or load a session, and send `session/prompt` requests. Sparrow streams `session/update` notifications and asks clients for tool approvals. Multiple sessions are independent; each session accepts one active turn. The old HTTP `/rpc` endpoint, `--rpc`, and `--port` have been removed. See [ACP integration](docs/acp.md) for capabilities, authentication, extensions, and migration details.
+ACP clients initialize the connection, create or load a session, and send `session/prompt` requests. Sparrow streams `session/update` notifications for content, tool calls, and state changes. Multiple sessions are independent; each session accepts one active turn. The old HTTP `/rpc` endpoint, `--rpc`, and `--port` have been removed. See [ACP integration](docs/acp.md) for capabilities, authentication, extensions, and migration details.
 
 ### Terminal title
 
@@ -617,8 +594,8 @@ not require the OSC 777 notification setting below.
 
 ### Terminal notifications
 
-Sparrow sends terminal-native notifications for completion, errors, and approval
-requests only while its tab is unfocused.
+Sparrow sends terminal-native notifications for completion and errors only while
+its tab is unfocused.
 
 **Windows Terminal:** Native OSC 777 notifications require
 [Windows Terminal Preview 1.26.2734.0](https://github.com/microsoft/terminal/releases/tag/v1.26.2734.0)
@@ -654,7 +631,7 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 | ------------------------- | --------------------------------- |
 | `Enter`                   | Send message / queue while busy   |
 | `Alt+Enter`               | Cancel current task and send now  |
-| `Ctrl+O`                  | Activity menu: queue / subagents / shell |
+| `Ctrl+O`                  | Activity menu: queue / shell      |
 | `Ctrl+↓`                  | Restore last queued message to input |
 | `Ctrl+↑`                  | Cancel task and send first queued message |
 | `Shift+Enter` / `Ctrl+J` | New line                          |
@@ -662,7 +639,6 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 | `Ctrl+C`                  | Copy and clear input              |
 | `↑` / `↓`                | Input history                     |
 | `Ctrl+P`                  | Switch model                      |
-| `Ctrl+Y`                  | Toggle session Full Access        |
 | `Shift+Tab`               | Cycle thinking level              |
 | `Ctrl+R`                  | Session list                      |
 | `` Ctrl+` ``              | MCP servers panel                 |
@@ -677,110 +653,12 @@ Original Markdown is preserved only for logical lines selected completely,
 including every wrapped row and the final text column. Partial selections copy
 only the visible selected text, without expanding to the rest of a paragraph.
 
-### Subagents and background commands
+### Background shell commands
 
-Sparrow separates long-running work into two distinct tool groups:
-**subagents** (`spawn_agent`, `prompt_agent`, `wait_agent`, `view_agent`, `close_agent`)
-and **background commands** (`bash` / `pwsh` with `background: true`, `wait_background`,
-`view_background`, `stop_background`). There are no generic task tools externally, and no
-tool aliases. An internal shared registry manages process lifecycles and provides the
-shared UI state `backgroundTasks` to preserve the TUI, but this is strictly an internal
-implementation detail, not a unified external tool concept. IDs are **never interchangeable**
-between subagents and background commands: passing a subagent ID to a background command tool
-or a background command ID to a subagent tool is an error. Both groups use standard UUID
-strings (not prefixed) in their `id` / `ids` parameter fields.
-
-The main agent should normally do the work itself. **Small changes** affect local
-behavior without changing shared contracts or safety boundaries and have clear
-verification; **simple problems** have a known cause and a standard fix.
-**Large changes** alter shared contracts/data flows, cross-subsystem behavior, or
-critical security/concurrency boundaries; **complex problems** involve uncertain
-causes or interacting constraints requiring substantial investigation. These are
-judgments about impact, risk, and uncertainty, not file/line-count thresholds.
-
-Use subagents for **independent review**, **context-isolated research** (large code
-searches, documents and logs), or genuinely independent **parallel execution**.
-Research and review can be worthwhile even when the parent must wait. Compare those
-benefits against handoff, validation, integration and likely rework; do not assume a
-worker is as capable as the main model. Small changes do not need routine review.
-The parent retains the main work, key decisions and final validation; user prohibitions
-take precedence.
-
-For cooperating workers, **`agent_collab`** provides a durable shared brief, versioned
-task contracts and dependency-aware board, findings/decision history, and private
-direct messages. Bind `spawn_agent` with `task_id`; only parent-accepted work unlocks
-dependencies. Independent first-pass reviews are isolated, idle open workers have
-bounded message-driven continuations, and cold recovery never resumes execution
-silently. Task ownership does not grant permissions. See the
-[collaboration guide and tool examples](docs/subagent-collaboration.md).
-
-The model can delegate independent work with `spawn_agent({"message":"…"})`. Spawning
-returns an `id` immediately; `wait_agent` collects compact statuses/previews and artifact
-paths, `view_agent` reads instant statuses, summary lists, or pages reply/transcript,
-`prompt_agent` starts a follow-up turn, and `close_agent` stops the agent and releases its
-slot. `prompt_agent` requires an idle agent unless `interrupt: true` is supplied. Wait
-timeouts do **not** cancel the agent. For task-bound workers, `interrupt: true`
-revokes the attempt after cleanup and returns `followup_sent: false`; inspect the
-artifacts, close the old worker, explicitly reopen its task and spawn a new attempt.
-Unbound workers may still interrupt and continue the same conversation.
-
-Workers have no cumulative tool-call, execution-time or output-token limits.
-They can continue across followups until explicitly interrupted, closed or the
-session shuts down. Reported token usage remains available for inspection, and
-each response uses the configured model output limit.
-At most two worker main-model requests run concurrently; foreground requests use
-an independent path. Prefer one full-project validation owner, not one per worker.
-
-Agents use `defaultSubagentModel` when configured, otherwise inherit the spawning
-session's current model/thinking selection; custom profiles keep their own
-model/thinking rules (see below). They inherit instructions, skills, working
-directory, MCP tools, and the session's live Full Access state. They
-have separate conversations and do **not** inherit the parent's chat history:
-include necessary context in the delegated message. They share workspace files,
-so assign disjoint changes. Nested agents and child `/worktree` switches are
-blocked. Up to six active agents can run at once; close finished agents to release
-slots (closed agents retain their history in the live task list without occupying an
-active slot). Child transcripts live under the parent session store's
-`agents/<parent-session-id>/` directory and never change its resume pointer or
-appear in the normal session picker.
-
-Before delegating, verify that required files, APIs, and setup exist. Give the
-child a self-contained task explaining **what** to do and **why**, the current
-state and concrete inputs, owned files, expected results, and who runs validation.
-Do not ask it to work against an interface that is still being changed without
-clearly stating that dependency. Children must not revert another worker's changes.
-
-Each `spawn_agent` call should explicitly choose the least privileges needed.
-For example, for an independent portion of a larger theme migration (not a reason
-to delegate a standalone small edit):
-
-```json
-{
-  "message": "As part of the theme migration, update the parser and its tests. The parent handles renderer integration and final checks; use the agreed schema.",
-  "tools": ["read", "edit"],
-  "writable_paths": ["src/ui/theme/recipes.rs", "src/ui/theme/tests.rs"],
-  "mcp_servers": []
-}
-```
-
-- `tools`: built-in tool names available to the child. Include `mcp` to permit
-  the MCP gateway and loaded MCP tool aliases from its allowed servers. Unknown,
-  unavailable, and nested-agent tool names are rejected.
-- `writable_paths`: literal files or directory trees that built-in `write` and
-  `edit` may change. Relative paths resolve against the inherited working
-  directory; absolute paths and `~/` paths are also supported. Targets are
-  symlink-resolved and checked again before execution. These are not glob patterns.
-- `mcp_servers`: configured server names the child may discover or call. Status,
-  search, tool schemas, prompt metadata, and direct MCP aliases are limited to
-  this set, including tools subsequently discovered by other agents.
-
-Omitting a list inherits access; `[]` denies everything in that dimension.
-Restrictions persist across `prompt_agent` turns, do not change the parent's
-capabilities, and cannot be widened by sandbox approvals or Full Access.
-**This is not a general OS sandbox:** `writable_paths` narrows built-in `write` and
-`edit` only, not shell or MCP writes (the session write sandbox still applies to
-shell). For file-only tasks, leave those tools
-out of `tools`, as in the example above.
+Sparrow manages long-running shell commands with `bash` / `pwsh` (`background: true`),
+`wait_background`, `view_background`, and `stop_background`. Background command IDs are
+standard UUID strings passed via `id` / `ids` parameter fields, and live task snapshots
+appear in session state under `backgroundTasks`.
 
 For long-running commands, the model can call:
 
@@ -788,69 +666,37 @@ For long-running commands, the model can call:
 {"command":"cargo test --locked","background":true,"timeout":600}
 ```
 
-This returns an `id` immediately after normal sandbox and approval checks.
+This returns an `id` immediately after the command starts.
 
-#### Waiting and viewing work
+#### Waiting, viewing, and stopping background commands
 
-Both tool groups provide distinct waiting and instant-view tools:
+- `wait_background`: waits for background shell commands. Accepts `id` (single UUID string)
+  or `ids` (array of up to 64 UUIDs; do not supply both). Defaults to `timeout_ms: 10000`
+  (up to 24 hours) and `mode: "any"` (`"any"` or `"all"`). Set `until_done: true` to wait
+  without a deadline. Returns a `backgrounds` array and a `timed_out` boolean. Wait timeouts
+  do **not** cancel the command.
+- `view_background`: **instant reads only** (does not accept `wait_ms`, `until_done`, `mode`, etc.).
+  Called with `{}` (or optional `id` / `ids`, defaulting to `view: "summary"`), it returns a
+  summary list in the `backgrounds` array of background commands in the live session (at most 64
+  entries per response, with top-level zero-based entry `offset`, `total_count`, and `next_offset`;
+  call with the same selection plus `offset=next_offset` to continue; `limit` only controls output
+  pages, not summary count, and offsets are live snapshots rather than versioned cursors). When
+  querying a single `id`, `view: "output"` with `offset` and `limit` pages the retained shell
+  output (typically up to 500 lines/16 KiB; zero-based Unicode-character offset/limit; follow
+  `page.next_offset`). If shell output was truncated, `full_output_path` points to the complete
+  private log.
+- `stop_background`: `{"id":"…"}` terminates the process group, waits for cleanup, and
+  removes the shell task from the registry.
 
-- **Subagents**:
-  - `wait_agent`: waits for subagents. Accepts `ids` (an array of up to 6 subagent IDs;
-    `ids` is required and must be non-empty). Defaults to `until_done: true`: wait without a
-    deadline until the entire current turn finishes, including tools, the final reply and cleanup.
-    Intermediate text/reasoning/progress does not end the wait. Defaults to `mode: "any"`
-    (`"any"` or `"all"`). Explicitly set `until_done: false` for a bounded wait using
-    `timeout_ms` (default 10000, up to 24 hours). Returns an `agents` array and a `timed_out`
-    boolean; `timed_out: true` means the returned running output is an unfinished draft, not
-    a completed reply. Waiting on a closed agent returns immediately with terminal status
-    `closed`. Wait timeouts do **not** cancel the agent.
-  - `view_agent`: **instant reads only** (does not accept `wait_ms`, `until_done`, `mode`, etc.).
-    Called with `{}` (or optional `id` / `ids`, defaulting to `view: "summary"`), it returns a
-    summary list in the `agents` array of subagents in the live session (including running,
-    completed, failed, interrupted, and closed subagents). Summary lists return at most 64 entries,
-    with top-level `offset` (zero-based entry index), `total_count` (full selection size), and
-    `next_offset` (entry offset for the next page, null when done); call with the same selection
-    plus `offset=next_offset` to continue. `limit` only controls content pages, not summary count.
-    Listings are live, and offsets are not stable across additions or removals. Closed agents
-    remain retained without consuming active slots. When querying a single `id`, `view: "reply"` or
-    `view: "transcript"` with `offset` and `limit` pages the UTF-8 Markdown reply or complete session
-    transcript (using zero-based Unicode-character offset/limit; limit defaults to and maxes at
-    4096 Unicode characters; follow `page.next_offset`).
-  - `close_agent`: accepts `{"id":"…"}` or `{"ids":["…","…"]}` (1–64 unique UUIDs;
-    do not supply both). All IDs are checked before any agent is stopped. It stops the selected
-    subagents, waits for child cleanup, releases their active slots, and retains lightweight
-    `ClosedAgent` snapshots with status `closed` (displayed as `Closed` in UI/list). A single
-    `id` returns its snapshot; `ids` returns an `agents` array in input order. Cleanup errors
-    are reported per agent without skipping the remaining selected agents. Multiple IDs appear
-    as `close::[id1, id2]` in TUI messages. Closed agents consume no active slots and are
-    read-only via `view_agent`. `prompt_agent` cannot restart a closed agent.
-- **Background commands**:
-  - `wait_background`: waits for background shell commands. Accepts `id` (single UUID string)
-    or `ids` (array of up to 64 UUIDs; do not supply both). Defaults to `timeout_ms: 10000`
-    (up to 24 hours) and `mode: "any"` (`"any"` or `"all"`). Set `until_done: true` to wait
-    without a deadline. Returns a `backgrounds` array and a `timed_out` boolean. Wait timeouts
-    do **not** cancel the command.
-  - `view_background`: **instant reads only** (does not accept `wait_ms`, `until_done`, `mode`, etc.).
-    Called with `{}` (or optional `id` / `ids`, defaulting to `view: "summary"`), it returns a
-    summary list in the `backgrounds` array of background commands in the live session (at most 64
-    entries per response, with top-level entry `offset`, `total_count`, and `next_offset`, following
-    the same summary pagination rules as `view_agent`). When querying a single `id`,
-    `view: "output"` with `offset` and `limit` pages the retained shell output (typically up to 500
-    lines/16 KiB; zero-based Unicode-character offset/limit; follow `page.next_offset`).
-    If shell output was truncated, `full_output_path` points to the complete private log.
-  - `stop_background`: `{"id":"…"}` terminates the process group, waits for cleanup, and
-    removes the shell task from the registry.
-
-Prefer waiting once with `wait_agent` or `wait_background` over repeated short status polls;
+Prefer waiting once with `wait_background` over repeated short status polls;
 continue independent work before waiting when possible. Waiting is cancellable without stopping
-the underlying work, and publishes a session-state heartbeat every second; model tool replies are
-not streamed during a wait. The session limits active background commands to at most 64 and
-active subagents to 6 (closed agents release their slots and do not count toward these limits).
+the underlying command, and publishes a session-state heartbeat every second; model tool replies are
+not streamed during a wait. The session limits active background commands to at most 64.
 
 In the TUI, activity is summarized at the right above the input, for example
 `[+] 1 queued message | 2 background tasks` or `[+] 1 background task`. Only
 running background tasks count toward this summary. **Ctrl+O** opens the shared
-**Queued messages / Subagents / Shell** picker. It is a compact popup over the
+**Queued messages / Shell** picker. It is a compact popup over the
 input area, not a fullscreen screen; its list uses the existing queue styling.
 The picker keeps one blank row below the working band and opens the container with
 the half-block row that fills it, closing the same way on the input panel's own
@@ -862,162 +708,34 @@ the tabs on the left and the close label `[x] Esc` on the right, inset from that
 edge; the selected tab is only a text color, without a highlight band, and the
 hint row spells out `Tab / Left / Right switch tabs`. Tab/Shift+Tab or
 Left/Right switches tabs, Up/Down selects, Ctrl+A toggles inactive
-tasks, and Del cancels a shell task (removing it) or closes
-an active/completed subagent. Del cannot cancel an already-closed agent again.
+tasks, and Del cancels a shell task (removing it).
 Ctrl+D remains the double-press exit shortcut while the menu is open.
-In the Subagents tab, closed subagents remain visible even when filtering active
-tasks, and their status `closed` is displayed as `Closed`. Esc
-closes the popup. `/tasks` opens the same picker, landing on the tab that has
+Esc closes the popup. `/tasks` opens the same picker, landing on the tab that has
 something to show. Status text is cyan for Running, green for Completed, red for
-Failed, and yellow/amber for Cancelled and Closed. Selected rows
+Failed, and yellow/amber for Cancelled. Selected rows
 use darker shades of the same colors against the selection background.
 
-Enter on a subagent switches the transcript to that agent's conversation
-(both live and closed subagent transcripts remain inspectable), without
-changing or cancelling the main session. The picker stays open, and
-keeps every key while it is up: inspecting a child is read-only, so no input
-reaches the child. It also leaves the input line without focus — the caret is
-hidden and parked in the corner, so terminal input methods do not compose
-pinyin or pop their candidate window over the picker or the input. Closing the picker returns to the main conversation, whose
-draft and scroll position were kept untouched while the child was on screen. Enter on a shell task opens its output in
-the same transcript area (read-only). PageUp/PageDown scrolls the inspected
-conversation/output, and Alt+↑ / Alt+↓ jump to the previous message / the bottom
-there as in the main conversation. While a viewer is shown, the status row under the input
-names the task (for example `Reviewer`) where the model and thinking level sit in
-the main conversation.
+Enter on a shell task opens its output in the transcript area (read-only), without
+changing or cancelling the main session. The picker stays open and keeps every key
+while it is up, leaving the input line without focus — the caret is hidden and parked
+in the corner, so terminal input methods do not compose pinyin or pop their candidate
+window over the picker or the input. Closing the picker returns to the main conversation,
+whose draft and scroll position were kept untouched while the shell output was on screen.
+PageUp/PageDown scrolls the inspected output, and Alt+↑ / Alt+↓ jump to the previous
+section / the bottom there as in the main conversation.
 
-Subagents are driven with `spawn_agent`, `prompt_agent`, `wait_agent`, `view_agent`, and
-`close_agent`, not from the input line. Background shell tasks are driven with `bash(background: true)` (or `pwsh` on Windows),
-`wait_background`, `view_background`, and `stop_background`.
-Main-session queued messages keep running independently while you inspect a child.
+Background shell tasks are driven with `bash(background: true)` (or `pwsh` on Windows),
+`wait_background`, `view_background`, and `stop_background`, not from the input line.
+Main-session queued messages keep running independently while you inspect a task.
+See [background task semantics](docs/background-tasks.md).
 
-Agent results return short previews, phase/counters, actual tool-call counts and
-`reply_path` / `transcript_path`, not entire reports. Complete replies (`.md`) and
-transcripts (`.json`) are automatically exported into private per-turn files under
-`~/.local/share/sparrow/sessions/<cwd-hash>/agents/<parent-session-id>/exports/`
-as `<agent-id>-<turn>.md` and `<agent-id>-<turn>.json`. `<cwd-hash>` is the first
-24 hexadecimal characters of SHA-256 of the parent session store's working-directory
-string. The returned artifact paths identify the exact files. The subagent is instructed to lead with a concise summary. Read full content with
-`view_agent({"id":"…","view":"reply","offset":0,"limit":4096})`, or use
-`view:"transcript"` for the complete retained conversation and tool arguments/results.
-Offsets count Unicode characters, starting at zero; follow `page.next_offset` until
-it is null (distinct from summary-list entry pagination). Closed agents remain readable in the current parent session's archive via `view_agent`,
-including after resuming that parent. Older turn exports are not overwritten.
-
-`prompt_agent` continues the **same conversation** with its history, starting a new
-turn even after completion/failure/interruption. Running agents reject input unless
-`interrupt:true`: cancel and await the current turn before appending the correction.
-Already-written files are not rolled back, and detached child shell jobs keep
-running. Closing a handle is permanent, releases its slot, and retains a read-only
-`ClosedAgent` snapshot in the live registry; `prompt_agent` cannot restart a closed
-agent.
-See [background task semantics and review notes](docs/background-tasks.md).
-
-Child approval requests use the main session's approval queue; delegation
-never approves a child's writes or shell escalation.
-
-Background work survives foreground completion and steering. Aborting the
-foreground turn (Esc) interrupts every currently running subagent in the session
-(not only agents created by that turn), preserving idle agents and allowing later
-follow-up. The parent's detached shell jobs keep running. Starting/resuming a session, rewinding, reloading
+Background shell jobs survive foreground completion, steering, and foreground turn
+cancellation (`Esc`). Starting/resuming a session, rewinding, reloading
 configuration, switching worktrees, or exiting clears the live registry and stops
-running background work. Subagent and background command IDs are live-process handles,
-not resumable jobs: while parent session replacement or exit clears the in-memory registry,
-child transcript results and archives remain readable via `view_agent` from the parent
-session store. Old live jobs cannot be polled or restarted automatically. Results are
-collected explicitly; they are not silently injected into the parent's
-conversation.
-
-### Default subagent model and thinking level
-
-Set `defaultSubagentModel` in `~/.config/sparrow/config.json` to choose the default model
-for newly spawned subagents:
-
-```json
-{
-  "defaultSubagentModel": "openai-codex/gpt-5.5/high"
-}
-```
-
-It uses the same syntax as `defaultModel` and the same resolution/normalization rules
-as `auxiliaryModel`: `provider/model` or `provider/model/thinkingLevel`. Model IDs containing
-slashes are supported via `provider/<namespace/model>[/thinkingLevel]`; provider names
-containing slashes use `<provider/name>/model[/thinkingLevel]`, and both components may be
-bracketed together (`<provider/name>/<namespace/model>[/thinkingLevel]`). The thinking
-suffix is a canonical effort key (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
-`max`), not a user display label. For example, if a model maps canonical `low` to the
-display label `"Minimal Thinking"`, write `/low`, not `/Minimal Thinking`. Bare model
-IDs are not accepted.
-For default/general agents, omitting the thinking suffix selects **`off`**, independent
-of the parent's thinking level and per-model defaults. Omitted, `null`, empty or
-whitespace-only settings instead inherit the **current session's model/thinking
-selection**, including changes made with `/model`.
-
-A stale configured model is disabled on startup or `/reload`, restoring inheritance;
-unsupported thinking levels are normalized to `off`. Malformed syntax is a
-configuration loading/reloading error. Apply changes with `/reload`.
-
-The suffix (or its omitted-suffix `off` default) applies **only to default/general
-agents**: no `agent_type`, or `agent_type: "general"` without a matching custom
-profile. It does not change the main session or custom profiles' thinking rules.
-A custom profile's explicit `model` wins; profiles without one use `defaultSubagentModel`
-but preserve their own thinking/inheritance behavior, as described below.
-
-### Custom subagent profiles
-
-Create Markdown files in `~/.config/sparrow/agents/` with YAML frontmatter:
-
-```markdown
----
-name: reviewer
-display_name: Code reviewer
-description: Review code for correctness and security
-model: openai-codex/gpt-5.5
-thinking: high
-prompt_mode: append
----
-You are a code reviewer. Check correctness, regressions and security.
-Report findings with file paths and concrete suggestions.
-```
-
-Use a `model` present in your configured model catalog; an explicit profile model
-wins over `defaultSubagentModel`. Omit `model` to use `defaultSubagentModel`, or inherit the
-parent's model when that setting is unset or disabled. Custom profiles ignore the
-`defaultSubagentModel` thinking suffix and its omitted-suffix `off` default: omitted
-`thinking` inherits the parent's level when supported, otherwise uses the target
-model's configured default. When specified in frontmatter, `thinking` must be a canonical
-effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), not a display label.
-These rules also apply to a custom profile named `general`. Profile `model` uses the
-shared model identity parser: it accepts an exact `provider/model-id`, bracketed
-identities such as `provider/<namespace/model>`, `<provider/name>/<org/model>`, or
-`<provider/name>/model`, legacy raw namespaced IDs, or bare model IDs (including bracketed
-bare IDs like `<org/model>`) when unambiguous across configured providers. Because `model`
-specifies model identity, it does not take a thinking suffix; the separate `thinking`
-frontmatter field remains required to configure reasoning effort. Explicit provider
-references never fall back to another provider. Unsupported thinking levels and
-unknown/ambiguous models are errors, not silent fallbacks. `thinking_level` and
-`thinkingLevel` are accepted aliases for `thinking`.
-
-`name` defaults to the filename and is the dispatch identity; `display_name`
-changes only the UI label. Names are matched case-insensitively, and duplicate
-names are rejected. The Markdown body is the agent prompt. `prompt_mode: append`
-(the default) adds it to the inherited workspace instructions; `replace` uses
-the body instead of those instructions, without changing the sandbox or approval state.
-Supported frontmatter fields are `name`, `display_name`, `description`, `model`,
-`thinking`, and `prompt_mode`. Unsupported settings, including tool, sandbox, or
-approval overrides, are rejected rather than silently ignored.
-
-Profiles load on initialization and `/reload`. A malformed profile aborts the
-reload and retains the previous catalog. The main model sees the available
-names/descriptions in `spawn_agent`, and can select one with:
-
-```json
-{"message":"Review the current diff","agent_type":"reviewer"}
-```
-
-`spawn_agent` is **non-blocking**: the main model may keep working while one or
-more subagents run in parallel. It only waits when it explicitly invokes
-`wait_agent`; there is no implicit wait-for-all barrier.
+running background commands. Background command IDs are live-process handles,
+not resumable jobs: old live jobs cannot be polled or restarted automatically after
+session replacement or exit. Results are collected explicitly; they are not silently
+injected into the conversation.
 
 ### Queued input
 
@@ -1058,7 +776,6 @@ Type `/` in the input box to open the command menu:
 | `/new`       | Start a new session                  |
 | `/resume`    | Resume a previous session            |
 | `/reload`    | Reload configuration, prompts and model catalog |
-| `/full-access` | Toggle session Full Access (same as Ctrl+Y) |
 | `/mcp`       | Open the MCP servers panel           |
 | `/worktree`  | Run changes in an isolated worktree  |
 | `/custom`    | User-defined prompt template command |
@@ -1141,9 +858,7 @@ search:
 
 Restart Sparrow or reload configuration after editing it. Omitting `search` or
 setting it to `null` disables both tools and removes them from the model's tool
-catalog. Calls are not covered by the write sandbox and have unrestricted network
-access; there are no per-tool permission rules. The SearXNG endpoint and fetched
-URLs are still validated as described below.
+catalog. The SearXNG endpoint and fetched URLs are validated as described below.
 
 - **`web_search`**: `query` is required. Optional `numResults` (1–20, default 5),
   `language`, `timeRange` (`day`, `month`, `year`), and `pageno` control SearXNG
@@ -1165,8 +880,7 @@ scan work, and deeply nested or oversized DOM trees are rejected.
 including redirects to local services. It uses normal DNS resolution and
 Reqwest's environment-proxy handling (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
 and `NO_PROXY`), with no IP filtering or DNS pinning. Mihomo Fake-IP needs no
-special Sparrow option; routing is handled by your network/proxy setup. The
-write sandbox does not restrict network access or HTTP destinations. Only
+special Sparrow option; routing is handled by your network/proxy setup. Only
 HTTP(S) URLs without embedded credentials are accepted, including on redirects;
 HTTPS-to-HTTP redirect downgrades remain rejected. Search credentials are never
 sent to fetched pages.
@@ -1262,7 +976,7 @@ A project can patch the global configuration with `.sparrow/mcp.json` in the wor
 }
 ```
 
-The collection fields `args`, `env`, and `headers`, and the `oauth` object are replaced as whole values when present; `settings` merges per field. Precedence is global < project < ACP client configuration: client-supplied `mcpServers` replace whole entries. Project files are untrusted project content like `AGENTS.md` — enabling a server and connecting to it runs its command — while `mcp` connects and calls run outside the write sandbox.
+The collection fields `args`, `env`, and `headers`, and the `oauth` object are replaced as whole values when present; `settings` merges per field. Precedence is global < project < ACP client configuration: client-supplied `mcpServers` replace whole entries. Project files are untrusted project content like `AGENTS.md` — enabling a server and connecting to it runs its command.
 
 Enabled server names and optional `description` metadata are included in the system prompt before the first model request. Descriptions are normalized and limited to 200 characters. Disabled servers, connection settings, credentials, live status, and full tool schemas are not included in this directory. Listing a server does not verify its connection or grant access to call it.
 
@@ -1295,13 +1009,9 @@ lines in replacement text follow the matched block's first line ending, or the
 surrounding line when the match has no newline.
 
 Both tools write a complete temporary file beside the resolved target, sync it,
-and atomically replace the target. `write` and `edit` may change files under the
-session working-directory subtree and the operating-system temp directory
-without prompting. Other targets automatically request one-call approval; an
-explicit `sandbox_permissions: "danger-full-access"` plus a non-empty
-`justification` can also request escalation. See
-[Write sandbox and approvals](docs/sandbox.md).
-A staging failure or cancellation observed
+and atomically replace the target. Relative paths resolve against the session
+working directory; absolute paths may address any file the Sparrow process can
+write. A staging failure or cancellation observed
 before the commit leaves an existing file unchanged. Symbolic links are followed rather
 than replaced, including dangling links when `write` creates their target.
 Existing file permissions are preserved, including the discretionary ACL (DACL)
@@ -1310,8 +1020,8 @@ New Unix files use normal creation permissions (`0666 & !umask`). Read-only file
 and non-regular targets are rejected.
 Atomic replacement creates a new inode: other hard links keep the old contents,
 and inode-specific metadata beyond file permissions is not preserved. Use an
-explicit shell command if in-place inode updates are required. The write boundary
-does not serialize external writers. A directory-sync
+explicit shell command if in-place inode updates are required. File operations
+do not serialize external writers. A directory-sync
 error after replacement is reported, but cannot roll back the committed file.
 
 ## Read-only session inspection
@@ -1339,19 +1049,9 @@ Windows executables does not switch the tool to PowerShell. Native Windows
 processes use `pwsh` with PowerShell syntax and Windows paths. Arbitrary
 environment-variable values are not included in the prompt.
 
-For validation, prefer `exec({"program":"cargo","args":["test","--locked"]})`.
-It executes a program with literal arguments without a shell and shares sandbox,
-process ownership, cancellation and output limits with the shell tools. Its exit
-code cannot be masked by an outer pipeline; explicitly executing an interpreter
-can still mask errors inside that script. Common heavy build commands share one
-cancellable session-wide execution slot (best-effort classification, not a CPU or
-memory quota). Use `search` for bounded, read-only repository regex queries without
+Use `search` for bounded, read-only repository regex queries without
 shell access; inspect its skipped/unreadable/coverage fields before claiming a
-complete search. Validation reuse requires Cargo's resolved local inputs to stay
-within the session's working directory, which must also be the workspace root.
-External path dependencies, custom compiler/wrapper settings, nonempty Cargo
-configuration, or incomplete metadata disable reuse and the command executes
-normally.
+complete search.
 
 Both shell tools accept `command`, an optional `timeout` in seconds (default 60), and
 `background: true`. They share output limits and the `wait_background`,
@@ -1365,53 +1065,11 @@ to owned Job Objects before execution; cancellation and shutdown terminate the
 job, including descendant processes. Registration failure rejects the command
 instead of running an untracked process.
 
-Shell commands run under a kernel-enforced write sandbox. A confined shell may
-write under the session working directory, in a session-private temporary
-directory, and to the null device; the general OS temp directory and all other
-locations are read-only to it. Reads and network access are not restricted.
-Linux requires Landlock ABI 3 or newer; Windows uses a restricted token with
-write-restricting ACLs. If confinement cannot be established, the command is
-refused instead of silently running unconfined. On unsupported platforms the
-shell likewise fails closed unless session Full Access is enabled.
-
-A sandbox failure is never retried automatically: the command may already have
-partially written files, made network requests, or changed remote state. The
-model can explicitly retry once with `sandbox_permissions: "danger-full-access"`
-and a non-empty `justification`, which asks for user approval. `Ctrl+Y` or
-`/full-access` disables the write sandbox for the current session; see
-[Write sandbox and approvals](docs/sandbox.md).
+Shell commands inherit the Sparrow process's filesystem permissions and
+environment, and use the operating system's normal temporary directory.
 
 For native Windows terminal input and multiline paste support, see
 [Windows terminal input](docs/windows-input.md).
-
-## Write sandbox and approvals
-
-Sparrow uses a workspace-write sandbox by default. `write`, `edit`, `exec`, `bash`, and
-`pwsh` may change files under the session working-directory subtree and small
-temporary locations without prompting; the exact roots differ by tool. Reads are
-unrestricted and never prompt. Network access and MCP are not confined.
-
-A `write` or `edit` target outside its writable roots automatically opens a
-one-call approval dialog. Shell commands that need to write elsewhere fail under
-the sandbox and are never retried automatically; the model must request an
-explicit retry with `sandbox_permissions: "danger-full-access"` and a non-empty
-`justification`. Both cases ask the user before crossing the boundary.
-
-`Ctrl+Y` or `/full-access` toggles session Full Access, shown by a warning in
-the path footer. Approving an allow-for-session request also enables it. Full
-Access is shared with live subagents and background jobs, is not persisted, and
-a new or resumed session starts sandboxed again; `/reload` keeps the current
-toggle.
-
-The old `permission` object and glob policies are removed. Any legacy
-`permission` field in `config.json` is silently ignored on load and reload;
-no configuration migration is required. `permissionTimeoutMs` remains as the
-approval timeout. See
-[Write sandbox and approvals](docs/sandbox.md) for writable roots, Linux Landlock
-and Windows restricted-token enforcement, unsupported platforms, known limits,
-and the explicit read/network/MCP non-goals. The
-[Windows validation matrix](docs/windows-validation.md) records native regression
-coverage, CI targets, persistent ACL effects and recovery limitations.
 
 ## Project Structure
 
@@ -1425,7 +1083,6 @@ src/
 │   ├── session.rs     #   Session state and persistence
 │   ├── tools.rs       #   Built-in tool implementations (read/write/edit/bash/pwsh/mcp)
 │   ├── mcp.rs         #   MCP server lifecycle management
-│   ├── sandbox/       #   Kernel-backed shell write confinement
 │   ├── prompts.rs     #   Custom prompt template loading
 │   ├── skills.rs      #   Agent Skills discovery and progressive disclosure
 │   ├── registry.rs    #   Tool declaration registry

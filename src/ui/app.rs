@@ -96,7 +96,6 @@ pub struct App {
     pub pending_prompt: bool,
     pub(super) pending_reload: bool,
     pub(super) mcp_pending: bool,
-    pub(super) permission: super::permission::Dialog,
     /// Delete confirmation over the sessions list; cleared on every screen change.
     pub(super) confirm: Option<super::confirm::Confirm>,
     pub(super) login: Option<super::login::Dialog>,
@@ -155,7 +154,6 @@ impl App {
             pending_prompt: false,
             pending_reload: false,
             mcp_pending: false,
-            permission: super::permission::Dialog::default(),
             confirm: None,
             login: None,
             pending_delete: HashSet::new(),
@@ -173,9 +171,6 @@ impl App {
         };
         if let Some(input) = app.state.restored_input.clone() {
             app.insert_paste(&input);
-        }
-        if let Some(request) = &app.state.permission_request {
-            app.notifications.push(Notification::permission(request));
         }
         if let Some(error) = initial_error {
             app.record_error(error);
@@ -345,10 +340,6 @@ impl App {
             }
             Some(Action::Session) => self.pending_reset = false,
             Some(Action::Reload) => self.pending_reload = false,
-            Some(Action::Permission) => {
-                self.permission.pending = false;
-                self.selection.clear();
-            }
             Some(Action::Mcp) => self.mcp_pending = false,
             _ => {}
         }
@@ -501,17 +492,6 @@ impl App {
             // Notify without adding a duplicate local diagnostic.
             self.notifications.push(Notification::error(&error));
         }
-        if let Some(request) = &state.permission_request
-            && (new_session
-                || state.permission_request.as_ref().map(|request| &request.id)
-                    != self
-                        .state
-                        .permission_request
-                        .as_ref()
-                        .map(|request| &request.id))
-        {
-            self.notifications.push(Notification::permission(request));
-        }
         // The prompt acknowledgement may already be idle for a very fast response.
         // Polls alone must not interpret startup/session restoration as completion.
         let finished = !new_session
@@ -520,7 +500,6 @@ impl App {
             && !state.busy;
         if finished
             && state.error.is_none()
-            && state.permission_request.is_none()
             && !state.items.last().is_some_and(|item| {
                 item.kind == ItemKind::Notice
                     && matches!(
@@ -532,16 +511,6 @@ impl App {
             self.notifications.push(Notification::completed(&state));
             // A completed turn restarts automatic sending an earlier failure held.
             self.queue.resume();
-        }
-        if state.permission_request.as_ref().map(|request| &request.id)
-            != self
-                .state
-                .permission_request
-                .as_ref()
-                .map(|request| &request.id)
-        {
-            self.permission = super::permission::Dialog::default();
-            self.selection.clear();
         }
         self.tasks.sync(&self.state, &state);
         if self.viewed_task.as_ref().is_some_and(|id| {
@@ -904,7 +873,6 @@ impl App {
     /// An empty conversation shows the wordmark until the first prompt or local message.
     pub(super) fn welcome(&self) -> bool {
         matches!(self.screen, Screen::Conversation)
-            && self.state.permission_request.is_none()
             && self.viewed_task.is_none()
             && self.state.items.is_empty()
             && self.diagnostics.is_empty()
@@ -935,8 +903,6 @@ impl App {
             && !self.input_pending()
             && self.rewind.is_none()
             && self.worktree_creation().is_none()
-            && (self.state.permission_request.is_none()
-                || (!self.permission.pending && self.permission.reason.is_some()))
         {
             self.clipboard_paste_pending = true;
         }
@@ -955,23 +921,6 @@ impl App {
             if let Ok(super::paste::Paste::Text(text)) = result {
                 // Login never accepts pasted credentials or authorization codes.
                 let _ = text;
-            }
-            return;
-        }
-        if self.state.permission_request.is_some() {
-            if !self.permission.pending
-                && let Some(reason) = &mut self.permission.reason
-            {
-                match result {
-                    Ok(super::paste::Paste::Text(text)) => {
-                        reason.insert_str(super::paste::normalize_newlines(&text));
-                        self.permission.reason_error = false;
-                    }
-                    Ok(super::paste::Paste::UnsupportedImage) => {
-                        self.show_notice("Unsupported image format", std::time::Instant::now());
-                    }
-                    Err(error) => self.record_error(format!("Cannot paste clipboard: {error:#}")),
-                }
             }
             return;
         }
@@ -1003,21 +952,10 @@ impl App {
                     || (self.queue.expanded && self.queue.editing.is_none()) => {}
             Event::Mouse(mouse) => super::mouse::handle(self, mouse, commands),
             Event::Paste(text)
-                if self.state.permission_request.is_some() && !self.permission.pending =>
-            {
-                if text.is_empty() {
-                    self.request_clipboard_paste();
-                } else if let Some(reason) = &mut self.permission.reason {
-                    reason.insert_str(super::paste::normalize_newlines(&text));
-                    self.permission.reason_error = false;
-                }
-            }
-            Event::Paste(text)
                 if matches!(self.screen, Screen::Conversation)
                     && !self.is_shell_view()
                     && !self.input_pending()
                     && self.rewind.is_none()
-                    && self.state.permission_request.is_none()
                     && self.worktree_creation().is_none() =>
             {
                 if text.is_empty() {

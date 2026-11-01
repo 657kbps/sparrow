@@ -376,9 +376,7 @@ pub(super) fn sync(app: &mut App) {
 }
 
 pub(super) fn visible(app: &App) -> bool {
-    matches!(app.screen, Screen::Conversation)
-        && app.state.permission_request.is_none()
-        && !app.input_pending()
+    matches!(app.screen, Screen::Conversation) && !app.input_pending()
 }
 
 pub(super) fn popup(app: &App) -> Rect {

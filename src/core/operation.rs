@@ -1,12 +1,9 @@
 //! Transport-independent operations shared by the TUI and protocol adapters.
-use crate::protocol::PermissionDecision;
 use anyhow::{Result, ensure};
 
 #[derive(Clone, Debug)]
 pub enum Operation {
-    Initialize {
-        resume: bool,
-    },
+    Initialize { resume: bool },
     InitializeSession(String),
     State,
     Prompt(String),
@@ -15,29 +12,17 @@ pub enum Operation {
     Reload,
     Cancel,
     CancelTask(String),
-    CloseAgent(String),
     StopBackground(String),
-    Rewind {
-        index: usize,
-    },
+    Rewind { index: usize },
     NewSession,
     ListSessions,
     ResumeSession(String),
     DeleteSession(String),
     CycleModel,
     CycleThinking,
-    ToggleFullAccess,
     SetModel(String),
     SetThinking(String),
-    RespondPermission {
-        id: String,
-        decision: PermissionDecision,
-        reason: Option<String>,
-    },
-    SetMcpEnabled {
-        server: String,
-        enabled: bool,
-    },
+    SetMcpEnabled { server: String, enabled: bool },
     DiscoverMcp(String),
 }
 
@@ -57,23 +42,8 @@ impl Operation {
             | Self::ResumeSession(id)
             | Self::DeleteSession(id)
             | Self::CancelTask(id)
-            | Self::CloseAgent(id)
             | Self::StopBackground(id) => {
                 uuid::Uuid::parse_str(id)?;
-            }
-            Self::RespondPermission {
-                id,
-                decision,
-                reason,
-            } => {
-                uuid::Uuid::parse_str(id)?;
-                if let Some(reason) = reason {
-                    ensure!(
-                        *decision == PermissionDecision::Deny
-                            && (1..=4000).contains(&reason.trim().encode_utf16().count()),
-                        "Invalid permission reason"
-                    );
-                }
             }
             Self::SetMcpEnabled { server, .. } | Self::DiscoverMcp(server) => {
                 ensure!(!server.is_empty(), "Missing MCP server")
@@ -97,27 +67,12 @@ mod tests {
                 .is_err()
         );
         assert!(
-            Operation::RespondPermission {
-                id: uuid::Uuid::new_v4().to_string(),
-                decision: PermissionDecision::AllowOnce,
-                reason: Some("reason".into())
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
             Operation::InitializeSession("invalid".into())
                 .validate()
                 .is_err()
         );
         assert!(
             Operation::InitializeSession(uuid::Uuid::new_v4().to_string())
-                .validate()
-                .is_ok()
-        );
-        assert!(Operation::CloseAgent("invalid".into()).validate().is_err());
-        assert!(
-            Operation::CloseAgent(uuid::Uuid::new_v4().to_string())
                 .validate()
                 .is_ok()
         );

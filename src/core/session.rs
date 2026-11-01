@@ -140,15 +140,6 @@ pub type Session = SessionRecord<Message, super::compaction::ContextCheckpoint>;
 #[serde(bound(deserialize = "M: Deserialize<'de>, C: Deserialize<'de>"))]
 pub struct SessionRecord<M, C> {
     pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collaboration_task: Option<super::collaboration::Binding>,
-    /// Counts actual child generation jobs, including message-driven continuations.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub subagent_turn: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagent_turn_start: Option<usize>,
     pub cwd: String,
     #[serde(default)]
     pub owner: String,
@@ -181,10 +172,6 @@ pub struct SessionRecord<M, C> {
     pub initial_tools: Option<Vec<super::registry::Declaration>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_changes: Vec<super::context::Change>,
-    /// Trusted, derived review guard input. Rebuilt from the live board; never
-    /// serialized, displayed, archived in a summary, or restored as user text.
-    #[serde(skip)]
-    pub collaboration_review_notice: Option<String>,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
@@ -202,31 +189,7 @@ pub struct SessionRecord<M, C> {
     #[serde(skip)]
     pub projection: projection::Projection,
 }
-fn is_zero(value: &usize) -> bool {
-    *value == 0
-}
-
 impl Session {
-    pub fn agent_turn(&self) -> usize {
-        self.subagent_turn
-            .max(self.messages.iter().filter(|m| m.role == "user").count())
-    }
-    pub fn agent_turn_start(&self) -> usize {
-        self.subagent_turn_start
-            .unwrap_or_else(|| {
-                self.messages
-                    .iter()
-                    .rposition(|m| m.role == "user")
-                    .unwrap_or(0)
-            })
-            .min(self.messages.len())
-    }
-    pub fn collaboration_context(&self) -> Option<&super::context::CollaborationContext> {
-        self.context_changes
-            .iter()
-            .rev()
-            .find_map(|change| change.collaboration.as_ref())
-    }
     pub fn ensure_message_ids(&mut self) {
         for index in 0..self.messages.len() {
             if self.messages[index].id.is_empty() {
@@ -240,10 +203,6 @@ impl Session {
     pub fn new(cwd: &Path, selection: &Selection, instructions: String) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
-            parent_session_id: None,
-            collaboration_task: None,
-            subagent_turn: 0,
-            subagent_turn_start: None,
             cwd: cwd.to_string_lossy().into_owned(),
             owner: cwd.to_string_lossy().into_owned(),
             worktree_identity: None,
@@ -262,7 +221,6 @@ impl Session {
             initial_mcp_catalog: vec![],
             initial_tools: None,
             context_changes: vec![],
-            collaboration_review_notice: None,
             summary: String::new(),
             first_kept: 0,
             compaction_details: None,
@@ -627,18 +585,6 @@ pub fn tool_command(name: &str, args: &Value) -> String {
     match name {
         "read" | "write" | "edit" => args["path"].as_str().unwrap_or("").into(),
         "bash" | "pwsh" => args["command"].as_str().unwrap_or("").into(),
-        "exec" => format!(
-            "{} {}",
-            args["program"].as_str().unwrap_or(""),
-            args["args"]
-                .as_array()
-                .map(|args| args
-                    .iter()
-                    .map(Value::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" "))
-                .unwrap_or_default()
-        ),
         "search" => format!(
             "{}: {}",
             args["path"].as_str().unwrap_or(""),
@@ -660,40 +606,8 @@ pub fn tool_command(name: &str, args: &Value) -> String {
             }
             "status::all".into()
         }
-        "agent_collab" => format!(
-            "{}::{}",
-            args["action"].as_str().unwrap_or("sync"),
-            args["task_id"]
-                .as_str()
-                .or_else(|| args["to"].as_str())
-                .unwrap_or("board")
-        ),
-        // Control tools keep the `action::target` shape the mcp titles use, so
-        // the handle stays readable when a narrow heading cuts the tail.
-        "spawn_agent" => format!(
-            "spawn::{} >> {}",
-            args["agent_type"]
-                .as_str()
-                .filter(|kind| !kind.is_empty())
-                .unwrap_or("general"),
-            readable(args["message"].as_str().unwrap_or_default())
-        ),
-        "prompt_agent" => format!(
-            "{}::{} >> {}",
-            if args["interrupt"].as_bool().unwrap_or(false) {
-                "interrupt"
-            } else {
-                "prompt"
-            },
-            args["id"].as_str().unwrap_or_default(),
-            readable(args["message"].as_str().unwrap_or_default())
-        ),
-        "wait_agent" | "wait_background" | "close_agent" => {
-            let action = if name == "close_agent" {
-                "close"
-            } else {
-                "wait"
-            };
+        "wait_background" => {
+            let action = "wait";
             if let Some(id) = args["id"].as_str() {
                 return format!("{action}::{id}");
             }
@@ -707,7 +621,7 @@ pub fn tool_command(name: &str, args: &Value) -> String {
                 ids => format!("{action}::[{}]", ids.join(", ")),
             }
         }
-        "view_agent" | "view_background" => {
+        "view_background" => {
             let selected = args["ids"].as_array().map(|ids| {
                 ids.iter()
                     .filter_map(Value::as_str)
@@ -726,11 +640,6 @@ pub fn tool_command(name: &str, args: &Value) -> String {
     }
 }
 
-/// Control tools take prompts, not paths or commands: the heading shows them on
-/// one line, without the escapes a raw JSON argument would carry.
-fn readable(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
 type WritePermit = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
 /// Saved sessions are JSON-lines files: a summary header on the first line and
@@ -889,67 +798,6 @@ impl Store {
         self.directory.join(format!("{id}.jsonl"))
     }
 
-    /// Child transcripts do not change the parent's latest-session pointer or
-    /// appear in the normal session picker. They remain available for auditing.
-    pub(super) fn for_subagent(mut self, parent: &str) -> Self {
-        self.directory = self.directory.join("agents").join(parent);
-        // A worker's history cannot overwrite its parent's history. Do not
-        // serialize unrelated transcripts behind the parent's fsync queue.
-        // Clones of this worker Store still share its own write ordering.
-        self.writer_order = Arc::new(tokio::sync::Mutex::new(()));
-        // Children are reopened by explicit ID, never via a directory-wide
-        // latest pointer shared with their siblings. Avoid a redundant fsync
-        // and an inter-writer last-pointer race for every child checkpoint.
-        self.track_latest = false;
-        self.journal = Arc::default();
-        self.writer = Arc::default();
-        self
-    }
-    /// Immutable per-turn exports, separate from the resumable session snapshot.
-    pub(super) fn collaboration_path(&self, id: &str) -> PathBuf {
-        self.directory
-            .join("collaboration")
-            .join(format!("{id}.json"))
-    }
-    pub(super) fn subagent_artifacts(&self, id: &str, turn: usize) -> (PathBuf, PathBuf) {
-        let directory = self.directory.join("exports");
-        (
-            directory.join(format!("{id}-{turn}.md")),
-            directory.join(format!("{id}-{turn}.json")),
-        )
-    }
-    pub(super) async fn export_subagent(&self, session: &Session) -> Result<()> {
-        let turn = session.agent_turn();
-        let (reply_path, transcript_path) = self.subagent_artifacts(&session.id, turn);
-        tokio::fs::create_dir_all(reply_path.parent().unwrap()).await?;
-        let permit = self.write_permit().await?;
-        let reply = session.messages[session.agent_turn_start()..]
-            .iter()
-            .rev()
-            .take_while(|m| m.role != "user")
-            .find(|m| m.role == "assistant" && !m.text.is_empty())
-            .map(|m| m.text.clone())
-            .unwrap_or_default();
-        atomic_write_guarded(
-            &reply_path,
-            None,
-            self.shutdown.as_ref(),
-            Some(permit.clone()),
-            move |writer| {
-                writer.write_all(reply.as_bytes())?;
-                Ok(())
-            },
-        )
-        .await?;
-        atomic_json_guarded(
-            &transcript_path,
-            session.clone(),
-            None,
-            self.shutdown.as_ref(),
-            Some(permit),
-        )
-        .await
-    }
     pub(super) fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
         self.shutdown = Some(shutdown);
         self
@@ -1174,7 +1022,6 @@ impl Store {
         remove_if_present(&self.directory.join(format!("{id}.wal"))).await?;
         remove_if_present(&self.directory.join(format!("{id}.lock"))).await?;
         remove_if_present(&self.directory.join("runs").join(format!("{id}.json"))).await?;
-        remove_if_present(&self.collaboration_path(id)).await?;
         if latest.as_deref() == Some(id) {
             remove_if_present(&pointer).await?;
         }
@@ -1632,45 +1479,6 @@ mod tests {
     use crate::core::config;
     use crate::core::test_support::configured_home;
 
-    #[tokio::test]
-    async fn worker_writers_are_independent_but_clones_keep_ordering() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::new(directory.path(), directory.path());
-        let child = store.clone().for_subagent("parent");
-        let clone = child.clone();
-        let _parent_permit = store.writer_order.lock().await;
-        let _child_permit = child
-            .writer_order
-            .try_lock()
-            .expect("worker blocked behind parent fsync");
-        assert!(clone.writer_order.try_lock().is_err());
-    }
-
-    #[tokio::test]
-    async fn child_checkpoints_do_not_write_a_shared_latest_pointer() {
-        let home = configured_home();
-        let (config, models) = config::load(home.path()).await.unwrap();
-        let mut parent = Session::new(
-            home.path(),
-            &models.default_selection(&config).unwrap(),
-            String::new(),
-        );
-        parent.messages.push(Message::user("parent".into()));
-        let store = Store::new(home.path(), home.path());
-        store.save(&parent).await.unwrap();
-        let child_store = store.clone().for_subagent(&parent.id);
-        let mut child = parent.clone();
-        child.parent_session_id = Some(parent.id.clone());
-        child.id = uuid::Uuid::new_v4().to_string();
-        child_store.save(&child).await.unwrap();
-        assert!(!child_store.directory.join("latest.json").exists());
-        assert_eq!(
-            child_store.load(Some(&child.id)).await.unwrap().unwrap().id,
-            child.id
-        );
-        assert_eq!(store.load(None).await.unwrap().unwrap().id, parent.id);
-    }
-
     #[test]
     fn shell_tool_titles_use_the_command() {
         for name in ["bash", "pwsh"] {
@@ -1682,78 +1490,24 @@ mod tests {
     }
 
     #[test]
-    fn control_tool_titles_lead_with_action_and_target_before_the_prompt() {
-        let title = |name: &str, args: Value| tool_command(name, &args);
+    fn background_tool_titles_lead_with_action_and_target() {
         assert_eq!(
-            title(
-                "spawn_agent",
-                json!({"message":"Review\nsrc/ui/render.rs  and report dead code.","agent_type":"reviewer"})
-            ),
-            "spawn::reviewer >> Review src/ui/render.rs and report dead code."
+            tool_command("wait_background", &json!({"id":"one"})),
+            "wait::one"
         );
         assert_eq!(
-            title("spawn_agent", json!({"message":"Fix the failing test."})),
-            "spawn::general >> Fix the failing test."
+            tool_command("wait_background", &json!({"ids":["one","two"]})),
+            "wait::[one, two]"
+        );
+        assert_eq!(tool_command("view_background", &json!({})), "view::all");
+        assert_eq!(
+            tool_command("view_background", &json!({"id":"one"})),
+            "view::one"
         );
         assert_eq!(
-            title(
-                "prompt_agent",
-                json!({"id":"0e6a1c1e","message":"Also check the picker.","interrupt":false})
-            ),
-            "prompt::0e6a1c1e >> Also check the picker."
+            tool_command("stop_background", &json!({"id":"one"})),
+            "stop::one"
         );
-        assert_eq!(
-            title(
-                "prompt_agent",
-                json!({"id":"0e6a1c1e","message":"Stop now.","interrupt":true})
-            ),
-            "interrupt::0e6a1c1e >> Stop now."
-        );
-        assert_eq!(
-            title(
-                "wait_agent",
-                json!({"ids":["0e6a1c1e","3b1f","a1c9"],"timeout_ms":10000})
-            ),
-            "wait::[0e6a1c1e, 3b1f, a1c9]"
-        );
-        assert_eq!(
-            title("wait_agent", json!({"ids":["0e6a1c1e"],"timeout_ms":10000})),
-            "wait::0e6a1c1e"
-        );
-        assert_eq!(title("wait_agent", json!({"ids":[]})), "wait::?");
-        assert_eq!(title("wait_background", json!({"id":"3b1f"})), "wait::3b1f");
-        assert_eq!(
-            title(
-                "wait_background",
-                json!({"ids":["3b1f","a1c9"],"mode":"all","until_done":true})
-            ),
-            "wait::[3b1f, a1c9]"
-        );
-        assert_eq!(
-            title("close_agent", json!({"id":"0e6a1c1e"})),
-            "close::0e6a1c1e"
-        );
-        assert_eq!(
-            title("close_agent", json!({"ids":["0e6a1c1e"]})),
-            "close::0e6a1c1e"
-        );
-        assert_eq!(
-            title("close_agent", json!({"ids":["0e6a1c1e","3b1f","a1c9"]})),
-            "close::[0e6a1c1e, 3b1f, a1c9]"
-        );
-        assert_eq!(title("close_agent", json!({"ids":[]})), "close::?");
-        assert_eq!(title("view_agent", json!({})), "view::all");
-        assert_eq!(
-            title("view_agent", json!({"id":"0e6a1c1e"})),
-            "view::0e6a1c1e"
-        );
-        assert_eq!(title("view_background", json!({})), "view::all");
-        assert_eq!(title("view_background", json!({"id":"3b1f"})), "view::3b1f");
-        assert_eq!(
-            title("view_background", json!({"ids":["3b1f","a1c9"]})),
-            "view::3b1f, a1c9"
-        );
-        assert_eq!(title("stop_background", json!({"id":"3b1f"})), "stop::3b1f");
     }
 
     #[tokio::test]

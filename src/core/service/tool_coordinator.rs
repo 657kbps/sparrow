@@ -1,5 +1,5 @@
 //! Tool preparation, ordered conflict dependencies, bounded concurrency and
-//! durable result checkpoints. Permission waits finish before host execution.
+//! durable result checkpoints.
 use super::Service;
 use crate::{
     core::{
@@ -12,11 +12,11 @@ use crate::{
     },
     logging::{Level, log},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -28,9 +28,9 @@ const MAX_PARALLEL_TOOLS: usize = 8;
 
 /// Outcome of preparing one tool call, before any host side effect.
 enum PreparedToolCall {
-    /// Validated and approved arguments, ready to execute.
+    /// Validated arguments, ready to execute.
     Ready(PreparedTool),
-    /// Failed validation or permissions; recorded as an error result instead of running.
+    /// Failed validation; recorded as an error result instead of running.
     Rejected(ToolOutput),
 }
 
@@ -38,25 +38,23 @@ struct PreparedTool {
     cwd: PathBuf,
     name: String,
     args: Value,
-    permission: ToolPermission,
+    file_target: FileTarget,
     declaration: Option<Box<registry::Declaration>>,
-    sandbox: Arc<crate::core::sandbox::Sandbox>,
-    elevated: bool,
 }
 impl PreparedTool {
     fn file_target(&self) -> Option<&Path> {
-        self.permission
+        self.file_target
             .target
             .as_deref()
             .filter(|_| matches!(self.name.as_str(), "read" | "write" | "edit"))
     }
 }
 
-struct ToolPermission {
+struct FileTarget {
     target: Option<PathBuf>,
 }
 
-impl ToolPermission {
+impl FileTarget {
     fn matches(&self, previous: &Self) -> bool {
         match (&self.target, &previous.target) {
             (Some(current), Some(previous)) => {
@@ -79,9 +77,7 @@ fn tool_calls_conflict(
     else {
         return false;
     };
-    // Lifecycle controls can acquire the foreground session lock (spawn takes
-    // an inherited snapshot). Run them alone so an unpolled queued mutex waiter
-    // cannot block the coordinator's result checkpoint.
+    // Keep background shell controls ordered with host tool execution.
     if super::background::is_tool(&left_tool.name) || super::background::is_tool(&right_tool.name) {
         return true;
     }
@@ -95,7 +91,7 @@ fn tool_calls_conflict(
 impl Service {
     /// Execute one assistant message's tool calls.
     ///
-    /// Permissions are settled serially before execution. Independent calls execute
+    /// Arguments are validated serially before execution. Independent calls execute
     /// concurrently; conflicting file accesses retain call order. One coordinator
     /// persists completed results before starting more calls, and drains in-flight
     /// operations safely if persistence fails. Message indices fix transcript order.
@@ -232,7 +228,7 @@ impl Service {
         ensure!(!cancel.is_cancelled(), "Generation cancelled");
         Ok(())
     }
-    /// Validate a call and settle its permissions without touching the host.
+    /// Validate a call and resolve its file target without touching the host.
     async fn prepare_tool(
         &self,
         call: &ToolCall,
@@ -249,19 +245,16 @@ impl Service {
             }),
         );
         let result = async {
-            let (cwd, sandbox) = {
+            let cwd = {
                 let data = self.shared.data.lock().await;
                 let active = data.as_ref().context("Agent unavailable")?;
-                (
-                    PathBuf::from(active.session.cwd.clone()),
-                    active.permissions.sandbox.clone(),
-                )
+                PathBuf::from(&active.session.cwd)
             };
             let original: Value =
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
-            let (name, mut args, declaration) = if matches!(
+            let (name, args, declaration) = if matches!(
                 call.name.as_str(),
-                "read" | "search" | "exec" | "write" | "edit" | "bash" | "pwsh" | "mcp"
+                "read" | "search" | "write" | "edit" | "bash" | "pwsh" | "mcp"
             ) || super::background::is_tool(&call.name)
                 || crate::core::web::is_tool(&call.name)
             {
@@ -274,7 +267,6 @@ impl Service {
                 name: name.clone(),
                 ..call.clone()
             };
-            let escalation = crate::core::sandbox::take_escalation(&name, &mut args)?;
             tools::validate(&name, &args)?;
             if crate::core::web::is_tool(&name) {
                 ensure!(
@@ -282,44 +274,15 @@ impl Service {
                     "Web tools are disabled; configure search.baseUrl in config.json"
                 );
             }
-            let mut approved = HashMap::new();
-            for attempt in 0..16 {
-                let permission = self.tool_permission(&execution_call, &args, &cwd).await?;
-                let outside = !sandbox.full_access()
-                    && matches!(name.as_str(), "write" | "edit")
-                    && !sandbox.allows_write(
-                        permission
-                            .target
-                            .as_deref()
-                            .context("Missing write target")?,
-                    )?;
-                let key = permission.target.clone().unwrap_or_default();
-                if !sandbox.full_access()
-                    && (outside || escalation.is_some())
-                    && !approved.contains_key(&key)
-                {
-                    // Automatic outside-file approval needs no synthetic reason:
-                    // the exact path and contents are already in the operation input.
-                    // Only an explicit model escalation carries a justification.
-                    let granted = self
-                        .authorize(&execution_call, &args, escalation.clone(), cancel)
-                        .await?;
-                    approved.insert(key, granted);
-                } else {
-                    ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
-                    return Ok(PreparedTool {
-                        cwd,
-                        name,
-                        args,
-                        permission,
-                        declaration,
-                        sandbox,
-                        elevated: approved.get(&key).copied().unwrap_or(false),
-                    });
-                }
-                ensure!(attempt < 15, "Permission targets kept changing; try again");
-            }
-            bail!("Permission targets kept changing; try again")
+            let file_target = self.file_target(&execution_call, &args, &cwd)?;
+            ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
+            Ok(PreparedTool {
+                cwd,
+                name,
+                args,
+                file_target,
+                declaration,
+            })
         }
         .await;
         log(
@@ -327,51 +290,19 @@ impl Service {
             "Tool preparation finished",
             json!({
                 "callId":call.id,"toolName":call.name,"durationMs":started.elapsed().as_millis(),
-                "approved":result.is_ok(),"cancelled":cancel.is_cancelled(),
+                "valid":result.is_ok(),"cancelled":cancel.is_cancelled(),
             }),
         );
         match result {
             Ok(args) => PreparedToolCall::Ready(args),
-            // Validation and permission failures become model-visible results.
+            // Validation failures become model-visible results.
             // The coordinator handles cancellation and persistence failures.
             Err(error) => {
                 PreparedToolCall::Rejected(ToolOutput::failure(&call.name, "preparation", &error))
             }
         }
     }
-    async fn tool_permission(
-        &self,
-        call: &ToolCall,
-        args: &Value,
-        cwd: &Path,
-    ) -> Result<ToolPermission> {
-        // A task ceiling cannot be widened by parent/session approvals. Reused
-        // both before permission prompts and under the execution-time file lock.
-        self.shared
-            .tool_scope
-            .check(&call.name, args, cwd, &self.shared.home)?;
-        if let Some(worker) = &self.shared.collaboration_worker {
-            ensure!(
-                !worker.paused.load(std::sync::atomic::Ordering::Relaxed),
-                "Collaboration attempt was stopped"
-            );
-            worker
-                .hub
-                .check_worker(
-                    &worker.actor,
-                    !matches!(
-                        call.name.as_str(),
-                        "agent_collab"
-                            | "read"
-                            | "search"
-                            | "web_search"
-                            | "web_fetch"
-                            | "view_background"
-                            | "wait_background"
-                    ),
-                )
-                .await?;
-        }
+    fn file_target(&self, call: &ToolCall, args: &Value, cwd: &Path) -> Result<FileTarget> {
         let target = if matches!(call.name.as_str(), "read" | "write" | "edit") {
             args["path"]
                 .as_str()
@@ -380,7 +311,7 @@ impl Service {
         } else {
             None
         };
-        Ok(ToolPermission { target })
+        Ok(FileTarget { target })
     }
     /// Run one prepared call against the host.
     async fn run_tool(
@@ -407,9 +338,9 @@ impl Service {
                 Some(path) => Some(tools::lock_file(path, cancel).await?),
                 None => None,
             };
-            // Recheck after all permission waits, scheduling and file-lock waits.
+            // Recheck after scheduling and file-lock waits.
             // Changed targets are rejected rather than prompting concurrently. This
-            // narrows the check/use window; host tools are not a filesystem sandbox.
+            // narrows the window between resolving a file target and using it.
             let execution_call = ToolCall {
                 name: prepared.name.clone(),
                 ..call.clone()
@@ -422,26 +353,10 @@ impl Service {
                 );
             }
             ensure!(
-                self.tool_permission(&execution_call, &prepared.args, cwd,)
-                    .await?
-                    .matches(&prepared.permission),
-                "Permission target or rules changed before execution; submit a new call"
+                self.file_target(&execution_call, &prepared.args, cwd)?
+                    .matches(&prepared.file_target),
+                "File target changed before execution; submit a new call"
             );
-            if matches!(prepared.name.as_str(), "write" | "edit")
-                && !prepared.elevated
-                && !prepared.sandbox.full_access()
-            {
-                ensure!(
-                    prepared.sandbox.allows_write(
-                        prepared
-                            .permission
-                            .target
-                            .as_deref()
-                            .context("Missing write target")?
-                    )?,
-                    "FS_SANDBOX_DENIED: Full Access was disabled; submit a new call for approval"
-                );
-            }
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
             log(
                 Level::Info,
@@ -454,12 +369,7 @@ impl Service {
                 self.background_tool(&prepared.name, prepared.args, cancel)
                     .await
             } else if prepared.name == tools::SHELL_TOOL && prepared.args["background"] == true {
-                crate::core::sandbox::scope(
-                    prepared.sandbox.clone(),
-                    prepared.elevated,
-                    self.background_bash(prepared.args, cwd),
-                )
-                .await
+                self.background_bash(prepared.args, cwd).await
             } else if prepared.name == "mcp" {
                 match prepared.declaration.as_deref() {
                     Some(expected) => {
@@ -475,20 +385,6 @@ impl Service {
                     prepared.args,
                     config.search.as_ref().context("Web tools are disabled")?,
                     cancel,
-                )
-                .await
-            } else if prepared.name == tools::SHELL_TOOL || prepared.name == "exec" {
-                crate::core::sandbox::scope(
-                    prepared.sandbox.clone(),
-                    prepared.elevated,
-                    tools::execute(
-                        &prepared.name,
-                        prepared.args,
-                        cwd,
-                        &self.shared.home,
-                        cancel,
-                        images,
-                    ),
                 )
                 .await
             } else if matches!(prepared.name.as_str(), "write" | "edit") {
@@ -509,7 +405,7 @@ impl Service {
                         &home,
                         &cancel,
                         images,
-                        prepared.permission.target.clone(),
+                        prepared.file_target.target.clone(),
                     )
                     .await
                 })
@@ -523,7 +419,7 @@ impl Service {
                     &self.shared.home,
                     cancel,
                     images,
-                    prepared.permission.target.clone(),
+                    prepared.file_target.target.clone(),
                 )
                 .await
             }
@@ -580,13 +476,12 @@ impl Service {
         // received. Oversized errors still need the generic output safety net.
         let bounded_web_output = crate::core::web::is_tool(&message.tool_name)
             && output.text.len() <= tools::OUTPUT_LIMIT;
-        message.text = if matches!(message.tool_name.as_str(), "bash" | "pwsh" | "exec")
-            || bounded_web_output
-        {
-            output.text
-        } else {
-            tools::truncate(output.text)
-        };
+        message.text =
+            if matches!(message.tool_name.as_str(), "bash" | "pwsh") || bounded_web_output {
+                output.text
+            } else {
+                tools::truncate(output.text)
+            };
         message.images = if images { output.images } else { vec![] };
         message.structured = output.structured;
         message.tool_line_ranges = output.line_ranges;
@@ -613,9 +508,6 @@ impl Service {
 }
 
 #[cfg(test)]
-mod sandbox_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -630,13 +522,10 @@ mod tests {
                 cwd: PathBuf::from("/project"),
                 name: name.into(),
                 args: json!({}),
-                permission: ToolPermission {
+                file_target: FileTarget {
                     target: target.map(PathBuf::from),
                 },
                 declaration: None,
-                sandbox: crate::core::sandbox::Sandbox::new(std::env::temp_dir().as_path())
-                    .unwrap(),
-                elevated: false,
             }),
         )
     }
@@ -661,16 +550,7 @@ mod tests {
             &prepared("bash", None),
             &prepared("mcp", None)
         ));
-        for control in [
-            "spawn_agent",
-            "prompt_agent",
-            "wait_agent",
-            "view_agent",
-            "close_agent",
-            "wait_background",
-            "view_background",
-            "stop_background",
-        ] {
+        for control in ["wait_background", "view_background", "stop_background"] {
             assert!(tool_calls_conflict(
                 &prepared(control, None),
                 &prepared("bash", None)

@@ -133,14 +133,6 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
             .min(app.path_limit);
         return;
     }
-    if app.state.permission_request.is_some() && !app.permission.pending {
-        if app.permission.area.contains(position) {
-            app.permission.scroll = app.permission.scroll.saturating_add_signed(-delta);
-        } else if app.message_area.contains(position) {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(lines);
-        }
-        return;
-    }
     match &mut app.screen {
         Screen::Conversation if app.message_area.contains(position) => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(lines);

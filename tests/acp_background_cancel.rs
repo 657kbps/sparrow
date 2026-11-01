@@ -1,6 +1,6 @@
-//! Explicit ACP aborts stop running subagents; steering preserves background work.
+//! Foreground ACP cancellation and steering preserve background shell commands.
 mod common;
-use common::{Core, SHELL_BG_READY, SHELL_HOLD_CHILD, SHELL_PARENT_READY, SHELL_TOOL};
+use common::{Core, SHELL_BG_READY, SHELL_PARENT_READY, SHELL_TOOL};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
@@ -18,29 +18,7 @@ async fn wait_file(path: &Path) {
     .unwrap_or_else(|_| panic!("Timed out waiting for {}", path.display()));
 }
 
-async fn wait_agent_status(core: &mut Core, id: &str, status: &str) -> Value {
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let state = core.extension(id, json!({"type":"state"})).await;
-            if state["backgroundTasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|task| task["kind"] == "agent" && task["status"] == status)
-            {
-                return state;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    if result.is_err() {
-        core.stop().await;
-    }
-    result.unwrap_or_else(|_| panic!("Subagent did not reach {status}"))
-}
-
-async fn assert_abort_stops_running_agents(cancel_permission: bool) {
+async fn assert_abort_preserves_background_shell() {
     let home = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -54,19 +32,9 @@ async fn assert_abort_stops_running_agents(cancel_permission: bool) {
                         SHELL_TOOL,
                         json!({"command":SHELL_BG_READY,"background":true}),
                     )),
-                    "delegate-idle" => Some(("spawn_agent", json!({"message":"answer"}))),
-                    "delegate" => Some(("spawn_agent", json!({"message":"hold-child"}))),
-                    "hold-child" => Some((
-                        SHELL_TOOL,
-                        json!({"command":SHELL_HOLD_CHILD}),
-                    )),
                     "hold-parent" => Some((
                         SHELL_TOOL,
                         json!({"command":SHELL_PARENT_READY}),
-                    )),
-                    "ask-parent" => Some((
-                        "write",
-                        json!({"path":"parent-effect.txt","content":"must not execute","sandbox_permissions":"danger-full-access","justification":"foreground approval cancelled during abort"}),
                     )),
                     _ => None,
                 }
@@ -118,22 +86,7 @@ async fn assert_abort_stops_running_agents(cancel_permission: bool) {
     let id = core.new_session(home.path()).await;
     core.call("session/prompt", prompt(&id, "shell")).await;
     wait_file(&home.path().join("shell-ready")).await;
-    core.call("session/prompt", prompt(&id, "delegate-idle"))
-        .await;
-    let state = wait_agent_status(&mut core, &id, "completed").await;
-    let idle_id = state["backgroundTasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|task| task["kind"] == "agent")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    core.call("session/prompt", prompt(&id, "delegate")).await;
-    wait_file(&home.path().join("child-ready")).await;
-
-    // Steering cancels only the foreground turn, not the child's current work.
+    // Steering cancels only the foreground turn.
     let original = core
         .request("session/prompt", prompt(&id, "hold-parent"))
         .await;
@@ -147,75 +100,44 @@ async fn assert_abort_stops_running_agents(cancel_permission: bool) {
         "cancelled"
     );
     let state = core.extension(&id, json!({"type":"state"})).await;
-    assert!(
-        state["backgroundTasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|task| {
-                task["kind"] == "agent" && task["id"] != idle_id && task["status"] == "running"
-            })
-    );
+    assert_eq!(state["backgroundTasks"].as_array().unwrap().len(), 1);
+    assert_eq!(state["backgroundTasks"][0]["kind"], SHELL_TOOL);
+    assert_eq!(state["backgroundTasks"][0]["status"], "running");
+    let shell_id = state["backgroundTasks"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     std::fs::remove_file(home.path().join("parent-ready")).unwrap();
 
-    let text = if cancel_permission {
-        "ask-parent"
-    } else {
-        "hold-parent"
-    };
-    let turn = core.request("session/prompt", prompt(&id, text)).await;
-    if cancel_permission {
-        let permission = loop {
-            let event = core.read().await;
-            if event["method"] == "session/request_permission" {
-                break event;
-            }
-            core.events.push(event);
-        };
-        assert!(permission["params"]["_meta"]["sparrow/request"]["agentId"].is_null());
-        assert!(
-            permission["params"]["_meta"]["sparrow/request"]["justification"]
-                .as_str()
-                .is_some_and(|justification| !justification.trim().is_empty())
-        );
-        core.send(json!({"jsonrpc":"2.0","id":permission["id"],"result":{"outcome":{"outcome":"cancelled"}}}))
-            .await;
-    } else {
-        wait_file(&home.path().join("parent-ready")).await;
-        core.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}))
-            .await;
-    }
+    let turn = core
+        .request("session/prompt", prompt(&id, "hold-parent"))
+        .await;
+    wait_file(&home.path().join("parent-ready")).await;
+    core.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}))
+        .await;
     let response = core.response(turn).await;
     assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
-    let state = wait_agent_status(&mut core, &id, "cancelled").await;
+    let state = core.extension(&id, json!({"type":"state"})).await;
     assert_eq!(state["busy"], false);
-    assert!(state["permissionRequest"].is_null());
+    assert!(state.get("permissionRequest").is_none());
+    assert!(state.get("fullAccess").is_none());
     let tasks = state["backgroundTasks"].as_array().unwrap();
-    assert_eq!(tasks.len(), 3);
-    assert!(
-        tasks
-            .iter()
-            .any(|task| task["id"] == idle_id && task["status"] == "completed")
-    );
-    assert!(
-        tasks
-            .iter()
-            .any(|task| task["kind"] == SHELL_TOOL && task["status"] == "running")
-    );
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], shell_id);
+    assert_eq!(tasks[0]["kind"], SHELL_TOOL);
+    assert_eq!(tasks[0]["status"], "running");
     assert!(!home.path().join("parent-effect.txt").exists());
-    std::fs::write(home.path().join("release-child"), "").unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!home.path().join("leaked-child").exists());
+    core.extension(&id, json!({"type":"stop_background","id":shell_id}))
+        .await;
+    assert_eq!(
+        core.extension(&id, json!({"type":"state"})).await["backgroundTasks"],
+        json!([])
+    );
     core.stop().await;
     server.abort();
 }
 
 #[tokio::test]
-async fn session_cancel_interrupts_agents_but_preserves_idle_agents_and_parent_shells() {
-    assert_abort_stops_running_agents(false).await;
-}
-
-#[tokio::test]
-async fn cancelled_foreground_permission_interrupts_agents_but_preserves_parent_shells() {
-    assert_abort_stops_running_agents(true).await;
+async fn session_cancel_preserves_background_shells() {
+    assert_abort_preserves_background_shell().await;
 }
