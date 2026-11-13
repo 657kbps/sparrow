@@ -30,9 +30,6 @@ pub(super) struct TranscriptCache {
     dirty_from: usize,
     total: usize,
     viewport: usize,
-    /// Transcript budget including input and temporary menu reservations, so
-    /// editor resizing and menu changes do not get mistaken for status band changes.
-    base_viewport: usize,
     width: u16,
     /// Relative completion labels must age even when no state update arrives.
     day: Option<chrono::NaiveDate>,
@@ -42,11 +39,6 @@ pub(super) struct TranscriptCache {
     /// keeps the viewport top even while pinned to the bottom, so the name never
     /// jumps on screen.
     anchor: bool,
-    /// Rows the conversation rests above the viewport bottom. The band hands its own
-    /// rows back when it goes away; holding them blank keeps the visible messages in
-    /// place instead of sliding them down, and new content fills them before the tail
-    /// scrolls again.
-    pub(super) slack: usize,
 }
 
 impl TranscriptCache {
@@ -71,14 +63,14 @@ impl TranscriptCache {
         state: &'a AgentState,
         diagnostics: &'a [LocalMessage],
         transient: impl IntoIterator<Item = &'a LocalMessage>,
-        viewport: Viewport,
+        area: Rect,
         scroll: &mut usize,
     ) {
         self.update_content(
             state,
             diagnostics,
             transient,
-            viewport,
+            area,
             scroll,
             super::display::now_ms(),
         );
@@ -86,19 +78,7 @@ impl TranscriptCache {
 
     #[cfg(test)]
     fn update_at(&mut self, state: &AgentState, area: Rect, scroll: &mut usize, now: u64) {
-        self.update_content(
-            state,
-            &[],
-            None,
-            Viewport {
-                area,
-                band_rows: 0,
-                menu_rows: 0,
-                input_rows: 0,
-            },
-            scroll,
-            now,
-        );
+        self.update_content(state, &[], None, area, scroll, now);
     }
 
     fn update_content<'a>(
@@ -106,20 +86,11 @@ impl TranscriptCache {
         state: &'a AgentState,
         diagnostics: &'a [LocalMessage],
         transient: impl IntoIterator<Item = &'a LocalMessage>,
-        viewport: Viewport,
+        area: Rect,
         scroll: &mut usize,
         now: u64,
     ) {
-        let Viewport {
-            area,
-            band_rows,
-            menu_rows,
-            input_rows,
-        } = viewport;
         let height = usize::from(area.height);
-        let base = height
-            .saturating_add(usize::from(menu_rows))
-            .saturating_add(usize::from(input_rows));
         let same = self.session == state.session_id;
         if !same {
             self.blocks.clear();
@@ -168,34 +139,12 @@ impl TranscriptCache {
                 .saturating_add(self.viewport)
                 .saturating_sub(self.total)
                 .saturating_sub(height);
-        } else if same && self.width == width {
-            // Rows the band hands back stay blank below the conversation: sliding the
-            // messages down for a layout change would move everything the user reads.
-            // Growth spends the slack first, so the tail still follows without a jump.
-            // Editor resizing, menu open/close and tab switching adjust visible height
-            // without changing the base budget, so these deltas do not create slack.
-            self.slack = self
-                .slack
-                .saturating_add(base.saturating_sub(self.base_viewport))
-                .saturating_sub(self.base_viewport.saturating_sub(base))
-                .saturating_sub(total.saturating_sub(self.total));
-        } else {
-            self.slack = 0;
         }
-        // Layout changes must bound slack even while scrolling or expansion-anchored.
-        // Compensate for removed slack so the same content stays at the viewport top.
-        let slack = self
-            .slack
-            .min(usize::from(band_rows))
-            .min(resting_limit(height, total));
-        *scroll = scroll.saturating_sub(self.slack - slack);
-        self.slack = slack;
         self.anchor = false;
-        *scroll = (*scroll).min((total + self.slack).saturating_sub(height));
+        *scroll = (*scroll).min(total.saturating_sub(height));
         self.session.clone_from(&state.session_id);
         self.total = total;
         self.viewport = height;
-        self.base_viewport = base;
         self.width = width;
         self.day = day;
     }
@@ -271,11 +220,9 @@ impl TranscriptCache {
     }
 
     /// First content row drawn at the top of a `height`-row viewport scrolled `scroll`
-    /// rows up from the bottom. The slack lifts the conversation off that bottom edge.
+    /// rows up from the bottom.
     fn start(&self, scroll: usize, height: usize) -> usize {
-        (self.total + self.slack)
-            .saturating_sub(scroll)
-            .saturating_sub(height)
+        self.total.saturating_sub(scroll).saturating_sub(height)
     }
 
     /// Scroll offset (lines from the bottom) that puts the message before the
@@ -329,13 +276,10 @@ impl TranscriptCache {
         (current, previous)
     }
 
-    /// Scroll offset that brings `top` to the top of the viewport, clamped to the
-    /// scrollable range.
+    /// Scroll offset that brings `top` to the top of the viewport.
     fn scroll_for_top(&self, top: usize, area: Rect) -> usize {
         let height = usize::from(area.height);
-        let end = self.total + self.slack;
-        let target = end.saturating_sub(top).saturating_sub(height);
-        target.min(end.saturating_sub(height))
+        self.total.saturating_sub(top).saturating_sub(height)
     }
 
     pub fn toggle_expansion(&mut self, position: Position) {
@@ -396,38 +340,6 @@ impl TranscriptCache {
             }
         }
         (wraps, blocks)
-    }
-}
-
-/// The conversation area, the rows the status band may hand back once it goes
-/// away, and input/menu reservations whose resizing must not create blank slack.
-#[derive(Clone, Copy)]
-pub(super) struct Viewport {
-    pub(super) area: Rect,
-    pub(super) band_rows: u16,
-    pub(super) menu_rows: u16,
-    pub(super) input_rows: u16,
-}
-
-#[cfg(test)]
-impl Viewport {
-    fn new(area: Rect, band_rows: u16, menu_rows: u16) -> Self {
-        Self {
-            area,
-            band_rows,
-            menu_rows,
-            input_rows: 0,
-        }
-    }
-}
-
-/// Most rows the conversation may rest above the viewport bottom. Its last row stays on
-/// screen, and a conversation shorter than the viewport already shows its tail.
-fn resting_limit(height: usize, total: usize) -> usize {
-    if total >= height {
-        height.saturating_sub(1)
-    } else {
-        height - total
     }
 }
 

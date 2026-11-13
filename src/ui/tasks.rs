@@ -381,11 +381,11 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     // column kept before the close label already separates the two.
     let usable = labels_area.width.saturating_sub(inset);
     let labels = if usable >= 33 {
-        ["Queued messages", "Shell"]
-    } else if usable >= 20 {
-        ["Queue", "Shell"]
+        ["Queued messages", "Background shell"]
+    } else if usable >= 23 {
+        ["Queue", "Background shell"]
     } else {
-        ["Q", "S"]
+        ["Q", "B"]
     };
     let mut x = labels_area.x + inset;
     for (tab, text) in [Tab::Queued, Tab::Shell]
@@ -463,9 +463,9 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     if !hints_area.is_empty() {
         let hint = if app.tasks.tab == Tab::Queued {
-            "Enter edit · Alt+Enter steer · Tab / Left / Right switch tabs"
+            "Enter edit · Alt+Enter steer"
         } else {
-            "Enter open · Del stop · Ctrl+A inactive · Tab / Left / Right switch tabs"
+            "Enter open · Del stop · Ctrl+A inactive"
         };
         frame.render_widget(
             Paragraph::new(super::slash::fit_detail(
@@ -1058,6 +1058,48 @@ mod tests {
     }
 
     #[test]
+    fn a_container_covering_every_draft_row_opens_with_the_half_block_row() {
+        // Two draft rows make the container start on the panel's top row and three
+        // leave only the panel's top padding row above it. Neither keeps a draft row
+        // visible, so both open through the blend row instead of a hard edge.
+        for (lines, covers) in [(2, true), (3, true), (4, false)] {
+            let mut app = render_test::app();
+            app.editor.insert_str(
+                (1..=lines)
+                    .map(|line| format!("draft line {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            open_background(&mut app);
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|frame| render::render(frame, &mut app))
+                .unwrap();
+            let popup = popup(&app);
+            let buffer = terminal.backend().buffer();
+            let above = row(buffer, popup.y - 1);
+            if covers {
+                assert_eq!(app.tasks.opening, Some(popup.y - 1), "{lines} draft lines");
+                let edge = render_test::edge_symbol("▄");
+                let bottom = popup.bottom() - 1;
+                for x in 0..80 {
+                    assert_eq!(buffer[(x, popup.y - 1)].symbol(), edge, "{lines}: x={x}");
+                    // The top edge mirrors the container's own bottom edge.
+                    assert_eq!(buffer[(x, popup.y - 1)].fg, buffer[(x, bottom)].fg);
+                    assert_eq!(buffer[(x, popup.y - 1)].bg, buffer[(x, bottom)].bg);
+                }
+                assert!(
+                    !render_test::screen(&terminal).contains("draft line"),
+                    "{lines}"
+                );
+            } else {
+                assert!(app.tasks.opening.is_none(), "{lines} draft lines");
+                assert!(above.contains("draft line 1"), "{lines}: {above}");
+            }
+        }
+    }
+
+    #[test]
     fn opening_the_picker_lands_on_a_tab_with_content_and_falls_back_to_the_queue() {
         let mut app = render_test::app();
         app.queue.messages.push_back(super::super::input::draft());
@@ -1208,6 +1250,7 @@ mod tests {
         // label on the right instead of the summary the band above already shows,
         // inset two blank columns from the edge.
         assert!(row(buffer, area.y).starts_with("  Queued messages"));
+        assert!(row(buffer, area.y).contains("Background shell"));
         let tabs_row = row(buffer, area.y);
         assert!(tabs_row.ends_with("Esc  "), "{tabs_row}");
         assert!(!tabs_row.contains("[x]"), "{tabs_row}");
@@ -1228,6 +1271,7 @@ mod tests {
         let hint = row(buffer, list.bottom() + 1);
         assert!(hint.contains("Enter open"), "{hint}");
         assert!(!hint.contains("Esc"), "{hint}");
+        assert!(!hint.contains("switch tabs"), "{hint}");
         // The container closes on the input panel's own half-block blend row.
         assert_eq!(area.bottom(), 23);
         for x in 0..80 {
@@ -1240,6 +1284,39 @@ mod tests {
                 Theme::panel().bg.unwrap()
             );
             assert_eq!(buffer[(x, area.bottom() - 1)].bg, Theme::text().bg.unwrap());
+        }
+    }
+
+    #[test]
+    fn tabs_name_background_shell_and_hints_omit_the_tab_shortcuts_they_keep() {
+        let mut app = render_test::app();
+        app.state.background_tasks = vec![task("bash", "bash", "running")];
+        app.queue.messages.push_back(super::super::input::draft());
+        let (tx, _rx) = mpsc::channel(8);
+        open_background(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        for tab in [Tab::Queued, Tab::Shell] {
+            app.tasks.tab = tab;
+            terminal
+                .draw(|frame| render::render(frame, &mut app))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let tabs_row = row(buffer, app.tasks.tabs[0].1.y);
+            assert!(tabs_row.contains("Queued messages"), "{tabs_row}");
+            assert!(tabs_row.contains("Background shell"), "{tabs_row}");
+            let hint = row(buffer, app.tasks.list.bottom() + 1);
+            assert!(!hint.contains("switch tabs"), "{tab:?}: {hint}");
+        }
+        // The hint no longer spells out Tab / Left / Right, but they still switch.
+        app.tasks.tab = Tab::Queued;
+        for (key, expected) in [
+            (KeyCode::Tab, Tab::Shell),
+            (KeyCode::Left, Tab::Queued),
+            (KeyCode::Right, Tab::Shell),
+            (KeyCode::BackTab, Tab::Queued),
+        ] {
+            keyboard::handle(&mut app, KeyEvent::new(key, KeyModifiers::NONE), &tx);
+            assert_eq!(app.tasks.tab, expected, "{key:?}");
         }
     }
 

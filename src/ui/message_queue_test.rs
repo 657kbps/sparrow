@@ -720,14 +720,12 @@ fn closing_tasks_menu_does_not_add_bottom_blank_slack() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert_eq!(app.cache.slack, 0);
 
     // Open tasks menu with Ctrl+O.
     open(&mut app, &tx);
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert_eq!(app.cache.slack, 0);
 
     // Close tasks menu with Ctrl+O.
     press(&mut app, &tx, KeyCode::Char('o'), KeyModifiers::CONTROL);
@@ -735,8 +733,6 @@ fn closing_tasks_menu_does_not_add_bottom_blank_slack() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    // Slack must remain 0 — closing tasks menu must not add blank slack.
-    assert_eq!(app.cache.slack, 0);
     let buffer = terminal.backend().buffer();
     assert!(row(buffer, app.message_area.bottom() - 2).contains("end-marker"));
 
@@ -745,19 +741,16 @@ fn closing_tasks_menu_does_not_add_bottom_blank_slack() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert_eq!(app.cache.slack, 0);
-
     press(&mut app, &tx, KeyCode::Esc, KeyModifiers::NONE);
     assert!(!app.queue.expanded);
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert_eq!(app.cache.slack, 0);
     assert!(row(terminal.backend().buffer(), app.message_area.bottom() - 2).contains("end-marker"));
 }
 
 #[test]
-fn closing_tasks_menu_with_working_band_retains_band_slack_behavior() {
+fn finishing_a_turn_reclaims_the_band_rows_under_the_tasks_menu() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = app();
     app.state.busy = true;
@@ -772,28 +765,27 @@ fn closing_tasks_menu_with_working_band_retains_band_slack_behavior() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert_eq!(app.cache.slack, 0);
+    let running_area = app.message_area;
 
     // Open and close tasks menu while busy.
     open(&mut app, &tx);
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert_eq!(app.cache.slack, 0);
-
     press(&mut app, &tx, KeyCode::Char('o'), KeyModifiers::CONTROL);
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert_eq!(app.cache.slack, 0);
 
-    // Turn completes: status band disappears, handing back its rows as resting slack.
+    // Turn completes: the band's rows return to the conversation and the tail
+    // follows them to the bottom.
     let mut idle = app.state.clone();
     idle.busy = false;
     app.update(Update::State(idle));
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    // Anti-jitter: status band gave back its rows, so resting slack is added.
-    assert_eq!(app.cache.slack, 2);
+    assert_eq!(app.message_area.height, running_area.height + 2);
+    let buffer = terminal.backend().buffer();
+    assert!(row(buffer, app.message_area.bottom() - 2).contains("end-marker"));
 }

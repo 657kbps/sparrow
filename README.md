@@ -623,7 +623,7 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 | ------------------------- | --------------------------------- |
 | `Enter`                   | Send message / queue while busy   |
 | `Alt+Enter`               | Cancel current task and send now  |
-| `Ctrl+O`                  | Activity menu: queue / shell      |
+| `Ctrl+O`                  | Activity menu: queue / background shell |
 | `Ctrl+↓`                  | Restore last queued message to input |
 | `Ctrl+↑`                  | Cancel task and send first queued message |
 | `Shift+Enter` / `Ctrl+J` | New line                          |
@@ -688,17 +688,18 @@ not streamed during a wait. The session limits active background commands to at 
 In the TUI, activity is summarized at the right above the input, for example
 `[+] 1 queued message | 2 background tasks` or `[+] 1 background task`. Only
 running background tasks count toward this summary. **Ctrl+O** opens the shared
-**Queued messages / Shell** picker. It is a compact popup over the
+**Queued messages / Background shell** picker. It is a compact popup over the
 input area, not a fullscreen screen; its list uses the existing queue styling.
 The picker keeps one blank row below the working band and opens the container with
 the half-block row that fills it, closing the same way on the input panel's own
 edge, so it reads as part of the same container. Without a band it keeps a
 blank transcript row for that half-block row, so the container opens the same way
-whether or not work is running; a container that fits inside the input panel
-shares the panel's surface and blends nothing. Its tab row shows
+whether or not work is running; a container that leaves a draft row visible above
+it shares the input panel's surface and blends nothing, while one that covers every
+draft row opens through the half-block row too. Its tab row shows
 the tabs on the left and the close label `[x] Esc` on the right, inset from that
 edge; the selected tab is only a text color, without a highlight band, and the
-hint row spells out `Tab / Left / Right switch tabs`. Tab/Shift+Tab or
+hint row lists the tab's own actions only. Tab/Shift+Tab or
 Left/Right switches tabs, Up/Down selects, Ctrl+A toggles inactive
 tasks, and Del cancels a shell task (removing it).
 Ctrl+D remains the double-press exit shortcut while the menu is open.

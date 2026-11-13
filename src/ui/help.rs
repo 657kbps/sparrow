@@ -13,7 +13,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
         "Alt+Enter",
         "Cancel task and send input / selected queued message",
     ),
-    ("Ctrl+O", "Activity menu: queued messages / shell"),
+    (
+        "Ctrl+O",
+        "Activity menu: queued messages / background shell",
+    ),
     ("Tab / ← / →", "Switch activity-menu tabs"),
     ("Ctrl+A / Del", "Show inactive / stop task in activity menu"),
     ("Ctrl+↓", "Move last queued message to input"),

@@ -115,22 +115,38 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     let has_status = working || super::tasks::summary(app).is_some();
     let available = layout.transcript.height;
     let band = StatusBand::reserve(available, has_status);
-    let resting = StatusBand::resting_rows(available);
     // The expanded activity picker keeps exactly one blank row below the working
     // band. Reserve the rows it needs above the input panel so the band and the
     // container never overlap; a terminal without room shrinks the list instead.
     let limit = available.saturating_sub(band.reserved() + 1);
     let extra = super::tasks::reserved_rows(app, layout.panel.height, limit);
+    let wanted = super::tasks::requested_height(app).unwrap_or(0);
+    // The picker is bottom-anchored to the input panel: when the panel is shorter
+    // than the container it takes rows above the panel, otherwise it starts inside
+    // the panel on the row `panel.bottom() - wanted`.
+    let top = if extra > 0 {
+        layout.panel.y - extra
+    } else {
+        layout
+            .panel
+            .bottom()
+            .saturating_sub(wanted.min(layout.panel.height))
+    };
     // The container opens upward through a half-block row, so it needs a blank row
-    // directly above the one it starts on: the band's own gap row, or a transcript
-    // row kept free here. A container that fits inside the input panel shares the
-    // panel's surface already and blends nothing.
-    let opening = if extra == 0 || (band.gap_below == 0 && extra >= limit) {
+    // directly above the one it starts on: the band's own gap row, a transcript row
+    // kept free here, or the panel's top padding row. Only a container that leaves a
+    // draft row visible above it shares the panel's surface and blends nothing.
+    let covers_draft = app.queue.editing.is_none() && top <= layout.editor_top();
+    let opening = if !covers_draft || (band.gap_below == 0 && extra >= limit) {
         None
     } else {
-        Some(layout.panel.y - extra - 1)
+        Some(top.saturating_sub(1))
     };
-    let blend = u16::from(extra > 0 && band.gap_below == 0 && extra < limit);
+    // A half-block row above the panel's own edge takes a transcript row; inside the
+    // panel the top padding row is already blank.
+    let blend = u16::from(
+        opening.is_some() && top <= layout.panel.y && band.gap_below == 0 && extra < limit,
+    );
     layout.transcript.height = available.saturating_sub(band.reserved() + extra + blend);
     let status_area = Rect::new(
         layout.transcript.x + layout.transcript.width.min(super::HORIZONTAL_PADDING),
@@ -179,12 +195,7 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
             .iter()
             .chain(app.pending_message.iter())
             .filter(|_| app.viewed_task.is_none()),
-        super::transcript::Viewport {
-            area: layout.transcript,
-            band_rows: resting,
-            menu_rows: extra + blend,
-            input_rows: layout.panel.height,
-        },
+        layout.transcript,
         &mut app.scroll_from_bottom,
     );
     let (wraps, blocks) = app
@@ -248,13 +259,6 @@ impl StatusBand {
 
     fn reserved(&self) -> u16 {
         self.height + self.gap_below
-    }
-
-    /// Rows the band occupies while it is visible. The conversation may keep the same
-    /// number blank below itself once the band goes away, so the messages it shares the
-    /// viewport with do not slide down.
-    fn resting_rows(available: u16) -> u16 {
-        Self::reserve(available, true).reserved()
     }
 }
 

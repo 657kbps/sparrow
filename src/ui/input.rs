@@ -76,6 +76,12 @@ impl InputLayout {
         ]
     }
 
+    /// First row of the draft, below the panel's top padding. A menu that starts
+    /// at or above it covers every draft row instead of leaving one visible.
+    pub(super) fn editor_top(&self) -> u16 {
+        self.editor.y
+    }
+
     pub fn draw(&self, frame: &mut Frame, app: &mut App) -> Option<Position> {
         frame.render_widget(Block::default().style(Theme::panel()), self.panel);
         let cursor = if app.is_shell_view() {

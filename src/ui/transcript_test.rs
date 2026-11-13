@@ -465,7 +465,7 @@ fn a_single_logical_line_can_scroll_past_u16_max_visual_rows() {
 }
 
 #[test]
-fn shrinking_editor_reuses_message_rows_without_adding_bottom_slack() {
+fn shrinking_editor_reuses_message_rows() {
     for busy in [false, true] {
         let mut app = app();
         app.state.busy = busy;
@@ -492,7 +492,6 @@ fn shrinking_editor_reuses_message_rows_without_adding_bottom_slack() {
                 .draw(|frame| render::render(frame, &mut app))
                 .unwrap();
             assert!(app.message_area.height < initial_area.height);
-            assert_eq!(app.cache.slack, 0);
 
             app.editor = crate::ui::input::draft();
             terminal
@@ -500,7 +499,6 @@ fn shrinking_editor_reuses_message_rows_without_adding_bottom_slack() {
                 .unwrap();
             assert_eq!(app.message_area, initial_area);
             assert_eq!(app.scroll_from_bottom, 0);
-            assert_eq!(app.cache.slack, 0, "busy={busy}");
             let rows: Vec<_> = screen(&terminal)
                 .lines()
                 .take(usize::from(initial_area.height))
@@ -534,7 +532,6 @@ fn shrinking_editor_preserves_the_anchor_when_scrolled_up() {
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
     assert!(app.message_area.height > small_height);
-    assert_eq!(app.cache.slack, 0);
     assert_eq!(
         app.cache
             .start(app.scroll_from_bottom, usize::from(app.message_area.height)),
@@ -543,7 +540,7 @@ fn shrinking_editor_preserves_the_anchor_when_scrolled_up() {
 }
 
 #[test]
-fn hidden_band_rows_stay_blank_below_the_conversation_instead_of_sliding_it() {
+fn finished_turn_returns_the_band_rows_to_the_conversation() {
     let mut app = app();
     app.state.busy = true;
     app.state.items = vec![item(
@@ -558,13 +555,14 @@ fn hidden_band_rows_stay_blank_below_the_conversation_instead_of_sliding_it() {
             render::render_frame(frame, &mut app);
         })
         .unwrap();
+    let running_area = app.message_area;
     let running = screen(&terminal);
     let band = running
         .lines()
         .position(|line| line.contains("..."))
         .unwrap();
-    // The turn ends with nothing new to show: the rows the band hands back stay blank
-    // below the conversation instead of sliding the messages the user is reading down.
+    // The turn ends with nothing new to show: the rows the band was holding go back
+    // to the conversation and the tail follows them to the bottom.
     let mut idle = app.state.clone();
     idle.busy = false;
     app.update(Update::State(idle));
@@ -573,17 +571,26 @@ fn hidden_band_rows_stay_blank_below_the_conversation_instead_of_sliding_it() {
             render::render_frame(frame, &mut app);
         })
         .unwrap();
+    assert_eq!(app.message_area.height, running_area.height + 2);
     let finished = screen(&terminal);
-    assert_eq!(
-        finished.lines().take(band).collect::<Vec<_>>(),
-        running.lines().take(band).collect::<Vec<_>>()
+    assert!(
+        finished.lines().nth(band).unwrap().contains("line-"),
+        "band row"
     );
-    assert!(finished.lines().nth(band).unwrap().trim().is_empty());
-    assert!(finished.lines().nth(band + 1).unwrap().trim().is_empty());
+    // No blank rows linger: an idle app that never showed the band renders the same.
+    let mut direct = crate::ui::render_test::app();
+    direct.state = app.state.clone();
+    let mut reference = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    reference
+        .draw(|frame| {
+            render::render_frame(frame, &mut direct);
+        })
+        .unwrap();
+    assert_eq!(finished, screen(&reference));
 }
 
 #[test]
-fn new_rows_spend_the_reserved_band_rows_before_the_conversation_moves() {
+fn band_rows_are_reused_when_the_viewport_grows() {
     let area = Rect::new(0, 0, 80, 10);
     let state = AgentState {
         items: vec![item(
@@ -594,48 +601,33 @@ fn new_rows_spend_the_reserved_band_rows_before_the_conversation_moves() {
         )],
         ..app().state
     };
-    let run = |band_rows: u16| {
-        let mut cache = TranscriptCache::default();
-        let mut scroll = 0;
-        // First frame with the band visible, then the band gives its rows back.
-        cache.update_with_local_messages(
-            &state,
-            &[],
-            None,
-            Viewport::new(Rect::new(0, 0, 80, 8), band_rows, 0),
-            &mut scroll,
-        );
-        cache.update_with_local_messages(
-            &state,
-            &[],
-            None,
-            Viewport::new(area, band_rows, 0),
-            &mut scroll,
-        );
-        let before = cache.start(scroll, 10);
-        let mut grown = state.clone();
-        grown.items[0].text.push_str(&"more ".repeat(40));
-        cache.invalidate();
-        cache.update_with_local_messages(
-            &grown,
-            &[],
-            None,
-            Viewport::new(area, band_rows, 0),
-            &mut scroll,
-        );
-        (before, cache.start(scroll, 10))
-    };
-    let (pinned, after_pinned) = run(0);
-    let (rested, after_rested) = run(2);
-    // New content fills the rows the band left before the conversation scrolls on; from
-    // there the tail follows as it always did.
-    assert_eq!(rested, pinned + 2);
-    assert!(after_rested > rested);
-    assert_eq!(after_rested, after_pinned);
+    let mut cache = TranscriptCache::default();
+    let mut scroll = 0;
+    // The band owns two rows first, then hands them back.
+    cache.update_with_local_messages(&state, &[], None, Rect::new(0, 0, 80, 8), &mut scroll);
+    let shorter_start = cache.start(scroll, 8);
+    cache.update_with_local_messages(&state, &[], None, area, &mut scroll);
+    // The conversation fills the taller viewport, so its tail moves to the new bottom.
+    assert_eq!(scroll, 0);
+    assert_eq!(cache.start(scroll, 10) + 2, shorter_start);
+
+    // A cache that never saw the band starts identically: no rows are held back.
+    let mut direct = TranscriptCache::default();
+    let mut direct_scroll = 0;
+    direct.update_with_local_messages(&state, &[], None, area, &mut direct_scroll);
+    assert_eq!(cache.start(scroll, 10), direct.start(direct_scroll, 10));
+
+    let mut grown = state.clone();
+    grown.items[0].text.push_str(&"more ".repeat(40));
+    cache.invalidate();
+    direct.invalidate();
+    cache.update_with_local_messages(&grown, &[], None, area, &mut scroll);
+    direct.update_with_local_messages(&grown, &[], None, area, &mut direct_scroll);
+    assert_eq!(cache.start(scroll, 10), direct.start(direct_scroll, 10));
 }
 
 #[test]
-fn viewport_shrink_bounds_slack_and_preserves_scroll_and_expansion_anchors() {
+fn viewport_shrink_preserves_scroll_and_expansion_anchors() {
     let state = AgentState {
         items: vec![item("notice", &format!("{}TAIL", "line\n".repeat(98)))],
         ..app().state
@@ -649,41 +641,21 @@ fn viewport_shrink_bounds_slack_and_preserves_scroll_and_expansion_anchors() {
             &state,
             &[],
             None,
-            Viewport::new(Rect::new(0, 0, 80, 8), 2, 0),
+            Rect::new(0, 0, 80, 8),
             &mut initial_scroll,
         );
-        cache.update_with_local_messages(
-            &state,
-            &[],
-            None,
-            Viewport::new(area, 2, 0),
-            &mut initial_scroll,
-        );
-        assert_eq!(cache.slack, 2);
+        cache.update_with_local_messages(&state, &[], None, area, &mut initial_scroll);
         let before = cache.start(scroll, 10);
         cache.anchor = anchor;
 
-        cache.update_with_local_messages(
-            &state,
-            &[],
-            None,
-            Viewport::new(small, 2, 0),
-            &mut scroll,
-        );
-        assert_eq!(cache.slack, 0);
+        cache.update_with_local_messages(&state, &[], None, small, &mut scroll);
         assert_eq!(cache.start(scroll, 1), before);
 
-        // One row above the bottom should show the tail, not stale blank band rows.
+        // One row above the bottom should show the tail, not a stale blank row.
         scroll = 1;
         let mut terminal = Terminal::new(TestBackend::new(80, 1)).unwrap();
         for _ in 0..2 {
-            cache.update_with_local_messages(
-                &state,
-                &[],
-                None,
-                Viewport::new(small, 2, 0),
-                &mut scroll,
-            );
+            cache.update_with_local_messages(&state, &[], None, small, &mut scroll);
             terminal
                 .draw(|frame| {
                     cache.draw(frame, small, scroll);
@@ -695,34 +667,7 @@ fn viewport_shrink_bounds_slack_and_preserves_scroll_and_expansion_anchors() {
 }
 
 #[test]
-fn smaller_band_budget_bounds_slack_without_moving_scrolled_content() {
-    let state = AgentState {
-        items: vec![item("notice", &"line\n".repeat(100))],
-        ..app().state
-    };
-    let mut cache = TranscriptCache::default();
-    let mut scroll = 0;
-    let area = Rect::new(0, 0, 80, 10);
-    cache.update_with_local_messages(
-        &state,
-        &[],
-        None,
-        Viewport::new(Rect::new(0, 0, 80, 8), 2, 0),
-        &mut scroll,
-    );
-    cache.update_with_local_messages(&state, &[], None, Viewport::new(area, 2, 0), &mut scroll);
-    assert_eq!(cache.slack, 2);
-    scroll = 3;
-    let before = cache.start(scroll, 10);
-
-    cache.update_with_local_messages(&state, &[], None, Viewport::new(area, 0, 0), &mut scroll);
-    assert_eq!(cache.slack, 0);
-    assert_eq!(scroll, 1);
-    assert_eq!(cache.start(scroll, 10), before);
-}
-
-#[test]
-fn menu_close_does_not_add_slack_and_preserves_existing_status_slack() {
+fn menu_open_and_close_keeps_the_tail_at_the_bottom() {
     let state = AgentState {
         items: vec![item(
             "assistant",
@@ -737,66 +682,18 @@ fn menu_close_does_not_add_slack_and_preserves_existing_status_slack() {
     let full = Rect::new(0, 0, 80, 18);
     let with_menu = Rect::new(0, 0, 80, 12);
 
-    // Initially closed, band_rows = 2, menu_rows = 0: no slack.
-    cache.update_with_local_messages(&state, &[], None, Viewport::new(full, 2, 0), &mut scroll);
-    assert_eq!(cache.slack, 0);
+    cache.update_with_local_messages(&state, &[], None, full, &mut scroll);
+    let tail = cache.start(scroll, 18);
 
-    // Open menu: visible height shrinks to 12, menu_rows = 6.
-    cache.update_with_local_messages(
-        &state,
-        &[],
-        None,
-        Viewport::new(with_menu, 2, 6),
-        &mut scroll,
-    );
-    assert_eq!(cache.slack, 0);
+    // Opening the menu shortens the viewport; the tail stays at its bottom.
+    cache.update_with_local_messages(&state, &[], None, with_menu, &mut scroll);
+    assert_eq!(scroll, 0);
+    assert_eq!(cache.start(scroll, 12), tail + 6);
 
-    // Close menu: visible height expands back to 18, menu_rows = 0.
-    // Menu expansion must NOT be mistaken for status band changes.
-    cache.update_with_local_messages(&state, &[], None, Viewport::new(full, 2, 0), &mut scroll);
-    assert_eq!(cache.slack, 0);
-
-    // Simulate status band handing back 2 rows (viewport height 16 -> 18 with 2 resting rows).
-    let with_band = Rect::new(0, 0, 80, 16);
-    let mut band_cache = TranscriptCache::default();
-    let mut band_scroll = 0;
-    band_cache.update_with_local_messages(
-        &state,
-        &[],
-        None,
-        Viewport::new(with_band, 2, 0),
-        &mut band_scroll,
-    );
-    band_cache.update_with_local_messages(
-        &state,
-        &[],
-        None,
-        Viewport::new(full, 2, 0),
-        &mut band_scroll,
-    );
-    assert_eq!(band_cache.slack, 2);
-
-    // Open and close menu while status band slack is already present.
-    // Menu opens: visible height 18 -> 12, menu_rows = 6.
-    band_cache.update_with_local_messages(
-        &state,
-        &[],
-        None,
-        Viewport::new(with_menu, 2, 6),
-        &mut band_scroll,
-    );
-    assert_eq!(band_cache.slack, 2);
-
-    // Menu closes: visible height 12 -> 18, menu_rows = 0.
-    band_cache.update_with_local_messages(
-        &state,
-        &[],
-        None,
-        Viewport::new(full, 2, 0),
-        &mut band_scroll,
-    );
-    // Existing status band slack must remain preserved.
-    assert_eq!(band_cache.slack, 2);
+    // Closing it returns the rows to the conversation, with no blank rows held back.
+    cache.update_with_local_messages(&state, &[], None, full, &mut scroll);
+    assert_eq!(scroll, 0);
+    assert_eq!(cache.start(scroll, 18), tail);
 }
 
 #[test]
@@ -815,26 +712,20 @@ fn menu_open_and_close_preserves_scroll_anchor() {
     let full = Rect::new(0, 0, 80, 18);
     let with_menu = Rect::new(0, 0, 80, 12);
 
-    cache.update_with_local_messages(&state, &[], None, Viewport::new(full, 2, 0), &mut scroll);
+    cache.update_with_local_messages(&state, &[], None, full, &mut scroll);
 
     // User scrolls up by 10 lines.
     scroll = 10;
     let top_before = cache.start(scroll, 18);
 
     // Menu opens: visible viewport shrinks from 18 to 12.
-    cache.update_with_local_messages(
-        &state,
-        &[],
-        None,
-        Viewport::new(with_menu, 2, 6),
-        &mut scroll,
-    );
+    cache.update_with_local_messages(&state, &[], None, with_menu, &mut scroll);
     // Scroll adjusts to keep top row anchored at top of visible area.
     assert_eq!(cache.start(scroll, 12), top_before);
     assert_eq!(scroll, 16);
 
     // Menu closes: visible viewport expands back to 18.
-    cache.update_with_local_messages(&state, &[], None, Viewport::new(full, 2, 0), &mut scroll);
+    cache.update_with_local_messages(&state, &[], None, full, &mut scroll);
     assert_eq!(cache.start(scroll, 18), top_before);
     assert_eq!(scroll, 10);
 }
