@@ -535,8 +535,10 @@ budget; oversized JSON is omitted with a visible notice while retaining useful
 text, images and the original error status.
 
 Current workspace instructions and tools replace the request header on each model
-call. Historical directories and context changes remain in session metadata;
-compaction or tool-catalog changes may reduce prefix-cache reuse.
+call. Tool additions and removals only rewrite that call's tool catalog; they do
+not change the system instructions. Historical directories and context changes
+remain in session metadata; compaction or tool-catalog changes may still reduce
+prefix-cache reuse.
 
 Interrupted streams retry the identical request up to three times with backoff,
 discarding provisional output. Upstream errors without an HTTP status also use

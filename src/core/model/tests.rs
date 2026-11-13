@@ -646,6 +646,69 @@ async fn system_prompt_and_projection_include_workspace_and_tool_guidance() {
 }
 
 #[tokio::test]
+async fn tool_catalog_changes_update_only_the_request_catalog_not_the_prompt() {
+    let home = configured_home();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, "rules".into());
+    session
+        .messages
+        .push(Message::user("ordinary history".into()));
+    let before = projection(&session, &selection, provider, 8192);
+    let before_inputs = serde_json::to_value(&before.inputs).unwrap();
+    let before_prompt = system_prompt(&session, 0);
+
+    let mut tools = session.current_tools();
+    tools.extend(crate::core::web::definitions());
+    assert!(session.sync_tools(tools));
+    let added = projection(&session, &selection, provider, 8192);
+    assert_eq!(
+        serde_json::to_value(&added.inputs).unwrap(),
+        before_inputs,
+        "adding tools must not rewrite the instruction projection"
+    );
+    assert_eq!(system_prompt(&session, 0), before_prompt);
+    assert!(
+        added
+            .current_tools()
+            .iter()
+            .any(|tool| tool.name == "web_search")
+    );
+
+    session
+        .messages
+        .push(Message::user("remove them again".into()));
+    let mut tools = session.current_tools();
+    tools.retain(|tool| !crate::core::web::is_tool(&tool.name));
+    assert!(session.sync_tools(tools));
+    let removed = projection(&session, &selection, provider, 8192);
+    assert_eq!(
+        system_prompt(&session, session.messages.len()),
+        before_prompt
+    );
+    assert_eq!(
+        removed
+            .inputs
+            .iter()
+            .filter(|input| matches!(input, Input::Instructions { .. }))
+            .count(),
+        before
+            .inputs
+            .iter()
+            .filter(|input| matches!(input, Input::Instructions { .. }))
+            .count(),
+        "removing tools must not insert an instruction update"
+    );
+    assert!(
+        !removed
+            .current_tools()
+            .iter()
+            .any(|tool| crate::core::web::is_tool(&tool.name))
+    );
+}
+
+#[tokio::test]
 async fn ignored_legacy_context_changes_leave_projection_unchanged() {
     let home = configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();

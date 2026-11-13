@@ -153,11 +153,12 @@ fn projection_for(
                         workspace.cwd, workspace.git_branch.as_deref().unwrap_or("unknown"),
                     )));
                 }
+                // Tool additions and removals only change the request's tool
+                // catalog. They must not insert an instruction update into the
+                // conversation prefix or rewrite the system prompt.
                 if change.instructions.is_none()
                     && change.mcp_catalog.is_none()
                     && change.workspace.is_none()
-                    && change.added.is_empty()
-                    && change.removed.is_empty()
                 {
                     continue;
                 }
@@ -215,7 +216,9 @@ fn projection_for(
     }
     let mut request = CompletionRequest::new(selection, provider, max_tokens);
     request.inputs = input;
-    request.tools = session.tools_at(session.first_kept);
+    // Always advertise the live catalog. Historical changes remain durable for
+    // replay and display, but a tool-only change never touches the prompt.
+    request.tools = session.current_tools();
     request.cache_key = Some(session.id.clone());
     request
 }

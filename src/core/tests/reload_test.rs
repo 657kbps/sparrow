@@ -354,3 +354,50 @@ async fn reload_missing_models_errors_without_recreating_files_and_auxiliary_thi
     );
     assert_eq!(read(home.path(), "config.json").await, cfg);
 }
+
+#[tokio::test]
+async fn reload_enabling_web_tools_changes_only_the_request_catalog() {
+    let (home, service, mock, server) = fixture("plain", json!({"*":"allow"})).await;
+    prompt_and_wait(&service, "before the reload").await;
+    let before = {
+        let requests = mock.requests.lock().await;
+        requests.last().unwrap().clone()
+    };
+    assert!(
+        before["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["function"]["name"] != "web_search")
+    );
+    let mut config = read(home.path(), "config.json").await;
+    config["search"] = json!({"baseUrl":"http://127.0.0.1:1"});
+    write(home.path(), "config.json", &config).await;
+    reload(&service).await;
+    prompt_and_wait(&service, "after the reload").await;
+    let after = {
+        let requests = mock.requests.lock().await;
+        requests.last().unwrap().clone()
+    };
+    assert!(
+        after["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "web_search")
+    );
+    let prefix = &before["messages"].as_array().unwrap()[..];
+    assert_eq!(
+        &after["messages"].as_array().unwrap()[..prefix.len()],
+        prefix,
+        "adding tools must leave every existing message byte-identical"
+    );
+    assert_eq!(
+        after["messages"].as_array().unwrap().len(),
+        prefix.len() + 2,
+        "only the reply and the new user message may follow the stable prefix"
+    );
+    drop(service);
+    server.abort();
+    let _ = server.await;
+}
