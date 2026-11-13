@@ -1,6 +1,6 @@
 # Rig 迁移说明
 
-后续外部协议迁移见 [ACP v1 接入](acp.md)。下文涉及的旧 RPC 已由 ACP 适配层替代，Rig 的模型与执行职责保持不变。
+Rig 负责模型协议与 Agent 决策，Sparrow 保留产品生命周期和工具协调职责。
 
 ## 架构与职责
 
@@ -8,10 +8,10 @@
 模型 HTTP 客户端使用现有 reqwest 0.13 的连接池和 Rustls。MCP 仍使用 rmcp。
 
 ```text
-TUI / ACP 适配层 → Service → Rig AgentRun
-                 ├─ CallModel → 统一模型服务 → Rig Provider
-                 ├─ CallTools → Sparrow 工具协调器 → 文件 / 命令 / MCP
-                 └─ Done → 结束运行（消息和工具结果已保存）
+TUI → Service → Rig AgentRun
+      ├─ CallModel → 统一模型服务 → Rig Provider
+      ├─ CallTools → Sparrow 工具协调器 → 文件 / 命令 / MCP
+      └─ Done → 结束运行（消息和工具结果已保存）
 ```
 
 - `core/model.rs`：对话、工作目录、当前指令和工具目录的应用层投影；上下文估算；标题、压缩和其他辅助请求。
@@ -77,10 +77,10 @@ TUI / ACP 适配层 → Service → Rig AgentRun
 - 可恢复的连接失败、超时和截断最多重试三次；无 HTTP 状态码的上游错误也走此重试流程。有状态码的错误维持原重试分类，HTTP 429 仍直接报错、不自动重试。每次重放相同请求，撤销被放弃的临时文本、推理、调用和 usage；已执行工具不处于模型重试范围。
 - 上游错误正文原样展示给用户，不脱敏、不截断；错误和重试详情只保留在运行时展示状态，不进入会话消息、工具反馈、压缩输入或模型可见的任务摘要。通用文件日志仍遵循既有脱敏策略。
 - 每次 `CallModel` 都同步最新 MCP 目录、工具 schema 和工作目录，并执行 Sparrow 的压缩策略。当前完整指令取代请求头；不会重新猜测历史目录。
-- MCP 小型结构化结果保持 JSON 类型，同时进入 TUI/RPC 展示及压缩文本；文本加序列化 JSON 共用 50 KiB 预算，超限 JSON 被省略并显示提示，保留文本、图片及原错误状态。图片仍使用独立大小策略及 Rig 媒体内容回传。
-- 正常完成后用 Rig 的最终文本和推理校正临时增量，包括结束项重述和输出顺序变化；会话、UI/RPC、压缩及辅助生成使用一致内容。
+- MCP 小型结构化结果保持 JSON 类型，同时进入 TUI 展示及压缩文本；文本加序列化 JSON 共用 50 KiB 预算，超限 JSON 被省略并显示提示，保留文本、图片及原错误状态。图片仍使用独立大小策略及 Rig 媒体内容回传。
+- 正常完成后用 Rig 的最终文本和推理校正临时增量，包括结束项重述和输出顺序变化；会话、UI、压缩及辅助生成使用一致内容。
 - `requestTimeoutMs` 限制模型响应头等待；`streamIdleTimeoutMs` 按原始字节间隔计时，设为 0 时关闭响应体空闲超时，不影响取消。
-- 所有运行更新先进入共享 Service 状态，TUI 和 RPC 不另建执行状态机。
+- 所有运行更新先进入共享 Service 状态，TUI 不另建执行状态机。
 
 ## 会话和检查点
 
@@ -106,9 +106,9 @@ TUI / ACP 适配层 → Service → Rig AgentRun
 - 会话格式统一升级至版本 3；所有版本 1、2 会话均拒绝加载，不需要兼容旧会话。
 - 删除自研 Chat / Responses / Codex 编解码器、SSE/专用 WebSocket/zstd 传输、JWT/设备码/PKCE/刷新算法和模型—工具决策循环。
 - 删除直接依赖 `async-openai`、`eventsource-stream`、`tokio-tungstenite`、`zstd`。依赖树中的 WebSocket crate 可能仍由 rmcp 引入，不代表保留旧模型传输。
-- 旧 wire 实现细节测试移除；保留工具、MCP、工作目录、取消、压缩、持久化、TUI/RPC 测试，并迁移对新格式的断言。
+- 旧 wire 实现细节测试移除；保留工具、MCP、工作目录、取消、压缩、持久化和 TUI 测试，并迁移对新格式的断言。
 
-保留文件/命令工具、MCP 管理器、会话、压缩、模型目录、工作目录/分支、标题、TUI 和 RPC。
+保留文件/命令工具、MCP 管理器、会话、压缩、模型目录、工作目录/分支、标题和 TUI。
 模型目录继续使用现有公共元数据源，但登录不再触发特殊目录同步。
 
 ## 限制

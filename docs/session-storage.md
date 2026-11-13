@@ -24,7 +24,7 @@
 - Tool：调用 ID、名称、文本负载引用、结构化 JSON、图片和错误状态。
 - Assistant：有原生状态时存 Rig head 及协议、模型、来源指纹；没有原生状态时存规范文本、推理和调用。
 
-完成的原生 assistant 不再保存 Sparrow 的扁平 `text / reasoning / calls` 副本。读取后从 Rig head 重建这些运行时视图，供现有 TUI、ACP、请求投影和压缩消费者使用。临时流与最终 head 确实不一致时，保存可选 `view` 差异；未完成参数不被强制解析为完整工具调用。时间和 usage 保存在 metadata，assistant 的额外图片和显示覆盖也不会丢失。
+完成的原生 assistant 不再保存 Sparrow 的扁平 `text / reasoning / calls` 副本。读取后从 Rig head 重建这些运行时视图，供现有 TUI、请求投影和压缩消费者使用。临时流与最终 head 确实不一致时，保存可选 `view` 差异；未完成参数不被强制解析为完整工具调用。时间和 usage 保存在 metadata，assistant 的额外图片和显示覆盖也不会丢失。
 
 **运行时可拥有派生缓存，磁盘不能再次保存这些缓存。** 不再自动输出包含完整历史的 `runs/<session-id>.json`；AgentRun 从来不是会话恢复的数据源。
 

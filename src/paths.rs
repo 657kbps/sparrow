@@ -15,8 +15,8 @@ fn resolve_home(
     profile: Option<OsString>,
     fallback: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<PathBuf> {
-    // Windows Known Folder APIs ignore environment overrides. Honor an explicit
-    // native profile consistently, including isolated ACP and TUI processes.
+    // Windows Known Folder APIs ignore environment overrides. Honor an
+    // explicit native profile consistently, including isolated test processes.
     if windows && let Some(profile) = profile.filter(|value| !value.is_empty()) {
         let profile = PathBuf::from(profile);
         ensure!(

@@ -774,8 +774,8 @@ fn shell_command(tool: &str, script: &str) -> Command {
     if tool == "pwsh" {
         command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
         // pwsh defaults to UTF-8; also encode its native-command pipes as UTF-8.
-        // Console setters can fail without an attached console (e.g. ACP), and
-        // stdin is null, so do not require Console.InputEncoding to be writable.
+        // Console setters can fail without an attached console, and stdin is
+        // null, so do not require Console.InputEncoding to be writable.
         // Promote cmdlet errors to failures rather than returning a false success.
         command.arg(format!(
             "$ErrorActionPreference = 'Stop'; $OutputEncoding = [System.Text.UTF8Encoding]::new($false); try {{ [Console]::OutputEncoding = $OutputEncoding }} catch {{}}; {script}"

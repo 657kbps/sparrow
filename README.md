@@ -16,7 +16,6 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 - **Custom prompts** — Drop Markdown files into `~/.config/sparrow/prompts/` or `.sparrow/prompts/` to register them as slash commands.
 - **Skills** — Install [Agent Skills](https://agentskills.io/specification) (a directory with `SKILL.md`) in `~/.config/sparrow/skills/`, `~/.agents/skills/`, `.sparrow/skills/`, or `.agents/skills/`. Only names and descriptions reach the system prompt; the model loads full instructions on demand, or you force one with `/skill:name`.
 - **Worktree isolation** — The `/worktree` command runs changes in an isolated Git worktree.
-- **ACP v1 integration** — Start in headless mode with `--acp` and connect editors or external clients over standard input/output, with standard model/thinking selectors and live configuration updates.
 
 ## Quick Start
 
@@ -114,8 +113,6 @@ capabilities: models without metadata use conservative text-only, non-reasoning
 settings (32,768 context tokens and 4,096 output tokens). Review `models.json` for
 provider-specific context limits, vision, and reasoning support. Providers without
 an OpenAI-compatible `/models` endpoint can be configured manually using `assets/`.
-Headless `--acp` never starts the wizard: complete interactive setup or create
-`models.json` before using it.
 
 Windows honors an absolute `USERPROFILE` override before falling back to the
 system profile directory. Configuration, sessions, default logs, user themes, and
@@ -142,7 +139,7 @@ strict `provider/model[/thinkingLevel]` (bare model IDs are not accepted; the th
 suffix can be omitted). Wrap provider names or model IDs containing slashes in angle brackets,
 for example `custom-provider/<deepseek/deepseek-flash>/high`, `<custom/provider>/model/low`,
 or `<custom/provider>/<namespace/model>/high`. Literal `%` sequences are not decoded in these
-configuration references; ACP model option values retain their existing percent-encoding rules.
+configuration references.
 The old `defaultProvider` and `defaultThinkingLevel` fields are no longer used.
 
 Model identities in `defaultThinkingLevels` mapping keys and `enabledModels`
@@ -172,8 +169,8 @@ For example:
 In a model definition in `models.json`, `thinkingLevelMap` maps those built-in keys
 to display labels, e.g. `{"off": "Thinking off", "high": "Thinking on"}`. A nonempty
 map lists the supported levels; `null` disables a key. Display labels appear in the
-UI and ACP option names, but configuration values, stored
-selections, ACP option values, and provider requests always use the built-in values.
+UI, but configuration values, stored selections, and provider requests always use
+the built-in values.
 
 Unknown fields in these files, including nested settings, are silently ignored.
 Known fields still undergo type and value validation, and loading does not rewrite existing files.
@@ -568,16 +565,11 @@ sparrow --resume
 
 # Resume a specific session
 sparrow --resume <session-id>
-
-# Serve Agent Client Protocol v1 over stdin/stdout
-sparrow --acp
 ```
 
 On exit, Sparrow prints `Resume this session with: sparrow --resume <session-id>`
 in the terminal, using the active session's ID. A new session with no sent
 messages does not print this hint.
-
-ACP clients initialize the connection, create or load a session, and send `session/prompt` requests. Sparrow streams `session/update` notifications for content, tool calls, and state changes. Multiple sessions are independent; each session accepts one active turn. The old HTTP `/rpc` endpoint, `--rpc`, and `--port` have been removed. See [ACP integration](docs/acp.md) for capabilities, authentication, extensions, and migration details.
 
 ### Terminal title
 
@@ -976,7 +968,7 @@ A project can patch the global configuration with `.sparrow/mcp.json` in the wor
 }
 ```
 
-The collection fields `args`, `env`, and `headers`, and the `oauth` object are replaced as whole values when present; `settings` merges per field. Precedence is global < project < ACP client configuration: client-supplied `mcpServers` replace whole entries. Project files are untrusted project content like `AGENTS.md` — enabling a server and connecting to it runs its command.
+The collection fields `args`, `env`, and `headers`, and the `oauth` object are replaced as whole values when present; `settings` merges per field. Precedence is global < project, and project `mcpServers` entries replace whole entries. Project files are untrusted project content like `AGENTS.md` — enabling a server and connecting to it runs its command.
 
 Enabled server names and optional `description` metadata are included in the system prompt before the first model request. Descriptions are normalized and limited to 200 characters. Disabled servers, connection settings, credentials, live status, and full tool schemas are not included in this directory. Listing a server does not verify its connection or grant access to call it.
 
@@ -1088,7 +1080,7 @@ src/
 │   ├── registry.rs    #   Tool declaration registry
 │   ├── context.rs     #   Context change tracking
 │   └── worktree.rs    #   Git worktree isolation
-├── protocol/          # Internal state types shared by core and UI (not ACP wire types)
+├── protocol/          # Internal state types shared by core and UI
 ├── ui/                # Terminal UI (Ratatui + Crossterm)
 │   ├── app.rs         #   Application state and event loop
 │   ├── keyboard.rs    #   Keyboard event handling
@@ -1096,7 +1088,6 @@ src/
 │   ├── markdown.rs    #   Markdown rendering
 │   ├── slash.rs       #   Slash command menu
 │   └── ...
-├── acp/               # ACP v1 stdio adapter (official Rust SDK)
 ├── runtime/           # CLI argument parsing and run-mode dispatch
 ├── logging/           # Structured logging with sensitive-data redaction
 assets/                # Embedded runtime assets and manual configuration examples

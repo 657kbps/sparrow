@@ -1,5 +1,4 @@
-//! Sparrow's internal UI/state model, not an external wire protocol.
-//! ACP types and serialization stay in the `acp` adapter.
+//! Sparrow's internal UI and state model.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

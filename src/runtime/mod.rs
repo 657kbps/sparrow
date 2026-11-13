@@ -18,11 +18,10 @@ pub(crate) use worker::run_worker;
 
 async fn run_mcp_auth(home: &std::path::Path, action: &options::McpAction) -> Result<()> {
     use std::io::Write;
-    let manager = crate::core::mcp::Manager::load_with_servers(
+    let manager = crate::core::mcp::Manager::load(
         home,
         &std::env::current_dir()?,
         tokio::sync::watch::channel(0).0,
-        &std::collections::BTreeMap::new(),
     )
     .await?;
     match action {
@@ -95,13 +94,6 @@ pub(crate) async fn run() -> Result<()> {
             "Provider {provider:?} needs model configuration. Open {}, complete providers[{provider:?}].models, then restart Sparrow",
             home.join(".config/sparrow/models.json").display()
         );
-    }
-    if options.acp {
-        anyhow::ensure!(
-            !needs_setup,
-            "Sparrow is not configured. Run sparrow in an interactive terminal first, or create ~/.config/sparrow/models.json before using --acp"
-        );
-        return crate::acp::run(home).await;
     }
     if needs_setup {
         let outcome = tokio::select! {

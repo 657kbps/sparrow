@@ -11,7 +11,7 @@ mod tool_coordinator;
 mod worktree_service;
 
 use self::title_manager::TitleManager;
-use super::{Event, Operation};
+use super::Operation;
 use super::{
     config::{self, Config, Models, Selection},
     mcp::{self, Manager},
@@ -37,7 +37,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
 enum Job {
@@ -67,14 +67,11 @@ struct Active {
 struct Shared {
     home: PathBuf,
     cwd: PathBuf,
-    client_servers: std::collections::BTreeMap<String, mcp::Definition>,
-    events: broadcast::Sender<Event>,
     data: Mutex<Option<Active>>,
     operations: Arc<Mutex<()>>,
     changes: watch::Sender<u64>,
     // Completion/lifecycle notifications are separate from token/UI refreshes.
     task_changes: watch::Sender<u64>,
-    settings_changes: watch::Sender<u64>,
     catalog_changes: watch::Sender<u64>,
     closing: AtomicBool,
     exit: CancellationToken,
@@ -148,10 +145,6 @@ impl Drop for JobCompletionGuard {
             if let Some(active) = data.as_mut() {
                 active.error = Some(error.into());
                 active.busy = false;
-                service.emit(Event::Finished {
-                    cancelled: false,
-                    error: active.error.clone(),
-                });
             }
             drop(data);
             done.send_replace(true);
@@ -179,13 +172,10 @@ impl Service {
             shared: Arc::new(Shared {
                 home,
                 cwd,
-                client_servers: Default::default(),
-                events: broadcast::channel(1024).0,
                 data: Mutex::new(None),
                 operations: Arc::new(Mutex::new(())),
                 changes,
                 task_changes: watch::channel(0).0,
-                settings_changes: watch::channel(0).0,
                 catalog_changes: watch::channel(0).0,
                 closing: AtomicBool::new(false),
                 exit: CancellationToken::new(),
@@ -201,47 +191,6 @@ impl Service {
                     .build()?,
             }),
         })
-    }
-    pub(crate) fn same_instance(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.shared, &other.shared)
-    }
-    pub(crate) fn with_mcp(
-        home: PathBuf,
-        cwd: PathBuf,
-        servers: std::collections::BTreeMap<String, mcp::Definition>,
-    ) -> Result<Self> {
-        let mut service = Self::new(home, cwd)?;
-        Arc::get_mut(&mut service.shared)
-            .expect("new service is unique")
-            .client_servers = servers;
-        Ok(service)
-    }
-    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
-        self.shared.events.subscribe()
-    }
-    fn emit(&self, event: Event) {
-        let _ = self.shared.events.send(event);
-    }
-    fn emit_message(&self, index: usize, message: &Message) {
-        if self.shared.events.receiver_count() > 0 {
-            self.emit(Event::Message {
-                index,
-                message: Box::new(message.clone()),
-            });
-        }
-    }
-    pub async fn checkpoint(&self) -> Result<()> {
-        let data = self.shared.data.lock().await;
-        let active = data.as_ref().context("Initialize the agent first")?;
-        active.store.save_created(&active.session).await
-    }
-    /// Foreground-only cancellation, used when steering into a replacement turn.
-    pub async fn cancel_prompt(&self) -> Result<()> {
-        self.cancel().await
-    }
-    /// Explicit aborts cancel generation while preserving background shell jobs.
-    pub(crate) async fn abort_prompt(&self) -> Result<()> {
-        self.cancel().await
     }
     /// Reserve a FIFO commit while locked, await durable acknowledgement without
     /// the session lock, then revalidate identity before touching live state.
@@ -262,6 +211,7 @@ impl Service {
         Ok(data)
     }
 
+    #[cfg(test)]
     pub async fn history(&self) -> Result<Vec<Message>> {
         let data = self.shared.data.lock().await;
         Ok(data
@@ -383,7 +333,7 @@ impl Service {
             return Ok(state);
         }
     }
-    // The same typed boundary is used by the in-process TUI and ACP adapter.
+    // The in-process TUI drives all core work through this typed boundary.
     pub async fn execute(&self, operation: Operation) -> Result<Response> {
         operation.validate()?;
         self.shared
@@ -413,10 +363,7 @@ impl Service {
                 .clone();
             return Ok(Response::Sessions(store.list().await?));
         }
-        if matches!(
-            operation,
-            Operation::Reload | Operation::SetModel(_) | Operation::SetThinking(_)
-        ) {
+        if matches!(operation, Operation::Reload) {
             let guard = self
                 .shared
                 .operations
@@ -431,8 +378,6 @@ impl Service {
                 let _operation = guard;
                 match operation {
                     Operation::Reload => service.reload().await?,
-                    Operation::SetModel(id) => service.set_model(&id).await?,
-                    Operation::SetThinking(level) => service.set_thinking(&level).await?,
                     _ => unreachable!(),
                 }
                 Ok(Response::State(Box::new(service.state().await?)))
@@ -458,17 +403,9 @@ impl Service {
                 self.start_job(Job::Prompt(text)).await?
             }
             Operation::Compact => self.start_job(Job::Compact).await?,
-            Operation::Cancel => self.abort_prompt().await?,
+            Operation::Cancel => self.cancel().await?,
             Operation::CancelTask(id) => {
                 self.stop_activity(&id).await?;
-            }
-            Operation::StopBackground(id) => {
-                self.background_tool(
-                    "stop_background",
-                    json!({"id":id}),
-                    &CancellationToken::new(),
-                )
-                .await?;
             }
             Operation::Rewind { index } => self.rewind(index).await?,
             Operation::NewSession => self.replace(None).await?,
@@ -514,11 +451,7 @@ impl Service {
                 );
                 active.mcp.discover(&server)?;
             }
-            Operation::State
-            | Operation::ListSessions
-            | Operation::Reload
-            | Operation::SetModel(_)
-            | Operation::SetThinking(_) => unreachable!(),
+            Operation::State | Operation::ListSessions | Operation::Reload => unreachable!(),
         }
         Ok(Response::State(Box::new(self.state().await?)))
     }
@@ -667,10 +600,6 @@ impl Service {
             // The title only needs the first user message, so it starts with the turn.
             self.schedule_title(active).await;
         }
-        if !manual_compaction && worktree_input.is_none() {
-            let index = active.session.messages.len() - 1;
-            self.emit_message(index, &active.session.messages[index]);
-        }
         // Closing can race the awaited prompt checkpoint. Do not reset the
         // cancellation token and launch orphan work after a task was closed.
         ensure!(
@@ -783,9 +712,6 @@ impl Service {
                 active.session.select(&active.selection);
                 let final_save = (!service.shared.exit.is_cancelled())
                     .then(|| active.store.checkpoint(&active.session));
-                for (index, message) in active.session.messages.iter().enumerate() {
-                    service.emit_message(index, message);
-                }
                 drop(data);
                 if let Some(receipt) = final_save
                     && let Err(error) = receipt.wait().await
@@ -805,7 +731,6 @@ impl Service {
                 let mut data = service.shared.data.lock().await;
                 if let Some(active) = data.as_mut() {
                     active.busy = false;
-                    service.emit(Event::Finished { cancelled:cancel.is_cancelled(), error:active.error.clone() });
                 }
                 let _ = done.send(true);
             }
@@ -973,7 +898,7 @@ impl Service {
         if id.is_some() {
             self.schedule_title(active).await;
         }
-        self.settings_changed();
+        self.changed();
         Ok(())
     }
     // Deleting the active session also replaces it with a fresh one. replace()
@@ -1026,13 +951,7 @@ impl Service {
         log_skill_warnings(&skills);
         let instructions = instructions(&self.shared.home, &cwd, &skills).await?;
         let prompts = prompts::load(&self.shared.home, &cwd).await?;
-        let manager = Manager::load_with_servers(
-            &self.shared.home,
-            &cwd,
-            self.shared.changes.clone(),
-            &self.shared.client_servers,
-        )
-        .await?;
+        let manager = Manager::load(&self.shared.home, &cwd, self.shared.changes.clone()).await?;
         self.stop_background().await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
@@ -1086,7 +1005,7 @@ impl Service {
         active.mcp = manager;
         // A newly enabled auxiliary model can title a session whose first user message is already saved.
         self.schedule_title(active).await;
-        self.settings_changed();
+        self.changed();
         log(
             Level::Info,
             "Configuration reloaded",
@@ -1116,7 +1035,7 @@ impl Service {
             .map(|index| (index + 1) % choices.len())
             .unwrap_or(0);
         active.selection = choices[index].clone();
-        self.settings_changed();
+        self.changed();
         Ok(())
     }
     async fn cycle_thinking(&self) -> Result<()> {
@@ -1132,7 +1051,7 @@ impl Service {
             .position(|v| *v == active.selection.thinking)
             .unwrap_or(0);
         active.selection.thinking = levels[(index + 1) % levels.len()].clone();
-        self.settings_changed();
+        self.changed();
         Ok(())
     }
     // UI exit abandons unsaved state. Signal without async locks: a request may
@@ -1394,35 +1313,6 @@ mod worker_tests {
         }
         service.close().await.unwrap();
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn protocol_events_preserve_order_and_report_lag_explicitly() {
-        let home = tempfile::tempdir().unwrap();
-        let service = Service::new(home.path().into(), home.path().into()).unwrap();
-        let mut events = service.subscribe_events();
-        for index in 0..2 {
-            service.emit(Event::Finished {
-                cancelled: false,
-                error: Some(index.to_string()),
-            });
-            service.changed();
-        }
-        for index in 0..2 {
-            assert!(
-                matches!(events.recv().await.unwrap(), Event::Finished { error: Some(error), .. } if error == index.to_string())
-            );
-        }
-        for _ in 0..1025 {
-            service.emit(Event::Finished {
-                cancelled: false,
-                error: None,
-            });
-        }
-        assert!(matches!(
-            events.recv().await,
-            Err(broadcast::error::RecvError::Lagged(1))
-        ));
     }
 
     #[tokio::test]

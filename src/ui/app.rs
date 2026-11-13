@@ -39,7 +39,7 @@ pub enum Screen {
 }
 
 /// TUI-only messages, anchored after the core items visible when they were created.
-/// These never enter AgentState or any RPC request.
+/// These never enter AgentState or any core request.
 pub(super) struct LocalMessage {
     pub after: usize,
     pub item: ConversationItem,

@@ -1,6 +1,4 @@
-//! Legacy fixture vocabulary, deliberately compiled only into unit tests.
-//! Production callers use Operation; keeping this helper avoids rewriting
-//! unrelated model, persistence and worktree fixtures during the ACP migration.
+//! Test-only fixture vocabulary for driving Service operations directly.
 use super::{Operation, Response, Service};
 use anyhow::{Result, bail};
 use serde_json::Value;

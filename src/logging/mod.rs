@@ -259,10 +259,6 @@ pub(crate) fn startup_fields() -> Value {
     })
 }
 
-pub(crate) fn file_path() -> Option<PathBuf> {
-    LOGGER.get().map(|logger| logger.file.clone())
-}
-
 pub(crate) fn finish() -> Result<()> {
     if let Some(logger) = LOGGER.get() {
         let state = logger

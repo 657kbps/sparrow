@@ -36,20 +36,18 @@
 
 ## 生命周期与清理
 
-前台轮次完成、steering、Esc 或 ACP `session/cancel` 不停止已启动的后台 shell 命令。取消不会回滚已经写入的文件，也不保证撤销远端副作用。
+前台轮次完成、steering 或 Esc 不停止已启动的后台 shell 命令。取消不会回滚已经写入的文件，也不保证撤销远端副作用。
 
-`stop_background` 停止选定命令并等待清理。会话替换、恢复、重载、回退、切换工作区、ACP `session/close` 和退出会停止运行中的后台命令并清空活跃注册表。ID 是当前活跃会话内的句柄，不能在重启后重新连接或自动恢复执行。
+`stop_background` 停止选定命令并等待清理。会话替换、恢复、重载、回退、切换工作区和退出会停止运行中的后台命令并清空活跃注册表。ID 是当前活跃会话内的句柄，不能在重启后重新连接或自动恢复执行。
 
 Unix 命令运行在独立进程组中；Windows 命令启动后先加入受管理的 Job Object 再执行。停止或退出清理包含后代进程。
 
-## TUI 与 ACP
+## TUI
 
 活动摘要位于输入框右上方，例如 `[+] 1 queued message | 2 background tasks`，后台数量只统计运行中的命令。
 
-- Ctrl+O 或 `/tasks` 打开 **Queued messages / Shell** 窗口。
+- Ctrl+O 或 `/tasks` 打开 **Queued messages / Background shell** 窗口。
 - Tab / Shift+Tab 或 Left / Right 切换标签；Up / Down 选择条目；Ctrl+A 切换显示非活动任务。
 - Enter 打开只读 shell 输出；PageUp / PageDown 滚动，Esc 关闭并返回主会话，保留主会话的草稿与滚动位置。
 - Del 停止选中的 shell 命令并从列表移除。
 - Ctrl+D 仍是 1 秒内按两次退出 Sparrow。
-
-ACP `_sparrow/session` 的 `stop_background` 操作携带单个 `id`，轮次进行中也可调用。`state` 响应的 `backgroundTasks` 提供命令状态快照。`session/cancel` 取消前台轮次，`stop_background` 停止指定命令，`session/close` 清理整个会话。详见 [ACP 接口](acp.md)。

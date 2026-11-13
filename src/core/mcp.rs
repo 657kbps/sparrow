@@ -315,23 +315,13 @@ pub fn changed(changes: &watch::Sender<u64>) {
     changes.send_modify(|revision| *revision += 1);
 }
 impl Manager {
-    #[cfg(test)]
     pub async fn load(home: &Path, cwd: &Path, changes: watch::Sender<u64>) -> Result<Arc<Self>> {
-        Self::load_with_servers(home, cwd, changes, &BTreeMap::new()).await
-    }
-    pub async fn load_with_servers(
-        home: &Path,
-        cwd: &Path,
-        changes: watch::Sender<u64>,
-        servers: &BTreeMap<String, Definition>,
-    ) -> Result<Arc<Self>> {
         let mut config: Config = read_config(&home.join(".config/sparrow/mcp.json"))
             .await?
             .unwrap_or_default();
         if let Some(patch) = read_config::<Patch>(&cwd.join(".sparrow/mcp.json")).await? {
             patch.apply(&mut config);
         }
-        config.mcp_servers.extend(servers.clone());
         ensure!(
             (1..=600000).contains(&config.settings.timeout_ms),
             "Invalid MCP timeout"
@@ -1513,35 +1503,6 @@ done
         assert_eq!(definition.transport.as_deref(), Some("http"));
         // Absent fields still inherit the global values.
         assert_eq!(definition.cwd.as_deref(), Some("sub"));
-        manager.close().await;
-    }
-    #[tokio::test]
-    async fn client_servers_replace_project_definitions_wholesale() {
-        let home = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        write_json(
-            &project.path().join(".sparrow/mcp.json"),
-            &json!({"mcpServers":{"local":{"command":"project","args":["p"],"disabled":true}}}),
-        )
-        .await;
-        let manager = Manager::load_with_servers(
-            home.path(),
-            project.path(),
-            watch::channel(0).0,
-            &BTreeMap::from([(
-                "local".to_string(),
-                Definition {
-                    command: Some("client".into()),
-                    ..Default::default()
-                },
-            )]),
-        )
-        .await
-        .unwrap();
-        let definition = &manager.entries["local"].definition;
-        assert_eq!(definition.command.as_deref(), Some("client"));
-        assert!(definition.args.is_empty());
-        assert!(!definition.disabled);
         manager.close().await;
     }
     #[tokio::test]

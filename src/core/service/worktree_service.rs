@@ -43,13 +43,7 @@ impl Service {
                 json!({"sessionId":session.id,"cwd":session.cwd,"error":error}),
             );
         }
-        let manager = Manager::load_with_servers(
-            &self.shared.home,
-            cwd,
-            self.shared.changes.clone(),
-            &self.shared.client_servers,
-        )
-        .await?;
+        let manager = Manager::load(&self.shared.home, cwd, self.shared.changes.clone()).await?;
         session.sync_mcp_catalog(manager.prompt_catalog());
         Ok((manager, error, skills))
     }
@@ -234,13 +228,7 @@ impl Service {
         let instructions = instructions(&self.shared.home, &path, &skills).await?;
         let prompts = prompts::load(&self.shared.home, &path).await?;
         ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
-        let manager = Manager::load_with_servers(
-            &self.shared.home,
-            &path,
-            self.shared.changes.clone(),
-            &self.shared.client_servers,
-        )
-        .await?;
+        let manager = Manager::load(&self.shared.home, &path, self.shared.changes.clone()).await?;
         let old_manager = {
             let mut data = self.shared.data.lock().await;
             let active = data.as_mut().context("Agent unavailable")?;
@@ -286,8 +274,6 @@ impl Service {
                 "Cannot save completed worktree state; working directory was not switched",
             )?;
             active.session = next;
-            let index = active.session.messages.len() - 1;
-            self.emit_message(index, &active.session.messages[index]);
             active.prompts = prompts;
             active.skills = skills;
             active.directory_error = None;

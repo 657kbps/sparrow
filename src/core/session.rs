@@ -80,7 +80,7 @@ pub struct Message {
     pub usage: Option<super::model::Usage>,
 }
 impl Message {
-    /// Human-readable tool output for UI, protocol adapters and compression.
+    /// Human-readable tool output for the UI and compression.
     pub fn result_text(&self) -> String {
         match &self.structured {
             Some(value) if self.text.is_empty() => value.to_string(),
@@ -833,10 +833,6 @@ impl Store {
     ) -> Result<()> {
         self.save_inner(session, Some(cancel), false).await
     }
-    /// Explicitly created external sessions must be loadable before the first prompt.
-    pub async fn save_created(&self, session: &Session) -> Result<()> {
-        self.save_inner(session, None, true).await
-    }
     /// A rewind persists its truncated record even when it emptied the
     /// conversation: the saved snapshot must not outlive the rolled-back history.
     pub async fn save_rewound(&self, session: &Session) -> Result<()> {
@@ -1197,51 +1193,6 @@ impl Store {
             "Invalid message role"
         );
         Ok(session)
-    }
-    /// Read catalog metadata across project stores without restoring or running a session.
-    pub async fn catalog(home: &Path) -> Result<Vec<(SessionSummary, PathBuf, PathBuf)>> {
-        let root = home.join(".local/share/sparrow/sessions");
-        let mut directories = match tokio::fs::read_dir(root).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(error) => return Err(error.into()),
-        };
-        let mut catalog = vec![];
-        while let Some(entry) = directories.next_entry().await? {
-            if !entry.file_type().await?.is_dir() {
-                continue;
-            }
-            let directory = entry.path();
-            let scan = {
-                let directory = directory.clone();
-                tokio::task::spawn_blocking(move || scan_headers(&directory))
-            };
-            let headers = scan.await.context("Session reader failed")??;
-            // A store owns the directory whose name hashes from its working directory.
-            let Some(owner) = headers
-                .iter()
-                .map(SessionHeader::owner_or_cwd)
-                .find(|owner| Self::new(home, Path::new(owner)).directory == directory)
-            else {
-                continue;
-            };
-            for header in &headers {
-                if !same_store_directory(header.owner_or_cwd(), owner) {
-                    continue;
-                }
-                catalog.push((
-                    header.summary(),
-                    PathBuf::from(&header.cwd),
-                    PathBuf::from(owner),
-                ));
-            }
-        }
-        catalog.sort_by(|a, b| {
-            b.0.updated_at
-                .total_cmp(&a.0.updated_at)
-                .then(a.0.id.cmp(&b.0.id))
-        });
-        Ok(catalog)
     }
     pub async fn list(&self) -> Result<Vec<SessionSummary>> {
         let directory = self.directory.clone();
@@ -2008,40 +1959,6 @@ mod tests {
             .unwrap();
         assert!(store.load(None).await.unwrap().is_none());
         assert!(store.load(Some(&session.id)).await.is_err());
-    }
-    #[tokio::test]
-    async fn catalog_summarizes_every_store_from_its_headers() {
-        let home = configured_home();
-        let (config, models) = config::load(home.path()).await.unwrap();
-        let selection = models.default_selection(&config).unwrap();
-        let first = home.path().join("first");
-        let second = home.path().join("second");
-        let mut ids = vec![];
-        for (index, directory) in [&first, &second].into_iter().enumerate() {
-            std::fs::create_dir_all(directory).unwrap();
-            let mut session = Session::new(home.path(), &selection, String::new());
-            session.cwd = directory.to_string_lossy().into_owned();
-            session.owner = session.cwd.clone();
-            session
-                .messages
-                .push(Message::user(format!("task {index}")));
-            Store::new(home.path(), directory)
-                .save(&session)
-                .await
-                .unwrap();
-            ids.push(session.id);
-        }
-        let catalog = Store::catalog(home.path()).await.unwrap();
-        assert_eq!(catalog.len(), 2);
-        for (index, directory) in [&first, &second].into_iter().enumerate() {
-            let (summary, cwd, owner) = catalog
-                .iter()
-                .find(|(summary, _, _)| summary.id == ids[index])
-                .unwrap();
-            assert_eq!(summary.title, format!("task {index}"));
-            assert_eq!(cwd, directory);
-            assert_eq!(owner, directory);
-        }
     }
     #[tokio::test]
     async fn delete_removes_the_snapshot_and_the_matching_latest_pointer() {
