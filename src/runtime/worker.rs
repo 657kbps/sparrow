@@ -27,7 +27,7 @@ impl Request {
             ),
             Some(Command::Compact) => (Operation::Compact, Some(Action::Compact)),
             Some(Command::Reload) => (Operation::Reload, Some(Action::Reload)),
-            Some(Command::Cancel) => (Operation::Cancel, Some(Action::Selection)),
+            Some(Command::Cancel) => (Operation::Cancel, Some(Action::Cancel)),
             Some(Command::CancelTask(id)) => (Operation::CancelTask(id), Some(Action::Background)),
             Some(Command::SetMcpEnabled { server, enabled }) => (
                 Operation::SetMcpEnabled { server, enabled },
@@ -259,6 +259,17 @@ mod tests {
             assert_eq!(matches!(request.operation, Operation::Steer(_)), steer);
             assert_eq!(request.action, Some(Action::QueuedPrompt));
         }
+    }
+
+    #[test]
+    fn cancellation_has_its_own_acknowledgement() {
+        let request = Request::from_command(Some(Command::Cancel));
+        assert!(matches!(request.operation, Operation::Cancel));
+        assert_eq!(request.action, Some(Action::Cancel));
+        assert!(matches!(
+            PollState::default().state_update(state("one", 1), request.action),
+            Some(Update::Applied(Action::Cancel, _))
+        ));
     }
 
     #[test]

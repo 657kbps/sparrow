@@ -333,10 +333,16 @@ impl App {
                 }
                 // A rejected submission must not hand the queue to the next message.
                 self.queue.pause();
+                if action == Some(Action::Prompt) && !self.queue.messages.is_empty() {
+                    self.queue.hold();
+                }
             }
             Some(Action::QueuedPrompt) => {
                 self.pending_prompt = false;
                 self.queue.failed();
+                if !self.queue.messages.is_empty() {
+                    self.queue.hold();
+                }
             }
             Some(Action::Session) => self.pending_reset = false,
             Some(Action::Reload) => self.pending_reload = false,
@@ -498,19 +504,26 @@ impl App {
             && action != Some(Action::Rewind)
             && (self.state.busy || prompt_accepted)
             && !state.busy;
-        if finished
-            && state.error.is_none()
-            && !state.items.last().is_some_and(|item| {
-                item.kind == ItemKind::Notice
-                    && matches!(
-                        item.status.as_deref(),
-                        Some("compactionError" | "worktreeError")
-                    )
-            })
-        {
+        let failed_notice = state.items.last().is_some_and(|item| {
+            item.kind == ItemKind::Notice
+                && matches!(
+                    item.status.as_deref(),
+                    Some("compactionError" | "worktreeError")
+                )
+        });
+        // An error ends the turn exactly like a manual abort: queued messages
+        // must wait for the user to start the next turn themselves.
+        if finished && (state.error.is_some() || failed_notice) && !self.queue.messages.is_empty() {
+            self.queue.hold();
+        }
+        if finished && state.error.is_none() && !failed_notice {
             self.notifications.push(Notification::completed(&state));
             // A completed turn restarts automatic sending an earlier failure held.
-            self.queue.resume();
+            // Cancellation is not a completed turn: the hold survives until the
+            // user sends the next message.
+            if action != Some(Action::Cancel) {
+                self.queue.resume();
+            }
         }
         self.tasks.sync(&self.state, &state);
         if self.viewed_task.as_ref().is_some_and(|id| {
@@ -857,15 +870,17 @@ impl App {
         if !self.busy() {
             return;
         }
-        if self.worktree_creation().is_some() {
-            self.send(commands, Command::Cancel);
-        } else if self.send(commands, Command::Cancel)
-            && self.state.busy
-            && self.queue.messages.is_empty()
-        {
-            // The warning band reports the abort only once the command is queued,
-            // generation was running, and nothing queued takes over immediately.
-            // An auto-sent queue message would otherwise flash the warning first.
+        // Stop only this turn. Queued messages must wait for an explicit send or
+        // for the user to start the next turn themselves, so hold them before
+        // the cancelled turn publishes its idle state.
+        let queued = !self.queue.messages.is_empty();
+        if !self.send(commands, Command::Cancel) {
+            return;
+        }
+        if queued {
+            self.queue.hold();
+        }
+        if self.worktree_creation().is_none() && self.state.busy {
             self.working.abort();
         }
     }

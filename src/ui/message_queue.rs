@@ -16,6 +16,9 @@ pub(super) struct MessageQueue {
     backup: Option<Draft>,
     in_flight: Option<(usize, Draft)>,
     paused: bool,
+    /// Automatic sends stay stopped after a manual abort until the user either
+    /// sends the next turn or explicitly dispatches the queue.
+    interrupted: bool,
     pub(super) resume_at: Option<Instant>,
     pub(super) heading_area: Rect,
     pub(super) list_area: Rect,
@@ -52,6 +55,20 @@ impl MessageQueue {
     /// Restart automatic sending: the user acted on the queue or a turn completed.
     pub(super) fn resume(&mut self) {
         self.paused = false;
+    }
+
+    /// A manual abort must not hand the queue to the next automatic turn. Only
+    /// an explicit queue send or a later user-started turn may release it.
+    pub(super) fn hold(&mut self) {
+        self.interrupted = true;
+    }
+
+    pub(super) fn release(&mut self) {
+        self.interrupted = false;
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        self.interrupted
     }
 
     pub(super) fn heading(&self) -> String {
@@ -234,6 +251,10 @@ impl App {
                 .remove(index)
                 .map(|draft| (index, draft));
             self.queue.removed(index);
+            // An explicit send is a user-started turn: the rest of the queue may
+            // follow once that turn completes. The same turn's acknowledgement
+            // keeps the hold from draining anything before then.
+            self.queue.release();
             if self.queue.messages.is_empty() && self.tasks.tab == super::tasks::Tab::Queued {
                 // An empty list is all the queue tab can show, so the menu closes
                 // with it. `close_menu` is the one exit that also ends an open task
@@ -258,6 +279,7 @@ impl App {
             && self.state.error.is_none()
             && self.login.is_none()
             && !self.queue.paused
+            && !self.queue.interrupted()
             && self
                 .queue
                 .resume_at

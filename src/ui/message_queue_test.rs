@@ -286,6 +286,30 @@ fn failed_selected_submission_restores_its_position_and_pauses_automatic_sends()
     assert!(rx.try_recv().is_err());
     assert_eq!(app.queue.messages[0].expanded_text(), "first");
     assert_eq!(app.queue.messages[1].expanded_text(), "second");
+
+    // A fresh message starts recovery directly; the restored queue follows it.
+    press(&mut app, &tx, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!app.queue.expanded);
+    app.editor.insert_str("recover");
+    press(&mut app, &tx, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Prompt(text) if text == "recover"
+    ));
+    assert_eq!(app.queue.messages.len(), 2);
+    let mut running = app.state.clone();
+    running.busy = true;
+    app.update(Update::Applied(Action::Prompt, running));
+    app.drain_queue(&tx);
+    assert!(rx.try_recv().is_err());
+    let mut idle = app.state.clone();
+    idle.busy = false;
+    app.update(Update::State(idle));
+    app.drain_queue(&tx);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::QueuedPrompt { text, steer: false } if text == "first"
+    ));
 }
 
 #[test]
@@ -300,12 +324,6 @@ fn failed_generation_holds_the_queue_until_a_manual_send_or_a_successful_turn() 
     failed.busy = false;
     failed.error = Some("provider unavailable".into());
     app.update(Update::State(failed));
-    app.drain_queue(&tx);
-    assert!(rx.try_recv().is_err());
-    // Queuing more work is not a manual send and does not release the queue.
-    app.editor.insert_str("third");
-    press(&mut app, &tx, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(app.queue.messages.len(), 3);
     app.drain_queue(&tx);
     assert!(rx.try_recv().is_err());
     // Ctrl+↑ still sends the head immediately.
@@ -328,6 +346,48 @@ fn failed_generation_holds_the_queue_until_a_manual_send_or_a_successful_turn() 
     assert!(matches!(
         rx.try_recv().unwrap(),
         Command::QueuedPrompt { text, steer: false } if text == "second"
+    ));
+}
+
+#[test]
+fn a_failed_turn_holds_the_queue_until_a_fresh_message_completes() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.busy = true;
+    queue(&mut app, &tx, "first");
+    queue(&mut app, &tx, "second");
+    let mut failed = app.state.clone();
+    failed.busy = false;
+    failed.error = Some("provider unavailable".into());
+    app.update(Update::State(failed.clone()));
+    app.drain_queue(&tx);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.queue.messages.len(), 2);
+
+    // A fresh message starts recovery directly instead of joining the queue.
+    app.editor.insert_str("try again");
+    press(&mut app, &tx, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Prompt(text) if text == "try again"
+    ));
+    assert_eq!(app.queue.messages.len(), 2);
+    let mut running = failed.clone();
+    running.busy = true;
+    running.error = None;
+    app.update(Update::Applied(Action::Prompt, running));
+    app.drain_queue(&tx);
+    assert!(rx.try_recv().is_err());
+
+    // The recovery turn succeeds, so the held queue follows it automatically.
+    let mut idle = failed;
+    idle.busy = false;
+    idle.error = None;
+    app.update(Update::State(idle));
+    app.drain_queue(&tx);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::QueuedPrompt { text, steer: false } if text == "first"
     ));
 }
 
@@ -658,7 +718,7 @@ fn idle_empty_queue_reserves_no_band_and_empty_input_is_not_queued() {
 }
 
 #[test]
-fn escape_with_queued_messages_hands_over_without_flashing_the_abort_warning() {
+fn escape_with_queued_messages_holds_them_until_the_user_sends_again() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();
     app.state.busy = true;
@@ -667,9 +727,8 @@ fn escape_with_queued_messages_hands_over_without_flashing_the_abort_warning() {
     press(&mut app, &tx, KeyCode::Esc, KeyModifiers::NONE);
     // The abort is deferred to rule out a double press opening the rewind picker.
     app.tick(std::time::Instant::now() + super::rewind::TAP_WINDOW, &tx);
-    // The current turn still stops, but the next queued message takes over at once.
     assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
-    assert!(!app.working.is_aborted());
+    assert!(app.working.is_aborted());
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     let draw = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
         terminal.draw(|frame| render::render(frame, app)).unwrap();
@@ -684,28 +743,82 @@ fn escape_with_queued_messages_hands_over_without_flashing_the_abort_warning() {
             .map(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
     };
-    assert!(!screen(&terminal).iter().any(|row| row.contains("Aborted")));
+    assert!(screen(&terminal).iter().any(|row| row.contains("Aborted")));
     assert!(
         screen(&terminal)
             .iter()
             .any(|row| row.contains("[+] 2 queued messages"))
     );
-    // The cancelled turn ends and the queue drains into a new turn with no warning.
+    // The cancelled turn ends, but the held queue does not start a new turn.
     let mut idle = app.state.clone();
     idle.busy = false;
+    app.update(Update::Applied(Action::Cancel, idle.clone()));
+    app.drain_queue(&tx);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.queue.messages.len(), 2);
+    // Ctrl+Up is the explicit send. The remaining message waits for that turn.
+    press(&mut app, &tx, KeyCode::Up, KeyModifiers::CONTROL);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::QueuedPrompt { text, steer: true } if text == "first"
+    ));
+    assert!(!app.working.is_aborted());
+    let mut running = idle.clone();
+    running.busy = true;
+    app.update(Update::Applied(Action::QueuedPrompt, running));
+    app.drain_queue(&tx);
+    assert!(rx.try_recv().is_err());
+    app.update(Update::State(idle));
+    app.drain_queue(&tx);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::QueuedPrompt { text, steer: false } if text == "second"
+    ));
+}
+
+#[test]
+fn a_held_queue_resumes_only_after_a_user_started_turn_completes() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.busy = true;
+    queue(&mut app, &tx, "first");
+    queue(&mut app, &tx, "second");
+    press(&mut app, &tx, KeyCode::Esc, KeyModifiers::NONE);
+    app.tick(std::time::Instant::now() + super::rewind::TAP_WINDOW, &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Cancel));
+    let mut idle = app.state.clone();
+    idle.busy = false;
+    // A state poll may report the idle cancellation before its acknowledgement;
+    // neither may release the hold.
+    app.update(Update::State(idle.clone()));
+    app.drain_queue(&tx);
+    assert!(rx.try_recv().is_err());
+
+    // A fresh prompt is sent directly instead of joining the held queue.
+    app.editor.insert_str("resume the conversation");
+    press(&mut app, &tx, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Prompt(text) if text == "resume the conversation"
+    ));
+    assert_eq!(app.queue.messages.len(), 2);
+    let mut running = idle.clone();
+    running.busy = true;
+    app.update(Update::Applied(Action::Prompt, running));
+    app.drain_queue(&tx);
+    assert!(rx.try_recv().is_err());
+
+    // That turn completes, so the held queue follows it automatically.
     app.update(Update::State(idle));
     app.drain_queue(&tx);
     assert!(matches!(
         rx.try_recv().unwrap(),
         Command::QueuedPrompt { text, steer: false } if text == "first"
     ));
-    draw(&mut terminal, &mut app);
-    assert!(!screen(&terminal).iter().any(|row| row.contains("Aborted")));
-    assert!(screen(&terminal).iter().any(|row| row.contains("...")));
 }
 
 #[test]
-fn closing_tasks_menu_does_not_add_bottom_blank_slack() {
+fn closing_tasks_menu_keeps_the_transcript_tail() {
     let (tx, _rx) = mpsc::channel(8);
     let mut app = app();
     // Fill transcript with enough items to exceed viewport height.

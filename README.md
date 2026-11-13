@@ -738,6 +738,10 @@ While a task is running (including tool calls), Enter queues messages in FIFO or
 After the entire task finishes, the first queued message starts automatically. Alt+Enter
 uses **Steer** instead: it cancels the current generation and tool calls, waits for their
 cleanup, then sends the input immediately. Other queued messages remain in order.
+Cancelling manually with **Esc** or ending the turn with an error is the exception:
+queued messages stay held instead of starting the next turn. Send one immediately with
+Ctrl+↑, or type a new message to start a recovery turn directly; after that turn completes
+successfully, automatic sending resumes.
 
 The queue is collapsed by default as `[+] 2 queued messages`, combined with
 running background-task counts using ` | `. Ctrl+O opens the activity picker;
@@ -750,11 +754,11 @@ Ctrl+↓ removes the last message and replaces the input with its complete draft
 Ctrl+↑ removes and immediately steers with the first message.
 
 The queue is local to the current TUI session and is cleared when switching sessions.
-If submitting a queued message fails, it stays at the front and automatic sending pauses;
-use Ctrl+↑ to retry immediately, or Enter to add another message and resume the queue.
-A turn that ends in an error holds the queue too: the next message starts
-automatically only after Ctrl+↑ sends one manually or a later turn completes
-successfully.
+If submitting a queued message fails, it stays at the front and automatic sending pauses.
+A failed turn—including a message that could not be submitted—uses the same hold as
+**Esc**: Ctrl+↑ sends a queued message manually, while typing a new message starts a
+recovery turn directly instead of joining the queue. The held messages resume
+automatically only after that turn completes successfully.
 Shift+Enter and Ctrl+J still insert newlines.
 
 ## Slash Commands

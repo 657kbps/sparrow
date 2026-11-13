@@ -42,6 +42,7 @@ pub(crate) enum Action {
     Prompt,
     QueuedPrompt,
     Compact,
+    Cancel,
     Reload,
     Rewind,
     Session,

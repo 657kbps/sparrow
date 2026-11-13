@@ -287,6 +287,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
     let text = app.editor.expanded_text();
     if steer {
         if !text.trim().is_empty() && app.send(commands, Command::Steer(text)) {
+            app.queue.release();
             app.pending_prompt = true;
             app.begin_working();
             app.scroll_from_bottom = 0;
@@ -340,7 +341,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
         app.request_output_copy();
     } else if action == Some(SlashAction::New) {
         app.request_session(commands, Command::NewSession);
-    } else if (app.busy() || !app.queue.messages.is_empty())
+    } else if (app.busy() || (!app.queue.messages.is_empty() && !app.queue.interrupted()))
         && !matches!(action, Some(SlashAction::Compact | SlashAction::Reload))
     {
         app.enqueue_input();
@@ -353,10 +354,16 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
             Some(SlashAction::Reload) => Command::Reload,
             _ => Command::Prompt(text),
         };
+        let message = matches!(&command, Command::Prompt(_));
         if app.send(commands, command) {
             if reload {
                 app.pending_reload = true;
             } else {
+                // A directly sent message starts a user turn even when queued
+                // messages are still being held after a manual abort.
+                if message {
+                    app.queue.release();
+                }
                 app.pending_prompt = true;
                 app.begin_working();
                 app.scroll_from_bottom = 0;
