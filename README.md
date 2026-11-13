@@ -440,7 +440,7 @@ changes, and compaction invalidate the old measurement; changing only the thinki
 level does not. The displayed percentage can therefore lag newly added content.
 After compaction it stays unknown until the next ordinary response reports usage.
 
-The pinned Codex policy defaults to a 90% automatic limit and a 95% effective
+Automatic compaction defaults to a 90% automatic limit and a 90% effective
 window, with model overrides (`autoCompactTokenLimit`,
 `effectiveContextWindowPercent`). Config `compaction.autoCompactTokenLimit` takes
 precedence; an explicitly supplied legacy `reserveTokens` instead preserves

@@ -219,7 +219,7 @@ pub struct Model {
     pub input_limits: Option<InputLimits>,
 }
 fn effective_context_percent() -> u64 {
-    95
+    90
 }
 fn text_input() -> Vec<String> {
     vec!["text".into()]
@@ -835,6 +835,24 @@ fn decode_document<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) ->
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn effective_context_window_defaults_to_90_percent() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "m",
+            "name": "m",
+            "reasoning": false,
+            "contextWindow": 100_000,
+            "maxTokens": 10_000
+        }))
+        .unwrap();
+        assert_eq!(model.effective_context_window_percent, 90);
+        assert_eq!(model.effective_context_window(), 90_000);
+        assert_eq!(
+            serde_json::to_value(&model).unwrap()["effectiveContextWindowPercent"],
+            90
+        );
+    }
 
     #[test]
     fn serialized_config_has_no_permission_policy() {

@@ -286,7 +286,7 @@ async fn thinking_only_reload_keeps_measured_input_and_skips_automatic_compactio
     );
     let requests = mock.requests.lock().await;
     assert_eq!(requests.len(), 1);
-    assert!(requests[0]["max_tokens"].as_u64().unwrap() > 30_000);
+    assert!(requests[0]["max_tokens"].as_u64().unwrap() > 20_000);
     drop(requests);
     service.close().await.unwrap();
     server.abort();
