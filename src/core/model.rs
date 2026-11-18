@@ -623,16 +623,18 @@ impl ContextEstimate {
             .inputs
             .retain(|input| matches!(input, Input::Instructions { .. }));
         let context = json!({"inputs":projected.inputs,"tools":projected.current_tools()});
-        // Thinking level only selects an output-side reasoning effort; the projected
-        // input and its byte count are identical across levels. Keep it out of the
-        // fingerprint so a thinking-only change never discards a measured sample and
-        // falls back to the pessimistic byte heuristic, which compacts contexts that
-        // still have room.
+        // Thinking level only selects an output-side reasoning effort, and input
+        // modality flags only matter when the projected history contains that
+        // media. Keep both out of the fingerprint; content_revision below covers
+        // actual message changes. This prevents a thinking-only reload or an
+        // image-capability reload without image content from discarding a measured
+        // sample and falling back to the pessimistic byte heuristic, which compacts
+        // contexts that still have room.
         let key = format!(
             "{:x}",
             Sha256::digest(
                 json!({"provider":selection.provider,"api":provider.api,"url":provider.base_url,
-            "model":selection.model.id,"images":selection.model.input,
+            "model":selection.model.id,
             "context":context,"summary":session.summary,"first_kept":session.first_kept,
             "source":source,"generation":session.context_generation,"checkpoint":session.active_checkpoint().map(|checkpoint| &checkpoint.id)})
                 .to_string()

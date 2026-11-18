@@ -428,6 +428,66 @@ async fn thinking_level_changes_keep_the_measured_context_calibration() {
 }
 
 #[tokio::test]
+async fn image_capability_change_without_image_history_keeps_measured_calibration() {
+    use crate::core::config;
+    let home = configured_home();
+    let (_, models) = config::load(home.path()).await.unwrap();
+    let config = config::Config::default();
+    let mut text_only = models.default_selection(&config).unwrap();
+    text_only.model.input = vec!["text".into()];
+    let provider = &models.providers[&text_only.provider];
+    let mut session = Session::new(home.path(), &text_only, String::new());
+    session
+        .messages
+        .push(Message::user("ordinary text history".repeat(1000)));
+    let mut usage = ContextEstimate::new(&session, &text_only, provider).measurement();
+    usage.prompt_tokens = usage.input_bytes / 4;
+    session.messages.push(Message {
+        text: "answer".into(),
+        context_usage: Some(usage),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    let mut image_capable = text_only.clone();
+    image_capable.model.input = vec!["text".into(), "image".into()];
+    assert_eq!(
+        ContextEstimate::new(&session, &image_capable, provider).usage_source(),
+        UsageSource::Measured,
+        "adding image capability without image content must keep the measured sample"
+    );
+}
+
+#[tokio::test]
+async fn image_capability_change_with_image_history_invalidates_measurement() {
+    use crate::core::config;
+    let home = configured_home();
+    let (_, models) = config::load(home.path()).await.unwrap();
+    let config = config::Config::default();
+    let mut image_capable = models.default_selection(&config).unwrap();
+    image_capable.model.input = vec!["text".into(), "image".into()];
+    let provider = &models.providers[&image_capable.provider];
+    let mut session = Session::new(home.path(), &image_capable, String::new());
+    let mut user = Message::user("inspect the image".into());
+    user.images = vec![json!({"image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}})];
+    session.messages.push(user);
+    let mut usage = ContextEstimate::new(&session, &image_capable, provider).measurement();
+    usage.prompt_tokens = usage.input_bytes / 4;
+    session.messages.push(Message {
+        text: "answer".into(),
+        context_usage: Some(usage),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    let mut text_only = image_capable.clone();
+    text_only.model.input = vec!["text".into()];
+    assert_eq!(
+        ContextEstimate::new(&session, &text_only, provider).usage_source(),
+        UsageSource::Estimated,
+        "removing image input changes the projected history and must invalidate the sample"
+    );
+}
+
+#[tokio::test]
 async fn context_usage_anchors_to_server_total_not_encrypted_replay_bytes() {
     use crate::core::config;
     let home = configured_home();

@@ -436,8 +436,9 @@ not charged again on top of measured usage.
 
 Without a compatible measurement, Sparrow estimates model-visible content, not
 transport JSON or base64 length. Model/provider/account changes, tool-context
-changes, and compaction invalidate the old measurement; changing only the thinking
-level does not. The displayed percentage can therefore lag newly added content.
+changes, and compaction invalidate the old measurement. Changing only the thinking
+level or an input capability that leaves the projected history unchanged does not.
+The displayed percentage can therefore lag newly added content.
 After compaction it stays unknown until the next ordinary response reports usage.
 
 Automatic compaction defaults to a 90% automatic limit and a 90% effective
