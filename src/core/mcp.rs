@@ -19,7 +19,6 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -315,13 +314,23 @@ pub fn changed(changes: &watch::Sender<u64>) {
     changes.send_modify(|revision| *revision += 1);
 }
 impl Manager {
+    #[cfg(test)]
     pub async fn load(home: &Path, cwd: &Path, changes: watch::Sender<u64>) -> Result<Arc<Self>> {
+        Self::load_with_servers(home, cwd, changes, &BTreeMap::new()).await
+    }
+    pub async fn load_with_servers(
+        home: &Path,
+        cwd: &Path,
+        changes: watch::Sender<u64>,
+        servers: &BTreeMap<String, Definition>,
+    ) -> Result<Arc<Self>> {
         let mut config: Config = read_config(&home.join(".config/sparrow/mcp.json"))
             .await?
             .unwrap_or_default();
         if let Some(patch) = read_config::<Patch>(&cwd.join(".sparrow/mcp.json")).await? {
             patch.apply(&mut config);
         }
+        config.mcp_servers.extend(servers.clone());
         ensure!(
             (1..=600000).contains(&config.settings.timeout_ms),
             "Invalid MCP timeout"
@@ -436,16 +445,13 @@ impl Manager {
         // fingerprints compatible and allow description-only edits on resume.
         let mut definition = entry.definition.clone();
         definition.description = None;
-        format!(
-            "{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&definition).expect("MCP definitions are serializable")
-            )
+        crate::core::digest_hex(
+            serde_json::to_vec(&definition).expect("MCP definitions are serializable"),
         )
     }
     fn declaration(server: &str, entry: &Entry, tool: &Tool) -> Declaration {
         let qualified = format!("{server}:{}", tool.name);
-        let hash = format!("{:x}", Sha256::digest(qualified.as_bytes()));
+        let hash = crate::core::digest_hex(qualified.as_bytes());
         let server_label: String = server.chars().take(12).collect();
         let label: String = tool
             .name
@@ -1226,75 +1232,6 @@ done
         .await
         .expect("MCP child was not cleaned up");
     }
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_stdio_discovery_call_and_child_cleanup() {
-        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
-        };
-        let home = tempfile::tempdir().unwrap();
-        tokio::fs::create_dir_all(home.path().join(".config/sparrow"))
-            .await
-            .unwrap();
-        let script = r#"
-$ErrorActionPreference = 'Stop'
-Set-Content -NoNewline -LiteralPath $env:SPARROW_TEST_MCP_PID -Value $PID
-[Console]::Error.WriteLine('MCP startup diagnostic')
-while ($null -ne ($line = [Console]::ReadLine())) {
-    $request = ConvertFrom-Json $line
-    if (-not $request.PSObject.Properties['id']) { continue }
-    switch ($request.method) {
-        'initialize' { $result = @{ protocolVersion = $request.params.protocolVersion; capabilities = @{ tools = @{} }; serverInfo = @{ name = 'fixture'; version = '1' } } }
-        'tools/list' { $result = @{ tools = @(@{ name = 'hello'; inputSchema = @{ type = 'object' } }, @{ name = 'where'; inputSchema = @{ type = 'object' } }) } }
-        'tools/call' {
-            $text = if ($request.params.name -eq 'where') { (Get-Location).ProviderPath } else { 'hello' }
-            $result = @{ content = @(@{ type = 'text'; text = $text }); isError = $false }
-        }
-        default { continue }
-    }
-    [Console]::WriteLine((ConvertTo-Json -Depth 20 -Compress @{ jsonrpc = '2.0'; id = $request.id; result = $result }))
-}
-"#;
-        tokio::fs::write(
-            home.path().join(".config/sparrow/mcp.json"),
-            serde_json::to_vec(&json!({
-                "mcpServers":{"local":{"command":"pwsh","args":["-NoLogo","-NoProfile","-NonInteractive","-Command",script],"env":{"SPARROW_TEST_MCP_PID":home.path().join("child.pid")}}},
-                "settings":{"timeoutMs":10000}
-            })).unwrap(),
-        ).await.unwrap();
-        let manager = Manager::load(home.path(), home.path(), watch::channel(0).0)
-            .await
-            .unwrap();
-        let output = manager
-            .execute(json!({"tool":"local:hello"}), &CancellationToken::new())
-            .await
-            .unwrap();
-        assert_eq!(output.text, "hello");
-        let location = manager
-            .execute(json!({"tool":"local:where"}), &CancellationToken::new())
-            .await
-            .unwrap();
-        assert_eq!(
-            std::fs::canonicalize(location.text.trim()).unwrap(),
-            std::fs::canonicalize(home.path()).unwrap()
-        );
-        let pid: u32 = tokio::fs::read_to_string(home.path().join("child.pid"))
-            .await
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        // Keep an owned process handle so PID reuse cannot affect the assertion.
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x00100000, 0, pid) };
-        assert!(!handle.is_null());
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
-        manager.close().await;
-        assert_eq!(
-            unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 5000) },
-            0
-        );
-    }
 
     #[tokio::test]
     async fn connect_can_be_cancelled_while_waiting_for_the_connection_lock() {
@@ -1503,6 +1440,35 @@ done
         assert_eq!(definition.transport.as_deref(), Some("http"));
         // Absent fields still inherit the global values.
         assert_eq!(definition.cwd.as_deref(), Some("sub"));
+        manager.close().await;
+    }
+    #[tokio::test]
+    async fn client_servers_replace_project_definitions_wholesale() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        write_json(
+            &project.path().join(".sparrow/mcp.json"),
+            &json!({"mcpServers":{"local":{"command":"project","args":["p"],"disabled":true}}}),
+        )
+        .await;
+        let manager = Manager::load_with_servers(
+            home.path(),
+            project.path(),
+            watch::channel(0).0,
+            &BTreeMap::from([(
+                "local".to_string(),
+                Definition {
+                    command: Some("client".into()),
+                    ..Default::default()
+                },
+            )]),
+        )
+        .await
+        .unwrap();
+        let definition = &manager.entries["local"].definition;
+        assert_eq!(definition.command.as_deref(), Some("client"));
+        assert!(definition.args.is_empty());
+        assert!(!definition.disabled);
         manager.close().await;
     }
     #[tokio::test]

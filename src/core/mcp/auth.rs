@@ -12,7 +12,6 @@ use rmcp::transport::auth::{
     StoredCredentials,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -256,7 +255,7 @@ impl Store {
             &definition.oauth,
         ))
         .expect("MCP configuration is serializable");
-        let key = format!("{:x}", Sha256::digest(identity));
+        let key = crate::core::digest_hex(identity);
         Self {
             path: home
                 .join(".config/sparrow/mcp-auth")

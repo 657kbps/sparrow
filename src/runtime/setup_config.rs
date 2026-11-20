@@ -1625,8 +1625,7 @@ mod tests {
     // with EWOULDBLOCK even after the guard was dropped -- the intermittent failure
     // of `save_atomic_persistence_permissions_and_no_clobber`. `Drop` now unlocks
     // explicitly, which releases the whole description regardless of duplicates.
-    // Unix-only: the `flock` open-file-description semantics this asserts do not
-    // hold on Windows handle-based locking.
+    // Unix-only: this asserts `flock` open-file-description semantics.
     #[cfg(unix)]
     #[tokio::test]
     async fn setup_lock_release_is_explicit_even_when_the_descriptor_was_duplicated() {

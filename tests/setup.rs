@@ -5,7 +5,6 @@ fn command(home: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sparrow"));
     command
         .env("HOME", home)
-        .env("USERPROFILE", home)
         .env("SPARROW_LOG_DIR", home.join("logs"))
         .env_remove("SPARROW_API_KEY")
         .env_remove("DEEPSEEK_API_KEY")
@@ -24,6 +23,14 @@ fn fresh_output(args: &[&str]) -> (tempfile::TempDir, std::process::Output) {
     assert!(!home.path().join(".config/sparrow/models.json").exists());
     assert!(!home.path().join(".config/sparrow/config.json").exists());
     (home, output)
+}
+
+#[test]
+fn acp_fresh_home_fails_with_stderr_instructions() {
+    let (_home, output) = fresh_output(&["--acp"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("models.json"));
 }
 
 #[test]
@@ -59,12 +66,14 @@ mod interactive {
     use serde_json::{Value, json};
     use std::{
         fs::{self, File},
-        io::{Read, Write},
+        io::{BufRead, Read, Write},
         os::{
             fd::{AsRawFd, FromRawFd},
             unix::process::CommandExt,
         },
-        process::{Child, ExitStatus, Stdio},
+        path::Path,
+        process::{Child, ChildStdin, ExitStatus, Stdio},
+        sync::mpsc::{self, Receiver},
         thread,
         time::{Duration, Instant},
     };
@@ -430,6 +439,78 @@ mod interactive {
         wizard.assert_unsaved();
     }
 
+    fn rpc(
+        stdin: &mut ChildStdin,
+        responses: &Receiver<String>,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params})
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let line = responses
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("ACP response timed out");
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if value["id"] == id {
+                assert!(value.get("error").is_none(), "{value}");
+                return value["result"].clone();
+            }
+        }
+    }
+
+    fn assert_edited_models_start_acp(home: &Path) {
+        let mut child = OwnedChild(
+            command(home)
+                .arg("--acp")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdin = child.0.stdin.take().unwrap();
+        let stdout = child.0.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                if tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        let initialized = rpc(
+            &mut stdin,
+            &rx,
+            1,
+            "initialize",
+            json!({"protocolVersion":1, "clientCapabilities":{}, "clientInfo":{"name":"test","version":"1"}}),
+        );
+        assert_eq!(initialized["protocolVersion"], 1);
+        let session = rpc(
+            &mut stdin,
+            &rx,
+            2,
+            "session/new",
+            json!({"cwd":home, "mcpServers":[]}),
+        );
+        assert!(!session["sessionId"].as_str().unwrap().is_empty());
+        let config: Value =
+            serde_json::from_slice(&fs::read(home.join(".config/sparrow/config.json")).unwrap())
+                .unwrap();
+        assert_eq!(config["defaultModel"], "custom/manual-alpha/off");
+        let _ = child.0.kill();
+        let _ = child.0.wait();
+        reader.join().unwrap();
+    }
+
     #[test]
     fn manual_failure_save_and_restart_guard() {
         let _serial = PTY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -454,31 +535,25 @@ mod interactive {
         assert_eq!(models["setupPendingProvider"], "custom");
         assert_eq!(models["providers"]["custom"]["baseUrl"], server.url);
         assert_eq!(models["providers"]["custom"]["models"], json!([]));
-        let output = command(wizard.home.path())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            error.contains("needs model configuration") && error.contains("custom"),
-            "{error}"
-        );
-        assert!(!error.to_lowercase().contains("codex"), "{error}");
+        for args in [&[][..], &["--acp"][..]] {
+            let output = command(wizard.home.path())
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("needs model configuration") && error.contains("custom"),
+                "{error}"
+            );
+            assert!(!error.to_lowercase().contains("codex"), "{error}");
+        }
         models["providers"]["custom"]["models"] = json!([{"id":"manual-alpha","name":"Manual Alpha","reasoning":false,"contextWindow":32768,"maxTokens":4096}]);
         let bytes = serde_json::to_vec_pretty(&models).unwrap();
         fs::write(wizard.models_path(), &bytes).unwrap();
-        let output = command(wizard.home.path())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !error.contains("needs model configuration"),
-            "edited models were still treated as pending: {error}"
-        );
+        assert_edited_models_start_acp(wizard.home.path());
         assert_eq!(fs::read(wizard.models_path()).unwrap(), bytes);
     }
 }

@@ -1,4 +1,4 @@
-//! TUI authentication is independent of agent jobs.
+//! TUI authentication is independent of agent jobs and protocol adapters.
 use crate::core::auth::{self, LoginEvent, LoginMethod};
 use std::path::Path;
 use tokio::sync::mpsc;

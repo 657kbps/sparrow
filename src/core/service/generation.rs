@@ -154,6 +154,7 @@ impl Service {
                                     cancel,
                                     |event| {
                                         let service = self.clone();
+                                        let attempt = attempt.clone();
                                         let refresh =
                                             last_update.elapsed() >= Duration::from_millis(33);
                                         if refresh {
@@ -165,7 +166,34 @@ impl Service {
                                                 data.as_mut().context("Agent unavailable")?;
                                             active.retry_notices.retain(|(index, _)| *index != at);
                                             let message = &mut active.session.messages[at];
+                                            let old_text = message.text.len();
+                                            let old_reasoning = message.reasoning.len();
+                                            let replace = match &event {
+                                                model::StreamEvent::Content { text, reasoning } => {
+                                                    !text.starts_with(&message.text)
+                                                        || !reasoning
+                                                            .starts_with(&message.reasoning)
+                                                }
+                                                _ => false,
+                                            };
                                             model::apply_event(message, &event)?;
+                                            if service.shared.events.receiver_count() > 0
+                                                && (replace
+                                                    || message.text.len() != old_text
+                                                    || message.reasoning.len() != old_reasoning)
+                                            {
+                                                service.emit(crate::core::Event::Content {
+                                                    index: at,
+                                                    attempt,
+                                                    replace,
+                                                    text: message.text
+                                                        [if replace { 0 } else { old_text }..]
+                                                        .to_owned(),
+                                                    reasoning: message.reasoning
+                                                        [if replace { 0 } else { old_reasoning }..]
+                                                        .to_owned(),
+                                                });
+                                            }
                                             if refresh {
                                                 service.changed();
                                             }
@@ -223,7 +251,8 @@ impl Service {
                         .checkpoint_locked(data)
                         .await
                         .context("Cannot save model response before executing tools")?;
-                    drop(data);
+                    let active = data.as_mut().context("Agent unavailable")?;
+                    self.emit_message(at, &active.session.messages[at]);
                     self.changed();
                 }
                 AgentRunStep::CallTools { calls } => {
@@ -255,7 +284,12 @@ impl Service {
                             });
                         }
                         data = self.checkpoint_locked(data).await?;
-                        drop(data);
+                        let active = data.as_mut().context("Agent unavailable")?;
+                        for (index, message) in
+                            active.session.messages.iter().enumerate().skip(first)
+                        {
+                            self.emit_message(index, message);
+                        }
                         self.changed();
                     } else if calls.iter().any(|call| call.preresolved_result.is_some()) {
                         // Rig skips all peers when any call is invalid. Persist all
@@ -274,7 +308,12 @@ impl Service {
                         let active = data.as_mut().context("Agent unavailable")?;
                         active.session.messages.extend(feedback);
                         data = self.checkpoint_locked(data).await?;
-                        drop(data);
+                        let active = data.as_mut().context("Agent unavailable")?;
+                        for (index, message) in
+                            active.session.messages.iter().enumerate().skip(first)
+                        {
+                            self.emit_message(index, message);
+                        }
                         self.changed();
                     } else {
                         let intentions = calls

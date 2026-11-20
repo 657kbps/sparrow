@@ -102,10 +102,7 @@ async fn prompt_descriptions_do_not_change_saved_declaration_identity() {
     // Match the pre-description serialization, preserving legacy fingerprints.
     let definition = json!({"command":"must-not-start", "args":[], "env":{}, "inheritEnv":true,
         "cwd":null, "url":null, "type":null, "headers":{}, "disabled":false});
-    let expected = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&definition).unwrap())
-    );
+    let expected = crate::core::digest_hex(serde_json::to_vec(&definition).unwrap());
     assert_eq!(Manager::source(&manager.entries["server"]), expected);
     tokio::fs::write(
         &path,

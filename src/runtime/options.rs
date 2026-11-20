@@ -9,6 +9,9 @@ use clap::{Parser, Subcommand};
 pub(crate) struct Options {
     #[command(subcommand)]
     pub(crate) command: Option<Subcommands>,
+    /// Serve Agent Client Protocol v1 over stdin/stdout, without the terminal UI.
+    #[arg(long, conflicts_with_all = ["resume", "new_session"])]
+    pub(crate) acp: bool,
     /// Resume the latest session for this directory, or the given session ID.
     #[arg(long, num_args = 0..=1, value_name = "SESSION_ID")]
     resume: Option<Option<String>>,
@@ -81,6 +84,7 @@ mod tests {
                 "--pattern",
                 "secret",
             ],
+            vec!["sparrow", "--acp", "inspect", "snapshot.jsonl"],
         ] {
             assert!(Options::try_parse_from(arguments).is_err());
         }
@@ -96,7 +100,13 @@ mod tests {
                 .unwrap()
                 .resume_session()
         );
+        assert!(Options::try_parse_from(["sparrow", "--acp"]).unwrap().acp);
+        assert!(Options::try_parse_from(["sparrow", "--rpc"]).is_err());
+        assert!(Options::try_parse_from(["sparrow", "repair-windows-sandbox", "."]).is_err());
+        assert!(Options::try_parse_from(["sparrow", "--sparrow-sandbox-runner"]).is_err());
         assert!(Options::try_parse_from(["sparrow", "--new", "--resume"]).is_err());
+        assert!(Options::try_parse_from(["sparrow", "--acp", "--resume"]).is_err());
+        assert!(Options::try_parse_from(["sparrow", "--port", "1234"]).is_err());
     }
 
     #[test]
@@ -116,6 +126,7 @@ mod tests {
         ));
         for args in [
             vec!["sparrow", "mcp", "login"],
+            vec!["sparrow", "--acp", "mcp", "login", "remote"],
             vec!["sparrow", "--resume", "mcp", "logout", "remote"],
             vec!["sparrow", "--new", "mcp", "logout", "remote"],
             vec!["sparrow", "mcp", "logout", "remote", "--no-browser"],
@@ -147,5 +158,6 @@ mod tests {
     fn explicit_session_id_keeps_the_startup_conflicts() {
         let id = "3f8a1d6e-0b7c-4a51-9f2e-6d3c8a4b7e10";
         assert!(Options::try_parse_from(["sparrow", "--new", "--resume", id]).is_err());
+        assert!(Options::try_parse_from(["sparrow", "--acp", "--resume", id]).is_err());
     }
 }

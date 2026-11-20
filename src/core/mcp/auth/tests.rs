@@ -9,6 +9,7 @@ use axum::{
 use oauth2::TokenResponse;
 use rmcp::transport::auth::{AuthError, OAuthTokenResponse, StoredCredentials};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -833,7 +834,6 @@ async fn load_rejects_credential_cache_files_that_are_not_private() {
 #[tokio::test]
 async fn login_uses_pkce_resource_registration_then_refreshes_cached_credentials() {
     let server = MockServer::start().await;
-    // Force the cached manager down the refresh path.
     server.mock.expires_in.store(1, Ordering::SeqCst);
     let home = tempfile::tempdir().unwrap();
     let definition = mock_definition(&server, None);
@@ -885,6 +885,11 @@ async fn login_uses_pkce_resource_registration_then_refreshes_cached_credentials
     );
 
     let store = Store::new(home.path(), "demo", &definition);
+    let mut stored = store.load().await.unwrap().unwrap();
+    // Force the cached token past its expiry without shortening the login
+    // response's authorization scope.
+    stored.token_received_at = Some(0);
+    store.save(stored).await.unwrap();
     let stored = store.load().await.unwrap().unwrap();
     assert_eq!(stored.client_id, "dcr-client");
     assert_eq!(stored.issuer.as_deref(), Some(server.base.as_str()));
@@ -905,7 +910,12 @@ async fn login_uses_pkce_resource_registration_then_refreshes_cached_credentials
     assert_eq!(param(refresh, "refresh_token"), "refresh-code");
     assert_eq!(param(refresh, "client_id"), "dcr-client");
     assert_eq!(param(refresh, "resource"), resource.as_str());
-    assert_eq!(param(refresh, "scope"), "mcp:tools");
+    // rmcp omits scope when the refresh keeps the originally granted scopes.
+    assert!(
+        refresh
+            .get("scope")
+            .is_none_or(|scope| scope == "mcp:tools")
+    );
 
     let reloaded = store.load().await.unwrap().unwrap();
     let token = reloaded.token_response.as_ref().unwrap();
@@ -1057,7 +1067,7 @@ async fn dynamic_client_secrets_survive_reconnect_refresh_rotation_and_logout() 
     for method in [1, 2] {
         let server = MockServer::start().await;
         server.mock.auth_method.store(method, Ordering::SeqCst);
-        server.mock.expires_in.store(1, Ordering::SeqCst);
+        server.mock.expires_in.store(0, Ordering::SeqCst);
         server.mock.rotate_refresh.store(true, Ordering::SeqCst);
         let home = tempfile::tempdir().unwrap();
         let definition = mock_definition(&server, None);
@@ -1127,7 +1137,7 @@ async fn dynamic_client_secrets_survive_reconnect_refresh_rotation_and_logout() 
 async fn pre_registered_secret_metadata_and_custom_callback_are_supported() {
     let server = MockServer::start().await;
     server.mock.auth_method.store(2, Ordering::SeqCst);
-    server.mock.expires_in.store(1, Ordering::SeqCst);
+    server.mock.expires_in.store(0, Ordering::SeqCst);
     server
         .mock
         .registration_enabled
@@ -1217,7 +1227,7 @@ fn new_oauth_fields_validate_without_changing_legacy_cache_identity() {
             .path
             .file_stem()
             .unwrap(),
-        format!("{:x}", Sha256::digest(identity)).as_str()
+        crate::core::digest_hex(identity).as_str()
     );
     // Reject flow overrides rather than weakening PKCE, state or resource binding.
     for key in [
