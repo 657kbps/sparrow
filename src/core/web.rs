@@ -518,11 +518,14 @@ fn render(bytes: &[u8], kind: MediaKind) -> Result<String> {
                 // compact pipe-separated rows instead, without column padding.
                 .add_handler(
                     vec!["table"],
-                    |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
+                    |handlers: &dyn htmd::element_handler::Handlers, element: &htmd::Element| {
                         Some(
                             format!(
                                 "\n\n{}\n\n",
-                                handlers.walk_children(element.node).content.trim()
+                                handlers
+                                    .walk_children(element.node, element.context)
+                                    .content
+                                    .trim()
                             )
                             .into(),
                         )
@@ -530,17 +533,25 @@ fn render(bytes: &[u8], kind: MediaKind) -> Result<String> {
                 )
                 .add_handler(
                     vec!["tr"],
-                    |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
+                    |handlers: &dyn htmd::element_handler::Handlers, element: &htmd::Element| {
                         Some(
-                            format!("|{}\n", handlers.walk_children(element.node).content.trim())
-                                .into(),
+                            format!(
+                                "|{}\n",
+                                handlers
+                                    .walk_children(element.node, element.context)
+                                    .content
+                                    .trim()
+                            )
+                            .into(),
                         )
                     },
                 )
                 .add_handler(
                     vec!["td", "th"],
-                    |handlers: &dyn htmd::element_handler::Handlers, element: htmd::Element| {
-                        let content = handlers.walk_children(element.node).content;
+                    |handlers: &dyn htmd::element_handler::Handlers, element: &htmd::Element| {
+                        let content = handlers
+                            .walk_children(element.node, element.context)
+                            .content;
                         Some(format!(" {} |", content.trim().replace('\n', " ")).into())
                     },
                 )
@@ -550,7 +561,8 @@ fn render(bytes: &[u8], kind: MediaKind) -> Result<String> {
                 .context("Cannot parse web HTML")?;
             // The converter walks recursively. Bound adversarial nesting before
             // conversion so a small, deeply nested page cannot exhaust the stack.
-            let mut pending = vec![(tree.clone(), 0usize)];
+            let root = tree.root();
+            let mut pending = vec![(root, 0usize)];
             let mut nodes = 0;
             while let Some((node, depth)) = pending.pop() {
                 nodes += 1;
@@ -558,14 +570,13 @@ fn render(bytes: &[u8], kind: MediaKind) -> Result<String> {
                     depth <= 128 && nodes <= 100_000,
                     "Web HTML is too complex to convert safely"
                 );
-                pending.extend(
-                    node.children
-                        .borrow()
-                        .iter()
-                        .map(|child| (child.clone(), depth + 1)),
-                );
+                let mut child = node.first_child();
+                while let Some(current) = child {
+                    pending.push((current.clone(), depth + 1));
+                    child = current.next_sibling();
+                }
             }
-            Ok(converter.tree_to_markdown(&tree))
+            converter.convert(&tree).context("Cannot convert web HTML")
         }
         MediaKind::Json => {
             let value: Value =

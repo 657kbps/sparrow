@@ -11,13 +11,15 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
+agent-client-protocol = "5.4"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
-dirs = "6.0"
+dirs = "7.0"
 open = "5.3"
 oauth2 = { version = "5", default-features = false }
 futures-util = "0.3"
 globset = "0.4"
+hex = "0.4"
 log = { version = "0.4", features = ["std"] }
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 ratatui-textarea = "0.9.3"
@@ -25,7 +27,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "for
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 serde_yaml_ng = "0.10"
-tokio = { version = "1.53.1", features = ["macros", "process", "io-util", "time", "sync", "fs", "net", "signal"] }
+tokio = { version = "1.53.1", features = ["macros", "process", "io-util", "time", "sync", "fs", "net", "signal", "io-std"] }
 uuid = { version = "1.0", features = ["v4"] }
 unicode-width = "0.2"
 unicode-segmentation = "1.13"
@@ -39,26 +41,20 @@ rand = "0.10"
 clipboard-rs = { version = "0.3.5", default-features = false, features = ["wayland"] }
 infer = { version = "0.22.0", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-htmd = "0.5.6"
-jsonschema = { version = "0.37.4", default-features = false }
+htmd = "0.6"
+jsonschema = { version = "0.61", default-features = false }
 pulldown-cmark = { version = "0.13.4", default-features = false }
 regex = { version = "1.12", default-features = false, features = ["std", "unicode"] }
 syntect = { version = "5.3.0", default-features = false, features = ["default-onig"] }
 two-face = "0.5.2"
-sha2 = "0.10"
-tokio-util = { version = "0.7", features = ["rt"] }
+sha2 = "0.11"
+tokio-util = { version = "0.7", features = ["rt", "compat"] }
 tempfile = "3"
 similar = "3"
-rmcp = { version = "=3.5.1", default-features = false, features = ["client", "auth", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
+rmcp = { version = "=3.11.0", default-features = false, features = ["client", "auth", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
 rig-core = { version = "=0.44.0", default-features = false, features = ["reqwest", "rustls"] }
 rig-agent = { version = "=0.44.0", default-features = false }
 rig-reqwest = { version = "=0.44.0", default-features = false, features = ["rustls"] }
-
-[target.'cfg(windows)'.dependencies]
-# Decode native DIB/DIBV5 clipboard images when no encoded image is offered.
-clipboard-win = "5.4.3"
-image = { version = "0.25.10", default-features = false, features = ["bmp"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Console", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
 
 [dev-dependencies]
 axum = "0.8"
@@ -73,6 +69,3 @@ lto = "thin"
 # See vendor/tui-markdown/PATCHES.md.
 [patch.crates-io]
 tui-markdown = { path = "vendor/tui-markdown" }
-# Windows VT input + bracketed paste (upstream PR #1030), with a local fix
-# retaining native Shift+Enter metadata; see vendor/crossterm/PATCHES.md.
-crossterm = { path = "vendor/crossterm" }
