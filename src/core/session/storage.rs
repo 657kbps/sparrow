@@ -665,13 +665,8 @@ impl StoredSession {
                 format_version: checkpoint.format_version,
                 id: checkpoint.id,
                 generation: checkpoint.generation,
-                created_at: checkpoint.created_at,
-                strategy: checkpoint.strategy,
-                source: checkpoint.source,
                 covers_through_message_id: checkpoint.covers_through_message_id,
                 estimated_context_tokens: checkpoint.estimated_context_tokens,
-                reference_context_revision: checkpoint.reference_context_revision,
-                reference_commit: checkpoint.reference_commit,
             });
         }
         Ok(self.record.with_history(messages, checkpoints))
@@ -703,7 +698,6 @@ impl<M, C> SessionRecord<M, C> {
             context_changes: self.context_changes,
             summary: self.summary,
             first_kept: self.first_kept,
-            compaction_details: self.compaction_details,
             context_generation: self.context_generation,
             notices: self.notices,
             projection: super::projection::Projection::default(),
@@ -717,13 +711,8 @@ impl<M> CheckpointRecord<M> {
             format_version: self.format_version,
             id: self.id,
             generation: self.generation,
-            created_at: self.created_at,
-            strategy: self.strategy,
-            source: self.source,
             covers_through_message_id: self.covers_through_message_id,
             estimated_context_tokens: self.estimated_context_tokens,
-            reference_context_revision: self.reference_context_revision,
-            reference_commit: self.reference_commit,
         }
     }
 }

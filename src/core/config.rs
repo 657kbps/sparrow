@@ -135,10 +135,7 @@ pub struct Timeouts {
 #[serde(rename_all = "camelCase", default)]
 pub struct CompactionConfig {
     pub enabled: bool,
-    /// Only an explicitly configured legacy value overrides the model policy.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reserve_tokens: Option<u64>,
-    /// Legacy all-role retention budget, accepted but not reused for user retention.
+    /// Raw recent-tail budget. Zero summarizes the whole active history.
     pub keep_recent_tokens: u64,
     pub auto_compact_token_limit: Option<u64>,
     pub summary_max_tokens: u64,
@@ -147,7 +144,6 @@ impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            reserve_tokens: None,
             keep_recent_tokens: 20000,
             auto_compact_token_limit: None,
             summary_max_tokens: 8192,

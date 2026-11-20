@@ -61,7 +61,7 @@ async fn fixture(
         .unwrap();
     let config = json!({
         "defaultModel":"test/inherited-model/off",
-        "compaction":{"reserveTokens":1024,"keepRecentTokens":512}
+        "compaction":{"keepRecentTokens":512}
     });
     tokio::fs::write(
         home.path().join(".config/sparrow/config.json"),

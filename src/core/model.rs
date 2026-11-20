@@ -307,7 +307,6 @@ fn source_for_model(name: &str, model: &str, provider: &Provider) -> super::comp
         model: model.into(),
         protocol: provider.api.clone(),
         fingerprint: rig_backend::source(provider, name),
-        adapter_version: "rig-0.44.0/codex-v2-1".into(),
     }
 }
 

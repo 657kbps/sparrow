@@ -176,9 +176,6 @@ pub struct SessionRecord<M, C> {
     pub summary: String,
     #[serde(default)]
     pub first_kept: usize,
-    /// File lists carried cumulatively across compactions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compaction_details: Option<super::compaction::CompactionDetails>,
     /// The last checkpoint is the sole authority; earlier versions support rewind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoints: Vec<C>,
@@ -223,7 +220,6 @@ impl Session {
             context_changes: vec![],
             summary: String::new(),
             first_kept: 0,
-            compaction_details: None,
             checkpoints: vec![],
             context_generation: 0,
             notices: vec![],
@@ -533,7 +529,6 @@ impl Session {
         self.context_generation = self.context_generation.saturating_add(1);
         if had_checkpoint {
             self.summary.clear();
-            self.compaction_details = None;
             self.first_kept = self
                 .checkpoints
                 .last()
@@ -564,7 +559,6 @@ impl Session {
             // The summary would otherwise describe the rewound conversation.
             self.first_kept = 0;
             self.summary.clear();
-            self.compaction_details = None;
         }
     }
 }

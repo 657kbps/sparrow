@@ -15,6 +15,7 @@
   },
   "compaction": {
     "enabled": true,
+    "keepRecentTokens": 20000,
     "autoCompactTokenLimit": null,
     "summaryMaxTokens": 8192
   }

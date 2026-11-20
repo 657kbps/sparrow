@@ -1,6 +1,6 @@
 use super::*;
 use crate::core::{
-    compaction::{self, Source, Strategy},
+    compaction,
     config::{Config, Models},
     model,
 };
@@ -525,63 +525,55 @@ fn checkpoint(session: &Session, generation: u64, replacement: Vec<Message>) -> 
         format_version: 1,
         id: format!("checkpoint-{generation}"),
         generation,
-        created_at: generation,
-        strategy: Strategy::Local,
-        source: Source {
-            provider: "test".into(),
-            model: "model".into(),
-            protocol: "openai-completions".into(),
-            fingerprint: "source".into(),
-            adapter_version: "rig-0.44.0/codex-v2-1".into(),
-        },
         covers_through_message_id: session.messages.last().unwrap().id.clone(),
         replacement,
         estimated_context_tokens: 10,
-        reference_context_revision: "revision".into(),
-        reference_commit: compaction::REFERENCE_COMMIT.into(),
     }
 }
 
 #[test]
 fn checkpoints_reference_history_and_keep_truncation_views_and_rewind_versions() {
     let mut session = fixture();
-    let mut user = Message::user("unique-retained-user-payload".repeat(100));
+    let original = "unique-retained-user-payload".repeat(100);
+    let mut user = Message::user(original.clone());
     user.images = vec![json!({"image_url":{"url":"data:image/png;base64,retained-image"}})];
     session.messages.push(user);
     for generation in 1..=2 {
-        let mut retained = compaction::retained_users(
-            &session.messages.iter().cloned().collect::<Vec<_>>(),
-            10000,
-        );
-        retained.push(Message::user(format!(
-            "{}summary-{generation}{}",
-            compaction::SUMMARY_PREFIX,
-            compaction::SUMMARY_SUFFIX
-        )));
-        session
-            .checkpoints
-            .push(checkpoint(&session, generation, retained));
+        session.checkpoints.push(checkpoint(
+            &session,
+            generation,
+            vec![Message::user(format!(
+                "{}summary-{generation}{}",
+                compaction::SUMMARY_PREFIX,
+                compaction::SUMMARY_SUFFIX
+            ))],
+        ));
     }
-    let mut truncated =
-        compaction::retained_users(&session.messages.iter().cloned().collect::<Vec<_>>(), 20);
-    truncated.push(Message::user(format!(
-        "{}truncated-summary{}",
-        compaction::SUMMARY_PREFIX,
-        compaction::SUMMARY_SUFFIX
-    )));
-    session.checkpoints.push(checkpoint(&session, 3, truncated));
+    // A replacement can carry an older truncated user view; it is stored as a
+    // distinct payload instead of a duplicate of the full original message.
+    let truncated = original.chars().take(200).collect::<String>();
+    session.checkpoints.push(checkpoint(
+        &session,
+        3,
+        vec![
+            Message::user(truncated.clone()),
+            Message::user(format!(
+                "{}truncated-summary{}",
+                compaction::SUMMARY_PREFIX,
+                compaction::SUMMARY_SUFFIX
+            )),
+        ],
+    ));
     for checkpoint in &session.checkpoints {
         checkpoint.validate(&session).unwrap();
     }
     let (json, mut restored) = round_trip(&session);
-    assert!(json.contains("user_ref"));
-    // Truncated text is genuinely different, not another full user copy.
     let stored: StoredSession = serde_json::from_str(&json).unwrap();
     assert_eq!(
         stored
             .payloads
             .iter()
-            .filter(|text| text.as_str() == session.messages[0].text)
+            .filter(|text| text.as_str() == original)
             .count(),
         1
     );
@@ -663,17 +655,31 @@ fn foreground_projection_is_identical_after_storage_round_trip() {
 }
 
 #[test]
-fn remote_checkpoint_legacy_strategy_is_rejected_on_deserialization() {
+fn legacy_compaction_metadata_is_ignored_by_disk_codec() {
     let mut session = fixture();
-    session.messages.push(Message::user("hello".into()));
+    session.messages.push(Message::user("history".into()));
     session.checkpoints.push(checkpoint(
         &session,
         1,
         vec![Message::user("summary".into())],
     ));
-    let (json, _) = round_trip(&session);
-    let remote_json = json.replace("\"strategy\":\"local\"", "\"strategy\":\"remote\"");
-    assert_ne!(json, remote_json);
-    let err = serde_json::from_str::<StoredSession>(&remote_json).unwrap_err();
-    assert!(err.to_string().contains("unknown variant `remote`"));
+    let mut stored = serde_json::to_value(StoredSession::encode(session.clone()).unwrap()).unwrap();
+    stored["record"]["compactionDetails"] =
+        json!({"readFiles":["old.txt"], "modifiedFiles":["old.txt"]});
+    let checkpoint = &mut stored["record"]["checkpoints"][0];
+    checkpoint["createdAt"] = json!(1);
+    checkpoint["strategy"] = json!("local");
+    checkpoint["source"] = json!({
+        "provider":"old", "model":"old", "protocol":"openai-completions",
+        "fingerprint":"old", "adapterVersion":"old"
+    });
+    checkpoint["referenceContextRevision"] = json!("old");
+    checkpoint["referenceCommit"] = json!("old");
+    let restored = serde_json::from_value::<StoredSession>(stored)
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(restored.messages.len(), session.messages.len());
+    assert_eq!(restored.checkpoints.len(), 1);
+    restored.checkpoints[0].validate(&restored).unwrap();
 }

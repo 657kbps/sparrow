@@ -6,7 +6,7 @@ mod tests;
 use super::Service;
 use crate::{
     core::{
-        compaction::{self, ContextCheckpoint, Strategy},
+        compaction::{self, ContextCheckpoint},
         config::{self, Config, Selection},
         model,
         session::{Message, item, now},
@@ -70,7 +70,7 @@ struct PreparedCompaction {
     revision: model::ContextEstimate,
     source: compaction::Source,
     covers: String,
-    history: Vec<Message>,
+    snapshot_last: String,
     request: model::CompletionRequest,
     notice_index: usize,
     at: usize,
@@ -120,12 +120,29 @@ impl Service {
             );
             let mut pending = active.session.clone();
             pending.ensure_message_ids();
-            let mut history = pending
-                .active_checkpoint()
-                .map_or_else(Vec::new, |checkpoint| checkpoint.replacement.clone());
-            history.extend(pending.messages.iter().skip(pending.first_kept).cloned());
+            let budget =
+                compaction::tail_budget(config.compaction.keep_recent_tokens, &selection.model);
+            let active_len = pending.messages.len().saturating_sub(pending.first_kept);
+            let tail = compaction::recent_tail_start(
+                pending.messages.iter().skip(pending.first_kept),
+                budget,
+            );
+            let tail = if tail < active_len {
+                pending.first_kept + tail
+            } else {
+                pending.messages.len()
+            };
+            let mut summary_source = pending.clone();
+            summary_source.messages.truncate(tail);
+            let covers = pending.messages[tail - 1].id.clone();
+            let snapshot_last = pending
+                .messages
+                .last()
+                .expect("Nonempty history")
+                .id
+                .clone();
             let request = model::compaction_request(
-                &pending,
+                &summary_source,
                 selection,
                 provider,
                 config
@@ -153,7 +170,7 @@ impl Service {
                     "triggerReason": reason, "phase": phase, "activeTokens": usage,
                     "usageSource": estimate.usage_source(), "usage": estimate.diagnostics(), "threshold": limit,
                     "effectiveContextWindow": selection.model.effective_context_window(),
-                    "thresholdSource": if config.compaction.auto_compact_token_limit.is_some() { "config" } else if config.compaction.reserve_tokens.is_some() { "legacyReserve" } else { "model" }
+                    "thresholdSource": if config.compaction.auto_compact_token_limit.is_some() { "config" } else { "model" }
                 }),
             );
             self.changed();
@@ -161,14 +178,8 @@ impl Service {
                 session_id: active.session.id.clone(),
                 generation: active.session.context_generation,
                 source,
-                covers: active
-                    .session
-                    .messages
-                    .last()
-                    .expect("Nonempty history")
-                    .id
-                    .clone(),
-                history,
+                covers,
+                snapshot_last,
                 request,
                 revision: estimate,
                 at,
@@ -221,27 +232,32 @@ impl Service {
                         .session
                         .messages
                         .last()
-                        .is_some_and(|message| message.id == plan.covers),
+                        .is_some_and(|message| message.id == plan.snapshot_last),
                 "Compaction snapshot is stale"
             );
             Ok(summary)
         });
         let commit: Result<()> = async {
             let summary = result?;
-            let mut replacement = compaction::retained_users(&plan.history, compaction::LOCAL_USER_TOKENS);
-            replacement.push(Message::user(format!("{}{}{}", compaction::SUMMARY_PREFIX, summary, compaction::SUMMARY_SUFFIX)));
+            let replacement = vec![Message::user(format!(
+                "{}{}{}",
+                compaction::SUMMARY_PREFIX,
+                summary,
+                compaction::SUMMARY_SUFFIX
+            ))];
             let mut snapshot = active.session.clone();
             snapshot.context_generation = snapshot.context_generation.saturating_add(1);
             let checkpoint = ContextCheckpoint {
-                format_version: 1, id: uuid::Uuid::new_v4().to_string(), generation: snapshot.context_generation,
-                created_at: now(), strategy: Strategy::Local, source: plan.source, covers_through_message_id: plan.covers,
-                replacement, estimated_context_tokens: 0, reference_context_revision: current.key,
-                reference_commit: compaction::REFERENCE_COMMIT.into(),
+                format_version: 1,
+                id: uuid::Uuid::new_v4().to_string(),
+                generation: snapshot.context_generation,
+                covers_through_message_id: plan.covers,
+                replacement,
+                estimated_context_tokens: 0,
             };
             checkpoint.validate(&snapshot)?;
             snapshot.first_kept = checkpoint.boundary(&snapshot)?;
             snapshot.summary.clear();
-            snapshot.compaction_details = None;
             snapshot.checkpoints.push(checkpoint);
             let estimate = model::ContextEstimate::new(&snapshot, selection, provider);
             ensure!(estimate.usage_source() != model::UsageSource::Unknown, "Cannot estimate replacement history");

@@ -444,20 +444,22 @@ After compaction it stays unknown until the next ordinary response reports usage
 Automatic compaction defaults to a 90% automatic limit and a 90% effective
 window, with model overrides (`autoCompactTokenLimit`,
 `effectiveContextWindowPercent`). Config `compaction.autoCompactTokenLimit` takes
-precedence; an explicitly supplied legacy `reserveTokens` instead preserves
-`contextWindow - reserveTokens` as the automatic limit. The effective window is
-checked independently. Equality triggers compaction. `summaryMaxTokens` (8,192 by
-default) is a separate local-summary budget. Legacy `keepRecentTokens` is accepted
-but no longer controls retention. `/compact` bypasses automatic limits and
-`enabled`, including for short conversations.
+precedence over the model default. The effective window is checked independently.
+Equality triggers compaction. `summaryMaxTokens` (8,192 by default) is a separate
+local-summary budget. `compaction.keepRecentTokens` bounds the raw recent tail;
+zero summarizes the whole active history. `/compact` bypasses automatic limits
+and `enabled`, including for short conversations.
 
 Compaction uses a single local-summary implementation for every provider,
 including OpenAI Codex. "Local" means Sparrow sends a normal summarization
 request through Rig to the **currently selected model**; it does not require an
-offline model. The result is a plaintext handoff plus up to 20K tokens of recent
-user text, rather than an assistant/tool suffix. The complete transcript and
-original attachments remain saved. A versioned checkpoint is installed only
-after validation and an atomic save succeed.
+offline model. Older history becomes a plaintext summary. Recent user,
+assistant, and tool messages stay as a raw tail, starting at a user boundary so
+a tool-call group is never split. The tail is capped by `keepRecentTokens` and by
+one third of the effective window. If the whole active history fits the tail
+budget, the summary covers all of it. The complete transcript and original
+attachments remain saved. A versioned checkpoint is installed only after
+validation and an atomic save succeed.
 
 Each complete compaction attempt has a 600-second deadline, including transport
 retries and input/output recovery. A total timeout retries the summary once from
@@ -466,10 +468,10 @@ Cancellation stops either attempt immediately; other errors do not trigger this
 extra retry. A failed attempt never installs a partial checkpoint.
 
 There is no native remote-compaction endpoint, trigger, opaque checkpoint replay,
-or compression-type selector. The removed `compaction.mode`, model
-`remoteCompaction`, and `compHash` fields are ignored like other unknown config
-fields and are not emitted in new templates. HTTP 429 is reported immediately
-without automatic retries or a model fallback.
+or compression-type selector. The removed `compaction.mode`,
+`compaction.reserveTokens`, model `remoteCompaction`, and `compHash` fields are
+ignored like other unknown config fields and are not emitted in new templates.
+HTTP 429 is reported immediately without automatic retries or a model fallback.
 
 Plaintext checkpoints can be reused when switching models, providers or accounts;
 switching alone does not trigger compaction or restore archived history. If the

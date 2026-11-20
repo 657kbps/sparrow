@@ -1,6 +1,6 @@
 use super::*;
 use crate::core::{
-    config,
+    compaction, config,
     model::{self, ContextEstimate},
     session::{Message, Session, Store, ToolCall, now},
 };
@@ -11,7 +11,6 @@ async fn automatic_compaction_and_output_budget_use_measured_input_after_resume(
         let (home, service, mock, server) = fixture("normal", json!({"*":"allow"})).await;
         service.close().await.unwrap();
         let (mut config, mut models) = config::load(home.path()).await.unwrap();
-        config.compaction.reserve_tokens = Some(16_384);
         config.compaction.keep_recent_tokens = 20_000;
         let model = &mut models.providers.get_mut("test").unwrap().models[0];
         model.context_window = 384_000;
@@ -107,7 +106,6 @@ async fn automatic_compaction_uses_server_total_plus_only_unmeasured_tool_output
             fixture("summary-respects-budget", json!({"*":"allow"})).await;
         service.close().await.unwrap();
         let (mut config, mut models) = config::load(home.path()).await.unwrap();
-        config.compaction.reserve_tokens = Some(16_384);
         config.compaction.keep_recent_tokens = 1000;
         let model = &mut models.providers.get_mut("test").unwrap().models[0];
         model.context_window = 272_000;
@@ -204,7 +202,6 @@ async fn thinking_only_reload_keeps_measured_input_and_skips_automatic_compactio
     let (home, service, mock, server) = fixture("normal", json!({"*":"allow"})).await;
     service.close().await.unwrap();
     let (mut config, mut models) = config::load(home.path()).await.unwrap();
-    config.compaction.reserve_tokens = Some(16_384);
     config.compaction.keep_recent_tokens = 20_000;
     let model = &mut models.providers.get_mut("test").unwrap().models[0];
     model.context_window = 384_000;
@@ -294,7 +291,7 @@ async fn thinking_only_reload_keeps_measured_input_and_skips_automatic_compactio
 }
 
 #[tokio::test]
-async fn automatic_compaction_cuts_inside_a_long_tool_turn_instead_of_leaving_the_context_full() {
+async fn automatic_compaction_keeps_the_new_user_turn_raw_and_summarizes_the_long_tool_turn() {
     let (home, service, _, server) = fixture("compaction", json!({"*":"allow"})).await;
     service.close().await.unwrap();
     let (config, models) = config::load(home.path()).await.unwrap();
@@ -346,14 +343,78 @@ async fn automatic_compaction_cuts_inside_a_long_tool_turn_instead_of_leaving_th
             .iter()
             .any(|i| i.status.as_deref() == Some("compacted"))
     );
-    // The cut is inside the tool turn, not at the last user message far behind it.
+    // The new user turn stays raw; the older tool-heavy turn is summarized.
     let saved = store.load(Some(&saved.id)).await.unwrap().unwrap();
     assert!(saved.first_kept > 2);
-    assert_ne!(saved.messages[saved.first_kept].role, "tool");
+    assert_eq!(saved.messages[saved.first_kept].text, "continue");
     assert!(
         ContextEstimate::new(&saved, &selection, provider).tokens()
             < selection.model.context_window
     );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn manual_compaction_keeps_recent_raw_turns_and_summarizes_older_history() {
+    let (home, service, mock, server) = fixture("normal", json!({"*":"allow"})).await;
+    let (mut config, models) = config::load(home.path()).await.unwrap();
+    config.compaction.keep_recent_tokens = 5;
+    tokio::fs::write(
+        home.path().join(".config/sparrow/config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .await
+    .unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let mut saved = Session::new(home.path(), &selection, String::new());
+    saved.messages = vec![
+        Message::user("first task".into()),
+        Message {
+            text: "ok".into(),
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+        Message::user("second task".into()),
+        Message {
+            text: "ok".into(),
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+        Message::user("third task".into()),
+        Message {
+            text: "ok".into(),
+            finished_at: Some(now()),
+            ..Message::assistant()
+        },
+    ]
+    .into();
+    let id = saved.id.clone();
+    let store = Store::new(home.path(), home.path());
+    store.save(&saved).await.unwrap();
+    service
+        .call("session.resume", json!({"id": id}))
+        .await
+        .unwrap();
+    service.call("agent.compact", json!({})).await.unwrap();
+    wait_idle(&service).await;
+    assert_eq!(state(&service).await.error, None);
+    let saved = store.load(Some(&id)).await.unwrap().unwrap();
+    assert_eq!(saved.first_kept, 4);
+    assert_eq!(saved.messages[saved.first_kept].text, "third task");
+    assert_eq!(saved.active_checkpoint().unwrap().replacement.len(), 1);
+    assert_eq!(
+        saved.active_checkpoint().unwrap().covers_through_message_id,
+        saved.messages[3].id
+    );
+    let requests = mock.requests.lock().await;
+    let summary = requests[0].to_string();
+    assert!(summary.contains("first task"));
+    assert!(summary.contains("second task"));
+    assert!(!summary.contains("third task"));
+    drop(requests);
     service.close().await.unwrap();
     server.abort();
     let _ = server.await;
@@ -464,12 +525,10 @@ async fn local_compaction_uses_standalone_transcript_without_changing_thinking()
     assert_eq!(saved.first_kept, saved.messages.len());
     assert_eq!(saved.thinking_level, "max");
     assert!(saved.summary.is_empty());
-    assert!(saved.compaction_details.is_none());
     let replacement = &saved.active_checkpoint().unwrap().replacement;
-    assert_eq!(replacement.len(), 3);
-    assert_eq!(replacement[0].text, "inspect the project");
-    assert_eq!(replacement[1].text, "add a feature");
-    assert!(!replacement[2].text.contains("incomplete checkpoint"));
+    assert_eq!(replacement.len(), 1);
+    assert!(replacement[0].text.starts_with(compaction::SUMMARY_PREFIX));
+    assert!(!replacement[0].text.contains("incomplete checkpoint"));
     let requests = mock.requests.lock().await;
     assert_eq!(requests.len(), 3);
     assert_eq!(
@@ -766,6 +825,7 @@ async fn a_failed_late_fold_never_commits_a_partial_checkpoint() {
     service.close().await.unwrap();
     let (mut config, mut models) = config::load(home.path()).await.unwrap();
     config.compaction.summary_max_tokens = 1024;
+    config.compaction.keep_recent_tokens = 0;
     models.providers.get_mut("test").unwrap().models[0].context_window = 7500;
     for (file, value) in [
         ("config.json", serde_json::to_value(&config).unwrap()),
@@ -1200,10 +1260,6 @@ async fn legacy_summary_participates_in_single_handoff_without_cumulative_file_l
     let selection = models.default_selection(&config).unwrap();
     let mut saved = Session::new(home.path(), &selection, String::new());
     saved.summary = "old checkpoint".into();
-    saved.compaction_details = Some(crate::core::compaction::CompactionDetails {
-        read_files: vec![],
-        modified_files: vec!["old.txt".into()],
-    });
     saved.messages = vec![
         Message::user("first".into()),
         Message {
@@ -1250,7 +1306,6 @@ async fn legacy_summary_participates_in_single_handoff_without_cumulative_file_l
     let saved = store.load(Some(&id)).await.unwrap().unwrap();
     assert_eq!(saved.first_kept, saved.messages.len());
     assert!(saved.summary.is_empty());
-    assert!(saved.compaction_details.is_none());
     let requests = mock.requests.lock().await;
     assert_eq!(requests.len(), 1);
     let messages = requests[0]["messages"].as_array().unwrap();
@@ -1272,11 +1327,11 @@ async fn legacy_summary_participates_in_single_handoff_without_cumulative_file_l
 }
 
 #[tokio::test]
-async fn automatic_compaction_ignores_the_legacy_all_role_retention_budget() {
+async fn automatic_compaction_uses_recent_tail_budget() {
     let (home, service, mock, server) = fixture("compaction", json!({"*":"allow"})).await;
     service.close().await.unwrap();
     let (mut config, models) = config::load(home.path()).await.unwrap();
-    // The deprecated all-role budget must not suppress the new policy.
+    // A large recent-tail budget must not suppress the effective-window trigger.
     config.compaction.keep_recent_tokens = 1_000_000;
     tokio::fs::write(
         home.path().join(".config/sparrow/config.json"),
@@ -1289,7 +1344,7 @@ async fn automatic_compaction_ignores_the_legacy_all_role_retention_budget() {
     let mut saved = Session::new(home.path(), &selection, String::new());
     saved.messages.push(Message::user("x".repeat(16_000)));
     let mut usage = ContextEstimate::new(&saved, &selection, provider).measurement();
-    // Stay at the effective-window trigger regardless of reserve/catalog changes.
+    // Stay at the effective-window trigger regardless of catalog changes.
     let measured = selection.model.effective_context_window();
     usage.prompt_tokens = measured;
     saved.messages.push(Message {
@@ -1361,14 +1416,8 @@ async fn manual_compaction_retries_after_a_checkpoint_and_one_failed_user_reques
         serde_json::to_value(&recovered.messages).unwrap(),
         transcript
     );
-    assert!(
-        recovered
-            .active_checkpoint()
-            .unwrap()
-            .replacement
-            .iter()
-            .any(|message| { message.role == "user" && message.text == "current task" })
-    );
+    // The checkpoint is summary-only; the transcript remains the authority.
+    assert_eq!(recovered.active_checkpoint().unwrap().replacement.len(), 1);
 
     // A checkpoint itself is valid context even with no new transcript messages.
     service.call("agent.compact", json!({})).await.unwrap();

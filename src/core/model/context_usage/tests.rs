@@ -7,7 +7,6 @@ fn source() -> super::super::super::compaction::Source {
         model: "model".into(),
         protocol: "openai-codex-responses".into(),
         fingerprint: "source".into(),
-        adapter_version: "rig-0.44.0/codex-v2-1".into(),
     }
 }
 fn state(content: Vec<AssistantContent>) -> ProviderState {
