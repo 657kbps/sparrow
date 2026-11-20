@@ -3,9 +3,11 @@ use super::app::{App, Screen};
 pub(super) use super::input::editor_height;
 pub(super) use super::transcript::TranscriptCache;
 use super::{
+    HORIZONTAL_PADDING,
     input::{InputLayout, editor_rows},
     message_layout::Wraps,
     overlays,
+    permission::PermissionLayout,
     source_map::Blocks,
     theme::{Role, Theme},
     thinking,
@@ -13,7 +15,7 @@ use super::{
 use ratatui::{
     Frame,
     buffer::Buffer,
-    layout::{Alignment, Position, Rect},
+    layout::{Alignment, Margin, Position, Rect},
     style::Style,
     widgets::{Block, Paragraph},
 };
@@ -102,6 +104,49 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     app.tasks.region = Rect::default();
     app.tasks.opening = None;
     frame.render_widget(Block::default().style(Theme::text()), area);
+    if app.state.permission_request.is_some() && !app.permission.pending && !app.queue.expanded {
+        let input = InputLayout::new(area, editor_rows(&app.editor, area.width), false);
+        let popup = PermissionLayout::new(app, area, input.panel.height);
+        let mut transcript = Rect::new(
+            area.x,
+            area.y,
+            area.width,
+            popup.area.y.saturating_sub(area.y),
+        );
+        let band = StatusBand::reserve(transcript.height, transcript.height > 1);
+        transcript.height = transcript.height.saturating_sub(band.reserved());
+        let band_area = Rect::new(
+            area.x + area.width.min(HORIZONTAL_PADDING),
+            transcript.bottom(),
+            area.width.saturating_sub(HORIZONTAL_PADDING * 2),
+            band.height,
+        );
+        app.message_area = transcript;
+        app.cache.update_with_local_messages(
+            app.task_view.as_ref().unwrap_or(&app.state),
+            if app.viewed_task.is_some() {
+                &app.view_diagnostics
+            } else {
+                &app.diagnostics
+            },
+            app.help
+                .iter()
+                .chain(app.pending_message.iter())
+                .filter(|_| app.viewed_task.is_none()),
+            transcript,
+            &mut app.scroll_from_bottom,
+        );
+        let (wraps, blocks) = app.cache.draw(frame, transcript, app.scroll_from_bottom);
+        draw_working_band(frame, app, band_area);
+        input.draw_directory(frame, app);
+        let selectable = vec![
+            transcript.inner(Margin::new(HORIZONTAL_PADDING, 0)),
+            popup.selectable(),
+            input.directory,
+        ];
+        let cursor = popup.draw(frame, app);
+        return (cursor, selectable, Drawn { wraps, blocks });
+    }
     if !matches!(app.screen, Screen::Conversation) {
         app.message_area = Rect::default();
         app.path_area = Rect::default();

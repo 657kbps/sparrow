@@ -122,12 +122,30 @@ impl InputLayout {
             .as_deref()
             .map(|branch| format!(" ({})", markdown::sanitize(branch)))
             .unwrap_or_default();
+        // Full Access is pinned to the right edge. Reserve it before sizing the path
+        // window so the path and the warning stay separated by at least two columns.
+        let warning = app.state.full_access.then_some("Full Access");
+        let total = usize::from(self.directory.width);
+        let warning_width = warning.map(display::text_width).unwrap_or(0).min(total);
+        let warning_start = total.saturating_sub(warning_width);
+        let left_width = match warning {
+            Some(_) => warning_start.saturating_sub(2),
+            None => total,
+        };
         // Reserve the branch label, then let the path window use every remaining column.
-        let left_width = usize::from(self.directory.width);
         let width = left_width.saturating_sub(UnicodeWidthStr::width(branch.as_str()));
         app.path_limit = display::path_limit(&path, width);
         app.path_scroll = app.path_scroll.min(app.path_limit);
         let visible = display::path_window(&path, width, app.path_scroll);
+        // With the warning present the left label must not run underneath it.
+        let branch = if warning.is_some() {
+            clip(
+                &branch,
+                left_width.saturating_sub(display::text_width(&visible)),
+            )
+        } else {
+            branch
+        };
         if !branch.is_empty() {
             // The separating space is not part of the branch target. Clip the
             // decorated label to the row, including wide Unicode cell widths.
@@ -135,7 +153,11 @@ impl InputLayout {
             let offset = u16::try_from(offset)
                 .unwrap_or(u16::MAX)
                 .min(self.directory.width);
-            let available = usize::from(self.directory.width.saturating_sub(offset));
+            let available = if warning.is_some() {
+                left_width.saturating_sub(usize::from(offset))
+            } else {
+                usize::from(self.directory.width.saturating_sub(offset))
+            };
             app.branch_area = Rect::new(
                 self.directory.x.saturating_add(offset),
                 self.directory.y,
@@ -162,6 +184,19 @@ impl InputLayout {
                 self.directory.height,
             ),
         );
+        if let Some(warning) = warning {
+            frame.render_widget(
+                Paragraph::new(warning).style(Theme::style(Role::FullAccess)),
+                Rect::new(
+                    self.directory
+                        .x
+                        .saturating_add(u16::try_from(warning_start).unwrap_or(u16::MAX)),
+                    self.directory.y,
+                    u16::try_from(warning_width).unwrap_or(u16::MAX),
+                    self.directory.height,
+                ),
+            );
+        }
     }
 }
 
@@ -179,6 +214,21 @@ pub(super) fn draw_exit_hint(frame: &mut Frame, app: &mut App) -> bool {
         directory,
     );
     true
+}
+
+/// Keep at most `width` display columns of `text`.
+fn clip(text: &str, width: usize) -> String {
+    let mut clipped = String::new();
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        let next = UnicodeWidthStr::width(grapheme);
+        if used + next > width {
+            break;
+        }
+        clipped.push_str(grapheme);
+        used += next;
+    }
+    clipped
 }
 
 pub(super) fn draft() -> super::pastes::Draft {

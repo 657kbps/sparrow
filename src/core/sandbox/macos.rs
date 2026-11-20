@@ -1,0 +1,76 @@
+//! macOS Seatbelt write fence. The sandbox applies before exec, so the shell
+//! and every child inherit the same file-write restrictions. Reads, process
+//! creation and networking remain available, matching the Linux backend.
+use anyhow::{Context, Result};
+use std::{
+    ffi::{CStr, CString},
+    io,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+};
+use tokio::process::Command;
+
+#[link(name = "System")]
+unsafe extern "C" {
+    fn sandbox_init(
+        profile: *const libc::c_char,
+        flags: u64,
+        errorbuf: *mut *mut libc::c_char,
+    ) -> libc::c_int;
+    fn sandbox_free_error(errorbuf: *mut libc::c_char);
+}
+
+fn quote(path: &Path) -> String {
+    String::from_utf8_lossy(path.as_os_str().as_bytes())
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+fn profile(workspace: &Path, temp: &Path) -> String {
+    // `allow default` keeps reads, exec and networking unrestricted. The global
+    // write deny is narrowed only by the explicit writable roots below. The
+    // explicit allows are emitted after the deny so they override it for the
+    // listed subpaths.
+    let mut roots = vec![workspace.to_path_buf(), temp.to_path_buf()];
+    if let Ok(canonical) = std::fs::canonicalize(temp) {
+        if canonical != temp {
+            roots.push(canonical);
+        }
+    }
+    let mut rules = String::new();
+    for root in roots {
+        rules.push_str(&format!(" (subpath \"{}\")", quote(&root)));
+    }
+    format!(
+        "(version 1)\n\
+         (allow default)\n\
+         (deny file-write*)\n\
+         (allow file-write*{rules} (literal \"/dev/null\"))\n"
+    )
+}
+
+pub(super) fn configure(command: &mut Command, workspace: &Path, temp: &Path) -> Result<()> {
+    let profile = CString::new(profile(workspace, temp))
+        .context("Sandbox profile contains an interior NUL byte")?;
+    // `sandbox_init` is a public libSystem entry point even though the
+    // sandbox-exec(1) command is deprecated. It applies to this child only.
+    unsafe {
+        command.pre_exec(move || {
+            let mut error = std::ptr::null_mut();
+            if unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) } == 0 {
+                return Ok(());
+            }
+            let message = if error.is_null() {
+                "sandbox_init failed".to_owned()
+            } else {
+                let message = unsafe { CStr::from_ptr(error) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { sandbox_free_error(error) };
+                message
+            };
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+        });
+    }
+    Ok(())
+}

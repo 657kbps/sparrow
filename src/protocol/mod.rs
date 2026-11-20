@@ -1,5 +1,26 @@
-//! Sparrow's internal UI and state model.
+//! Sparrow's internal UI/state model, not an external wire protocol.
+//! ACP types and serialization stay in the `acp` adapter.
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub tool: String,
+    pub input: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +50,10 @@ pub struct AgentState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_hit_rate: Option<f64>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub permission_request: Option<PermissionRequest>,
+    #[serde(default)]
+    pub full_access: bool,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerState>,
     #[serde(default)]

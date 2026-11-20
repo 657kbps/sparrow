@@ -4,18 +4,15 @@ use tokio::sync::mpsc;
 
 /// Rows one wheel report moves the message viewport.
 ///
-/// A Windows terminal reports a whole wheel notch as a single report: ConPTY turns the
-/// notch into one `MOUSE_WHEELED` record and crossterm keeps no delta, so one line per
-/// notch would take several times as many notches as a terminal that splits a notch into
-/// several reports. Windows Terminal hosting WSL relays the same single report and marks
-/// its sessions with `WT_SESSION`. Other platforms keep the one-line step, where a report
-/// can be a fraction of a notch. Lists and the path row step once per report everywhere.
+/// A Windows Terminal session reports a whole wheel notch as a single report.
+/// Its `WT_SESSION` marker is also present when it hosts WSL. Other terminals
+/// keep the one-line step, where a report can be a fraction of a notch.
 pub(super) fn wheel_lines() -> i16 {
-    wheel_step(cfg!(windows), std::env::var_os("WT_SESSION").is_some())
+    wheel_step(std::env::var_os("WT_SESSION").is_some())
 }
 
-fn wheel_step(windows: bool, windows_terminal: bool) -> i16 {
-    if windows || windows_terminal { 3 } else { 1 }
+fn wheel_step(windows_terminal: bool) -> i16 {
+    if windows_terminal { 3 } else { 1 }
 }
 
 /// Shared drag-to-copy gesture, including the snapshot kept during a drag.
@@ -133,6 +130,14 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
             .min(app.path_limit);
         return;
     }
+    if app.state.permission_request.is_some() && !app.permission.pending {
+        if app.permission.area.contains(position) {
+            app.permission.scroll = app.permission.scroll.saturating_add_signed(-delta);
+        } else if app.message_area.contains(position) {
+            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(lines);
+        }
+        return;
+    }
     match &mut app.screen {
         Screen::Conversation if app.message_area.contains(position) => {
             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add_signed(lines);
@@ -165,9 +170,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_windows_wheel_notch_moves_three_rows_and_other_terminals_one() {
-        assert_eq!(wheel_step(true, false), 3);
-        assert_eq!(wheel_step(false, true), 3);
-        assert_eq!(wheel_step(false, false), 1);
+    fn a_windows_terminal_wheel_notch_moves_three_rows_and_other_terminals_one() {
+        assert_eq!(wheel_step(true), 3);
+        assert_eq!(wheel_step(false), 1);
     }
 }

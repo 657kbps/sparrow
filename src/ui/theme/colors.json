@@ -58,6 +58,10 @@
       "foreground": { "base": "terminal.foreground", "mix": 0.6, "contrast": 2.0 },
       "background": { "base": "inherit" }
     },
+    "fullAccess": {
+      "foreground": { "base": "ansi.11", "contrast": 4.5 },
+      "background": { "base": "inherit" }
+    },
     "notice": {
       "foreground": { "base": "ansi.1", "contrast": 4.5 },
       "background": { "base": "inherit" }

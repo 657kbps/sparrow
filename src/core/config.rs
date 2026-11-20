@@ -21,6 +21,7 @@ pub struct Config {
     pub images: ImagesConfig,
     pub search: Option<SearchConfig>,
     pub compaction: CompactionConfig,
+    pub permission_timeout_ms: u64,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -33,6 +34,7 @@ impl Default for Config {
             images: ImagesConfig::default(),
             search: None,
             compaction: CompactionConfig::default(),
+            permission_timeout_ms: 180_000,
         }
     }
 }
@@ -682,6 +684,10 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
         "Invalid streamIdleTimeoutMs"
     );
     ensure!(
+        config.permission_timeout_ms > 0,
+        "Invalid permissionTimeoutMs"
+    );
+    ensure!(
         config.compaction.auto_compact_token_limit != Some(0)
             && config.compaction.summary_max_tokens > 0,
         "Invalid compaction token limits"
@@ -853,9 +859,10 @@ mod tests {
     #[test]
     fn serialized_config_has_no_permission_policy() {
         let config = Config::default();
+        assert_eq!(config.permission_timeout_ms, 180_000);
         let serialized = serde_json::to_value(config).unwrap();
         assert!(serialized.get("permission").is_none());
-        assert!(serialized.get("permissionTimeoutMs").is_none());
+        assert_eq!(serialized["permissionTimeoutMs"], 180_000);
     }
 
     #[tokio::test]
@@ -876,9 +883,10 @@ mod tests {
             tokio::fs::write(&path, &bytes).await.unwrap();
             for result in [load(home.path()).await, reload(home.path()).await] {
                 let (config, _) = result.unwrap();
+                assert_eq!(config.permission_timeout_ms, 75);
                 let serialized = serde_json::to_value(config).unwrap();
                 assert!(serialized.get("permission").is_none());
-                assert!(serialized.get("permissionTimeoutMs").is_none());
+                assert_eq!(serialized["permissionTimeoutMs"], 75);
             }
             assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
         }
@@ -1137,6 +1145,7 @@ mod tests {
         );
         assert_eq!(models.default_selection(&config).unwrap().thinking, "off");
         assert_eq!(config.default_model, "deepseek/deepseek-flash/off");
+        assert_eq!(config.permission_timeout_ms, 180_000);
         assert_eq!(config.agent.request_timeout_ms, 120_000);
         assert_eq!(config.agent.stream_idle_timeout_ms, 300_000);
         assert_eq!(config.auxiliary_model, None);
@@ -1147,7 +1156,7 @@ mod tests {
         assert!(config.images.auto_resize);
         assert!(serialized["auxiliaryModel"].is_null());
         assert!(serialized.get("permission").is_none());
-        assert!(serialized.get("permissionTimeoutMs").is_none());
+        assert_eq!(serialized["permissionTimeoutMs"], 180_000);
         for name in ["config.json", "models.json"] {
             let bytes = tokio::fs::read(home.path().join(".config/sparrow").join(name))
                 .await
@@ -1227,6 +1236,11 @@ mod tests {
             "{",
             r#"{"agent":{"requestTimeoutMs":0}}"#,
             r#"{"agent":{"streamIdleTimeoutMs":3600001}}"#,
+            r#"{"permissionTimeoutMs":0}"#,
+            r#"{"permissionTimeoutMs":-1}"#,
+            r#"{"permissionTimeoutMs":1.5}"#,
+            r#"{"permissionTimeoutMs":null}"#,
+            r#"{"permissionTimeoutMs":"180000"}"#,
         ] {
             tokio::fs::write(&path, invalid).await.unwrap();
             assert!(load(home.path()).await.is_err());

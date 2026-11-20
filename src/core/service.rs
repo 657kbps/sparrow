@@ -5,13 +5,14 @@ pub(crate) mod background;
 mod compaction;
 mod generation;
 mod model_retry;
+mod permissions;
 mod settings;
 mod title_manager;
 mod tool_coordinator;
 mod worktree_service;
 
-use self::title_manager::TitleManager;
-use super::Operation;
+use self::{permissions::SessionPermissions, title_manager::TitleManager};
+use super::{Event, Operation, Prompt};
 use super::{
     config::{self, Config, Models, Selection},
     mcp::{self, Manager},
@@ -37,11 +38,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 enum Job {
-    Prompt(String),
+    Prompt(Prompt),
     Compact,
 }
 
@@ -58,6 +59,7 @@ struct Active {
     error: Option<String>,
     // Display-only notices: excluded from Session, saved history, and model inputs.
     retry_notices: Vec<(usize, crate::protocol::ConversationItem)>,
+    permissions: SessionPermissions,
     cancel: CancellationToken,
     job: Option<tokio::task::JoinHandle<()>>,
     job_done: watch::Receiver<bool>,
@@ -67,11 +69,14 @@ struct Active {
 struct Shared {
     home: PathBuf,
     cwd: PathBuf,
+    client_servers: std::collections::BTreeMap<String, mcp::Definition>,
+    events: broadcast::Sender<Event>,
     data: Mutex<Option<Active>>,
     operations: Arc<Mutex<()>>,
     changes: watch::Sender<u64>,
     // Completion/lifecycle notifications are separate from token/UI refreshes.
     task_changes: watch::Sender<u64>,
+    settings_changes: watch::Sender<u64>,
     catalog_changes: watch::Sender<u64>,
     closing: AtomicBool,
     exit: CancellationToken,
@@ -80,6 +85,7 @@ struct Shared {
     job_cancel: std::sync::Mutex<CancellationToken>,
     client: reqwest::Client,
     background: background::Tasks,
+    permission_gate: Arc<Mutex<()>>,
     // File tasks retain this lease and their path lock if a generation aborts.
     file_operations: Arc<tokio::sync::RwLock<()>>,
 }
@@ -113,6 +119,7 @@ impl Drop for JobCompletionGuard {
             // File commits outlive a dropped tool future. Wait for their leases
             // before advertising failure.
             drop(service.shared.file_operations.write().await);
+            service.clear_generation_permission().await;
             let mut data = service.shared.data.lock().await;
             let snapshot = if let Some(active) = data.as_mut() {
                 let finished = now();
@@ -145,6 +152,10 @@ impl Drop for JobCompletionGuard {
             if let Some(active) = data.as_mut() {
                 active.error = Some(error.into());
                 active.busy = false;
+                service.emit(Event::Finished {
+                    cancelled: false,
+                    error: active.error.clone(),
+                });
             }
             drop(data);
             done.send_replace(true);
@@ -157,6 +168,7 @@ impl Drop for JobCompletionGuard {
 #[derive(Clone)]
 pub struct Service {
     shared: Arc<Shared>,
+    permissions: Arc<permissions::PermissionState>,
 }
 #[derive(serde::Serialize)]
 #[serde(untagged)]
@@ -169,13 +181,17 @@ impl Service {
         let cwd = std::fs::canonicalize(cwd).context("Cannot resolve project directory")?;
         let (changes, _) = watch::channel(0);
         Ok(Self {
+            permissions: Arc::new(permissions::PermissionState::default()),
             shared: Arc::new(Shared {
                 home,
                 cwd,
+                client_servers: Default::default(),
+                events: broadcast::channel(1024).0,
                 data: Mutex::new(None),
                 operations: Arc::new(Mutex::new(())),
                 changes,
                 task_changes: watch::channel(0).0,
+                settings_changes: watch::channel(0).0,
                 catalog_changes: watch::channel(0).0,
                 closing: AtomicBool::new(false),
                 exit: CancellationToken::new(),
@@ -183,6 +199,7 @@ impl Service {
                 titles: TitleManager::default(),
                 job_cancel: std::sync::Mutex::new(CancellationToken::new()),
                 background: background::Tasks::default(),
+                permission_gate: Arc::new(Mutex::new(())),
                 file_operations: Arc::new(tokio::sync::RwLock::new(())),
                 client: reqwest::Client::builder()
                     .no_proxy()
@@ -191,6 +208,47 @@ impl Service {
                     .build()?,
             }),
         })
+    }
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+    pub(crate) fn with_mcp(
+        home: PathBuf,
+        cwd: PathBuf,
+        servers: std::collections::BTreeMap<String, mcp::Definition>,
+    ) -> Result<Self> {
+        let mut service = Self::new(home, cwd)?;
+        Arc::get_mut(&mut service.shared)
+            .expect("new service is unique")
+            .client_servers = servers;
+        Ok(service)
+    }
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
+        self.shared.events.subscribe()
+    }
+    fn emit(&self, event: Event) {
+        let _ = self.shared.events.send(event);
+    }
+    fn emit_message(&self, index: usize, message: &Message) {
+        if self.shared.events.receiver_count() > 0 {
+            self.emit(Event::Message {
+                index,
+                message: Box::new(message.clone()),
+            });
+        }
+    }
+    pub async fn checkpoint(&self) -> Result<()> {
+        let data = self.shared.data.lock().await;
+        let active = data.as_ref().context("Initialize the agent first")?;
+        active.store.save_created(&active.session).await
+    }
+    /// Foreground-only cancellation, used when steering into a replacement turn.
+    pub async fn cancel_prompt(&self) -> Result<()> {
+        self.cancel().await
+    }
+    /// Explicit aborts cancel generation while preserving background shell jobs.
+    pub(crate) async fn abort_prompt(&self) -> Result<()> {
+        self.cancel().await
     }
     /// Reserve a FIFO commit while locked, await durable acknowledgement without
     /// the session lock, then revalidate identity before touching live state.
@@ -211,7 +269,6 @@ impl Service {
         Ok(data)
     }
 
-    #[cfg(test)]
     pub async fn history(&self) -> Result<Vec<Message>> {
         let data = self.shared.data.lock().await;
         Ok(data
@@ -304,6 +361,12 @@ impl Service {
                     .error
                     .clone()
                     .or_else(|| active.directory_error.clone()),
+                permission_request: active
+                    .permissions
+                    .pending
+                    .as_ref()
+                    .map(|pending| pending.request.clone()),
+                full_access: active.permissions.sandbox.full_access(),
                 mcp_servers: active.mcp.snapshots(),
                 prompts: active
                     .prompts
@@ -333,7 +396,7 @@ impl Service {
             return Ok(state);
         }
     }
-    // The in-process TUI drives all core work through this typed boundary.
+    // The same typed boundary is used by the in-process TUI and ACP adapter.
     pub async fn execute(&self, operation: Operation) -> Result<Response> {
         operation.validate()?;
         self.shared
@@ -363,7 +426,10 @@ impl Service {
                 .clone();
             return Ok(Response::Sessions(store.list().await?));
         }
-        if matches!(operation, Operation::Reload) {
+        if matches!(
+            operation,
+            Operation::Reload | Operation::SetModel(_) | Operation::SetThinking(_)
+        ) {
             let guard = self
                 .shared
                 .operations
@@ -378,6 +444,8 @@ impl Service {
                 let _operation = guard;
                 match operation {
                     Operation::Reload => service.reload().await?,
+                    Operation::SetModel(id) => service.set_model(&id).await?,
+                    Operation::SetThinking(level) => service.set_thinking(&level).await?,
                     _ => unreachable!(),
                 }
                 Ok(Response::State(Box::new(service.state().await?)))
@@ -400,12 +468,21 @@ impl Service {
                     // job repairs interrupted tool calls and saves before the new turn.
                     self.cancel().await?;
                 }
-                self.start_job(Job::Prompt(text)).await?
+                self.start_job(Job::Prompt(Prompt::text(text))).await?
             }
+            Operation::PromptContent(prompt) => self.start_job(Job::Prompt(prompt)).await?,
             Operation::Compact => self.start_job(Job::Compact).await?,
-            Operation::Cancel => self.cancel().await?,
+            Operation::Cancel => self.abort_prompt().await?,
             Operation::CancelTask(id) => {
                 self.stop_activity(&id).await?;
+            }
+            Operation::StopBackground(id) => {
+                self.background_tool(
+                    "stop_background",
+                    json!({"id":id}),
+                    &CancellationToken::new(),
+                )
+                .await?;
             }
             Operation::Rewind { index } => self.rewind(index).await?,
             Operation::NewSession => self.replace(None).await?,
@@ -425,6 +502,12 @@ impl Service {
             Operation::ResumeSession(id) => self.replace(Some(&id)).await?,
             Operation::CycleModel => self.cycle_model().await?,
             Operation::CycleThinking => self.cycle_thinking().await?,
+            Operation::ToggleFullAccess => self.toggle_full_access().await?,
+            Operation::RespondPermission {
+                id,
+                decision,
+                reason,
+            } => self.respond(&id, decision, reason).await?,
             Operation::SetMcpEnabled { server, enabled } => {
                 let data = self.shared.data.lock().await;
                 let active = data.as_ref().context("Initialize the agent first")?;
@@ -451,7 +534,11 @@ impl Service {
                 );
                 active.mcp.discover(&server)?;
             }
-            Operation::State | Operation::ListSessions | Operation::Reload => unreachable!(),
+            Operation::State
+            | Operation::ListSessions
+            | Operation::Reload
+            | Operation::SetModel(_)
+            | Operation::SetThinking(_) => unreachable!(),
         }
         Ok(Response::State(Box::new(self.state().await?)))
     }
@@ -476,6 +563,7 @@ impl Service {
             store.save(&session).await?;
         }
         let prompts = prompts::load(&self.shared.home, Path::new(&session.cwd)).await?;
+        let permissions = SessionPermissions::new(Path::new(&session.cwd))?;
         let mut data = self.shared.data.lock().await;
         *data = Some(Active {
             config,
@@ -489,6 +577,7 @@ impl Service {
             busy: false,
             error: None,
             retry_notices: Vec::new(),
+            permissions,
             cancel: CancellationToken::new(),
             job: None,
             job_done: watch::channel(true).1,
@@ -517,12 +606,15 @@ impl Service {
         let first_prompt = matches!(job, Job::Prompt(_))
             && !active.session.messages.iter().any(|m| m.role == "user");
         let worktree_input = match &job {
-            Job::Prompt(text) if worktree::requirement(text).is_some() => {
+            Job::Prompt(prompt) if worktree::requirement(&prompt.text).is_some() => {
                 ensure!(
-                    !worktree::requirement(text).unwrap().trim().is_empty(),
+                    !worktree::requirement(&prompt.text)
+                        .unwrap()
+                        .trim()
+                        .is_empty(),
                     "Missing requirement description after /worktree"
                 );
-                Some(text.clone())
+                Some(prompt.text.clone())
             }
             _ => None,
         };
@@ -546,8 +638,11 @@ impl Service {
             active.session.restored_input = None;
         }
         match job {
-            Job::Prompt(text) => {
-                ensure!(!text.trim().is_empty(), "Prompt text is empty");
+            Job::Prompt(prompt) => {
+                ensure!(
+                    !prompt.text.trim().is_empty() || !prompt.attachments.is_empty(),
+                    "Prompt text is empty"
+                );
                 if worktree_input.is_some() {
                     let mut notice = item(ItemKind::Notice, "Creating worktree".into());
                     notice.status = Some("creatingWorktree".into());
@@ -558,7 +653,7 @@ impl Service {
                         .notices
                         .push((active.session.messages.len(), notice));
                     active.session.worktree_attempt = Some(super::session::WorktreeAttempt {
-                        input: text,
+                        input: prompt.text,
                         original_cwd: active.session.cwd.clone(),
                         notice_index,
                         ..Default::default()
@@ -567,15 +662,21 @@ impl Service {
                     // Skills load their instructions and prompt templates expand
                     // before their text enters the agent. A skill nobody
                     // installed still reaches the model, told that it is missing.
-                    let expanded = match active.skills.expand(&text) {
+                    let expanded = match active.skills.expand(&prompt.text) {
                         Some(body) => Some(body),
-                        None => prompts::expand(&active.prompts, &text),
+                        None => prompts::expand(&active.prompts, &prompt.text),
                     };
-                    let body = expanded.as_deref().unwrap_or(&text);
-                    ensure!(!body.trim().is_empty(), "Prompt expands to empty text");
+                    let body = expanded.as_deref().unwrap_or(&prompt.text);
+                    ensure!(
+                        !body.trim().is_empty() || !prompt.attachments.is_empty(),
+                        "Prompt expands to empty text"
+                    );
                     let mut message = Message::user(body.to_owned());
-                    if expanded.is_some() {
-                        message.display_text = Some(text);
+                    message.images = prompt.attachments;
+                    if let Some(display_text) = prompt.display_text {
+                        message.display_text = Some(display_text);
+                    } else if expanded.is_some() {
+                        message.display_text = Some(prompt.text);
                     }
                     active.session.messages.push(message);
                 }
@@ -599,6 +700,10 @@ impl Service {
         if first_prompt && worktree_input.is_none() {
             // The title only needs the first user message, so it starts with the turn.
             self.schedule_title(active).await;
+        }
+        if !manual_compaction && worktree_input.is_none() {
+            let index = active.session.messages.len() - 1;
+            self.emit_message(index, &active.session.messages[index]);
         }
         // Closing can race the awaited prompt checkpoint. Do not reset the
         // cancellation token and launch orphan work after a task was closed.
@@ -712,6 +817,9 @@ impl Service {
                 active.session.select(&active.selection);
                 let final_save = (!service.shared.exit.is_cancelled())
                     .then(|| active.store.checkpoint(&active.session));
+                for (index, message) in active.session.messages.iter().enumerate() {
+                    service.emit_message(index, message);
+                }
                 drop(data);
                 if let Some(receipt) = final_save
                     && let Err(error) = receipt.wait().await
@@ -727,10 +835,12 @@ impl Service {
             } else {
                 drop(data);
             }
+            service.clear_generation_permission().await;
             {
                 let mut data = service.shared.data.lock().await;
                 if let Some(active) = data.as_mut() {
                     active.busy = false;
+                    service.emit(Event::Finished { cancelled:cancel.is_cancelled(), error:active.error.clone() });
                 }
                 let _ = done.send(true);
             }
@@ -755,6 +865,7 @@ impl Service {
             let mut data = self.shared.data.lock().await;
             let active = data.as_mut().context("Initialize the agent first")?;
             active.cancel.cancel();
+            active.permissions.pending = None;
             active.job_done.clone()
         };
         // Keep the join handle owned by core while waiting. Dropping an HTTP/UI
@@ -826,6 +937,7 @@ impl Service {
         let previous = active.session.clone();
         active.session.rewind_to(cut);
         active.retry_notices.clear();
+        active.permissions.pending = None;
         active.error = None;
         if let Err(error) = active.store.save_rewound(&active.session).await {
             active.session = previous;
@@ -886,6 +998,7 @@ impl Service {
         if id.is_some() {
             active.store.save(&next).await?;
         }
+        let permissions = SessionPermissions::new(Path::new(&next.cwd))?;
         active.mcp.close().await;
         active.mcp = manager;
         active.session = next;
@@ -893,12 +1006,13 @@ impl Service {
         active.prompts = prompts;
         active.skills = skills;
         active.selection = selection;
+        active.permissions = permissions;
         active.error = None;
         active.directory_error = directory_error;
         if id.is_some() {
             self.schedule_title(active).await;
         }
-        self.changed();
+        self.settings_changed();
         Ok(())
     }
     // Deleting the active session also replaces it with a fresh one. replace()
@@ -951,7 +1065,13 @@ impl Service {
         log_skill_warnings(&skills);
         let instructions = instructions(&self.shared.home, &cwd, &skills).await?;
         let prompts = prompts::load(&self.shared.home, &cwd).await?;
-        let manager = Manager::load(&self.shared.home, &cwd, self.shared.changes.clone()).await?;
+        let manager = Manager::load_with_servers(
+            &self.shared.home,
+            &cwd,
+            self.shared.changes.clone(),
+            &self.shared.client_servers,
+        )
+        .await?;
         self.stop_background().await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
@@ -1005,7 +1125,7 @@ impl Service {
         active.mcp = manager;
         // A newly enabled auxiliary model can title a session whose first user message is already saved.
         self.schedule_title(active).await;
-        self.changed();
+        self.settings_changed();
         log(
             Level::Info,
             "Configuration reloaded",
@@ -1035,7 +1155,7 @@ impl Service {
             .map(|index| (index + 1) % choices.len())
             .unwrap_or(0);
         active.selection = choices[index].clone();
-        self.changed();
+        self.settings_changed();
         Ok(())
     }
     async fn cycle_thinking(&self) -> Result<()> {
@@ -1051,7 +1171,7 @@ impl Service {
             .position(|v| *v == active.selection.thinking)
             .unwrap_or(0);
         active.selection.thinking = levels[(index + 1) % levels.len()].clone();
-        self.changed();
+        self.settings_changed();
         Ok(())
     }
     // UI exit abandons unsaved state. Signal without async locks: a request may
@@ -1313,6 +1433,35 @@ mod worker_tests {
         }
         service.close().await.unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn protocol_events_preserve_order_and_report_lag_explicitly() {
+        let home = tempfile::tempdir().unwrap();
+        let service = Service::new(home.path().into(), home.path().into()).unwrap();
+        let mut events = service.subscribe_events();
+        for index in 0..2 {
+            service.emit(Event::Finished {
+                cancelled: false,
+                error: Some(index.to_string()),
+            });
+            service.changed();
+        }
+        for index in 0..2 {
+            assert!(
+                matches!(events.recv().await.unwrap(), Event::Finished { error: Some(error), .. } if error == index.to_string())
+            );
+        }
+        for _ in 0..1025 {
+            service.emit(Event::Finished {
+                cancelled: false,
+                error: None,
+            });
+        }
+        assert!(matches!(
+            events.recv().await,
+            Err(broadcast::error::RecvError::Lagged(1))
+        ));
     }
 
     #[tokio::test]

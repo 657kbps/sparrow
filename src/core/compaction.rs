@@ -1,7 +1,7 @@
 //! Codex-style policy and durable replacement history, independent of IO.
 //! Behavior baseline: openai/codex 31434401fa3cd111866acdc1bba2a73b561f53d5.
 //! Retention/truncation adapted for Sparrow; copyright 2025 OpenAI, Apache-2.0.
-//! See assets/licenses/codex-LICENSE and docs/rig-migration.md.
+//! See assets/licenses/codex-LICENSE.
 
 use super::{
     config::{CompactionConfig, Model},

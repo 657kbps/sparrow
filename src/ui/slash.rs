@@ -17,6 +17,7 @@ pub(super) enum Action {
     New,
     Compact,
     Copy,
+    FullAccess,
     Reload,
     Rewind,
     Mcp,
@@ -78,6 +79,12 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
         description: "Copy the last completed agent reply",
         shortcut: None,
         action: Action::Copy,
+    },
+    SlashCommand {
+        name: "/full-access",
+        description: "Toggle unrestricted file access for this session",
+        shortcut: Some("Ctrl+Y"),
+        action: Action::FullAccess,
     },
     SlashCommand {
         name: "/reload",
@@ -445,7 +452,10 @@ pub(super) fn sync(app: &mut App) {
 }
 
 pub(super) fn visible(app: &App) -> bool {
-    matches!(app.screen, Screen::Conversation) && !app.input_pending() && app.rewind.is_none()
+    matches!(app.screen, Screen::Conversation)
+        && app.state.permission_request.is_none()
+        && !app.input_pending()
+        && app.rewind.is_none()
 }
 
 pub(super) fn popup(app: &App) -> Rect {

@@ -63,7 +63,7 @@ fn frame_digest(
     feed(&mut hash, previous.as_bytes());
     feed(&mut hash, &serde_json::to_vec(header)?);
     feed(&mut hash, payload.as_bytes());
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(crate::core::digest_hex(hash.finalize()))
 }
 
 fn private_options() -> OpenOptions {
@@ -104,9 +104,8 @@ fn atomic(
     }
     stage.as_file().sync_all()?;
     check(cancel, shutdown)?;
-    // `NamedTempFile::persist` replaces through MoveFileExW on Windows, which
-    // fails while a reader still holds the base open. `fs::rename` replaces the
-    // destination by handle, so concurrent readers keep working.
+    // `fs::rename` replaces the destination by handle, so concurrent readers
+    // keep working while a staged file is promoted.
     let (file, staged) = stage.keep()?;
     drop(file);
     if let Err(error) = std::fs::rename(&staged, path) {

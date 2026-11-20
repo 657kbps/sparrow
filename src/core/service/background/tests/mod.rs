@@ -212,6 +212,7 @@ async fn files_and_foreground_and_background_shells_write_outside_the_workspace(
     let (home, service, _, server) = fixture(json!({})).await;
     let outside = tempfile::tempdir().unwrap();
     assert!(!outside.path().starts_with(home.path()));
+    service.execute(Operation::ToggleFullAccess).await.unwrap();
     let file = outside.path().join("file.txt");
     let written = dispatch(&service, "write", json!({"path":file,"content":"file"})).await;
     assert!(!written.is_error, "{}", written.text);
@@ -229,13 +230,8 @@ async fn files_and_foreground_and_background_shells_write_outside_the_workspace(
         } else {
             "foreground.txt"
         });
-        let quoted = path.to_string_lossy().replace('\'', "''");
-        let command = if cfg!(windows) {
-            format!("Set-Content -NoNewline -LiteralPath '{quoted}' -Value shell")
-        } else {
-            let quoted = path.to_string_lossy().replace('\'', "'\\''");
-            format!("printf shell > '{quoted}'")
-        };
+        let quoted = path.to_string_lossy().replace('\'', "'\\''");
+        let command = format!("printf shell > '{quoted}'");
         let result = dispatch(
             &service,
             tools::SHELL_TOOL,
@@ -258,17 +254,8 @@ async fn files_and_foreground_and_background_shells_write_outside_the_workspace(
         assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "shell");
     }
     let snapshot = serde_json::to_value(service.state().await.unwrap()).unwrap();
-    for removed in [
-        "permission_request",
-        "permissionRequest",
-        "full_access",
-        "fullAccess",
-    ] {
-        assert!(
-            snapshot.get(removed).is_none(),
-            "obsolete state field {removed}: {snapshot}"
-        );
-    }
+    assert!(snapshot["permissionRequest"].is_null(), "{snapshot}");
+    assert_eq!(snapshot["fullAccess"], true, "{snapshot}");
     let file_and_background_tools: Vec<_> = tools::definitions()
         .into_iter()
         .filter(|definition| {
@@ -287,8 +274,14 @@ async fn files_and_foreground_and_background_shells_write_outside_the_workspace(
     assert_eq!(file_and_background_tools.len(), 7);
     for definition in file_and_background_tools {
         let schema = serde_json::to_string(&definition).unwrap();
-        for removed in ["sandbox_permissions", "justification", "permission_request"] {
-            assert!(!schema.contains(removed), "{}: {schema}", definition.name);
+        if matches!(definition.name.as_str(), "write" | "edit" | "bash") {
+            for expected in ["sandbox_permissions", "justification"] {
+                assert!(schema.contains(expected), "{}: {schema}", definition.name);
+            }
+        } else {
+            for removed in ["sandbox_permissions", "justification", "permission_request"] {
+                assert!(!schema.contains(removed), "{}: {schema}", definition.name);
+            }
         }
     }
     service.close().await.unwrap();
@@ -298,11 +291,7 @@ async fn files_and_foreground_and_background_shells_write_outside_the_workspace(
 #[tokio::test]
 async fn platform_shell_background_reports_native_tool_and_command() {
     let (_home, service, _, server) = fixture(json!({"*":"allow"})).await;
-    let command = if cfg!(windows) {
-        "Write-Output shell-result"
-    } else {
-        "printf shell-result"
-    };
+    let command = "printf shell-result";
     let launch = dispatch(
         &service,
         tools::SHELL_TOOL,
@@ -337,11 +326,7 @@ async fn platform_shell_background_reports_native_tool_and_command() {
 #[tokio::test]
 async fn background_results_survive_foreground_cancel() {
     let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
-    let command = if cfg!(windows) {
-        "while (-not (Test-Path release)) { Start-Sleep -Milliseconds 10 }; [Console]::Write('background-result')"
-    } else {
-        "while [ ! -f release ]; do sleep 0.01; done; printf background-result"
-    };
+    let command = "while [ ! -f release ]; do sleep 0.01; done; printf background-result";
     let launch = dispatch(
         &service,
         tools::SHELL_TOOL,
@@ -372,17 +357,9 @@ async fn background_results_survive_foreground_cancel() {
 
 #[tokio::test]
 async fn background_timeout_and_session_replacement_cleanup() {
-    let command = if cfg!(windows) {
-        "Set-Content -NoNewline -Path shell-ready -Value ready; while (-not (Test-Path release)) { Start-Sleep -Milliseconds 10 }; Set-Content -NoNewline -Path leaked -Value ''"
-    } else {
-        "(while [ ! -f release ]; do sleep 0.01; done; touch leaked) & printf ready > shell-ready; wait"
-    };
+    let command = "(while [ ! -f release ]; do sleep 0.01; done; touch leaked) & printf ready > shell-ready; wait";
     let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
-    let sleep_cmd = if cfg!(windows) {
-        "Start-Sleep -Seconds 30"
-    } else {
-        "sleep 30 & wait"
-    };
+    let sleep_cmd = "sleep 30 & wait";
     let launch = dispatch(
         &service,
         tools::SHELL_TOOL,
@@ -452,11 +429,7 @@ async fn background_timeout_and_session_replacement_cleanup() {
 #[tokio::test]
 async fn exit_stops_owned_background_descendants_even_with_parent_session_lock_held() {
     let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
-    let command = if cfg!(windows) {
-        "Set-Content -NoNewline -Path shell-ready -Value ready; while (-not (Test-Path release)) { Start-Sleep -Milliseconds 10 }; Set-Content -NoNewline -Path escaped -Value ''"
-    } else {
-        "(while [ ! -f release ]; do sleep 0.01; done; touch escaped) & printf ready > shell-ready; wait"
-    };
+    let command = "(while [ ! -f release ]; do sleep 0.01; done; touch escaped) & printf ready > shell-ready; wait";
     start_background(&service, json!({"command": command}), home.path())
         .await
         .unwrap();
@@ -480,11 +453,7 @@ async fn exit_stops_owned_background_descendants_even_with_parent_session_lock_h
 #[tokio::test]
 async fn stopping_shell_removes_its_activity_and_cannot_restart_it() {
     let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
-    let command = if cfg!(windows) {
-        "Start-Sleep -Seconds 30"
-    } else {
-        "sleep 30"
-    };
+    let command = "sleep 30";
     let launch = start_background(&service, json!({"command":command}), home.path())
         .await
         .unwrap();

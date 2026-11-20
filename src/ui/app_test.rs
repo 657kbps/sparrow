@@ -22,6 +22,8 @@ fn state() -> AgentState {
         context_tokens: Some(0),
         cache_hit_rate: None,
         error: None,
+        permission_request: None,
+        full_access: false,
         mcp_servers: vec![],
         prompts: vec![],
         skills: vec![],
@@ -340,10 +342,6 @@ fn the_redraw_tick_rotates_a_working_status_that_outlived_its_maximum() {
     app.tick(std::time::Instant::now(), &tx);
     assert_ne!(app.working.label(0), label);
 }
-
-#[cfg(windows)]
-#[path = "terminal_windows_input_test.rs"]
-mod windows_input;
 
 #[test]
 fn multiline_paste_never_submits_until_a_separate_enter() {

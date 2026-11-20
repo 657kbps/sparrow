@@ -215,60 +215,31 @@ fn shell_tool() -> &'static str {
 }
 
 fn peer_command(first: &str, second: &str) -> String {
-    if cfg!(windows) {
-        format!(
-            "Set-Content {first}.started -Value ''; for ($i = 0; $i -lt 20; $i++) {{ if (Test-Path {second}.started) {{ break }}; Start-Sleep -Milliseconds 100 }}; if (Test-Path {second}.started) {{ [System.IO.File]::WriteAllText('{first}.done', '{first}') }}"
-        )
-    } else {
-        format!(
-            "touch {first}.started; for round in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do test -f {second}.started && break; sleep 0.1; done; test -f {second}.started && printf {first} > {first}.done"
-        )
-    }
+    format!(
+        "touch {first}.started; for round in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do test -f {second}.started && break; sleep 0.1; done; test -f {second}.started && printf {first} > {first}.done"
+    )
 }
 
 fn slow_wait_command(started_file: &str, release_file: &str, output: &str) -> String {
-    if cfg!(windows) {
-        format!(
-            "Set-Content {started_file} -Value ''; while (-not (Test-Path {release_file})) {{ Start-Sleep -Milliseconds 10 }}; [Console]::Out.Write('{output}')"
-        )
-    } else {
-        format!(
-            "touch {started_file}; while test ! -f {release_file}; do sleep 0.01; done; printf {output}"
-        )
-    }
+    format!(
+        "touch {started_file}; while test ! -f {release_file}; do sleep 0.01; done; printf {output}"
+    )
 }
 
 fn fast_output_command(output: &str) -> String {
-    if cfg!(windows) {
-        format!("[Console]::Out.Write('{output}')")
-    } else {
-        format!("printf {output}")
-    }
+    format!("printf {output}")
 }
 
 fn host_barrier_first_command() -> String {
-    if cfg!(windows) {
-        "Set-Content host.started -Value ''; while (-not (Test-Path release-host)) { Start-Sleep -Milliseconds 10 }; [System.IO.File]::WriteAllText('from-bash.txt', 'created')".to_string()
-    } else {
-        "touch host.started; while test ! -f release-host; do sleep 0.01; done; printf created > from-bash.txt".to_string()
-    }
+    "touch host.started; while test ! -f release-host; do sleep 0.01; done; printf created > from-bash.txt".to_string()
 }
 
 fn host_barrier_last_command() -> String {
-    if cfg!(windows) {
-        "if (Test-Path from-bash.txt) { [Console]::Out.Write('last') }".to_string()
-    } else {
-        "test -f from-bash.txt && printf last".to_string()
-    }
+    "test -f from-bash.txt && printf last".to_string()
 }
 
 fn running_tool_checkpoint_command() -> String {
-    if cfg!(windows) {
-        "[System.IO.File]::WriteAllText('started.txt', 'started'); Start-Sleep -Seconds 30"
-            .to_string()
-    } else {
-        "printf started > started.txt; sleep 30".to_string()
-    }
+    "printf started > started.txt; sleep 30".to_string()
 }
 
 struct MockState {
@@ -598,7 +569,7 @@ async fn mock(
                     1,
                     "edit-second",
                     "edit",
-                    json!({"path":if cfg!(windows) { "SHARED.txt" } else { "alias/shared.txt" },"edits":[{"oldText":"one","newText":"two"}]})
+                    json!({"path":"alias/shared.txt","edits":[{"oldText":"one","newText":"two"}]})
                 ),
                 call(2, "read-third", "read", json!({"path":"./shared.txt"})),
                 call(

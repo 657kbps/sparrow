@@ -21,9 +21,6 @@ use tokio_util::sync::CancellationToken;
 
 mod discovery;
 mod feedback;
-mod search;
-#[cfg(windows)]
-mod windows;
 
 /// Shared safety budget for structured and explicitly paged tool results.
 pub const OUTPUT_LIMIT: usize = 50 * 1024;
@@ -31,8 +28,8 @@ const LINE_LIMIT: usize = 2000;
 /// File reads and shell output use a smaller budget to avoid flooding context.
 pub const TEXT_OUTPUT_LIMIT: usize = 16 * 1024;
 const TEXT_LINE_LIMIT: usize = 500;
-/// Only the native shell is advertised and accepted on each platform.
-pub const SHELL_TOOL: &str = if cfg!(windows) { "pwsh" } else { "bash" };
+/// The native shell is advertised and accepted on Unix.
+pub const SHELL_TOOL: &str = "bash";
 #[derive(Clone, Default)]
 pub struct ToolOutput {
     pub structured: Option<Value>,
@@ -131,18 +128,18 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
     DEFINITIONS.clone()
 }
 pub fn declarations() -> Value {
-    let shell_description = "Run shell commands in the session workspace. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command. Use wait_background, view_background, and stop_background to manage background jobs. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.";
+    let shell_description = "Run shell commands in the session workspace. By default, reads are unrestricted and writes are confined to the workspace and a private temporary directory. For necessary outside writes, request one-call escalation with sandbox_permissions and justification; never blindly replay a command after partial failure. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command. Use wait_background, view_background, and stop_background to manage background jobs. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.";
     let mut declarations = json!([
         {"type":"function","function":{"name":"read","description":"Read text (first 500 lines/16 KiB), an image, or a sorted, nonrecursive directory page (up to 500 entries/16 KiB; at most 10,000 entries scanned). Use directory reads to discover paths rather than guessing. Child symlinks are listed, not followed. Prefer focused ranges for large files.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to read."},
             "offset":{"type":"integer","minimum":1,"description":"First text line or directory entry to read (1-based)."},
             "limit":{"type":"integer","minimum":1,"description":"Maximum number of text lines or directory entries to read (up to 500)."}
         },"required":["path"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions.","parameters":{"type":"object","properties":{
+        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions. Writes outside the session workspace and OS temp require user approval for this call.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to create or replace."},
             "content":{"type":"string","description":"Complete file contents to write."}
         },"required":["path","content"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically.","parameters":{"type":"object","properties":{
+        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically. Writes outside the session workspace and OS temp require user approval for this call.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to edit."},
             "edits":{"type":"array","description":"Non-overlapping text replacements to apply to the original file.","items":{"type":"object","properties":{
                 "oldText":{"type":"string","description":"Text to match exactly once in the original file."},
@@ -164,10 +161,13 @@ pub fn declarations() -> Value {
             "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum number of tools to return when listing or searching."}
         },"additionalProperties":false}}}
     ]);
-    declarations
-        .as_array_mut()
-        .unwrap()
-        .push(search::declaration());
+    for declaration in declarations.as_array_mut().unwrap() {
+        let function = &mut declaration["function"];
+        if matches!(function["name"].as_str(), Some("write" | "edit" | "bash")) {
+            function["parameters"]["properties"]["sandbox_permissions"] = json!({"type":"string", "enum":["danger-full-access"], "description":"Request user approval to run this exact operation once without the write sandbox. Supply justification too. Never automatically repeat a failed command: inspect partial side effects first."});
+            function["parameters"]["properties"]["justification"] = json!({"type":"string", "minLength":1, "maxLength":4000, "description":"Why this operation needs writes outside the workspace/private shell temp. Required with sandbox_permissions."});
+        }
+    }
     declarations
         .as_array_mut()
         .unwrap()
@@ -208,7 +208,6 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
         name if super::service::background::is_tool(name) => {
             super::service::background::validate(name, args)?;
         }
-        "search" => search::validate(args)?,
         "mcp" => super::mcp::validate_args(args)?,
         name if super::web::is_tool(name) => super::web::validate(name, args)?,
         _ => bail!("Unknown tool: {name}"),
@@ -275,7 +274,6 @@ pub(super) async fn execute_unlocked(
         },
         "write" => write(serde_json::from_value(args)?, cwd, home, cancel).await,
         "edit" => edit(serde_json::from_value(args)?, cwd, home, cancel).await,
-        "search" => search::execute(args, cwd, home, cancel).await,
         name if name == SHELL_TOOL => {
             let args: BashArgs = serde_json::from_value(args)?;
             ensure!(
@@ -449,8 +447,7 @@ pub(super) async fn lock_file(
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         queues.retain(|_, queue| queue.strong_count() > 0);
-        // Missing Windows names have no on-disk casing yet. Scan this small
-        // live registry so case-equivalent spellings share a queue as well.
+        // Scan this small live registry so equivalent spellings share a queue.
         match queues
             .iter()
             .find(|(path, _)| super::file_identity::same_queue(path, &key))
@@ -690,13 +687,6 @@ fn commit_file(
         // Match ordinary file creation (0666 & !umask), not tempfile's 0600.
         builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
-    #[cfg(windows)]
-    let mut stage = if permissions.is_some() {
-        windows::stage_with_dacl(&builder, parent, &target)?
-    } else {
-        builder.tempfile_in(parent)?
-    };
-    #[cfg(not(windows))]
     let mut stage = builder.tempfile_in(parent)?;
     write(stage.as_file_mut())?;
     if let Some(permissions) = permissions {
@@ -771,22 +761,11 @@ impl OutputBuffer {
 }
 fn shell_command(tool: &str, script: &str) -> Command {
     let mut command = Command::new(tool);
-    if tool == "pwsh" {
-        command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
-        // pwsh defaults to UTF-8; also encode its native-command pipes as UTF-8.
-        // Console setters can fail without an attached console, and stdin is
-        // null, so do not require Console.InputEncoding to be writable.
-        // Promote cmdlet errors to failures rather than returning a false success.
-        command.arg(format!(
-            "$ErrorActionPreference = 'Stop'; $OutputEncoding = [System.Text.UTF8Encoding]::new($false); try {{ [Console]::OutputEncoding = $OutputEncoding }} catch {{}}; {script}"
-        ));
-    } else {
-        command.args(["-c", script]);
-    }
+    command.args(["-c", script]);
     command
 }
 
-// Both shell tools share output bounds, deadlines and cancellation handling.
+// Shell commands share output bounds, deadlines and cancellation handling.
 async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<ToolOutput> {
     let processes = ChildProcesses::current();
     let _build_slot = processes.shell_slot(&args.command, cancel).await?;
@@ -810,6 +789,7 @@ async fn run_command(
 ) -> Result<ToolOutput> {
     ensure!(!cancel.is_cancelled(), "Command cancelled before start");
     command.current_dir(cwd);
+    let (_sandbox, confined) = super::sandbox::configure_shell(&mut command, cwd)?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -863,6 +843,9 @@ async fn run_command(
         text.push_str(&format!("\nCommand exited with {status}"));
     }
     let failed = stopped.is_some() || !status.success();
+    if failed && confined {
+        text.push_str("\n[sandbox: workspace-write; writes outside the workspace/private temp are denied. If escalation is necessary, inspect partial side effects, then request this exact operation once with sandbox_permissions: danger-full-access and justification.]");
+    }
     Ok(ToolOutput {
         text,
         is_error: failed,
@@ -944,7 +927,6 @@ mod tests {
         assert!(result.text.contains("b.rs"));
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn empty_nonzero_shell_result_preserves_exit_code_and_recovery_context() {
         let root = tempfile::tempdir().unwrap();
@@ -1017,30 +999,6 @@ mod tests {
         }
         assert_eq!(peak.load(Ordering::SeqCst), 1);
         assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "16");
-    }
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_missing_case_aliases_wait_on_the_same_file_queue() {
-        let root = tempfile::tempdir().unwrap();
-        for (first, alias) in [("Foo.txt", "foo.txt"), ("Ä.txt", "ä.txt")] {
-            let path = root.path().join(first);
-            let alias = root.path().join(alias);
-            let cancel = CancellationToken::new();
-            let held = lock_file(&path, &cancel).await.unwrap();
-            let waiting = lock_file(&alias, &cancel);
-            tokio::pin!(waiting);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), &mut waiting)
-                    .await
-                    .is_err()
-            );
-            std::fs::write(&path, "created while waiting").unwrap();
-            drop(held);
-            let _guard = tokio::time::timeout(Duration::from_secs(5), waiting)
-                .await
-                .unwrap()
-                .unwrap();
-        }
     }
 
     #[tokio::test]
@@ -1552,12 +1510,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let result = bash(
             BashArgs {
-                command: if cfg!(windows) {
-                    "[Console]::Write(('x' * 100000))"
-                } else {
-                    "printf '%*s' 100000 ''"
-                }
-                .into(),
+                command: "printf '%*s' 100000 ''".into(),
                 background: false,
                 timeout: Some(2.0),
             },
@@ -1605,7 +1558,7 @@ mod tests {
     }
     #[test]
     fn only_the_platform_shell_is_available() {
-        let other = if cfg!(windows) { "bash" } else { "pwsh" };
+        let other = "not-a-tool";
         let definitions = definitions();
         assert!(definitions.iter().any(|tool| tool.name == SHELL_TOOL));
         assert!(!definitions.iter().any(|tool| tool.name == other));
@@ -1626,22 +1579,7 @@ mod tests {
 
     #[test]
     fn shell_command_preserves_scripts_without_host_shell_interpolation() {
-        let script = "Write-Output '中文'; Write-Output \"$env:USERPROFILE\"";
-        let pwsh = shell_command("pwsh", script);
-        let args: Vec<_> = pwsh
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_str().unwrap())
-            .collect();
-        assert_eq!(pwsh.as_std().get_program(), "pwsh");
-        assert_eq!(
-            &args[..4],
-            &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
-        );
-        assert!(args[4].ends_with(script));
-        assert!(args[4].contains("$OutputEncoding = [System.Text.UTF8Encoding]"));
-        assert!(!args[4].contains("InputEncoding"));
-        assert!(args[4].contains("$ErrorActionPreference = 'Stop'"));
+        let script = "printf '%s' \"$HOME\"";
         let bash = shell_command("bash", script);
         assert_eq!(
             bash.as_std().get_args().collect::<Vec<_>>(),
@@ -1649,70 +1587,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn pwsh_output_errors_and_timeout() {
-        let root = tempfile::tempdir().unwrap();
-        for (command, timeout, expected, is_error) in [
-            (
-                "Write-Output '你好 PowerShell'",
-                10.0,
-                "你好 PowerShell",
-                false,
-            ),
-            ("Write-Output hello; exit 2", 10.0, "hello", true),
-            ("Write-Error 'failure'", 10.0, "failure", true),
-            ("Start-Sleep -Seconds 30", 0.1, "timed out", true),
-        ] {
-            let result = execute(
-                SHELL_TOOL,
-                json!({"command":command,"timeout":timeout}),
-                root.path(),
-                root.path(),
-                &CancellationToken::new(),
-                false,
-            )
-            .await
-            .unwrap();
-            assert!(result.text.contains(expected), "{}", result.text);
-            assert_eq!(result.is_error, is_error);
-        }
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn pwsh_cancellation_stops_a_running_command() {
-        let root = tempfile::tempdir().unwrap();
-        let cancel = CancellationToken::new();
-        let operation = execute(
-            SHELL_TOOL,
-            json!({"command":"Set-Content ready ok; Start-Sleep -Seconds 30"}),
-            root.path(),
-            root.path(),
-            &cancel,
-            false,
-        );
-        let stop = async {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !root.path().join("ready").exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-            cancel.cancel();
-        };
-        let (result, _) = tokio::time::timeout(Duration::from_secs(15), async {
-            tokio::join!(operation, stop)
-        })
-        .await
-        .unwrap();
-        let result = result.unwrap();
-        assert!(result.is_error);
-        assert!(result.text.contains("Command cancelled"));
-    }
-
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn bash_timeout_and_exit_status() {
         let root = tempfile::tempdir().unwrap();

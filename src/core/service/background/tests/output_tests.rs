@@ -34,11 +34,7 @@ async fn read_pages(service: &Service, id: &str, view: &str) -> String {
 #[tokio::test]
 async fn shell_summary_keeps_full_log_path_and_viewer_keeps_retained_output() {
     let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
-    let command = if cfg!(windows) {
-        "[Console]::Write(('0' * 60000))"
-    } else {
-        "printf '%060000d' 0"
-    };
+    let command = "printf '%060000d' 0";
     let launched = json(
         &start_background(&service, json!({"command": command}), home.path())
             .await
@@ -245,11 +241,7 @@ fn view_background_schema_and_validation() {
 #[tokio::test]
 async fn shell_wait_heartbeats_and_cancellation_leave_work_running() {
     let (home, service, _, server) = fixture(json!({"*":"allow"})).await;
-    let command = if cfg!(windows) {
-        "while (-not (Test-Path release-shell)) { Start-Sleep -Milliseconds 10 }; [Console]::Write('shell-done')"
-    } else {
-        "while [ ! -f release-shell ]; do sleep 0.01; done; printf shell-done"
-    };
+    let command = "while [ ! -f release-shell ]; do sleep 0.01; done; printf shell-done";
     let launch = start_background(&service, json!({"command":command}), home.path())
         .await
         .unwrap();

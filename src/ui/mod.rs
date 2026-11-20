@@ -57,6 +57,9 @@ mod pastes;
 mod path_test;
 #[cfg(test)]
 mod pending_message_test;
+mod permission;
+#[cfg(test)]
+mod permission_test;
 mod render;
 #[cfg(test)]
 pub(crate) mod render_test;

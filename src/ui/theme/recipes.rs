@@ -19,6 +19,7 @@ pub enum Role {
     ContextDetail,
     Model,
     Path,
+    FullAccess,
     Notice,
     Selected,
     Accent,

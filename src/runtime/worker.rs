@@ -29,6 +29,21 @@ impl Request {
             Some(Command::Reload) => (Operation::Reload, Some(Action::Reload)),
             Some(Command::Cancel) => (Operation::Cancel, Some(Action::Cancel)),
             Some(Command::CancelTask(id)) => (Operation::CancelTask(id), Some(Action::Background)),
+            Some(Command::ToggleFullAccess) => {
+                (Operation::ToggleFullAccess, Some(Action::Selection))
+            }
+            Some(Command::RespondPermission {
+                id,
+                decision,
+                reason,
+            }) => (
+                Operation::RespondPermission {
+                    id,
+                    decision,
+                    reason,
+                },
+                Some(Action::Permission),
+            ),
             Some(Command::SetMcpEnabled { server, enabled }) => (
                 Operation::SetMcpEnabled { server, enabled },
                 Some(Action::Mcp),

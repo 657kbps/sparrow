@@ -18,5 +18,6 @@
     "keepRecentTokens": 20000,
     "autoCompactTokenLimit": null,
     "summaryMaxTokens": 8192
-  }
+  },
+  "permissionTimeoutMs": 180000
 }

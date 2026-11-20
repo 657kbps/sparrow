@@ -436,15 +436,18 @@ impl Service {
         let cwd = cwd.to_owned();
         let home = self.shared.home.clone();
         let service = self.clone();
+        // Task-local scopes do not cross `tokio::spawn`; capture the launch-time
+        // sandbox context and enter it inside the detached job instead.
+        let shell_context = match crate::core::sandbox::shell_context() {
+            Some(context) => context,
+            None => (crate::core::sandbox::Sandbox::new(cwd.as_path())?, false),
+        };
         let job = tokio::spawn(self.shared.processes.clone().scope(async move {
             use futures_util::FutureExt;
-            let result = std::panic::AssertUnwindSafe(tools::execute(
-                tools::SHELL_TOOL,
-                args,
-                &cwd,
-                &home,
-                &cancel,
-                false,
+            let result = std::panic::AssertUnwindSafe(crate::core::sandbox::scope(
+                shell_context.0,
+                shell_context.1,
+                tools::execute(tools::SHELL_TOOL, args, &cwd, &home, &cancel, false),
             ))
             .catch_unwind()
             .await

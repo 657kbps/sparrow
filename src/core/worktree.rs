@@ -7,7 +7,6 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
@@ -71,26 +70,10 @@ pub(super) struct GitOutput {
     pub error: String,
 }
 
-/// Git for Windows rejects verbatim paths in `worktree add` even though Rust
-/// returns them from canonicalize. Keep native canonical paths internally and
-/// convert only filesystem path arguments at the external-command boundary.
 pub(super) fn git_path_argument(path: &Path) -> Result<Cow<'_, str>> {
-    let text = path.to_str().context("Worktree path is not UTF-8")?;
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        let ordinary = match path.components().next() {
-            Some(Component::Prefix(prefix)) => match prefix.kind() {
-                Prefix::VerbatimDisk(_) => Cow::Borrowed(&text[4..]),
-                Prefix::VerbatimUNC(_, _) => Cow::Owned(format!(r"\\{}", &text[8..])),
-                _ => Cow::Borrowed(text),
-            },
-            _ => Cow::Borrowed(text),
-        };
-        Ok(Cow::Owned(ordinary.replace('\\', "/")))
-    }
-    #[cfg(not(windows))]
-    Ok(Cow::Borrowed(text))
+    Ok(Cow::Borrowed(
+        path.to_str().context("Worktree path is not UTF-8")?,
+    ))
 }
 
 // Kill and reap the process (and its descendants) before acknowledging cancellation.
@@ -197,7 +180,7 @@ pub(super) async fn preflight(
             }
         })
         .collect();
-    let hash = format!("{:x}", Sha256::digest(common.to_string_lossy().as_bytes()));
+    let hash = crate::core::digest_hex(common.to_string_lossy().as_bytes());
     let base = home
         .join(".local/share/sparrow/worktrees")
         .join(format!("{name}-{}", &hash[..24]));
@@ -323,7 +306,7 @@ struct Origin {
     identity: String,
 }
 fn origin_path(home: &Path, cwd: &Path) -> PathBuf {
-    let hash = format!("{:x}", Sha256::digest(cwd.to_string_lossy().as_bytes()));
+    let hash = crate::core::digest_hex(cwd.to_string_lossy().as_bytes());
     home.join(".local/share/sparrow/worktree-origins")
         .join(format!("{hash}.json"))
 }
@@ -522,24 +505,6 @@ async fn branch_name(
 
 #[cfg(test)]
 mod generation_tests;
-
-#[cfg(all(test, windows))]
-#[test]
-fn git_path_arguments_strip_only_windows_verbatim_filesystem_prefixes() {
-    for (input, expected) in [
-        (r"\\?\C:\Users\test\repo", "C:/Users/test/repo"),
-        (r"\\?\UNC\server\share\repo", "//server/share/repo"),
-        (r"C:\Users\test\项目", "C:/Users/test/项目"),
-        (r"\\server\share\repo", "//server/share/repo"),
-    ] {
-        assert_eq!(git_path_argument(Path::new(input)).unwrap(), expected);
-    }
-    assert!(naming_conflict(
-        "fatal: 'C:/Users/test/repo' already exists",
-        "branch",
-        Path::new(r"\\?\C:\Users\test\repo"),
-    ));
-}
 
 #[cfg(all(test, unix))]
 mod process_tests {

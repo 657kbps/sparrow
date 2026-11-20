@@ -80,7 +80,7 @@ pub struct Message {
     pub usage: Option<super::model::Usage>,
 }
 impl Message {
-    /// Human-readable tool output for the UI and compression.
+    /// Human-readable tool output for UI, protocol adapters and compression.
     pub fn result_text(&self) -> String {
         match &self.structured {
             Some(value) if self.text.is_empty() => value.to_string(),
@@ -578,12 +578,7 @@ pub fn item(kind: ItemKind, text: String) -> ConversationItem {
 pub fn tool_command(name: &str, args: &Value) -> String {
     match name {
         "read" | "write" | "edit" => args["path"].as_str().unwrap_or("").into(),
-        "bash" | "pwsh" => args["command"].as_str().unwrap_or("").into(),
-        "search" => format!(
-            "{}: {}",
-            args["path"].as_str().unwrap_or(""),
-            args["pattern"].as_str().unwrap_or("")
-        ),
+        "bash" => args["command"].as_str().unwrap_or("").into(),
         "web_search" => args["query"].as_str().unwrap_or("").into(),
         "web_fetch" => args["url"].as_str().unwrap_or("").into(),
         "mcp" => {
@@ -692,50 +687,6 @@ impl SessionHeader {
     }
 }
 
-#[cfg(any(windows, test))]
-fn normalize_windows_directory_str(path: &str) -> String {
-    let mut s = path.replace('/', "\\");
-    if s.starts_with(r"\\?\") || s.starts_with(r"\??\") {
-        let rest = &s[4..];
-        if rest
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
-        {
-            s = format!(r"\\{}", &rest[4..]);
-        } else if rest
-            .as_bytes()
-            .get(..2)
-            .is_some_and(|prefix| prefix[0].is_ascii_alphabetic() && prefix[1] == b':')
-        {
-            s = rest.to_owned();
-        }
-    }
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let drive = (bytes[0] as char).to_ascii_uppercase();
-        s = format!("{drive}{}", &s[1..]);
-    }
-    let is_drive_root = s.len() == 3
-        && s.as_bytes()[0].is_ascii_alphabetic()
-        && s.as_bytes()[1] == b':'
-        && s.as_bytes()[2] == b'\\';
-    if !is_drive_root {
-        while s.len() > 1 && s.ends_with('\\') {
-            if s == r"\\" {
-                break;
-            }
-            s.pop();
-        }
-    }
-    s
-}
-
-#[cfg(windows)]
-fn normalize_store_directory_str(path: &str) -> String {
-    normalize_windows_directory_str(path)
-}
-
-#[cfg(not(windows))]
 fn normalize_store_directory_str(path: &str) -> String {
     path.to_owned()
 }
@@ -745,16 +696,7 @@ fn normalize_store_directory(path: &Path) -> String {
 }
 
 fn same_store_directory(a: &str, b: &str) -> bool {
-    #[cfg(windows)]
-    {
-        let a = normalize_windows_directory_str(a);
-        let b = normalize_windows_directory_str(b);
-        a.eq_ignore_ascii_case(&b)
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
+    a == b
 }
 
 #[derive(Clone)]
@@ -770,13 +712,7 @@ pub struct Store {
 impl Store {
     pub fn new(home: &Path, cwd: &Path) -> Self {
         let cwd = normalize_store_directory(cwd);
-        // Case-equivalent Windows spellings must share the hash as well as the
-        // ownership comparison; preserve display casing in `cwd` itself.
-        #[cfg(windows)]
-        let hash_input = cwd.to_ascii_lowercase();
-        #[cfg(not(windows))]
-        let hash_input = &cwd;
-        let hash = format!("{:x}", Sha256::digest(hash_input.as_bytes()));
+        let hash = crate::core::digest_hex(cwd.as_bytes());
         Self {
             directory: home.join(".local/share/sparrow/sessions").join(&hash[..24]),
             cwd,
@@ -826,6 +762,10 @@ impl Store {
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.save_inner(session, Some(cancel), false).await
+    }
+    /// Explicitly created external sessions must be loadable before the first prompt.
+    pub async fn save_created(&self, session: &Session) -> Result<()> {
+        self.save_inner(session, None, true).await
     }
     /// A rewind persists its truncated record even when it emptied the
     /// conversation: the saved snapshot must not outlive the rolled-back history.
@@ -1188,6 +1128,51 @@ impl Store {
         );
         Ok(session)
     }
+    /// Read catalog metadata across project stores without restoring or running a session.
+    pub async fn catalog(home: &Path) -> Result<Vec<(SessionSummary, PathBuf, PathBuf)>> {
+        let root = home.join(".local/share/sparrow/sessions");
+        let mut directories = match tokio::fs::read_dir(root).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(error) => return Err(error.into()),
+        };
+        let mut catalog = vec![];
+        while let Some(entry) = directories.next_entry().await? {
+            if !entry.file_type().await?.is_dir() {
+                continue;
+            }
+            let directory = entry.path();
+            let scan = {
+                let directory = directory.clone();
+                tokio::task::spawn_blocking(move || scan_headers(&directory))
+            };
+            let headers = scan.await.context("Session reader failed")??;
+            // A store owns the directory whose name hashes from its working directory.
+            let Some(owner) = headers
+                .iter()
+                .map(SessionHeader::owner_or_cwd)
+                .find(|owner| Self::new(home, Path::new(owner)).directory == directory)
+            else {
+                continue;
+            };
+            for header in &headers {
+                if !same_store_directory(header.owner_or_cwd(), owner) {
+                    continue;
+                }
+                catalog.push((
+                    header.summary(),
+                    PathBuf::from(&header.cwd),
+                    PathBuf::from(owner),
+                ));
+            }
+        }
+        catalog.sort_by(|a, b| {
+            b.0.updated_at
+                .total_cmp(&a.0.updated_at)
+                .then(a.0.id.cmp(&b.0.id))
+        });
+        Ok(catalog)
+    }
     pub async fn list(&self) -> Result<Vec<SessionSummary>> {
         let directory = self.directory.clone();
         let headers = tokio::task::spawn_blocking(move || scan_headers(&directory))
@@ -1426,12 +1411,10 @@ mod tests {
 
     #[test]
     fn shell_tool_titles_use_the_command() {
-        for name in ["bash", "pwsh"] {
-            assert_eq!(
-                tool_command(name, &json!({"command":"echo hello"})),
-                "echo hello"
-            );
-        }
+        assert_eq!(
+            tool_command("bash", &json!({"command":"echo hello"})),
+            "echo hello"
+        );
     }
 
     #[test]
@@ -1955,6 +1938,40 @@ mod tests {
         assert!(store.load(Some(&session.id)).await.is_err());
     }
     #[tokio::test]
+    async fn catalog_summarizes_every_store_from_its_headers() {
+        let home = configured_home();
+        let (config, models) = config::load(home.path()).await.unwrap();
+        let selection = models.default_selection(&config).unwrap();
+        let first = home.path().join("first");
+        let second = home.path().join("second");
+        let mut ids = vec![];
+        for (index, directory) in [&first, &second].into_iter().enumerate() {
+            std::fs::create_dir_all(directory).unwrap();
+            let mut session = Session::new(home.path(), &selection, String::new());
+            session.cwd = directory.to_string_lossy().into_owned();
+            session.owner = session.cwd.clone();
+            session
+                .messages
+                .push(Message::user(format!("task {index}")));
+            Store::new(home.path(), directory)
+                .save(&session)
+                .await
+                .unwrap();
+            ids.push(session.id);
+        }
+        let catalog = Store::catalog(home.path()).await.unwrap();
+        assert_eq!(catalog.len(), 2);
+        for (index, directory) in [&first, &second].into_iter().enumerate() {
+            let (summary, cwd, owner) = catalog
+                .iter()
+                .find(|(summary, _, _)| summary.id == ids[index])
+                .unwrap();
+            assert_eq!(summary.title, format!("task {index}"));
+            assert_eq!(cwd, directory);
+            assert_eq!(owner, directory);
+        }
+    }
+    #[tokio::test]
     async fn delete_removes_the_snapshot_and_the_matching_latest_pointer() {
         let home = configured_home();
         let (config, models) = config::load(home.path()).await.unwrap();
@@ -2460,146 +2477,6 @@ mod tests {
         assert_eq!(session.messages[1].tool_call_id, "one");
         assert!(session.messages[1].is_error);
         assert_eq!(session.first_kept, 0);
-    }
-
-    #[test]
-    fn windows_directory_normalization_handles_prefixes_slashes_and_unc() {
-        assert_eq!(
-            normalize_windows_directory_str(r"\\?\C:\Users\User\Repo"),
-            r"C:\Users\User\Repo"
-        );
-        assert_eq!(
-            normalize_windows_directory_str(r"\??\c:\users\user\repo\"),
-            r"C:\users\user\repo"
-        );
-        assert_eq!(
-            normalize_windows_directory_str(r"c:/users/user/repo/"),
-            r"C:\users\user\repo"
-        );
-        assert_eq!(normalize_windows_directory_str(r"c:\"), r"C:\");
-        assert_eq!(normalize_windows_directory_str(r"\\?\c:\"), r"C:\");
-        assert_eq!(normalize_windows_directory_str(r"C:"), r"C:");
-        assert_eq!(normalize_windows_directory_str(r"\\?\中文"), r"\\?\中文");
-        assert_eq!(
-            normalize_windows_directory_str(r"\\?\UNC\server\share\repo"),
-            r"\\server\share\repo"
-        );
-        assert_eq!(
-            normalize_windows_directory_str(r"\??\unc\server\share\repo\"),
-            r"\\server\share\repo"
-        );
-        assert_eq!(
-            normalize_windows_directory_str(r"//server/share/repo/"),
-            r"\\server\share\repo"
-        );
-        assert_eq!(
-            normalize_windows_directory_str(r"\\server\share"),
-            r"\\server\share"
-        );
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_plain_and_canonical_prefixed_stores_share_identity_and_ownership() {
-        let home = configured_home();
-        let (config, models) = config::load(home.path()).await.unwrap();
-        let selection = models.default_selection(&config).unwrap();
-        let plain_cwd = home.path();
-        let canonical_str = format!(r"\\?\{}", plain_cwd.display());
-        let canonical_cwd = Path::new(&canonical_str);
-
-        let store_plain = Store::new(home.path(), plain_cwd);
-        let store_canonical = Store::new(home.path(), canonical_cwd);
-        assert_eq!(store_plain.directory, store_canonical.directory);
-        assert_eq!(store_plain.cwd, store_canonical.cwd);
-
-        // Save with canonical-prefixed session and canonical store
-        let mut session = Session::new(canonical_cwd, &selection, String::new());
-        session
-            .messages
-            .push(Message::user("canonical task".into()));
-        store_canonical.save(&session).await.unwrap();
-
-        // Load with plain store
-        let loaded = store_plain.load(Some(&session.id)).await.unwrap().unwrap();
-        assert_eq!(loaded.id, session.id);
-        assert_eq!(loaded.title(), "canonical task");
-
-        // List with plain store finds the session and passes ownership filter
-        let listed = store_plain.list().await.unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, session.id);
-
-        // Save modification with plain store
-        let mut modified = loaded.clone();
-        modified.messages.push(Message {
-            role: "assistant".into(),
-            text: "reply".into(),
-            finished_at: Some(now()),
-            ..Message::default()
-        });
-        store_plain.save(&modified).await.unwrap();
-
-        // Load with canonical store
-        let loaded_again = store_canonical.load(None).await.unwrap().unwrap();
-        assert_eq!(loaded_again.id, session.id);
-        assert_eq!(loaded_again.messages.len(), 2);
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_case_and_unc_literal_identity_resolution() {
-        let home = tempfile::tempdir().unwrap();
-
-        // Drive letter case and slash normalization
-        let drive_upper = Path::new(r"C:\Sparrow\Workspace");
-        let drive_lower = Path::new(r"c:\sparrow\workspace");
-        let drive_slashes = Path::new(r"c:/sparrow/workspace/");
-        let drive_verbatim = Path::new(r"\\?\c:\sparrow\workspace\");
-        let drive_device = Path::new(r"\??\C:\Sparrow\Workspace");
-
-        let store_upper = Store::new(home.path(), drive_upper);
-        let store_lower = Store::new(home.path(), drive_lower);
-        let store_slashes = Store::new(home.path(), drive_slashes);
-        let store_verbatim = Store::new(home.path(), drive_verbatim);
-        let store_device = Store::new(home.path(), drive_device);
-
-        assert_eq!(store_upper.directory, store_device.directory);
-        assert_eq!(store_upper.directory, store_lower.directory);
-        assert_eq!(store_slashes.directory, store_verbatim.directory);
-        assert_eq!(store_slashes.directory, store_lower.directory);
-        assert!(same_store_directory(
-            &drive_upper.to_string_lossy(),
-            &drive_lower.to_string_lossy()
-        ));
-        assert!(same_store_directory(
-            &drive_verbatim.to_string_lossy(),
-            &drive_slashes.to_string_lossy()
-        ));
-
-        // UNC literal normalization
-        let unc_plain = Path::new(r"\\server\share\repo");
-        let unc_verbatim = Path::new(r"\\?\UNC\server\share\repo");
-        let unc_device = Path::new(r"\??\UNC\server\share\repo\");
-        let unc_slashes = Path::new(r"//server/share/repo");
-
-        let store_unc_plain = Store::new(home.path(), unc_plain);
-        let store_unc_verbatim = Store::new(home.path(), unc_verbatim);
-        let store_unc_device = Store::new(home.path(), unc_device);
-        let store_unc_slashes = Store::new(home.path(), unc_slashes);
-
-        assert_eq!(store_unc_plain.directory, store_unc_verbatim.directory);
-        assert_eq!(store_unc_plain.directory, store_unc_device.directory);
-        assert_eq!(store_unc_plain.directory, store_unc_slashes.directory);
-        assert_eq!(store_unc_plain.cwd, r"\\server\share\repo");
-        assert!(same_store_directory(
-            &unc_plain.to_string_lossy(),
-            &unc_verbatim.to_string_lossy()
-        ));
-        assert!(same_store_directory(
-            &unc_slashes.to_string_lossy(),
-            &unc_device.to_string_lossy()
-        ));
     }
 
     #[tokio::test]

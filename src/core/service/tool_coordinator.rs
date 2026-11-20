@@ -40,6 +40,8 @@ struct PreparedTool {
     args: Value,
     file_target: FileTarget,
     declaration: Option<Box<registry::Declaration>>,
+    sandbox: Arc<crate::core::sandbox::Sandbox>,
+    escalation: Option<String>,
 }
 impl PreparedTool {
     fn file_target(&self) -> Option<&Path> {
@@ -174,6 +176,16 @@ impl Service {
                     let (index, (call, outcome)) = pending.remove(position).unwrap();
                     // Never acquire the coordinator lock inside concurrently polled
                     // futures: a queued mutex waiter there can block result commits.
+                    if matches!(outcome, PreparedToolCall::Ready(_))
+                        && self.shared.events.receiver_count() > 0
+                    {
+                        let data = self.shared.data.lock().await;
+                        let active = data.as_ref().context("Agent unavailable")?;
+                        self.emit_message(
+                            first_message + index,
+                            &active.session.messages[first_message + index],
+                        );
+                    }
                     running.push(async move {
                         let output = match outcome {
                             PreparedToolCall::Ready(prepared) => {
@@ -235,16 +247,19 @@ impl Service {
             }),
         );
         let result = async {
-            let cwd = {
+            let (cwd, sandbox) = {
                 let data = self.shared.data.lock().await;
                 let active = data.as_ref().context("Agent unavailable")?;
-                PathBuf::from(&active.session.cwd)
+                (
+                    PathBuf::from(&active.session.cwd),
+                    active.permissions.sandbox.clone(),
+                )
             };
             let original: Value =
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
-            let (name, args, declaration) = if matches!(
+            let (name, mut args, declaration) = if matches!(
                 call.name.as_str(),
-                "read" | "search" | "write" | "edit" | "bash" | "pwsh" | "mcp"
+                "read" | "write" | "edit" | "bash" | "mcp"
             ) || super::background::is_tool(&call.name)
                 || crate::core::web::is_tool(&call.name)
             {
@@ -257,6 +272,7 @@ impl Service {
                 name: name.clone(),
                 ..call.clone()
             };
+            let escalation = crate::core::sandbox::take_escalation(&name, &mut args)?;
             tools::validate(&name, &args)?;
             if crate::core::web::is_tool(&name) {
                 ensure!(
@@ -272,6 +288,8 @@ impl Service {
                 args,
                 file_target,
                 declaration,
+                sandbox,
+                escalation,
             })
         }
         .await;
@@ -324,6 +342,16 @@ impl Service {
             // the coordinator's data lock inside concurrently polled tool futures.
             let cwd = &prepared.cwd;
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
+            let elevated = self
+                .authorize_tool(
+                    &call.id,
+                    &call.name,
+                    &prepared.args,
+                    prepared.file_target.target.as_deref(),
+                    prepared.escalation.as_deref(),
+                    cancel,
+                )
+                .await?;
             let file_guard = match prepared.file_target() {
                 Some(path) => Some(tools::lock_file(path, cancel).await?),
                 None => None,
@@ -347,6 +375,21 @@ impl Service {
                     .matches(&prepared.file_target),
                 "File target changed before execution; submit a new call"
             );
+            if matches!(prepared.name.as_str(), "write" | "edit")
+                && !elevated
+                && !prepared.sandbox.full_access()
+            {
+                ensure!(
+                    prepared.sandbox.allows_write(
+                        prepared
+                            .file_target
+                            .target
+                            .as_deref()
+                            .context("Missing write target")?
+                    )?,
+                    "FS_SANDBOX_DENIED: Full Access was disabled; submit a new call for approval"
+                );
+            }
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
             log(
                 Level::Info,
@@ -359,7 +402,12 @@ impl Service {
                 self.background_tool(&prepared.name, prepared.args, cancel)
                     .await
             } else if prepared.name == tools::SHELL_TOOL && prepared.args["background"] == true {
-                self.background_bash(prepared.args, cwd).await
+                crate::core::sandbox::scope(
+                    prepared.sandbox.clone(),
+                    elevated,
+                    self.background_bash(prepared.args, cwd),
+                )
+                .await
             } else if prepared.name == "mcp" {
                 match prepared.declaration.as_deref() {
                     Some(expected) => {
@@ -375,6 +423,20 @@ impl Service {
                     prepared.args,
                     config.search.as_ref().context("Web tools are disabled")?,
                     cancel,
+                )
+                .await
+            } else if prepared.name == tools::SHELL_TOOL {
+                crate::core::sandbox::scope(
+                    prepared.sandbox.clone(),
+                    elevated,
+                    tools::execute(
+                        &prepared.name,
+                        prepared.args,
+                        cwd,
+                        &self.shared.home,
+                        cancel,
+                        images,
+                    ),
                 )
                 .await
             } else if matches!(prepared.name.as_str(), "write" | "edit") {
@@ -466,12 +528,11 @@ impl Service {
         // received. Oversized errors still need the generic output safety net.
         let bounded_web_output = crate::core::web::is_tool(&message.tool_name)
             && output.text.len() <= tools::OUTPUT_LIMIT;
-        message.text =
-            if matches!(message.tool_name.as_str(), "bash" | "pwsh") || bounded_web_output {
-                output.text
-            } else {
-                tools::truncate(output.text)
-            };
+        message.text = if matches!(message.tool_name.as_str(), "bash") || bounded_web_output {
+            output.text
+        } else {
+            tools::truncate(output.text)
+        };
         message.images = if images { output.images } else { vec![] };
         message.structured = output.structured;
         message.tool_line_ranges = output.line_ranges;
@@ -484,6 +545,7 @@ impl Service {
             .await
             .context("Cannot save tool result")?;
         let active = data.as_mut().context("Agent unavailable")?;
+        self.emit_message(message_index, &active.session.messages[message_index]);
         self.changed();
         log(
             Level::Info,
@@ -495,6 +557,9 @@ impl Service {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod sandbox_tests;
 
 #[cfg(test)]
 mod tests {
@@ -515,6 +580,9 @@ mod tests {
                     target: target.map(PathBuf::from),
                 },
                 declaration: None,
+                sandbox: crate::core::sandbox::Sandbox::new(std::env::temp_dir().as_path())
+                    .unwrap(),
+                escalation: None,
             }),
         )
     }

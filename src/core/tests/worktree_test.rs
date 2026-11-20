@@ -13,13 +13,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 async fn git_test_slot() -> Option<tokio::sync::SemaphorePermit<'static>> {
-    if !cfg!(windows) {
-        return None;
-    }
-    // Bound Git-heavy test cases, not operations within a case: the race tests
-    // still run both services concurrently. Other test modules remain parallel.
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    Some(SLOTS.acquire().await.unwrap())
+    None
 }
 
 fn git(cwd: &Path, args: &[&str]) -> String {
@@ -97,7 +91,7 @@ async fn saved(home: &Path, owner: &Path) -> Session {
 async fn requested(mock: &MockState, service: &Service, minimum: usize) {
     let mut requests = mock.request_events.subscribe();
     // This is a deadlock watchdog, not a latency assertion. Real Git preflight
-    // must finish before a request can arrive, especially under Windows CI load.
+    // must finish before a request can arrive, especially under heavy CI load.
     let reached = tokio::time::timeout(
         Duration::from_secs(30),
         requests.wait_for(|received| *received >= minimum),
