@@ -3,11 +3,12 @@
 use super::*;
 use anyhow::Context;
 use futures_util::StreamExt;
+use rig_core::message::MimeType;
 use rig_core::{
     completion::{CompletionRequest as RigRequest, CompletionResponse, ToolDefinition},
     message::{
-        AssistantContent, AssistantMessage, Message as RigMessage, ToolFunction, ToolName,
-        UserContent,
+        AssistantContent, AssistantMessage, DocumentMediaType, Message as RigMessage, ToolFunction,
+        ToolName, UserContent,
     },
     providers::openai::OpenAIConfig,
     streaming::{Item, StreamEvent as RigEvent},
@@ -30,13 +31,10 @@ pub(super) fn source(provider: &Provider, name: &str) -> String {
 }
 
 fn fingerprint(provider: &Provider, name: &str, identity: Option<&str>) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(format!(
-            "{name}:{}:{}:{:?}:{identity:?}",
-            provider.api, provider.base_url, provider.rig_provider
-        ))
-    )
+    crate::core::digest_hex(format!(
+        "{name}:{}:{}:{:?}:{identity:?}",
+        provider.api, provider.base_url, provider.rig_provider
+    ))
 }
 
 fn image_part(image: &types::Image) -> rig_core::message::Image {
@@ -46,6 +44,28 @@ fn image_part(image: &types::Image) -> rig_core::message::Image {
         detail: serde_json::from_value(json!(image.detail)).ok(),
         native: None,
     }
+}
+
+fn audio_part(audio: &types::Audio) -> UserContent {
+    let media_type = rig_core::message::AudioMediaType::from_mime_type(&audio.media_type);
+    UserContent::Audio(rig_core::message::Audio {
+        data: rig_core::message::DocumentSourceKind::Base64(audio.data.clone()),
+        media_type,
+    })
+}
+
+fn document_part(document: &types::Document) -> UserContent {
+    let Some(media_type) = DocumentMediaType::from_mime_type(&document.media_type) else {
+        return UserContent::text(format!(
+            "[Document attachment omitted: unsupported MIME type {}]",
+            document.media_type
+        ));
+    };
+    UserContent::Document(rig_core::message::Document {
+        data: rig_core::message::DocumentSourceKind::Base64(document.data.clone()),
+        media_type: Some(media_type),
+        additional_params: None,
+    })
 }
 
 pub(super) fn project(request: &CompletionRequest, provider: &Provider) -> Result<RigRequest> {
@@ -76,6 +96,8 @@ fn project_with_source(
                     .map(|content| match content {
                         Content::Text(text) => UserContent::text(text),
                         Content::Image(image) => UserContent::Image(image_part(image)),
+                        Content::Audio(audio) => audio_part(audio),
+                        Content::Document(document) => document_part(document),
                     })
                     .collect();
                 messages.push(RigMessage::User { content });

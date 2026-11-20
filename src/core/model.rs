@@ -6,7 +6,6 @@ use super::{
 };
 use anyhow::{Result, bail, ensure};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -62,12 +61,17 @@ fn workspace_instructions(session: &Session, instructions: &str, at: usize) -> S
             .unwrap_or_default()
     )
 }
-/// Strip attachments only for text-only selections. Keep tool images in their
+/// Strip media the selected model cannot accept. Keep tool images in their
 /// canonical result; Rig adapts their placement for each provider protocol.
-fn omit_images(input: &mut Input) {
+fn omit_media(input: &mut Input, images: bool, audio: bool, documents: bool) {
     match input {
-        Input::ToolResult { images, .. } => images.clear(),
-        Input::User(content) => content.retain(|part| matches!(part, Content::Text(_))),
+        Input::ToolResult { images: parts, .. } if !images => parts.clear(),
+        Input::User(content) => content.retain(|part| match part {
+            Content::Text(_) => true,
+            Content::Image(_) => images,
+            Content::Audio(_) => audio,
+            Content::Document(_) => documents,
+        }),
         _ => {}
     }
 }
@@ -135,6 +139,12 @@ fn projection_for(
         )));
     }
     let images = selection.model.input.iter().any(|input| input == "image");
+    let audio = selection.model.input.iter().any(|input| input == "audio");
+    let documents = selection
+        .model
+        .input
+        .iter()
+        .any(|input| input == "document");
     for index in session.first_kept..=session.messages.len() {
         let mut instructions_emitted = false;
         if index > session.first_kept {
@@ -203,15 +213,15 @@ fn projection_for(
         }
         if let Some(message) = session.messages.get(index) {
             let mut projected = Input::from_message(message);
-            if !images {
-                omit_images(&mut projected);
+            if !(images && audio && documents) {
+                omit_media(&mut projected, images, audio, documents);
             }
             input.push(projected);
         }
     }
-    if !images {
+    if !(images && audio && documents) {
         for item in &mut input {
-            omit_images(item);
+            omit_media(item, images, audio, documents);
         }
     }
     let mut request = CompletionRequest::new(selection, provider, max_tokens);
@@ -589,6 +599,8 @@ pub struct ContextEstimate {
     source: super::compaction::Source,
     reasoning_required: bool,
     accepts_images: bool,
+    accepts_audio: bool,
+    accepts_documents: bool,
     replay_origin: Option<(String, String, String)>,
 }
 impl ContextEstimate {
@@ -607,10 +619,10 @@ impl ContextEstimate {
                         .flat_map(|checkpoint| checkpoint.replacement.iter()),
                 )
                 .any(|message| {
-                    message
-                        .images
-                        .iter()
-                        .any(|image| !image["image_url"]["url"].is_string())
+                    message.images.iter().any(|part| {
+                        part["type"].as_str() == Some("image_url")
+                            && !part["image_url"]["url"].is_string()
+                    })
                 });
         let estimated_tokens = if malformed_media {
             None
@@ -629,15 +641,12 @@ impl ContextEstimate {
         // image-capability reload without image content from discarding a measured
         // sample and falling back to the pessimistic byte heuristic, which compacts
         // contexts that still have room.
-        let key = format!(
-            "{:x}",
-            Sha256::digest(
-                json!({"provider":selection.provider,"api":provider.api,"url":provider.base_url,
+        let key = crate::core::digest_hex(
+            json!({"provider":selection.provider,"api":provider.api,"url":provider.base_url,
             "model":selection.model.id,
             "context":context,"summary":session.summary,"first_kept":session.first_kept,
             "source":source,"generation":session.context_generation,"checkpoint":session.active_checkpoint().map(|checkpoint| &checkpoint.id)})
                 .to_string()
-            )
         );
         let mut estimate = Self {
             measured_tokens: None,
@@ -669,6 +678,12 @@ impl ContextEstimate {
             },
             reasoning_required: true,
             accepts_images: selection.model.input.iter().any(|input| input == "image"),
+            accepts_audio: selection.model.input.iter().any(|input| input == "audio"),
+            accepts_documents: selection
+                .model
+                .input
+                .iter()
+                .any(|input| input == "document"),
             replay_origin: Some((
                 provider.api.clone(),
                 selection.model.id.clone(),
@@ -777,8 +792,8 @@ impl ContextEstimate {
                 + 32
         } else {
             let mut projected = Input::from_message(message);
-            // Image cost is bounded separately below, not the base64 byte length.
-            omit_images(&mut projected);
+            // Media cost is bounded separately below, not the base64 byte length.
+            omit_media(&mut projected, false, false, false);
             if let Input::Assistant {
                 reasoning, state, ..
             } = &mut projected
@@ -793,26 +808,48 @@ impl ContextEstimate {
                 .len() as u64
                 + 32
         };
-        if self.accepts_images && !message.images.is_empty() {
+        if self.accepts_images {
             bytes += message
                 .images
                 .iter()
+                .filter(|part| {
+                    part["type"].as_str() == Some("image_url")
+                        || part["image_url"]["url"].is_string()
+                })
                 .map(|image| {
                     image["image_url"]["url"]
                         .as_str()
                         .map_or_else(|| image.to_string().len(), str::len)
                         .clamp(3 * 1024, 3 * 16384) as u64
                 })
-                .sum::<u64>()
-                + 96;
+                .sum::<u64>();
+        }
+        if self.accepts_audio {
+            bytes += message
+                .images
+                .iter()
+                .filter(|part| part["type"].as_str() == Some("input_audio"))
+                .map(|part| part.to_string().len() as u64)
+                .sum::<u64>();
+        }
+        if self.accepts_documents {
+            bytes += message
+                .images
+                .iter()
+                .filter(|part| part["type"].as_str() == Some("document"))
+                .map(|part| part.to_string().len() as u64)
+                .sum::<u64>();
         }
         bytes
     }
     fn unmeasured_tokens(&self, message: &Message) -> Option<u64> {
         let mut input = Input::from_message(message);
-        if !self.accepts_images {
-            omit_images(&mut input);
-        }
+        omit_media(
+            &mut input,
+            self.accepts_images,
+            self.accepts_audio,
+            self.accepts_documents,
+        );
         context_usage::input_bytes(&input, &self.source).map(|bytes| bytes.div_ceil(4))
     }
     fn content_revision(request: &CompletionRequest) -> String {
@@ -821,10 +858,7 @@ impl ContextEstimate {
             .iter()
             .filter(|input| !matches!(input, Input::Instructions { .. }))
             .collect::<Vec<_>>();
-        format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&items).expect("Serializable inputs"))
-        )
+        crate::core::digest_hex(serde_json::to_vec(&items).expect("Serializable inputs"))
     }
     pub fn previous_window(&self) -> Option<u64> {
         self.previous_window

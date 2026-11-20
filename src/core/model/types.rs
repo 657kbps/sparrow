@@ -34,9 +34,59 @@ impl Image {
     }
 }
 #[derive(Clone, Debug, Serialize)]
+pub struct Audio {
+    pub data: String,
+    pub media_type: String,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Document {
+    pub data: String,
+    pub media_type: String,
+}
+#[derive(Clone, Debug, Serialize)]
+pub enum Attachment {
+    Image(Image),
+    Audio(Audio),
+    Document(Document),
+}
+impl Attachment {
+    fn from_part(part: &Value) -> Option<Self> {
+        match part["type"].as_str() {
+            Some("image_url") | None if part["image_url"]["url"].is_string() => {
+                Image::from_part(part).map(Self::Image)
+            }
+            Some("input_audio") => Some(Self::Audio(Audio {
+                data: part["input_audio"]["data"].as_str()?.into(),
+                media_type: audio_mime(part["input_audio"]["format"].as_str()?)?.into(),
+            })),
+            Some("document") => Some(Self::Document(Document {
+                data: part["document"]["data"].as_str()?.into(),
+                media_type: part["document"]["media_type"].as_str()?.into(),
+            })),
+            _ => None,
+        }
+    }
+}
+fn audio_mime(format: &str) -> Option<&'static str> {
+    Some(match format {
+        "mp3" => "audio/mp3",
+        "wav" => "audio/wav",
+        "aiff" => "audio/aiff",
+        "aac" => "audio/aac",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/m4a",
+        "pcm16" => "audio/pcm16",
+        "pcm24" => "audio/pcm24",
+        _ => return None,
+    })
+}
+#[derive(Clone, Debug, Serialize)]
 pub enum Content {
     Text(String),
     Image(Image),
+    Audio(Audio),
+    Document(Document),
 }
 #[derive(Clone, Debug, Serialize)]
 pub enum Input {
@@ -149,13 +199,13 @@ impl Input {
             },
             _ => Self::User(
                 std::iter::once(Content::Text(message.text.clone()))
-                    .chain(
-                        message
-                            .images
-                            .iter()
-                            .filter_map(Image::from_part)
-                            .map(Content::Image),
-                    )
+                    .chain(message.images.iter().filter_map(Attachment::from_part).map(
+                        |attachment| match attachment {
+                            Attachment::Image(image) => Content::Image(image),
+                            Attachment::Audio(audio) => Content::Audio(audio),
+                            Attachment::Document(document) => Content::Document(document),
+                        },
+                    ))
                     .collect(),
             ),
         }

@@ -71,6 +71,10 @@ fn transcript_entry(input: Input) -> Option<String> {
                     Content::Text(text) => text,
                     Content::Image(_) =>
                         "[Image omitted from text summary; original remains in session]".into(),
+                    Content::Audio(_) =>
+                        "[Audio omitted from text summary; original remains in session]".into(),
+                    Content::Document(_) =>
+                        "[Document omitted from text summary; original remains in session]".into(),
                 })
                 .collect::<Vec<_>>()
                 .join("\n")

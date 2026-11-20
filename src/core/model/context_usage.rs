@@ -68,6 +68,8 @@ pub(super) fn input_bytes(input: &Input, origin: &super::super::compaction::Sour
             bytes.saturating_add(match part {
                 Content::Text(text) => text.len() as u64,
                 Content::Image(image) => image_bytes(image),
+                Content::Audio(audio) => audio.data.len() as u64,
+                Content::Document(document) => document.data.len() as u64,
             })
         }),
         Input::Assistant {
