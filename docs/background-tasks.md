@@ -1,53 +1,139 @@
-# 后台 shell 命令：等待、输出与生命周期
+# Background Shell Tasks
 
-## 启动与管理
+Background shell tasks are started by the `bash` tool with `background: true`.
+They belong to the current session and continue running after the foreground
+turn finishes. They are suitable for tests, builds, development servers, and
+other long-running commands.
 
-在 Unix 使用 `bash`、Windows 使用 `pwsh`，指定 `background: true` 启动后台命令：
+## Starting a task
 
 ```json
 {"command":"cargo test --locked","background":true,"timeout":600}
 ```
 
-命令启动后，工具立即返回标准 UUID 格式的 `id`。状态中的 `backgroundTasks` 提供当前会话的命令快照。每会话最多同时运行 64 个后台命令；只有运行中的命令占执行容量，最多保留 256 个可查询记录，完成记录可能被淘汰。
+`timeout` is in seconds and defaults to 60; reaching the limit terminates the
+command and records a failure. The tool returns a standard UUID `id` immediately.
+The session state exposes a `backgroundTasks` snapshot.
 
-- `wait_background`：接收单个 `id` 或最多 64 个 UUID 的 `ids`，两者不能同时指定。默认 `timeout_ms: 10000`（最长 24 小时），`mode: "any"`；支持 `mode: "all"`。`until_done: true` 无截止时间等待。响应包含 `backgrounds` 数组与 `timed_out`。
-- `view_background`：即时读取，不接受 `wait_ms`、`until_done`、`mode` 等等待参数。默认 `view: "summary"`，传入 `{}` 或可选 `id` / `ids` 返回摘要列表，每页最多 64 项。顶层 `offset` 是从 0 开始的条目索引，`total_count` 是总数，`next_offset` 指向下一页（结束时为 null）。`limit` 不控制摘要条数。列表是实时快照，增删命令可能改变偏移。
-- `stop_background`：接收 `{"id":"<command-id>"}`，终止命令进程组，等待清理，再从任务列表移除。并发停止同一命令时，每个调用都等待共享清理结果，不能因为其他调用已取走 JoinHandle 就提前报告完成。
+The limits are:
 
-## 等待语义
+- At most 64 background commands may run concurrently in one session. Only
+  running commands consume execution capacity.
+- At most 256 command records are retained. Completed records may be evicted;
+  important results should be written to workspace files.
+- Background commands use the same sandbox and working directory as foreground
+  commands, and still pass through tool permission checks at launch.
 
-需要结果时优先单次调用 `wait_background`；仍有独立工作时先继续工作，再等待。
+## `wait_background`
 
-- `mode: "any"` 在任一命令进入非 running 状态时返回；`mode: "all"` 等所有选中命令结束。失败和取消也属于结束，返回不表示成功。
-- 等待超时或取消等待不会取消底层命令。显式停止使用 `stop_background`。
-- 等待期间每秒刷新 session revision，供客户端读取状态；模型的一次工具调用仍只有最终结果，不发送中间流式 tool result。
+```json
+{"ids":["<id-1>","<id-2>"],"mode":"all","timeout_ms":10000}
+```
 
-## 输出与分页
+- Accept one `id` or up to 64 UUIDs in `ids`, but not both.
+- `mode` is `any` (default; return when any selected command ends) or `all`
+  (return when every selected command ends). Failed and cancelled commands count
+  as ended; a returned result does not imply success.
+- `timeout_ms` defaults to 10,000 and has a maximum of 86,400,000 (24 hours).
+- `until_done: true` waits without a deadline. A timeout or cancelled wait stops
+  only the wait; it does not cancel the underlying command.
+- The response contains `backgrounds` snapshots and `timed_out`.
+- While waiting, Sparrow refreshes the state revision once per second. The model
+  receives only the final tool result, not intermediate streaming results.
 
-对单个命令使用 `view: "output"` 读取保留的 shell 输出：
+Prefer one `wait_background` call over short polling. Continue independent work
+before waiting when no result is needed yet.
+
+## `view_background`
+
+`view_background` reads immediately and accepts no wait parameters such as
+`wait_ms`, `until_done`, or `mode`.
+
+A summary request uses the default `view: "summary"`:
+
+```json
+{"offset":0}
+```
+
+The response contains `backgrounds`, `offset`, `total_count`, and `next_offset`.
+A page holds at most 64 entries. An optional `id` or `ids` selects one or more
+commands. `limit` does not control summary length. The list is a live snapshot;
+adding or removing commands can change entry offsets.
+
+To read one command's retained output:
 
 ```json
 {"id":"<command-id>","view":"output","offset":0,"limit":4096}
 ```
 
-`page.output` 是本页文本，`page.next_offset` 为下一页偏移，结束时为 null。偏移与限制以 Unicode 字符计数，偏移从 0 开始，limit 默认/最大 4096。正在运行的输出会变化，分页没有版本锁。
+Output pages require exactly one `id`. `offset` and `limit` count Unicode
+characters; `offset` starts at zero and `limit` defaults to and is capped at
+4096. `page.output` is the current page, and `page.next_offset` points to the
+next page or is `null` when complete. Output becomes available when the command
+finishes; a running command may have no readable output yet. Paging has no
+version lock, so output may change while a command is running.
 
-保留输出通常是尾部最多 500 行/16 KiB；短 `output` 字段只是预览。输出截断时 `full_output_path` 指向私有完整日志，可用 `read` 分页读取。TUI shell 查看器显示完整的保留输出，不受短预览限制。重要结果应保存为工作区文件，避免依赖可淘汰的命令记录。日志不恢复先前已被其他工具丢弃的内容；分享日志前应检查敏感信息。
+## `stop_background`
 
-## 生命周期与清理
+```json
+{"id":"<command-id>"}
+```
 
-前台轮次完成、steering 或 Esc 不停止已启动的后台 shell 命令。取消不会回滚已经写入的文件，也不保证撤销远端副作用。
+`stop_background` terminates the command's process group, waits for cleanup, and
+removes it from the background list. Concurrent calls to stop the same command
+all wait for the shared cleanup result; one caller cannot cause another to report
+completion early. Unknown IDs return an error.
 
-`stop_background` 停止选定命令并等待清理。会话替换、恢复、重载、回退、切换工作区和退出会停止运行中的后台命令并清空活跃注册表。ID 是当前活跃会话内的句柄，不能在重启后重新连接或自动恢复执行。
+## Output retention
 
-Unix 命令运行在独立进程组中；Windows 命令启动后先加入受管理的 Job Object 再执行。停止或退出清理包含后代进程。
+Foreground and background shell commands share the output policy: normally the
+last 500 lines and at most 16 KiB are retained. In a background summary,
+`output` is a short preview, `output_chars` is the character count of retained
+text, and `output_truncated` reports whether the preview was truncated. When the
+retained output exceeds its limit, the result text includes
+`[Output truncated. Full output: <path>]`, and `full_output_path` names a private
+complete log.
 
-## TUI
+Use `read` to page through the complete log. The log contains only output
+captured by this command; it does not restore content already discarded by
+another tool. Review logs for sensitive information before sharing them.
 
-活动摘要位于输入框右上方，例如 `[+] 1 queued message | 2 background tasks`，后台数量只统计运行中的命令。
+The TUI shell viewer displays the complete retained output rather than the short
+background preview. Important results should still be written to workspace files
+rather than relying on command records that can be evicted.
 
-- Ctrl+O 或 `/tasks` 打开 **Queued messages / Background shell** 窗口。
-- Tab / Shift+Tab 或 Left / Right 切换标签；Up / Down 选择条目；Ctrl+A 切换显示非活动任务。
-- Enter 打开只读 shell 输出；PageUp / PageDown 滚动，Esc 关闭并返回主会话，保留主会话的草稿与滚动位置。
-- Del 停止选中的 shell 命令并从列表移除。
-- Ctrl+D 仍是 1 秒内按两次退出 Sparrow。
+## Lifecycle
+
+- Foreground completion, foreground cancellation, `steer`, Escape, and ACP
+  `session/cancel` do not stop a background command.
+- `stop_background` stops only the selected command and does not undo file
+  changes or remote side effects that already occurred.
+- Session replacement or resume, reload, rewind, workspace switching, ACP
+  `session/close`, and process exit stop running background commands and clear
+  the active registry.
+- IDs are valid only in the live session. A restart or resume cannot reconnect
+  to or automatically restart an old command.
+- Commands run in separate process groups. Stop and exit cleanup include
+  descendant processes.
+
+## TUI and ACP
+
+The input-area summary counts queued user messages and running background
+commands, for example:
+
+```text
+[+] 1 queued message | 2 background tasks
+```
+
+- `Ctrl+O` or `/tasks` opens the **Queued messages / Shell** window.
+- `Tab`/`Shift+Tab` or `Left`/`Right` switch tabs; `Up`/`Down` select entries;
+  `Ctrl+A` toggles inactive tasks.
+- `Enter` opens read-only shell output; `PageUp`/`PageDown` scroll it. `Esc`
+  closes the viewer and returns to the main session with its draft and scroll
+  position preserved.
+- `Del` stops the selected shell command and removes it from the list. `Ctrl+D`
+  still requires two presses within one second to exit Sparrow.
+
+ACP clients read `backgroundTasks` through the `_sparrow/session` `state`
+action and stop one command with the same extension's `stop_background` action.
+Both are available during a turn. See [ACP v1 Integration](acp.md).

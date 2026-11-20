@@ -1,65 +1,183 @@
-# 会话存储（版本 3）
+# Session Storage
 
-目标是让消息负载只保存一次，并保留 Rig 0.44.0 的无损原生回放能力。存储实现位于 `src/core/session/storage.rs`。
+Sparrow stores each session in a working-directory-specific directory under
+`~/.local/share/sparrow/sessions/<cwd-hash>/`. The current on-disk format is
+version 4. Storage keeps each message body once, preserves Rig 0.44.0 native
+replay data, and can recover to the last committed message after a crash. The
+implementation is split across `src/core/session/storage.rs`,
+`src/core/session/journal.rs`, and `src/core/session/writer.rs`.
 
-## 文件、WAL 与短锁写入
+## Files
 
-每会话以 `<session-id>.jsonl` 作为基线快照，并配合同目录的 `<session-id>.wal` 与 `<session-id>.lock`：
+A session consists of:
 
-1. 基线 `.jsonl` 第一行是小型目录元数据：`formatVersion: 3`、ID、工作目录、owner、标题、活动时间和可选 `journalEpoch`。
-2. 基线 `.jsonl` 第二行是 `{ "payloads": [...], "record": {...} }`。
-3. 稳态增量检查点追加到 `<session-id>.wal`：每行为带 `epoch`、递增 `sequence`、`previous` 链式摘要、SHA-256 `digest`、最新 `SessionHeader` 以及经 `StoredSession` 编码的变更消息 `Delta`。
+- `<session-id>.jsonl`: the baseline snapshot;
+- `<session-id>.wal`: the steady-state redo log;
+- `<session-id>.lock`: a cross-process write lock;
+- `latest.json`: the most recently used session ID for the store, used by the
+  resume path.
 
-运行时消息列表使用写时复制 `History<Message>`（`src/core/session/history.rs`）。前台生成、工具结果与标题更新在持有会话锁时仅按 FIFO 顺序向 `Writer`（`src/core/session/writer.rs`）排入不可变 COW 快照，随后立即释放内存会话锁等待磁盘提交确认，`Service::state()` 不会被 `fsync` 阻塞。
+A baseline `.jsonl` file contains two JSONL records:
 
-当同一 `journalEpoch` 连续追加未满 64 帧、WAL 体积在阈值内且压缩检查点列表未变化时，仅向 `.wal` 追加并 `fsync` 单帧（若 `latest.json` 已指向当前会话则跳过重写）；达到阈值、切换 Store 实例、修改检查点或执行强制保存时，在阻塞工作线程中通过私有临时文件、`sync_all` 和原子替换生成新的基线 `.jsonl`（旋转 `journalEpoch`）并清理旧 `.wal`。目录列表与 `sparrow inspect` 会重放当前 epoch 的有效 WAL 帧头部/增量；恢复时仅截断崩溃留下的未换行尾部残帧，任何完整但摘要/序号不合法的帧均严格拒绝加载（fail closed）。
+1. A header with `formatVersion: 4`, `id`, `cwd`, `owner`, `title`, `updatedAt`,
+   and optionally `journalEpoch`.
+2. A snapshot object shaped as `{ "payloads": [...], "record": {...} }`, where
+   `record` is the current session record.
 
-版本 1、2 以及单 JSON 旧文件不加载、不列出、不迁移、不自动删除。显式恢复旧会话报错，应创建新会话。不再根据有无压缩检查点选择不同文件版本。
+`journalEpoch` identifies the WAL generation for the baseline. A baseline
+replacement can race with WAL deletion; frames from an older epoch are ignored
+when the new baseline is replayed.
 
-## 单一消息体
+## Commit path
 
-`record.messages` 中每条消息只有 `metadata` 和 `body`：
+Runtime history is a copy-on-write `History<Message>` (`src/core/session/history.rs`).
+A save clones an immutable snapshot and queues it in FIFO order in `Writer`;
+callers wait for disk acknowledgement without holding the in-memory session lock
+during `fsync`.
 
-- User：文本负载引用、可选显示文本覆盖、图片。
-- Tool：调用 ID、名称、文本负载引用、结构化 JSON、图片和错误状态。
-- Assistant：有原生状态时存 Rig head 及协议、模型、来源指纹；没有原生状态时存规范文本、推理和调用。
+`Journal::commit` performs the commit while holding the directory's `.lock`:
 
-完成的原生 assistant 不再保存 Sparrow 的扁平 `text / reasoning / calls` 副本。读取后从 Rig head 重建这些运行时视图，供现有 TUI、请求投影和压缩消费者使用。临时流与最终 head 确实不一致时，保存可选 `view` 差异；未完成参数不被强制解析为完整工具调用。时间和 usage 保存在 metadata，assistant 的额外图片和显示覆盖也不会丢失。
+1. **Append to the WAL.** When the session remains in the same `journalEpoch`,
+   the WAL has fewer than 64 frames, the WAL is within its size limits, and the
+   checkpoint list is unchanged, only the changed messages are written as one
+   WAL frame and fsynced. Each frame contains `epoch`, an increasing `sequence`,
+   the previous frame digest, a SHA-256 `digest`, the latest `SessionHeader`, and
+   the encoded `payload`.
+2. **Compact the baseline.** A threshold, forced save, checkpoint change, or new
+   `Store` instance writes a private temporary file, calls `sync_all`, and
+   atomically replaces the `.jsonl` baseline. The new baseline receives a new
+   `journalEpoch`; the old `.wal` is then removed. A crash before removal leaves
+   only frames from the retired epoch, which the new baseline ignores.
+3. **Update the pointer.** `latest.json` is updated when needed. It is not rewritten
+   when it already names the current session.
 
-**运行时可拥有派生缓存，磁盘不能再次保存这些缓存。** 不再自动输出包含完整历史的 `runs/<session-id>.json`；AgentRun 从来不是会话恢复的数据源。
+A WAL append fsyncs both the file and the directory entry when the file is newly
+created. Syncing only the file does not make a new WAL name durable across a
+system crash.
 
-## 可逆负载编码
+## Reading and recovery
 
-字符串负载按字节精确去重，`payloads` 的整数索引仅在本次快照内有效，不依赖全局数据库。哈希只用于查找候选，还必须比较实际字符串，避免哈希碰撞导致错误合并。每次保存重新收集被当前记录引用的负载，因此不会积累已回退的正文。
+A reader parses the baseline first and then replays WAL frames whose epoch
+matches `journalEpoch`. Session listing and `sparrow inspect` read the current
+WAL header and deltas without first rewriting the baseline.
 
-原生 JSON、图片和结构化工具结果使用显式节点：
+Recovery rules are strict:
 
-- `ref`：指向一个字符串负载。
-- `json`：指向一个完整 JSON 子树的字符串负载，读取时解析为原 JSON 值，用于限制深层内容的存储嵌套。
-- `literal`：不含字符串值的 JSON 子树（包括 null、布尔、数字及纯数值数组等），避免逐个数字增加编码开销。
-- `array`：编码后的数组元素。
-- `object`：有序的键值对列表，保留原 JSON 字段顺序。
-- `jsonString`：编码后的 JSON 值，在读取时序列化为字符串。
+- An incomplete trailing WAL line left by a crash is truncated; the preceding
+  valid frames remain recoverable.
+- A complete frame with an invalid digest, sequence, predecessor, or identity is
+  rejected (fail closed). Sparrow does not silently drop history.
+- A baseline can be replaced while it is being read. The reader rechecks the
+  header and epoch and retries when they change, so it never combines an old
+  baseline with a newer WAL or the reverse.
 
-`jsonString` 仅在包含可共享字符串值，且解析后重新序列化的字节与原字符串完全一致时使用。它让工具参数的规范 JSON 和 native JSON 字符串共享负载叶子，但不改写空白、顺序或不完整参数。不同字节的表示仍视为不同内容。
+## Format compatibility
 
-内联节点和 literal 子树的深度分别限制为 24 层，给 session/checkpoint 外层结构留出空间。达到内联深度限制或 JSON 子树本身超过限制时，使用 `json` 负载引用，避免 object 的标签、条目数组及键值对包装将有效输入扩张到读取端的 128 层限制之外。相同 JSON 子树的字符串表示仍精确去重；读取这些负载时保留普通 JSON 解析器的递归安全限制。
+- The current writer emits `formatVersion: 4`.
+- The reader accepts `formatVersion: 3` snapshots. A subsequent ordinary save
+  writes the session in format 4.
+- Versions 1 and 2, and the old single-JSON file format, are not loaded, listed,
+  migrated, or deleted automatically. An explicit resume of a retired session
+  fails; create a new session instead.
+- File-version selection does not depend on whether a session has checkpoints.
 
-这是存储编码，不是模型 wire 格式。供应商提供的 `{"ref": 1}` 是普通 object，不能伪装成引用。未知引用或非法 literal 明确拒绝加载。原生 item ID、密文、annotations、origin、stop、native fingerprint 及扩展字段均保留；实际协议回放仍交给 Rig。
+## Session record
 
-## 压缩检查点
+Every entry in `record.messages` has only `metadata` and `body`, preventing a
+flat copy of the same content from being stored alongside a native copy.
 
-`replacement` 中的 `user_ref` 指向检查点覆盖范围内的用户消息 ID，保存自己的显示/时间元数据及必要的文本、图片差异；不是完整消息副本。
+`metadata` contains the message ID, start and finish times, reasoning times,
+token counts, context measurements, and usage.
 
-- 完整保留的用户文本：直接引用原消息。
-- 截断文本：保存真正不同的截断负载。
-- 压缩不保留用户图片：保存空图片视图，不改变历史消息。
-- 明文摘要：`new` 内容，负载仍参与同一快照的去重。
+`body` is role-specific:
 
-所有模型仅使用本地摘要压缩：通过当前模型的普通推理请求生成明文摘要。检查点 `source` 只记录生成摘要的模型、协议和来源指纹，不限制明文摘要在其他模型或后端继续使用。切换模型不生成摘要、不展开归档历史；达到新模型的压缩阈值时，由新模型执行下一次摘要请求。
+- **User:** a text payload reference, an optional display-text override, and
+  images.
+- **Tool:** call ID, name, text payload reference, structured JSON, images, error
+  status, and optional line ranges and file preview.
+- **Assistant:**
+  - `canonical`: normalized text, reasoning, and tool calls;
+  - `native`: protocol, model, source fingerprint, and a Rig native assistant
+    head. A `view` difference is stored only when the provisional stream and the
+    final head actually differ.
 
-不再创建、加载或重放原生远程压缩检查点，也不自动把它们转换成明文。含旧远程检查点的会话需新建会话；拒绝加载不会覆盖或删除原文件。压缩兼容性标识、目标模型迁移元数据及配套可移植摘要均已移除。
+A completed native assistant does not also store Sparrow's flat
+`text / reasoning / calls` copy. Runtime views for the TUI, ACP, request
+projection, and compaction are reconstructed from the Rig head. Incomplete tool
+arguments are not parsed as complete calls. Native item IDs, ciphertext,
+annotations, origin, stop reason, and extension fields are preserved; Rig owns
+actual protocol replay.
 
-所有剩余历史检查点均参与收集，以保持回退能力。不存在、角色错误或越过覆盖边界的用户引用不能加载。先按原规则移除失效检查点，再保存并收集活跃负载。
+Timestamps, usage, images, and display overrides remain available when a native
+head is used.
 
-目录标题预览、消息 ID、工具名称等索引/身份元数据不是额外的完整正文副本；文件大小不承诺严格缩小到三分之一。
+## Payload encoding
+
+String payloads are deduplicated byte-for-byte. Indices in `payloads` are local
+to one snapshot and do not depend on a global database. Hashes are only a lookup
+accelerator; the encoder still compares the actual string to prevent a hash
+collision from merging different content. Each save collects only payloads
+referenced by the current record, so abandoned history does not accumulate after
+a rewind.
+
+Native JSON, images, and structured tool results use explicit nodes:
+
+- `ref`: a string payload reference;
+- `json`: a string payload containing an entire JSON subtree, parsed on read and
+  used to limit nesting in the stored representation;
+- `literal`: a JSON subtree with no string values, including null, booleans,
+  numbers, and numeric arrays; avoids encoding every number separately;
+- `array`: encoded array elements;
+- `object`: an ordered key/value list preserving the original JSON field order;
+- `jsonString`: an encoded JSON value serialized back to a string on read.
+
+`jsonString` is used only when a string contains shareable string values and
+re-serializing the parsed value reproduces the original bytes exactly. This lets
+tool arguments and native JSON strings share payload leaves without changing
+whitespace, order, or incomplete arguments.
+
+Inline nodes and literal subtrees are limited to 24 levels, leaving room for the
+session and checkpoint envelopes. When a subtree reaches that limit or is
+already too deep, the encoder uses a `json` payload reference so object tags and
+wrappers cannot push the reader past `serde_json`'s 128-level recursion limit.
+Unknown references and illegal literals containing strings are rejected.
+
+This is a storage encoding, not a model wire format. A provider-supplied
+`{"ref": 1}` is an ordinary object and cannot be interpreted as a reference.
+
+## Compaction checkpoints
+
+`checkpoint.replacement` stores replacement history rather than full message
+copies:
+
+- `user_ref`: references an original user message within the checkpoint's
+  covered range and stores metadata plus only the text, image, or display-text
+  differences that actually differ;
+- `new`: stores a complete new message. A summary checkpoint uses one `new`
+  user message containing the plaintext summary, which participates in the
+  snapshot's payload deduplication.
+
+Each checkpoint record contains `format_version`, `id`, `generation`,
+`covers_through_message_id`, `replacement`, and `estimated_context_tokens`. The
+last checkpoint is the authoritative context; earlier checkpoints support
+rewind. All remaining checkpoints participate in payload collection.
+
+Every model uses local summary compression: a normal inference request through
+the current model produces a plaintext summary. The summary is a user message
+without provider-private compression state, so another model or backend can
+continue from it. Switching models does not generate a summary or restore
+archived history; when the new model reaches its threshold, it creates the next
+summary itself.
+
+Native remote compaction checkpoints are not created, loaded, or replayed, and
+old remote checkpoints are not converted to plaintext. A session containing an
+old remote checkpoint must be recreated; rejecting it does not overwrite or
+delete the original files.
+
+## Integrity boundaries
+
+Directory titles, message IDs, and tool names are index or identity metadata, not
+additional copies of the full body. Storage does not promise that files shrink
+to one third of their former size. Readers reject invalid references, wrong
+roles, out-of-range checkpoints, and corrupt WAL frames instead of guessing or
+silently repairing them.

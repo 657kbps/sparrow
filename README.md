@@ -6,7 +6,8 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 
 - **Terminal-native TUI** — Full-featured terminal interface built on Ratatui + Crossterm with keyboard shortcuts, Markdown rendering, and syntax highlighting.
 - **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and OpenAI Codex Responses, connecting to DeepSeek, OpenAI (including ChatGPT subscriptions), Xiaomi MiMo, and other providers.
-- **Built-in tools** — File operations (`read`, `search`, `write`, `edit`), shell execution (`bash` on Unix, `pwsh` on Windows), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned background shell task management (`wait_background`, `view_background`, `stop_background`).
+- **Built-in tools** — File operations (`read`, `write`, `edit`), shell execution (`bash`), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned background shell task management (`wait_background`, `view_background`, `stop_background`).
+- **Write sandbox** — Workspace and temp writes run without prompts; writes outside the workspace or explicit shell escalation require approval. Use `Ctrl+Y` / `/full-access` for the current session. Linux and macOS shell confinement are fail-closed; reads, network access, and MCP are not confined. See [Write sandbox and approvals](docs/sandbox.md).
 - **Background shell jobs** — Run shell commands in the background; wait on, inspect, and stop jobs with `wait_background`, `view_background`, `stop_background`, `Ctrl+O`, or `/tasks`.
 - **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), with OAuth login, automatic token refresh, and dynamic tool discovery.
 - **Session management** — Automatically persists conversation history. Resume the last session with `--resume` or start a new one.
@@ -16,16 +17,16 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 - **Custom prompts** — Drop Markdown files into `~/.config/sparrow/prompts/` or `.sparrow/prompts/` to register them as slash commands.
 - **Skills** — Install [Agent Skills](https://agentskills.io/specification) (a directory with `SKILL.md`) in `~/.config/sparrow/skills/`, `~/.agents/skills/`, `.sparrow/skills/`, or `.agents/skills/`. Only names and descriptions reach the system prompt; the model loads full instructions on demand, or you force one with `/skill:name`.
 - **Worktree isolation** — The `/worktree` command runs changes in an isolated Git worktree.
+- **ACP v1 integration** — Start in headless mode with `--acp` and connect editors or external clients over standard input/output, with rich image/audio/embedded-resource prompts, standard permission approvals, model/thinking selectors and live configuration updates.
 
 ## Quick Start
 
 ### Requirements
 
 - Rust ≥ 1.99 (2024 edition)
-- Linux / macOS terminal, or Windows 10/11 with Windows Terminal
-- Bash on Unix; PowerShell 7+ (`pwsh.exe` on `PATH`) on Windows
+- Linux or macOS terminal (including WSL)
+- Bash on `PATH`
 - Git on `PATH` for Git/worktree features
-- On Windows, the Rust MSVC toolchain and Visual Studio C++ Build Tools (including the Windows SDK)
 
 ### Build
 
@@ -33,22 +34,11 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 cargo build --release --locked
 ```
 
-The binary is located at `target/release/sparrow` (`target\release\sparrow.exe`
-on Windows). Build and run from a local Windows directory with the native
-Windows Rust toolchain, not the WSL toolchain, to produce a Windows executable.
-For example, in PowerShell:
-
-```powershell
-cargo build --release --locked
-.\target\release\sparrow.exe
-```
-
-Windows and WSL are separate runtimes: a Linux build running inside WSL still
-uses Bash, while the native Windows executable uses PowerShell.
+The binary is located at `target/release/sparrow`.
 
 To install the checked-out version on `PATH`, run:
 
-```powershell
+```bash
 cargo install --path . --locked
 ```
 
@@ -57,20 +47,6 @@ resolves dependencies again instead of using the versions in `Cargo.lock`.
 For example, an unlocked installation can select a newer `aws-lc-sys` and `cc`
 than a successful `cargo build --release --locked`, so the two commands can
 exercise different native TLS library builds.
-
-If Windows reports `LINK : fatal error LNK1104: cannot open file
-'...\\Temp\\lnk{...}.tmp'` while building `aws-lc-sys` or `onig_sys`, use:
-
-```powershell
-.\scripts\build-windows.ps1
-# Or build and install on PATH:
-.\scripts\build-windows.ps1 -Install
-```
-
-The script sets `TEMP` and `TMP` to `target\native-build-temp` for the Cargo
-command and restores their previous values afterward. This gives MSVC a
-project-local temporary directory when the normal user temporary directory is
-unavailable. Keeping `--locked` alone does not resolve temporary-file failures.
 
 ### Configuration
 
@@ -106,17 +82,17 @@ The wizard has two steps; model discovery runs automatically between them:
 
 Esc or Ctrl+C cancels setup without saving.
 
-Configuration is saved under `~/.config/sparrow/`
-(`$env:USERPROFILE\.config\sparrow` on native Windows). Existing model configuration
+Configuration is saved under `~/.config/sparrow/`. Existing model configuration
 is not replaced and skips the wizard. Discovery lists model IDs, not guaranteed
 capabilities: models without metadata use conservative text-only, non-reasoning
 settings (32,768 context tokens and 4,096 output tokens). Review `models.json` for
 provider-specific context limits, vision, and reasoning support. Providers without
 an OpenAI-compatible `/models` endpoint can be configured manually using `assets/`.
+Headless `--acp` never starts the wizard: complete interactive setup or create
+`models.json` before using it.
 
-Windows honors an absolute `USERPROFILE` override before falling back to the
-system profile directory. Configuration, sessions, default logs, user themes, and
-UI home-path abbreviations all use that same home directory (explicit log-directory
+Configuration, sessions, default logs, user themes, and UI home-path
+abbreviations all use the system home directory (explicit log-directory
 overrides still apply). The configuration files are:
 
 - **`config.json`** — Default model (`provider/model[/thinkingLevel]`), timeouts, and other global settings.
@@ -139,7 +115,7 @@ strict `provider/model[/thinkingLevel]` (bare model IDs are not accepted; the th
 suffix can be omitted). Wrap provider names or model IDs containing slashes in angle brackets,
 for example `custom-provider/<deepseek/deepseek-flash>/high`, `<custom/provider>/model/low`,
 or `<custom/provider>/<namespace/model>/high`. Literal `%` sequences are not decoded in these
-configuration references.
+configuration references; ACP model option values retain their existing percent-encoding rules.
 The old `defaultProvider` and `defaultThinkingLevel` fields are no longer used.
 
 Model identities in `defaultThinkingLevels` mapping keys and `enabledModels`
@@ -169,8 +145,8 @@ For example:
 In a model definition in `models.json`, `thinkingLevelMap` maps those built-in keys
 to display labels, e.g. `{"off": "Thinking off", "high": "Thinking on"}`. A nonempty
 map lists the supported levels; `null` disables a key. Display labels appear in the
-UI, but configuration values, stored selections, and provider requests always use
-the built-in values.
+UI and ACP option names, but configuration values, stored
+selections, ACP option values, and provider requests always use the built-in values.
 
 Unknown fields in these files, including nested settings, are silently ignored.
 Known fields still undergo type and value validation, and loading does not rewrite existing files.
@@ -264,16 +240,10 @@ terminals, panels keep the default background and selections use reverse video.
 If no palette candidate meets a requested contrast ratio, text falls back to the
 terminal foreground. Terminal colors are re-queried on focus gain and resume;
 changed replies invalidate cached transcript styles. This does not reload the
-user's theme file. On Windows, a bounded startup-only OSC 10/11 query temporarily
-enables VT input before the normal event reader starts. Valid terminal replies
-supply the foreground/background; non-response console input records are replayed
-without losing shortcuts or Unicode input, and the original input mode is restored.
-The native console's 16-color table supplies ANSI colors and fallback defaults
-when OSC is unsupported. This distinction matters because a Windows Terminal
-profile's actual background need not equal its legacy color-table slot 0. Windows
-detects RGB output without requiring `TERM` or `COLORTERM`. Focus refreshes retain
-verified defaults and the original default color slots, not the last drawn cell's
-attributes; restart after changing a Windows Terminal profile's default colors.
+user's theme file. A bounded startup-only OSC 10/11 query supplies terminal
+foreground/background replies when supported; non-responses fall back to the
+terminal's ANSI palette and default colors. Focus refreshes retain verified
+defaults and color slots rather than the last drawn cell's attributes.
 If palette detection is unavailable, panel edges stay blank instead of becoming
 bright default-foreground lines.
 
@@ -373,8 +343,7 @@ Other providers retain their existing configuration behavior.
 Provider encoding, streaming and provider-native reasoning replay now come from
 Rig Core 0.44.0. Sparrow uses HTTP/SSE only, JSON-schema function tools and complete
 request snapshots. The old Codex WebSocket, zstd, grammar-tool and incremental
-protocol implementations have been removed. See [Rig migration](docs/rig-migration.md)
-for the architecture, breaking changes and limitations.
+protocol implementations have been removed.
 
 ### Limit model cycling
 
@@ -481,7 +450,7 @@ original model/backend for native replay. Old remote-compaction checkpoints are
 not converted to plaintext and are no longer supported; start a new session.
 
 Adapter/protocol tests use mocks; live account/model availability has not been
-verified. See [model integration](docs/rig-migration.md) and
+verified. See [context compaction](docs/compaction.md) and
 [session storage](docs/session-storage.md) for implementation details and limitations.
 
 ### Prompt cache hit rate
@@ -570,11 +539,16 @@ sparrow --resume
 
 # Resume a specific session
 sparrow --resume <session-id>
+
+# Serve Agent Client Protocol v1 over stdin/stdout
+sparrow --acp
 ```
 
 On exit, Sparrow prints `Resume this session with: sparrow --resume <session-id>`
 in the terminal, using the active session's ID. A new session with no sent
 messages does not print this hint.
+
+ACP clients initialize the connection, create or load a session, and send `session/prompt` requests with text, images, audio, or embedded resources. Sparrow streams `session/update` notifications for content, tool calls, and state changes, and asks `session/request_permission` before mutating tools so clients can implement Supervised, Auto-accept edits, Auto, and Full access policies. Multiple sessions are independent; each session accepts one active turn. The old HTTP `/rpc` endpoint, `--rpc`, and `--port` have been removed. See [ACP integration](docs/acp.md) for capabilities, authentication, T3 Code setup, and extensions.
 
 ### Terminal title
 
@@ -606,8 +580,8 @@ or a later version with this feature. Enable it in the relevant profile or
 Sparrow detects Windows Terminal through `WT_SESSION` or
 `TERM_PROGRAM=Windows_Terminal` and sends one OSC 777 notification through the
 originating TTY. Windows Terminal owns the native Windows Toast and handles
-clicking it to focus the originating window, tab, and terminal pane. No PowerShell
-process, custom URL protocol, title marker, or Sparrow registry registration is
+clicking it to focus the originating window, tab, and terminal pane. No helper
+process, custom URL protocol, title marker, or registry registration is
 needed. Older Windows Terminal builds without OSC 777 support (including 1.24)
 are not supported; there is no BEL or desktop-helper fallback. Windows notification settings and Do Not Disturb may suppress banners.
 
@@ -652,7 +626,7 @@ only the visible selected text, without expanding to the rest of a paragraph.
 
 ### Background shell commands
 
-Sparrow manages long-running shell commands with `bash` / `pwsh` (`background: true`),
+Sparrow manages long-running shell commands with `bash` (`background: true`),
 `wait_background`, `view_background`, and `stop_background`. Background command IDs are
 standard UUID strings passed via `id` / `ids` parameter fields, and live task snapshots
 appear in session state under `backgroundTasks`.
@@ -722,7 +696,7 @@ whose draft and scroll position were kept untouched while the shell output was o
 PageUp/PageDown scrolls the inspected output, and Alt+↑ / Alt+↓ jump to the previous
 section / the bottom there as in the main conversation.
 
-Background shell tasks are driven with `bash(background: true)` (or `pwsh` on Windows),
+Background shell tasks are driven with `bash(background: true)`,
 `wait_background`, `view_background`, and `stop_background`, not from the input line.
 Main-session queued messages keep running independently while you inspect a task.
 See [background task semantics](docs/background-tasks.md).
@@ -960,7 +934,7 @@ Dynamic registration uses the SDK's native PKCE flow and can retain a returned `
 
 OAuth for stdio is not supported; stdio servers manage their own authentication through their process/environment.
 
-Tokens and dynamically issued client registration secrets are stored separately from configuration in `~/.config/sparrow/mcp-auth/`, keyed by server name, exact resource URL, headers, and OAuth settings. On Unix, cache files are mode `600` and newly created directories mode `700`; on Windows they inherit your user-profile ACLs. Keep this directory private and out of version control. Existing public-client caches remain readable; newly added optional settings do not change their identity when omitted. Changing authentication identity requires a new login; log out **before** changing it to remove the old cache. Logout deletes local credentials only, not remote grants; revoke access at the provider to revoke issued tokens. Existing in-flight requests may still finish.
+Tokens and dynamically issued client registration secrets are stored separately from configuration in `~/.config/sparrow/mcp-auth/`, keyed by server name, exact resource URL, headers, and OAuth settings. Cache files are mode `600` and newly created directories mode `700`. Keep this directory private and out of version control. Existing public-client caches remain readable; newly added optional settings do not change their identity when omitted. Changing authentication identity requires a new login; log out **before** changing it to remove the old cache. Logout deletes local credentials only, not remote grants; revoke access at the provider to revoke issued tokens. Existing in-flight requests may still finish.
 
 Connections silently reuse cached tokens and persist refreshed tokens, coordinating refresh/login/logout across processes. Normal MCP tools never open a browser or start interactive authorization. After login, reconnect the server (or restart Sparrow); after logout, reconnect/disconnect existing sessions as needed. If no cache exists, public servers and manually configured `headers.Authorization` still work as before. An explicit `oauth` object requires login; it cannot be combined with an Authorization header. Expired/revoked credentials or additional required scopes may require running login again. Registration failures report the endpoint, HTTP status, and a safe server-error summary, distinguishing server denial from missing dynamic-registration support. Endpoint credentials/query strings and arbitrary response bodies are omitted to avoid leaking secrets.
 
@@ -978,7 +952,7 @@ A project can patch the global configuration with `.sparrow/mcp.json` in the wor
 }
 ```
 
-The collection fields `args`, `env`, and `headers`, and the `oauth` object are replaced as whole values when present; `settings` merges per field. Precedence is global < project, and project `mcpServers` entries replace whole entries. Project files are untrusted project content like `AGENTS.md` — enabling a server and connecting to it runs its command.
+The collection fields `args`, `env`, and `headers`, and the `oauth` object are replaced as whole values when present; `settings` merges per field. Precedence is global < project < ACP client configuration: client-supplied `mcpServers` replace whole entries. Project files are untrusted project content like `AGENTS.md` — enabling a server and connecting to it runs its command.
 
 Enabled server names and optional `description` metadata are included in the system prompt before the first model request. Descriptions are normalized and limited to 200 characters. Disabled servers, connection settings, credentials, live status, and full tool schemas are not included in this directory. Listing a server does not verify its connection or grant access to call it.
 
@@ -1016,10 +990,9 @@ working directory; absolute paths may address any file the Sparrow process can
 write. A staging failure or cancellation observed
 before the commit leaves an existing file unchanged. Symbolic links are followed rather
 than replaced, including dangling links when `write` creates their target.
-Existing file permissions are preserved, including the discretionary ACL (DACL)
-on Windows. The replacement receives that DACL before any content is written.
-New Unix files use normal creation permissions (`0666 & !umask`). Read-only files
-and non-regular targets are rejected.
+Existing file permissions are preserved. New files use normal Unix creation
+permissions (`0666 & !umask`). Read-only files and non-regular targets are
+rejected.
 Atomic replacement creates a new inode: other hard links keep the old contents,
 and inode-specific metadata beyond file permissions is not preserved. Use an
 explicit shell command if in-place inode updates are required. File operations
@@ -1038,40 +1011,30 @@ not a streaming index. Treat reported token sums as partial when usage is missin
 
 ## Shell tools
 
-Sparrow exposes `bash` on Unix and `pwsh` on Windows; the other tool is hidden
-and cannot be called. On Windows, install PowerShell 7+ and make `pwsh.exe`
-available on `PATH`. Commands run in the project directory with no PowerShell
-profile or interactive prompts, and UTF-8 output. Both tools are displayed as
+Sparrow exposes `bash`. Commands run in the project directory with no shell
+profile or interactive prompts, and UTF-8 output. The tool is displayed as
 **Shell** in the conversation list.
 
 The system prompt includes the process's operating system, CPU architecture,
 and the corresponding shell tool and syntax. Linux processes with WSL environment
-markers are identified as WSL and still use Bash and Linux paths; access to
-Windows executables does not switch the tool to PowerShell. Native Windows
-processes use `pwsh` with PowerShell syntax and Windows paths. Arbitrary
+markers are identified as WSL and still use Bash and Linux paths. Arbitrary
 environment-variable values are not included in the prompt.
 
-Use `search` for bounded, read-only repository regex queries without
-shell access; inspect its skipped/unreadable/coverage fields before claiming a
-complete search.
 
-Both shell tools accept `command`, an optional `timeout` in seconds (default 60), and
-`background: true`. They share output limits and the `wait_background`,
+The shell tool accepts `command`, an optional `timeout` in seconds (default 60), and
+`background: true`. It shares output limits and the `wait_background`,
 `view_background`, and `stop_background` controls. Only running commands consume
 execution capacity; at most 256 live/retained command records remain queryable,
 so persist important outputs as workspace artifacts before completed records are
-evicted. Background snapshots retain
-the actual platform tool name (`bash` or `pwsh`). On Unix, child commands run in
-isolated process groups. On Windows, children start suspended and are assigned
-to owned Job Objects before execution; cancellation and shutdown terminate the
-job, including descendant processes. Registration failure rejects the command
-instead of running an untracked process.
+evicted. Background snapshots retain the actual tool name (`bash`). Child
+commands run in isolated process groups; cancellation and shutdown terminate the
+group, including descendant processes.
 
-Shell commands inherit the Sparrow process's filesystem permissions and
-environment, and use the operating system's normal temporary directory.
-
-For native Windows terminal input and multiline paste support, see
-[Windows terminal input](docs/windows-input.md).
+Shell commands inherit the Sparrow process's environment. On Linux and macOS,
+a confined shell can write only inside the session workspace and a private
+temporary directory; other writes fail closed. `Ctrl+Y` / `/full-access`
+disables the write sandbox for the current session. See
+[Write sandbox and approvals](docs/sandbox.md).
 
 ## Project Structure
 
@@ -1083,14 +1046,14 @@ src/
 │   ├── model/         #   Rig provider service and conversation/UI projections
 │   ├── service.rs     #   Application lifecycle; generation delegates to Rig AgentRun
 │   ├── session.rs     #   Session state and persistence
-│   ├── tools.rs       #   Built-in tool implementations (read/write/edit/bash/pwsh/mcp)
+│   ├── tools.rs       #   Built-in tool implementations (read/write/edit/bash/mcp)
 │   ├── mcp.rs         #   MCP server lifecycle management
 │   ├── prompts.rs     #   Custom prompt template loading
 │   ├── skills.rs      #   Agent Skills discovery and progressive disclosure
 │   ├── registry.rs    #   Tool declaration registry
 │   ├── context.rs     #   Context change tracking
 │   └── worktree.rs    #   Git worktree isolation
-├── protocol/          # Internal state types shared by core and UI
+├── protocol/          # Internal state types shared by core and UI (not ACP wire types)
 ├── ui/                # Terminal UI (Ratatui + Crossterm)
 │   ├── app.rs         #   Application state and event loop
 │   ├── keyboard.rs    #   Keyboard event handling
@@ -1098,6 +1061,7 @@ src/
 │   ├── markdown.rs    #   Markdown rendering
 │   ├── slash.rs       #   Slash command menu
 │   └── ...
+├── acp/               # ACP v1 stdio adapter (official Rust SDK)
 ├── runtime/           # CLI argument parsing and run-mode dispatch
 ├── logging/           # Structured logging with sensitive-data redaction
 assets/                # Embedded runtime assets and manual configuration examples
