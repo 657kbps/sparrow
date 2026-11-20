@@ -597,6 +597,45 @@ async fn bash_cancellation_works_with_open_and_closed_output_pipes() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn cancellation_does_not_advertise_sandbox_escalation() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let operation = bash(
+        BashArgs {
+            command: "printf ready > ready; sleep 30 & wait".into(),
+            background: false,
+            timeout: Some(30.0),
+        },
+        root.path(),
+        &cancel,
+    );
+    let controller = async {
+        while !root.path().join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(operation, controller)
+    })
+    .await
+    .unwrap();
+    let result = result.unwrap();
+    assert_eq!(
+        result.structured.unwrap()["errorCode"],
+        "command_cancelled",
+        "{}",
+        result.text
+    );
+    assert!(
+        !result.text.contains("sandbox: workspace-write"),
+        "the user stopped the command; there is nothing to escalate: {}",
+        result.text
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn exit_deadline_kills_bash_children_without_polling_the_tool() {
     let root = tempfile::tempdir().unwrap();
     let processes = crate::core::process::ChildProcesses::default();

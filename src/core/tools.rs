@@ -834,6 +834,7 @@ async fn run_command(
     drop(group.take());
     let no_output = output.bytes == 0;
     let mut text = output.finish().await?;
+    let interrupted = stopped.is_some();
     if let Some(reason) = stopped {
         text.push_str(&format!("\n{reason}"));
     } else if !status.success() {
@@ -842,8 +843,11 @@ async fn run_command(
         }
         text.push_str(&format!("\nCommand exited with {status}"));
     }
-    let failed = stopped.is_some() || !status.success();
-    if failed && confined {
+    let failed = interrupted || !status.success();
+    // A stopped command failed because it was cancelled or timed out, not because
+    // the write fence denied something. Escalation advice would only invite
+    // repeating a command the user already stopped.
+    if failed && !interrupted && confined {
         text.push_str("\n[sandbox: workspace-write; writes outside the workspace/private temp are denied. If escalation is necessary, inspect partial side effects, then request this exact operation once with sandbox_permissions: danger-full-access and justification.]");
     }
     Ok(ToolOutput {
