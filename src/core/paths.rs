@@ -6,13 +6,7 @@ pub(crate) fn resolve(input: &str, cwd: &Path, home: &Path) -> PathBuf {
     let input = input.trim_start_matches('@');
     let file = if input == "~" {
         home.to_owned()
-    } else if let Some(relative) = input.strip_prefix("~/").or_else(|| {
-        if cfg!(windows) {
-            input.strip_prefix("~\\")
-        } else {
-            None
-        }
-    }) {
+    } else if let Some(relative) = input.strip_prefix("~/") {
         home.join(relative)
     } else {
         PathBuf::from(input)
@@ -26,8 +20,7 @@ pub(crate) fn resolve(input: &str, cwd: &Path, home: &Path) -> PathBuf {
 
 /// Resolve the deepest existing ancestor, including dangling symlinks. Keep
 /// parent segments intact: OS resolution follows symlinks before processing '..'.
-/// Missing/.. targets fail closed on Unix. Win32 normalizes these segments
-/// before filesystem lookup, so its canonical result follows native semantics.
+/// Missing/.. targets fail closed.
 pub(crate) fn canonical(path: &Path) -> Result<PathBuf> {
     fn walk(path: &Path, depth: usize) -> Result<PathBuf> {
         ensure!(depth < 256, "Too many symbolic links or path components");
@@ -62,13 +55,7 @@ mod tests {
             root.path().canonicalize().unwrap().join("new/file")
         );
         let with_missing_parent = canonical(&root.path().join("missing/../new/file"));
-        #[cfg(not(windows))]
         assert!(with_missing_parent.is_err());
-        #[cfg(windows)]
-        assert_eq!(
-            with_missing_parent.unwrap(),
-            root.path().canonicalize().unwrap().join("new/file")
-        );
     }
     #[cfg(unix)]
     #[test]

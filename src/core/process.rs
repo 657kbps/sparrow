@@ -10,12 +10,7 @@ use std::{
 #[cfg(unix)]
 use std::collections::HashSet;
 
-#[cfg(windows)]
-mod windows;
-
-/// Detach tool/server children from Sparrow's controlling terminal on Unix,
-/// or launch them suspended without a console window on Windows so they can
-/// be assigned to a Job Object before executing any instructions.
+/// Detach tool/server children from Sparrow's controlling terminal on Unix.
 pub(super) fn isolate_command(command: &mut tokio::process::Command) {
     #[cfg(unix)]
     // SAFETY: the post-fork hook only calls the async-signal-safe setsid syscall
@@ -29,14 +24,7 @@ pub(super) fn isolate_command(command: &mut tokio::process::Command) {
             Ok(())
         });
     }
-    #[cfg(windows)]
-    {
-        command.creation_flags(
-            windows_sys::Win32::System::Threading::CREATE_SUSPENDED
-                | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
-        );
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     let _ = command;
 }
 
@@ -49,8 +37,6 @@ struct State {
     stopped: bool,
     #[cfg(unix)]
     groups: HashSet<u32>,
-    #[cfg(windows)]
-    entries: std::collections::HashMap<u32, windows::ProcessEntry>,
 }
 
 #[derive(Clone)]
@@ -125,17 +111,10 @@ impl ChildProcesses {
         if state.stopped {
             #[cfg(unix)]
             kill_group(pid);
-            #[cfg(windows)]
-            windows::terminate_pid(pid);
             bail!("Child processes stopped for exit");
         }
         #[cfg(unix)]
         state.groups.insert(pid);
-        #[cfg(windows)]
-        {
-            let entry = windows::register_process(pid)?;
-            state.entries.insert(pid, entry);
-        }
         crate::logging::log(
             crate::logging::Level::Debug,
             "Child process registered",
@@ -157,10 +136,6 @@ impl ChildProcesses {
         for pid in state.groups.drain() {
             kill_group(pid);
         }
-        #[cfg(windows)]
-        for (_pid, mut entry) in state.entries.drain() {
-            entry.terminate();
-        }
     }
 }
 
@@ -181,10 +156,6 @@ impl Drop for ProcessGroup {
         #[cfg(unix)]
         if state.groups.remove(&self.pid) {
             kill_group(self.pid);
-        }
-        #[cfg(windows)]
-        if let Some(mut entry) = state.entries.remove(&self.pid) {
-            entry.terminate();
         }
         drop(state);
         crate::logging::log(
@@ -308,6 +279,3 @@ mod tests {
             .unwrap();
     }
 }
-
-#[cfg(all(test, windows))]
-mod windows_tests;

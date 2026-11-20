@@ -4,7 +4,6 @@ use std::{
 };
 
 use anyhow::Result;
-#[cfg(not(windows))]
 use crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
@@ -53,7 +52,6 @@ mod job_control_tests;
 
 struct TerminalGuard {
     active: bool,
-    #[cfg(not(windows))]
     keyboard_enhanced: bool,
     integration: Integration,
 }
@@ -62,7 +60,6 @@ impl TerminalGuard {
         if !std::mem::take(&mut self.active) {
             return;
         }
-        #[cfg(not(windows))]
         if std::mem::take(&mut self.keyboard_enhanced) {
             let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         }
@@ -99,21 +96,16 @@ impl TerminalGuard {
 
     fn enable_keyboard(&mut self) -> Result<()> {
         execute!(std::io::stdout(), EnableFocusChange)?;
-        // Crossterm's Windows backend uses native console key events and rejects
-        // Kitty enhancement commands, even inside Windows Terminal/ConPTY.
-        #[cfg(not(windows))]
-        {
-            // Distinguish autorepeat from a second Ctrl+D press on capable terminals.
-            // Restore even if writing the enhancement command fails partway through.
-            self.keyboard_enhanced = true;
-            execute!(
-                std::io::stdout(),
-                PushKeyboardEnhancementFlags(
-                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                )
-            )?;
-        }
+        // Distinguish autorepeat from a second Ctrl+D press on capable terminals.
+        // Restore even if writing the enhancement command fails partway through.
+        self.keyboard_enhanced = true;
+        execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            )
+        )?;
         Ok(())
     }
 
@@ -192,7 +184,6 @@ pub(crate) async fn run(
     // Restore even if terminal initialization fails partway through.
     let mut guard = TerminalGuard {
         active: false,
-        #[cfg(not(windows))]
         keyboard_enhanced: false,
         integration: Integration::new(),
     };
@@ -278,11 +269,8 @@ async fn run_terminal(
     let mut terminal = UiTerminal::new(std::io::stdout())?;
     sync_title(&mut guard.integration, &app.state.session_title);
     execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
-    // One input owner at a time. On Unix the response adapter stays alive
-    // across SSH delays and suspend/resume. Windows probes VT defaults during
-    // initialize(), before EventStream exists, and replays non-response input
-    // before handing ownership to the VT-aware Windows console event reader.
-    // EnableBracketedPaste owns VT input mode while that reader is active.
+    // One input owner at a time. The response adapter stays alive across SSH
+    // delays and suspend/resume.
     let mut colors = super::theme::ColorProbe::default();
     let mut responses = ColorResponses::new(
         std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some(),

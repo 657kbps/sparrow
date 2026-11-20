@@ -10,51 +10,16 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Hide Windows' filesystem-only extended-length prefixes in user-facing paths.
-/// Keep device namespaces intact, and never change the actual filesystem path.
+/// Return a user-facing path without changing the actual filesystem path.
 pub fn path_text(path: &str) -> Cow<'_, str> {
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        if let Some(Component::Prefix(prefix)) = Path::new(path).components().next() {
-            match prefix.kind() {
-                Prefix::VerbatimDisk(_) => {
-                    let stripped = &path[4..];
-                    if stripped.contains('/') {
-                        return Cow::Owned(stripped.replace('/', "\\"));
-                    }
-                    return Cow::Borrowed(stripped);
-                }
-                Prefix::VerbatimUNC(_, _) => {
-                    let formatted = format!(r"\\{}", &path[8..]);
-                    if formatted.contains('/') {
-                        return Cow::Owned(formatted.replace('/', "\\"));
-                    }
-                    return Cow::Owned(formatted);
-                }
-                Prefix::Disk(_) | Prefix::UNC(_, _) => {
-                    if path.contains('/') {
-                        return Cow::Owned(path.replace('/', "\\"));
-                    }
-                    return Cow::Borrowed(path);
-                }
-                _ => return Cow::Borrowed(path),
-            }
-        }
-        if path.contains('/') {
-            return Cow::Owned(path.replace('/', "\\"));
-        }
-    }
     Cow::Borrowed(path)
 }
 
 /// Display path for the working directory row.
 ///
-/// On Unix, paths within the user's home directory are shortened to `~` or `~/...`.
-/// On Windows, the complete directory path is preserved with backslashes and without `~`.
+/// Paths within the user's home directory are shortened to `~` or `~/...`.
 pub fn home_path(cwd: &str, home: Option<&Path>) -> String {
     let cwd = path_text(cwd);
-    #[cfg(not(windows))]
     if let Some(home) = home
         && let Ok(relative) = Path::new(cwd.as_ref()).strip_prefix(home)
     {
@@ -63,8 +28,6 @@ pub fn home_path(cwd: &str, home: Option<&Path>) -> String {
         }
         return format!("~/{}", relative.display());
     }
-    #[cfg(windows)]
-    let _ = home;
     cwd.into_owned()
 }
 
@@ -252,79 +215,6 @@ mod tests {
             "/home/test2"
         );
         assert_eq!(home_path("/home/test", Some(Path::new("/home/test"))), "~");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_home_prefix_keeps_complete_path_without_tilde() {
-        let home = Path::new(r"C:\Users\test");
-        assert_eq!(
-            home_path(r"C:\Users\test\project", Some(home)),
-            r"C:\Users\test\project"
-        );
-        assert_eq!(
-            home_path("/home/test/project", Some(Path::new("/home/test"))),
-            r"\home\test\project"
-        );
-        assert_eq!(
-            home_path("/home/test2", Some(Path::new("/home/test"))),
-            r"\home\test2"
-        );
-        assert_eq!(
-            home_path("/home/test", Some(Path::new("/home/test"))),
-            r"\home\test"
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_display_paths_hide_only_filesystem_verbatim_prefixes() {
-        for (input, expected) in [
-            (r"\\?\C:\Users\lwq", r"C:\Users\lwq"),
-            (r"\\?\UNC\server\share\项目", r"\\server\share\项目"),
-            (r"C:\Users\lwq", r"C:\Users\lwq"),
-            (r"\\.\COM1", r"\\.\COM1"),
-            (r"\\?\Volume{example}\", r"\\?\Volume{example}\"),
-            (r"C:/Users/lwq/dev/project", r"C:\Users\lwq\dev\project"),
-            (r"\\server\share/dev/project", r"\\server\share\dev\project"),
-            (r"\\?\C:\Users/lwq/dev/project", r"C:\Users\lwq\dev\project"),
-            (
-                r"\\?\UNC\server\share/dev/project",
-                r"\\server\share\dev\project",
-            ),
-        ] {
-            assert_eq!(path_text(input), expected);
-            assert_eq!(home_path(input, None), expected);
-        }
-        assert_eq!(
-            home_path(r"\\?\C:\Users\lwq", Some(Path::new(r"C:\Users\lwq"))),
-            r"C:\Users\lwq"
-        );
-        assert_eq!(
-            home_path(
-                r"C:\Users\lwq\project",
-                Some(Path::new(r"\\?\C:\Users\lwq"))
-            ),
-            r"C:\Users\lwq\project"
-        );
-        assert_eq!(
-            home_path(
-                r"C:/Users/lwq/dev/project",
-                Some(Path::new(r"C:\Users\lwq"))
-            ),
-            r"C:\Users\lwq\dev\project"
-        );
-        assert_eq!(
-            home_path(
-                r"\\server\share/dev/project",
-                Some(Path::new(r"C:\Users\lwq"))
-            ),
-            r"\\server\share\dev\project"
-        );
-        assert_eq!(
-            home_path(r"\\?\C:\Users\lwq2", Some(Path::new(r"C:\Users\lwq"))),
-            r"C:\Users\lwq2"
-        );
     }
 
     #[cfg(unix)]

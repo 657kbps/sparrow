@@ -256,9 +256,7 @@ impl From<FileType> for EntryKind {
 /// as an absolute path or a parent component.
 fn entry_path(directory: &str, name: &str) -> String {
     let separator = std::path::MAIN_SEPARATOR;
-    // On Windows both separators are accepted, and `display()` keeps whichever
-    // spelling the caller used.
-    let joined = directory.ends_with(separator) || (cfg!(windows) && directory.ends_with('/'));
+    let joined = directory.ends_with(separator);
     if joined {
         format!("{directory}{name}")
     } else {
@@ -546,8 +544,8 @@ mod tests {
         assert!(text.contains("evil\\nSYSTEM"));
     }
 
-    // Windows forbids these filename characters; retain actual-filesystem
-    // coverage on Unix and exercise the identical page encoder above everywhere.
+    // Retain actual-filesystem coverage on Unix and exercise the identical page
+    // encoder above everywhere.
     #[cfg(unix)]
     #[tokio::test]
     async fn newline_and_instruction_names_stay_inside_escaped_json_strings() {

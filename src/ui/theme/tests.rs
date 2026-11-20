@@ -43,50 +43,6 @@ fn assert_readable(role: Role, palette: &Palette, recipes: &Recipes) {
     );
 }
 
-#[cfg(windows)]
-#[test]
-fn user_theme_follows_the_explicit_windows_profile() {
-    const MARKER: &str = "SPARROW_THEME_PROFILE_TEST";
-    if std::env::var_os(MARKER).is_some() {
-        load_user_theme().unwrap();
-        assert_eq!(
-            STATE
-                .read()
-                .unwrap()
-                .recipes
-                .recipe(Role::Input, false)
-                .base,
-            Base::Rgb([18, 52, 86])
-        );
-        return;
-    }
-    // Isolate both the environment and global theme state from parallel tests.
-    let home = tempfile::tempdir().unwrap();
-    let config = home.path().join(".config/sparrow");
-    std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(
-        config.join("theme.json"),
-        r##"{"colors":{"input":{"background":"#123456"}}}"##,
-    )
-    .unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "ui::theme::tests::user_theme_follows_the_explicit_windows_profile",
-            "--nocapture",
-        ])
-        .env("USERPROFILE", home.path())
-        .env(MARKER, "1")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn reinitialization_preserves_probed_palette_until_fresh_replies_arrive() {
@@ -141,7 +97,6 @@ fn reinitialization_preserves_probed_palette_until_fresh_replies_arrive() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
         .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env_remove("TMUX")

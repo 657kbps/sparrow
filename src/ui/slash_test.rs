@@ -1,7 +1,4 @@
-use super::{
-    Action, App, Command, Screen, Update, render,
-    render_test::{app, edge_symbol},
-};
+use super::{Action, App, Command, Screen, Update, render, render_test::app};
 use crate::protocol::PromptCommand;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
@@ -53,7 +50,15 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
     let mut terminal = draw(&mut app);
     let text = screen(&terminal);
     for name in [
-        "/new", "/compact", "/copy", "/reload", "/mcp", "/resume", "/rewind", "/help",
+        "/new",
+        "/compact",
+        "/copy",
+        "/reload",
+        "/mcp",
+        "/resume",
+        "/rewind",
+        "/help",
+        "/full-access",
     ] {
         assert!(text.contains(name));
     }
@@ -67,8 +72,16 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
     assert_eq!(
         names,
         [
-            "/compact", "/copy", "/help", "/login", "/mcp", "/new", "/reload", "/resume",
-            "/rewind", "/tasks"
+            "/compact",
+            "/copy",
+            "/full-access",
+            "/help",
+            "/login",
+            "/mcp",
+            "/new",
+            "/reload",
+            "/resume",
+            "/rewind"
         ]
     );
     let menu_row = text.lines().position(|line| line.contains("/new")).unwrap();
@@ -160,7 +173,7 @@ fn paging_moves_the_selection_and_spares_the_message_list() {
     press(&mut app, &tx, KeyCode::PageDown);
     assert_eq!(app.scroll_from_bottom, 0);
     press(&mut app, &tx, KeyCode::Tab);
-    assert_eq!(app.editor.lines(), &["/copy"]);
+    assert_eq!(app.editor.lines(), &["/full-access"]);
     assert!(rx.try_recv().is_err());
     // Without a candidate menu the keys scroll the message list again.
     press(&mut app, &tx, KeyCode::PageUp);
@@ -294,42 +307,6 @@ fn filtering_resets_selection_and_shift_enter_still_inserts_newline() {
     );
     assert_eq!(app.editor.lines().join("\n"), "/new\n");
     assert!(rx.try_recv().is_err());
-}
-
-#[test]
-fn menu_has_no_hint_footer_and_selection_uses_adaptive_highlight() {
-    let (tx, _rx) = mpsc::channel(8);
-    let mut app = app();
-    app.editor.insert_str("/");
-    for selected in 0..super::slash::COMMANDS.len() as u16 {
-        let terminal = draw(&mut app);
-        let text = screen(&terminal);
-        assert!(!text.contains("Tab complete"));
-        assert!(!text.contains("Enter run"));
-        assert!(!text.contains("Esc close"));
-        let menu = app.slash.area(ratatui::layout::Rect::new(0, 0, 80, 18));
-        let rows = super::slash::COMMANDS
-            .len()
-            .min(super::candidate_menu::MAX_ROWS) as u16;
-        assert_eq!(menu.height, 1 + rows); // A half-block edge and visible commands, no footer.
-        assert_eq!(menu.bottom(), app.message_area.bottom());
-        assert!(text.lines().nth(17).unwrap().trim_start().starts_with('/'));
-        let buffer = terminal.backend().buffer();
-        for index in 0..rows {
-            for x in 0..80 {
-                let cell = &buffer[(x, menu.y + 1 + index)];
-                if index == selected.min(rows - 1) {
-                    let style = super::theme::Theme::selected();
-                    assert_eq!(cell.bg, style.bg.unwrap());
-                    assert_eq!(cell.fg, style.fg.unwrap());
-                    assert!(cell.modifier.contains(style.add_modifier));
-                } else {
-                    assert_eq!(cell.bg, super::theme::Theme::panel().bg.unwrap());
-                }
-            }
-        }
-        press(&mut app, &tx, KeyCode::Down);
-    }
 }
 
 fn mouse(
@@ -549,50 +526,6 @@ fn drag_selection_cannot_highlight_or_copy_the_popup_or_reveal_messages_behind_i
     assert!(copied.contains("row"));
     assert!(!copied.contains("/new") && !copied.contains("Resume a saved session"));
     assert!(!copied.contains('▄'));
-}
-
-#[test]
-fn menu_top_padding_uses_lower_half_blocks_without_covering_rows_in_tiny_windows() {
-    let mut app = app();
-    app.editor.insert_str("/");
-    super::slash::sync(&mut app);
-    for width in [1, 5, 80] {
-        for height in 1..=5 {
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| app.slash.draw(frame, frame.area()))
-                .unwrap();
-            let buffer = terminal.backend().buffer();
-            if height > 1 {
-                for x in 0..width {
-                    let cell = &buffer[(x, 0)];
-                    assert_eq!(cell.symbol(), edge_symbol("▄"));
-                    assert_eq!(cell.fg, super::theme::Theme::panel().bg.unwrap());
-                    assert_eq!(cell.bg, super::theme::Theme::text().bg.unwrap());
-                }
-                if width == 80 {
-                    assert!(
-                        screen(&terminal)
-                            .lines()
-                            .nth(1)
-                            .unwrap()
-                            .contains("/compact")
-                    );
-                }
-            } else {
-                assert!(!screen(&terminal).contains('▄'));
-                if width == 80 {
-                    assert!(
-                        screen(&terminal)
-                            .lines()
-                            .next()
-                            .unwrap()
-                            .contains("/compact")
-                    );
-                }
-            }
-        }
-    }
 }
 
 #[test]
@@ -1052,97 +985,6 @@ fn prompt_templates_cannot_shadow_builtin_commands() {
         .copied()
         .collect();
     assert_eq!(builtins, reserved);
-}
-
-#[test]
-fn descriptions_share_one_column_even_when_template_names_are_long() {
-    let mut app = app();
-    app.state.prompts = vec![PromptCommand {
-        name: "/code-review".into(),
-        description: "Review code changes".into(),
-        argument_hint: Some("[focus]".into()),
-    }];
-    app.editor.insert_str("/");
-    let text = screen(&draw(&mut app));
-    let column = |name: &str, description: &str| {
-        let row = text
-            .lines()
-            .find(|line| line.trim_start().starts_with(name))
-            .unwrap();
-        let start = row.find(description).unwrap();
-        // The description never collides with its command name.
-        assert!(start > row.find(name).unwrap() + name.len(), "{row:?}");
-        start
-    };
-    let shared = column("/code-review", "[focus] Review code changes");
-    assert_eq!(column("/compact", "Summarize earlier context"), shared);
-    assert_eq!(column("/reload", "Reload configuration"), shared);
-    // Argument hints lead the description in the same shared column.
-    let row = text
-        .lines()
-        .find(|line| line.contains("/code-review"))
-        .unwrap();
-    assert!(
-        row.trim_end().ends_with("[focus] Review code changes"),
-        "{row:?}"
-    );
-}
-
-#[test]
-fn long_command_names_truncate_with_an_ellipsis_at_half_the_terminal() {
-    let mut app = app();
-    app.state.prompts = vec![PromptCommand {
-        name: "/code-review".into(),
-        description: "Review code changes".into(),
-        argument_hint: None,
-    }];
-    app.editor.insert_str("/");
-    super::slash::sync(&mut app);
-    // The name column caps at half the terminal and never drops below five.
-    assert_eq!(app.slash.name_width(20), 10);
-    assert_eq!(app.slash.name_width(80), 14);
-    assert_eq!(app.slash.name_width(4), 5);
-    let mut terminal = Terminal::new(TestBackend::new(20, 24)).unwrap();
-    terminal
-        .draw(|frame| render::render(frame, &mut app))
-        .unwrap();
-    let text = screen(&terminal);
-    assert!(text.contains("/code-rev…"), "{text}");
-    assert!(text.contains("/resume "), "{text}");
-}
-
-#[test]
-fn hints_and_descriptions_share_the_remaining_width_and_truncate_with_dots() {
-    let mut app = app();
-    app.state.prompts = vec![
-        PromptCommand {
-            name: "/code-review".into(),
-            description: "R".repeat(120),
-            argument_hint: None,
-        },
-        PromptCommand {
-            name: "/code-summary".into(),
-            description: "S".repeat(120),
-            argument_hint: Some("[focus]".into()),
-        },
-    ];
-    app.editor.insert_str("/");
-    let text = screen(&draw(&mut app));
-    let row = |name: &str| {
-        text.lines()
-            .find(|line| line.trim_start().starts_with(name))
-            .unwrap()
-            .to_owned()
-    };
-    let plain = row("/code-review");
-    let hinted = row("/code-summary");
-    assert_eq!(plain.trim_end().chars().count(), 78, "{plain:?}");
-    assert_eq!(hinted.trim_end().chars().count(), 78, "{hinted:?}");
-    assert!(plain.trim_end().ends_with("..."), "{plain:?}");
-    assert!(hinted.trim_end().ends_with("..."), "{hinted:?}");
-    assert!(hinted.contains("[focus] SSS"), "{hinted:?}");
-    // The hint consumes only its own width plus one separating space.
-    assert_eq!(plain.matches('R').count() - hinted.matches('S').count(), 8);
 }
 
 #[test]

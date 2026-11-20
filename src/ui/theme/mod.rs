@@ -4,10 +4,6 @@ mod query;
 mod recipes;
 #[cfg(test)]
 mod tests;
-#[cfg(any(windows, test))]
-mod windows;
-#[cfg(any(windows, test))]
-mod windows_osc;
 
 use color_math::{mix, readable};
 use palette::Palette;
@@ -30,8 +26,6 @@ struct CachedStyle {
 struct ThemeState {
     initialized: bool,
     palette: Palette,
-    #[cfg(windows)]
-    console: windows::Probe,
     recipes: Recipes,
     styles: HashMap<Role, CachedStyle>,
 }
@@ -86,52 +80,20 @@ pub(super) fn initialize() -> std::io::Result<()> {
     }
     state.initialized = true;
     state.palette = Palette::environment();
-    #[cfg(windows)]
-    let probe_result = {
-        state.console = windows::Probe::default();
-        let ThemeState {
-            palette, console, ..
-        } = &mut *state;
-        // Own input only here, before EventStream exists. Preserve the native
-        // fallback if OSC is unsupported, and replay all non-response input.
-        console
-            .refresh(palette)
-            .and_then(|_| console.startup(palette))
-    };
     let mode = state.recipes.mode;
     state.palette.apply_mode(mode);
     state.rebuild();
     drop(state);
-    #[cfg(windows)]
-    {
-        probe_result
-    }
-    #[cfg(not(windows))]
-    {
-        refresh().map(|_| ())
-    }
+    refresh().map(|_| ())
 }
 
 /// Re-query on focus/resume without discarding the last usable palette.
 pub(super) fn refresh() -> std::io::Result<bool> {
-    #[cfg(windows)]
-    {
-        let mut state = STATE.write().expect("theme lock poisoned");
-        let ThemeState {
-            palette, console, ..
-        } = &mut *state;
-        let changed = console.refresh(palette)?;
-        if changed {
-            state.rebuild();
-        }
-        Ok(changed)
-    }
     #[cfg(unix)]
     query::send(
         &mut std::io::stdout().lock(),
         std::env::var_os("TMUX").is_some(),
     )?;
-    #[cfg(not(windows))]
     Ok(false)
 }
 

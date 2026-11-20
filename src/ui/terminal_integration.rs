@@ -7,7 +7,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::{Command, event::Event, terminal::SetTitle};
 
-use crate::protocol::{AgentState, ItemKind};
+use crate::protocol::{AgentState, ItemKind, PermissionRequest};
 
 // Leave room for titles, metadata, base64 expansion and tmux wrapping below 2 KiB.
 const MAX_BODY_BYTES: usize = 1024;
@@ -55,6 +55,26 @@ impl Notification {
 
     pub fn error(error: &str) -> Self {
         Self::new("An error occurred", [error])
+    }
+
+    pub fn permission(request: &PermissionRequest) -> Self {
+        // Shell requests carry their command as JSON input. Other tools show the
+        // operation input directly; the approval dialog holds the full detail.
+        if request.tool == "bash" || request.tool == "pwsh" {
+            let parsed = serde_json::from_str::<serde_json::Value>(&request.input).ok();
+            if let Some(command) = parsed
+                .as_ref()
+                .and_then(|input| input.get("command"))
+                .and_then(|value| value.as_str())
+            {
+                return Self::new("Permission required", [command]);
+            }
+            return Self::new("Permission required", [request.input.as_str()]);
+        }
+        Self::new(
+            "Permission required",
+            [request.tool.as_str(), request.input.as_str()],
+        )
     }
 
     fn new<'a>(title: &'static str, parts: impl IntoIterator<Item = &'a str>) -> Self {
