@@ -26,8 +26,19 @@ async fn assert_abort_preserves_background_shell() {
         "/chat/completions",
         axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
             let last = body["messages"].as_array().unwrap().last().unwrap();
+            let prompt = last["content"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    last["content"]
+                        .as_array()
+                        .and_then(|parts| parts.last())
+                        .and_then(|part| part["text"].as_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
             let call = if last["role"] == "user" {
-                match last["content"].as_str().unwrap_or_default() {
+                match prompt.as_str() {
                     "shell" => Some((
                         SHELL_TOOL,
                         json!({"command":SHELL_BG_READY,"background":true}),

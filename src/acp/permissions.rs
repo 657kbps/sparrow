@@ -6,7 +6,7 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo,
         schema::{
-            PermissionOption, PermissionOptionKind, RequestPermissionOutcome,
+            Meta, PermissionOption, PermissionOptionKind, RequestPermissionOutcome,
             RequestPermissionRequest, SessionId, ToolCallId, ToolCallLocation, ToolCallUpdate,
             ToolCallUpdateFields, ToolKind,
         },
@@ -24,10 +24,11 @@ pub(super) async fn request(
         .as_deref()
         .map(|justification| format!("{} — {justification}", request.title))
         .unwrap_or_else(|| request.title.clone());
-    let mut fields = ToolCallUpdateFields::new()
+    let fields = ToolCallUpdateFields::new()
         .title(title)
         .kind(tool_kind(request.kind))
         .raw_input(request.input.clone());
+    let mut fields = fields;
     if !request.locations.is_empty() {
         fields = fields.locations(
             request
@@ -38,7 +39,7 @@ pub(super) async fn request(
                 .collect::<Vec<_>>(),
         );
     }
-    let request = RequestPermissionRequest::new(
+    let mut permission_request = RequestPermissionRequest::new(
         SessionId::new(session_id),
         ToolCallUpdate::new(ToolCallId::new(call_id), fields),
         vec![
@@ -51,7 +52,12 @@ pub(super) async fn request(
             PermissionOption::new("deny", "Reject", PermissionOptionKind::RejectOnce),
         ],
     );
-    let response = match cx.send_request(request).block_task().await {
+    if request.justification.is_some() {
+        let mut meta = Meta::new();
+        meta.insert("sparrow/escalated".into(), serde_json::Value::Bool(true));
+        permission_request = permission_request.meta(meta);
+    }
+    let response = match cx.send_request(permission_request).block_task().await {
         Ok(response) => response,
         Err(_) => return Ok(PermissionDecision::Deny),
     };

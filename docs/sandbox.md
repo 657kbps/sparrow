@@ -4,6 +4,26 @@ Sparrow runs file-changing tools in a **workspace-write sandbox** by default.
 It limits where writes can land; it is not a read, confidentiality, or network
 boundary. The same policy applies to foreground and background shell commands.
 
+## Permission modes
+
+Sparrow has three session permission modes:
+
+| Mode | Policy |
+| --- | --- |
+| `read_only` | Only read and search tools are allowed. `write`, `edit`, shell, MCP, and other non-read tools are denied without a permission prompt; a session-wide allow cannot lift the mode. |
+| `workspace_write` | The default. Writes and shell commands are confined to the workspace and a private temporary directory. Outside-workspace writes, explicit shell escalation, and other non-read tools may require approval. |
+| `full_access` | The write sandbox is disabled and non-read tools execute without permission prompts. |
+
+The system prompt lists every mode and its restrictions but never states which
+mode is active. Instead, a bounded `[runtime permission notice]` is injected
+into the model conversation before the first user message and appended whenever
+the mode changes. Changes take effect immediately, including while a turn is
+running: tool authorization reads the current mode, and a tool-call boundary is
+used to append a pending notice without splitting an assistant tool-call group
+from its results. Later notices are appended after the existing conversation,
+so mode changes do not rewrite earlier context or the system prompt. The latest
+notice is authoritative.
+
 ## Writable locations
 
 | Tool | Writable without approval |
@@ -62,10 +82,20 @@ writes anywhere the Sparrow process can write no longer prompt. It does not
 change what the process can read, what the network allows, or how MCP servers
 run.
 
-The switch is not persisted. A new or resumed session starts with the sandbox
-enabled again. `/reload` keeps the current in-process toggle, but restarting
-Sparrow resets it. `permissionTimeoutMs` controls how long approval prompts
-wait.
+Switching to Full Access also releases an outstanding TUI approval as an
+allow-once reply. The waiting tool was asking for permission to cross the
+sandbox boundary, which Full Access already grants; leaving the dialog open
+would block the tool on a decision that can no longer change the outcome. The
+reply is scoped to that call, not recorded as a new session-wide choice, and the
+mode change itself is announced by the next runtime notice. Switching to
+`read_only` does the opposite: a pending non-read approval is denied so the old
+dialog cannot authorize an operation the new mode forbids.
+
+The switch is not persisted. A new or resumed session starts in
+`workspace_write` with the sandbox enabled again, and receives a new runtime
+notice for that mode. `/reload` keeps the current in-process toggle, but
+restarting Sparrow resets it. `permissionTimeoutMs` controls how long approval
+prompts wait.
 
 ## Platform enforcement and limits
 

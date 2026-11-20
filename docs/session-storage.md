@@ -87,7 +87,14 @@ Every entry in `record.messages` has only `metadata` and `body`, preventing a
 flat copy of the same content from being stored alongside a native copy.
 
 `metadata` contains the message ID, start and finish times, reasoning times,
-token counts, context measurements, and usage.
+token counts, context measurements, and usage. The session record also stores
+runtime entries as `runtime_context`: a message boundary, a source, a stable
+producer value, and the rendered notice text. They are replayed into model
+requests at that boundary and never modify message bodies or the system prompt.
+Permission mode is currently the only producer; new runtime context sources use
+the same side channel. A repeated value for a source does not create a new
+entry, and before the first user message a changed value replaces the initial
+entry instead of accumulating notices.
 
 `body` is role-specific:
 

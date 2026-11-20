@@ -45,6 +45,7 @@ struct Session {
 struct Server {
     home: PathBuf,
     initialized: AtomicBool,
+    gate_reads: AtomicBool,
     closing: CancellationToken,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     // Includes sessions still initializing, so disconnect cannot orphan processes.
@@ -144,6 +145,7 @@ impl Server {
         Self {
             home,
             initialized: AtomicBool::new(false),
+            gate_reads: AtomicBool::new(false),
             closing: CancellationToken::new(),
             sessions: Mutex::new(HashMap::new()),
             services: Mutex::new(vec![]),
@@ -199,6 +201,7 @@ impl Server {
         let service =
             Service::with_mcp(self.home.clone(), cwd.clone(), definitions).map_err(domain_error)?;
         service.set_permission_gate(permission_sender);
+        service.set_gate_reads(self.gate_reads.load(Ordering::Acquire));
         {
             let mut services = self.services.lock().await;
             self.ready()?;
@@ -437,10 +440,20 @@ impl Server {
         cx: ConnectionTo<Client>,
     ) -> AcpResult<AgentResponse> {
         match request {
-            ClientRequest::InitializeRequest(_) => {
+            ClientRequest::InitializeRequest(request) => {
                 if self.initialized.swap(true, Ordering::AcqRel) {
                     return Err(Error::invalid_request().data("Already initialized"));
                 }
+                let gate_reads = request
+                    .client_capabilities
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("sparrow"))
+                    .and_then(|sparrow| sparrow.get("permissions"))
+                    .and_then(|permissions| permissions.get("gateReads"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.gate_reads.store(gate_reads, Ordering::Release);
                 let capabilities = AgentCapabilities::new()
                     .load_session(true)
                     .prompt_capabilities(
@@ -459,6 +472,14 @@ impl Server {
                     );
                 let mut meta = Meta::new();
                 meta.insert("sparrow/session".into(), json!({"version":1}));
+                meta.insert(
+                    "sparrow/permissions".into(),
+                    json!({
+                        "version": 1,
+                        "modes": ["read_only", "workspace_write", "full_access"],
+                        "gateReads": true
+                    }),
+                );
                 meta.insert("sparrow/logFile".into(), json!(crate::logging::file_path()));
                 Ok(AgentResponse::InitializeResponse(
                     InitializeResponse::new(ProtocolVersion::V1)

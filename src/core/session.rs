@@ -1,4 +1,4 @@
-use super::{config::Selection, registry::Target};
+use super::{RuntimeContextNotice, config::Selection, registry::Target};
 use crate::protocol::{ConversationItem, ItemKind, SessionSummary};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ToolCall {
     pub id: String,
@@ -149,6 +150,8 @@ pub struct SessionRecord<M, C> {
     pub git_branch: Option<String>,
     #[serde(default)]
     pub workspace_changes: Vec<WorkspaceChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) runtime_context: Vec<RuntimeContextNotice>,
     #[serde(default)]
     pub worktree_attempt: Option<WorktreeAttempt>,
     #[serde(default)]
@@ -205,6 +208,7 @@ impl Session {
             worktree_identity: None,
             git_branch: None,
             workspace_changes: vec![],
+            runtime_context: vec![],
             worktree_attempt: None,
             restored_input: None,
             provider: selection.provider.clone(),
@@ -539,6 +543,7 @@ impl Session {
         // the cut stay: they rendered before the selected message and keep that
         // position when its turn returns.
         self.notices.retain(|(at, _)| *at <= cut);
+        self.runtime_context.retain(|notice| notice.at <= cut);
         self.context_changes.retain(|change| change.at <= cut);
         // Rewind the transcript, not the loaded project rules. Re-anchor any
         // removed instruction update so future requests use the current rules
@@ -1326,6 +1331,11 @@ pub fn repair_calls(session: &mut Session, interrupted_at: u64) {
                             *position += 1;
                         }
                     }
+                    for notice in &mut session.runtime_context {
+                        if notice.at >= insert {
+                            notice.at += 1;
+                        }
+                    }
                     for change in &mut session.workspace_changes {
                         if change.at >= insert {
                             change.at += 1;
@@ -2105,6 +2115,12 @@ mod tests {
         let mut notice = item(ItemKind::Notice, "Context compacted".into());
         notice.status = Some("compacted".into());
         session.notices.push((2, notice));
+        session.runtime_context.push(RuntimeContextNotice {
+            at: 2,
+            source: crate::core::RuntimeContextSource::PermissionMode,
+            value: "full_access".into(),
+            text: "permission notice".into(),
+        });
         store.save(&session).await.unwrap();
         let path = store.directory.join(format!("{}.jsonl", session.id));
         let before = std::fs::read(&path).unwrap();
@@ -2121,6 +2137,7 @@ mod tests {
         assert_eq!(restored.first_kept, 1);
         assert_eq!(restored.instructions, "instructions");
         assert_eq!(restored.tokens(), None);
+        assert_eq!(restored.runtime_context, session.runtime_context);
         assert_eq!(restored.items(), session.items());
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }

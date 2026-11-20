@@ -6,6 +6,7 @@ mod compaction;
 mod generation;
 mod model_retry;
 mod permissions;
+mod runtime_context;
 mod settings;
 mod title_manager;
 mod tool_coordinator;
@@ -428,7 +429,10 @@ impl Service {
         }
         if matches!(
             operation,
-            Operation::Reload | Operation::SetModel(_) | Operation::SetThinking(_)
+            Operation::Reload
+                | Operation::SetModel(_)
+                | Operation::SetThinking(_)
+                | Operation::SetPermissionMode(_)
         ) {
             let guard = self
                 .shared
@@ -446,6 +450,7 @@ impl Service {
                     Operation::Reload => service.reload().await?,
                     Operation::SetModel(id) => service.set_model(&id).await?,
                     Operation::SetThinking(level) => service.set_thinking(&level).await?,
+                    Operation::SetPermissionMode(mode) => service.set_permission_mode(mode).await?,
                     _ => unreachable!(),
                 }
                 Ok(Response::State(Box::new(service.state().await?)))
@@ -538,7 +543,8 @@ impl Service {
             | Operation::ListSessions
             | Operation::Reload
             | Operation::SetModel(_)
-            | Operation::SetThinking(_) => unreachable!(),
+            | Operation::SetThinking(_)
+            | Operation::SetPermissionMode(_) => unreachable!(),
         }
         Ok(Response::State(Box::new(self.state().await?)))
     }
@@ -559,11 +565,13 @@ impl Service {
         let (mcp, directory_error, skills) = self.prepare_environment(&mut session).await?;
         mcp.restore_declarations(&session.current_tools())?;
         session.sync_tools(available_tools(&config, &mcp)?);
+        let permissions = SessionPermissions::new(Path::new(&session.cwd))?;
+        let runtime_context = permissions.runtime_context_update(&session);
+        session.sync_runtime_context(runtime_context);
         if resume {
             store.save(&session).await?;
         }
         let prompts = prompts::load(&self.shared.home, Path::new(&session.cwd)).await?;
-        let permissions = SessionPermissions::new(Path::new(&session.cwd))?;
         let mut data = self.shared.data.lock().await;
         *data = Some(Active {
             config,
@@ -637,6 +645,11 @@ impl Service {
         if !manual_compaction {
             active.session.restored_input = None;
         }
+        // Keep the current mode ahead of a first prompt. Later changes append at
+        // the tail; this boundary is safe because no tool-call group is open.
+        let messages_before = active.session.messages.len();
+        let runtime_context_before = active.session.runtime_context.clone();
+        active.sync_runtime_context();
         match job {
             Job::Prompt(prompt) => {
                 ensure!(
@@ -688,11 +701,11 @@ impl Service {
         }
         active.session.select(&active.selection);
         if let Err(error) = active.store.save(&active.session).await {
+            active.session.messages.truncate(messages_before);
+            active.session.runtime_context = runtime_context_before;
             if worktree_input.is_some() {
                 active.session.notices.pop();
                 active.session.worktree_attempt = None;
-            } else if !manual_compaction {
-                active.session.messages.pop();
             }
             active.session.restored_input = previous_input;
             return Err(error).context("Cannot save session before starting generation");
@@ -800,6 +813,9 @@ impl Service {
                     }
                 }
                 repair_calls(&mut active.session, finished_at);
+                // A mode change during the final stream with no following tool
+                // call still needs a model-visible notice at the end of the turn.
+                active.sync_runtime_context();
                 for (_, notice) in &mut active.session.notices {
                     if notice.status.as_deref() == Some("compacting") {
                         notice.status = Some("compactionError".into());
@@ -995,10 +1011,12 @@ impl Service {
         let prompts = prompts::load(&self.shared.home, Path::new(&next.cwd)).await?;
         manager.restore_declarations(&next.current_tools())?;
         next.sync_tools(available_tools(&active.config, &manager)?);
+        let permissions = SessionPermissions::new(Path::new(&next.cwd))?;
+        let runtime_context = permissions.runtime_context_update(&next);
+        next.sync_runtime_context(runtime_context);
         if id.is_some() {
             active.store.save(&next).await?;
         }
-        let permissions = SessionPermissions::new(Path::new(&next.cwd))?;
         active.mcp.close().await;
         active.mcp = manager;
         active.session = next;

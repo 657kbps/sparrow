@@ -6,14 +6,18 @@
 //! outside-workspace writes and explicit shell escalation do.
 use super::Service;
 use crate::core::{
-    PermissionDecision, PermissionKind, PermissionPrompt, PermissionRequest, sandbox::Sandbox,
+    PermissionDecision, PermissionKind, PermissionMode, PermissionPrompt, PermissionRequest,
+    RuntimeContextSource, RuntimeContextUpdate, sandbox::Sandbox, session::Session,
 };
 use crate::protocol::{PermissionDecision as UiDecision, PermissionRequest as UiPermissionRequest};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -23,17 +27,85 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub(super) struct PermissionState {
     sender: Mutex<Option<mpsc::UnboundedSender<PermissionPrompt>>>,
+    gate_reads: AtomicBool,
 }
 
 impl Service {
     pub(crate) fn set_permission_gate(&self, sender: mpsc::UnboundedSender<PermissionPrompt>) {
         *self.permissions.sender.lock().unwrap() = Some(sender);
     }
+
+    async fn prepare_tool_authorization(&self) -> Result<(Arc<Sandbox>, PermissionMode)> {
+        let mut data = self.shared.data.lock().await;
+        let active = data.as_mut().context("Agent unavailable")?;
+        let changed = active.sync_runtime_context();
+        let snapshot = (active.permissions.sandbox.clone(), active.permissions.mode);
+        drop(data);
+        if changed {
+            self.changed();
+        }
+        Ok(snapshot)
+    }
+
+    async fn complete_tool_authorization(
+        &self,
+        tool: &str,
+        kind: PermissionKind,
+        decision: PermissionDecision,
+        need_sandbox_approval: bool,
+    ) -> Result<bool> {
+        let (elevated, settings_updated, state_changed) = {
+            let mut data = self.shared.data.lock().await;
+            let active = data.as_mut().context("Agent unavailable")?;
+            let mut state_changed = active.sync_runtime_context();
+            let current = active.permissions.mode;
+            if current == PermissionMode::ReadOnly && !kind.is_read() {
+                drop(data);
+                if state_changed {
+                    self.changed();
+                }
+                bail!("Permission denied for tool {tool}: permission mode changed to read_only");
+            }
+            match decision {
+                PermissionDecision::AllowOnce => (need_sandbox_approval, false, state_changed),
+                PermissionDecision::AllowSession => {
+                    if current == PermissionMode::ReadOnly {
+                        (false, false, state_changed)
+                    } else {
+                        active.permissions.mode = PermissionMode::FullAccess;
+                        active.permissions.sandbox.set_full_access(true);
+                        state_changed |= active.sync_runtime_context();
+                        (true, true, state_changed)
+                    }
+                }
+                PermissionDecision::Deny => {
+                    drop(data);
+                    if state_changed {
+                        self.changed();
+                    }
+                    bail!("Permission denied for tool {tool}");
+                }
+            }
+        };
+        if settings_updated {
+            self.settings_changed();
+        } else if state_changed {
+            self.changed();
+        }
+        Ok(elevated)
+    }
+
+    pub(crate) fn set_gate_reads(&self, enabled: bool) {
+        self.permissions
+            .gate_reads
+            .store(enabled, Ordering::Release);
+    }
 }
 
-/// Per-session state: the sandbox and at most one outstanding TUI approval.
+/// Per-session state: the sandbox, permission mode, and at most one outstanding TUI approval.
 pub(super) struct SessionPermissions {
     pub(super) sandbox: Arc<Sandbox>,
+    pub(super) mode: PermissionMode,
     pub(super) pending: Option<PendingPermission>,
 }
 
@@ -41,8 +113,28 @@ impl SessionPermissions {
     pub(super) fn new(workspace: &Path) -> Result<Self> {
         Ok(Self {
             sandbox: Sandbox::new(workspace)?,
+            mode: PermissionMode::WorkspaceWrite,
             pending: None,
         })
+    }
+    pub(super) fn runtime_context_update(&self, session: &Session) -> RuntimeContextUpdate {
+        let source = RuntimeContextSource::PermissionMode;
+        let previous = session
+            .last_committed_runtime_context_value(source, session.messages.len())
+            .and_then(PermissionMode::parse);
+        let has_user = session
+            .messages
+            .iter()
+            .any(|message| message.role == "user");
+        RuntimeContextUpdate::state(
+            source,
+            self.mode.as_str(),
+            if has_user {
+                self.mode.context_notice(previous)
+            } else {
+                self.mode.notice()
+            },
+        )
     }
 }
 
@@ -82,15 +174,15 @@ impl Service {
         cancel: &CancellationToken,
     ) -> Result<bool> {
         let kind = permission_kind(tool);
-        let (sandbox, full_access) = {
-            let data = self.shared.data.lock().await;
-            let active = data.as_ref().context("Agent unavailable")?;
-            (
-                active.permissions.sandbox.clone(),
-                active.permissions.sandbox.full_access(),
-            )
-        };
-        if full_access || kind.is_read() {
+        let (sandbox, mode) = self.prepare_tool_authorization().await?;
+        if mode == PermissionMode::FullAccess || sandbox.full_access() {
+            return Ok(false);
+        }
+        if mode == PermissionMode::ReadOnly && !kind.is_read() {
+            bail!("Permission denied for tool {tool} in read_only permission mode");
+        }
+        let gate_reads = self.permissions.gate_reads.load(Ordering::Acquire);
+        if kind.is_read() && !gate_reads {
             return Ok(false);
         }
         let outside = if matches!(kind, PermissionKind::Edit) {
@@ -110,22 +202,22 @@ impl Service {
                     sender, call_id, tool, kind, args, target, escalation, cancel,
                 )
                 .await?;
-            return match decision {
-                PermissionDecision::AllowOnce => Ok(need_sandbox_approval),
-                PermissionDecision::AllowSession => {
-                    self.set_full_access().await?;
-                    Ok(true)
-                }
-                PermissionDecision::Deny => bail!("Permission denied for tool {tool}"),
-            };
+            return self
+                .complete_tool_authorization(tool, kind, decision, need_sandbox_approval)
+                .await;
         }
 
         // The TUI only asks when the operation actually needs to leave the
         // write fence. Normal shell commands and in-workspace edits run directly.
-        if !need_sandbox_approval {
+        if kind.is_read() || !need_sandbox_approval {
             return Ok(false);
         }
-        self.request_ui(tool, args, escalation, cancel).await
+        let approved = self.request_ui(tool, args, escalation, cancel).await?;
+        if !approved {
+            return Ok(false);
+        }
+        self.complete_tool_authorization(tool, kind, PermissionDecision::AllowOnce, true)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -249,6 +341,12 @@ impl Service {
             "Permission request is no longer active"
         );
         let pending = active.permissions.pending.take().unwrap();
+        let allow_session = decision == UiDecision::AllowSession;
+        if allow_session {
+            active.permissions.mode = PermissionMode::FullAccess;
+            active.permissions.sandbox.set_full_access(true);
+            active.sync_runtime_context();
+        }
         pending
             .reply
             .send(UiReply {
@@ -256,33 +354,87 @@ impl Service {
                 reason: reason.map(|reason| reason.trim().to_owned()),
             })
             .map_err(|_| anyhow::anyhow!("Permission request is no longer active"))?;
-        if decision == UiDecision::AllowSession {
-            active.permissions.sandbox.set_full_access(true);
+        drop(data);
+        if allow_session {
+            self.settings_changed();
+        } else {
+            self.changed();
         }
-        self.changed();
         Ok(())
     }
 
     pub(super) async fn toggle_full_access(&self) -> Result<()> {
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
-        if active.permissions.sandbox.toggle()
-            && let Some(pending) = active.permissions.pending.take()
-        {
+        let full_access = !active.permissions.sandbox.full_access();
+        let mode = if full_access {
+            PermissionMode::FullAccess
+        } else {
+            PermissionMode::WorkspaceWrite
+        };
+        active.permissions.mode = mode;
+        active
+            .permissions
+            .sandbox
+            .set_full_access(mode == PermissionMode::FullAccess);
+        let had_pending = active.permissions.pending.is_some();
+        if full_access && let Some(pending) = active.permissions.pending.take() {
             let _ = pending.reply.send(UiReply {
                 decision: UiDecision::AllowOnce,
                 reason: None,
             });
         }
-        self.changed();
+        // A pending TUI prompt proves the tool-call group is already persisted,
+        // so appending the notice here cannot split assistant calls from results.
+        if !active.busy || had_pending {
+            active.sync_runtime_context();
+        }
+        drop(data);
+        self.settings_changed();
         Ok(())
     }
 
-    async fn set_full_access(&self) -> Result<()> {
+    pub(super) async fn set_permission_mode(&self, mode: PermissionMode) -> Result<()> {
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
-        active.permissions.sandbox.set_full_access(true);
-        self.changed();
+        active.permissions.mode = mode;
+        active
+            .permissions
+            .sandbox
+            .set_full_access(mode == PermissionMode::FullAccess);
+        let had_pending = active.permissions.pending.is_some();
+        if let Some(pending) = active.permissions.pending.take() {
+            // Full access supersedes an outstanding TUI ask: the operation was
+            // waiting for permission to leave the sandbox, which the new mode
+            // already grants. Approve it once instead of leaving a stale dialog.
+            // Read-only is the opposite: the pending non-read operation is now
+            // forbidden, so deny it rather than letting an old prompt approve it.
+            match mode {
+                PermissionMode::FullAccess => {
+                    let _ = pending.reply.send(UiReply {
+                        decision: UiDecision::AllowOnce,
+                        reason: None,
+                    });
+                }
+                PermissionMode::ReadOnly => {
+                    let _ = pending.reply.send(UiReply {
+                        decision: UiDecision::Deny,
+                        reason: Some("Permission mode changed to read_only".into()),
+                    });
+                }
+                PermissionMode::WorkspaceWrite => {
+                    active.permissions.pending = Some(pending);
+                }
+            }
+        }
+        // Outside a tool-call group, insert immediately. During model streaming
+        // the next tool authorization, model call, or generation completion
+        // persists the notice at a protocol-safe boundary.
+        if !active.busy || had_pending {
+            active.sync_runtime_context();
+        }
+        drop(data);
+        self.settings_changed();
         Ok(())
     }
 }
@@ -300,7 +452,7 @@ fn permission_kind(tool: &str) -> PermissionKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::test_support::configured_home;
+    use crate::core::{session::Message, test_support::configured_home};
     use serde_json::json;
     use std::{path::PathBuf, time::Duration};
     use tokio_util::sync::CancellationToken;
@@ -370,6 +522,241 @@ mod tests {
         let error = approval.await.unwrap_err();
         assert!(error.to_string().contains("timed out"), "{error:#}");
         assert!(service.state().await.unwrap().permission_request.is_none());
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_mode_controls_read_only_full_access_and_read_gating() {
+        let (root, service) = fixture().await;
+        let cancel = CancellationToken::new();
+        let inside = root.path().join("note.txt");
+        let write_args = json!({"path": inside, "content": "hi"});
+        let read_args = json!({"path": inside});
+
+        service
+            .set_permission_mode(PermissionMode::ReadOnly)
+            .await
+            .unwrap();
+        assert!(
+            service
+                .authorize_tool("c1", "write", &write_args, Some(&inside), None, &cancel)
+                .await
+                .is_err()
+        );
+        assert!(
+            !service
+                .authorize_tool("c2", "read", &read_args, Some(&inside), None, &cancel)
+                .await
+                .unwrap()
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        service.set_permission_gate(tx);
+        service.set_gate_reads(true);
+        let gate_read = tokio::spawn({
+            let service = service.clone();
+            let cancel = cancel.clone();
+            let inside = inside.clone();
+            async move {
+                service
+                    .authorize_tool("c3", "read", &read_args, Some(&inside), None, &cancel)
+                    .await
+            }
+        });
+        let prompt = rx.recv().await.unwrap();
+        assert_eq!(prompt.request.kind, PermissionKind::Read);
+        prompt
+            .respond
+            .send(PermissionDecision::AllowSession)
+            .unwrap();
+        // AllowSession during read_only must never lift the write fence or grant elevation.
+        assert!(!gate_read.await.unwrap().unwrap());
+        assert!(!service.state().await.unwrap().full_access);
+
+        service
+            .set_permission_mode(PermissionMode::FullAccess)
+            .await
+            .unwrap();
+        assert!(service.state().await.unwrap().full_access);
+        assert!(
+            !service
+                .authorize_tool("c4", "write", &write_args, Some(&inside), None, &cancel)
+                .await
+                .unwrap()
+        );
+        // Must consume no permission request when full_access is active.
+        assert!(rx.try_recv().is_err());
+
+        service
+            .set_permission_mode(PermissionMode::WorkspaceWrite)
+            .await
+            .unwrap();
+        assert!(!service.state().await.unwrap().full_access);
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_notices_track_the_initial_mode_and_later_changes() {
+        let (_root, service) = fixture().await;
+        let notices = {
+            let data = service.shared.data.lock().await;
+            data.as_ref().unwrap().session.runtime_context.clone()
+        };
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].at, 0);
+        assert_eq!(notices[0].source, RuntimeContextSource::PermissionMode);
+        assert_eq!(notices[0].value, "workspace_write");
+        assert!(
+            notices[0]
+                .text
+                .contains("Active permission mode: `workspace_write`")
+        );
+
+        // Before the first user message, a change updates the initial notice.
+        service
+            .set_permission_mode(PermissionMode::ReadOnly)
+            .await
+            .unwrap();
+        let notices = {
+            let data = service.shared.data.lock().await;
+            data.as_ref().unwrap().session.runtime_context.clone()
+        };
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].value, "read_only");
+
+        {
+            let mut data = service.shared.data.lock().await;
+            data.as_mut()
+                .unwrap()
+                .session
+                .messages
+                .push(Message::user("hello".into()));
+        }
+        service
+            .set_permission_mode(PermissionMode::FullAccess)
+            .await
+            .unwrap();
+        let notices = {
+            let data = service.shared.data.lock().await;
+            data.as_ref().unwrap().session.runtime_context.clone()
+        };
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[1].at, 1);
+        assert_eq!(notices[1].value, "full_access");
+        assert!(
+            notices[1]
+                .text
+                .contains("changed from `read_only` to `full_access`")
+        );
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_records_a_mode_change_observed_during_generation() {
+        let (_root, service) = fixture().await;
+        {
+            let mut data = service.shared.data.lock().await;
+            let active = data.as_mut().unwrap();
+            active.session.messages.push(Message::user("hello".into()));
+            active.busy = true;
+        }
+        service
+            .set_permission_mode(PermissionMode::ReadOnly)
+            .await
+            .unwrap();
+        {
+            let data = service.shared.data.lock().await;
+            let active = data.as_ref().unwrap();
+            assert_eq!(active.session.runtime_context.len(), 1);
+            assert_eq!(
+                active
+                    .session
+                    .last_runtime_context_value(RuntimeContextSource::PermissionMode),
+                Some("workspace_write")
+            );
+        }
+        let cancel = CancellationToken::new();
+        assert!(
+            !service
+                .authorize_tool(
+                    "c1",
+                    "read",
+                    &json!({"path":"note.txt"}),
+                    None,
+                    None,
+                    &cancel,
+                )
+                .await
+                .unwrap()
+        );
+        {
+            let mut data = service.shared.data.lock().await;
+            let active = data.as_mut().unwrap();
+            assert_eq!(active.session.runtime_context.len(), 2);
+            let notice = active.session.runtime_context.last().unwrap();
+            assert_eq!(notice.at, active.session.messages.len());
+            assert_eq!(notice.value, "read_only");
+            assert!(
+                notice
+                    .text
+                    .contains("changed from `workspace_write` to `read_only`")
+            );
+            active.busy = false;
+        }
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_access_releases_a_pending_tui_request_and_read_only_denies_it() {
+        let (_root, service) = fixture().await;
+        let target = outside_target();
+        let args = json!({"path":target});
+        let cancel = CancellationToken::new();
+        let mut approval =
+            Box::pin(service.authorize_tool("call", "write", &args, Some(&target), None, &cancel));
+        assert!(futures_util::poll!(approval.as_mut()).is_pending());
+        assert!(service.state().await.unwrap().permission_request.is_some());
+        service
+            .set_permission_mode(PermissionMode::FullAccess)
+            .await
+            .unwrap();
+        assert!(approval.await.unwrap());
+        assert!(service.state().await.unwrap().full_access);
+        {
+            let data = service.shared.data.lock().await;
+            assert_eq!(
+                data.as_ref()
+                    .unwrap()
+                    .session
+                    .last_runtime_context_value(RuntimeContextSource::PermissionMode),
+                Some("full_access")
+            );
+        }
+
+        service
+            .set_permission_mode(PermissionMode::WorkspaceWrite)
+            .await
+            .unwrap();
+        let mut approval =
+            Box::pin(service.authorize_tool("call", "write", &args, Some(&target), None, &cancel));
+        assert!(futures_util::poll!(approval.as_mut()).is_pending());
+        service
+            .set_permission_mode(PermissionMode::ReadOnly)
+            .await
+            .unwrap();
+        let error = approval.await.unwrap_err();
+        assert!(error.to_string().contains("read_only"), "{error:#}");
+        assert!(!service.state().await.unwrap().full_access);
+        {
+            let data = service.shared.data.lock().await;
+            assert_eq!(
+                data.as_ref()
+                    .unwrap()
+                    .session
+                    .last_runtime_context_value(RuntimeContextSource::PermissionMode),
+                Some("read_only")
+            );
+        }
         service.close().await.unwrap();
     }
 }

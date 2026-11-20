@@ -11,7 +11,17 @@ async fn shell_tasks_survive_turns_and_can_be_stopped_by_clients() {
     let app = axum::Router::new().route("/chat/completions", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
         async move {
             let last = body["messages"].as_array().unwrap().last().unwrap();
-            let prompt = last["content"].as_str().unwrap_or_default();
+            let prompt = last["content"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    last["content"]
+                        .as_array()
+                        .and_then(|parts| parts.last())
+                        .and_then(|part| part["text"].as_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
             let call = if last["role"] == "user" && prompt == "shell" {
                 Some((SHELL_TOOL, json!({"command":SHELL_BG_READY,"background":true})))
             } else { None };

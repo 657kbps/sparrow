@@ -1,4 +1,4 @@
-//! Version 3 disk codec. Runtime fields are projections, not additional records.
+//! Versioned disk codec. Runtime fields are projections, not additional records.
 //! Native JSON is encoded reversibly; Rig still owns all provider replay rules.
 use super::{ContextUsage, Message, Session, SessionRecord, ToolCall};
 use crate::core::{
@@ -684,6 +684,7 @@ impl<M, C> SessionRecord<M, C> {
             worktree_identity: self.worktree_identity,
             git_branch: self.git_branch,
             workspace_changes: self.workspace_changes,
+            runtime_context: self.runtime_context,
             worktree_attempt: self.worktree_attempt,
             restored_input: self.restored_input,
             provider: self.provider,

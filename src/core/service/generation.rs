@@ -88,6 +88,7 @@ impl Service {
             match run.next_step()? {
                 AgentRunStep::Done(_) => return Ok(()),
                 AgentRunStep::CallModel { turn, .. } => {
+                    self.sync_runtime_context().await?;
                     {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;
@@ -101,6 +102,8 @@ impl Service {
                     }
                     self.compact(&selection, &provider, &config, cancel, false)
                         .await?;
+                    // Compaction can move first_kept past the last notice.
+                    self.sync_runtime_context().await?;
                     let (body, at) = {
                         let mut data = self.shared.data.lock().await;
                         let active = data.as_mut().context("Agent unavailable")?;

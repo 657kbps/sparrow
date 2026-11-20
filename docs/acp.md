@@ -106,53 +106,53 @@ return `-32602` without starting a partial turn.
 Sparrow does not use client filesystem or terminal delegation capabilities. Tools
 run locally under Sparrow's own policy.
 
-## Tool permissions
+## Tool permissions and `permission_mode`
 
 Read-only tools are `read`, `wait_background`, `view_background`,
 `web_search`, and `web_fetch`. Before executing `write`, `edit`, `bash`, or an
-unknown/MCP tool, Sparrow sends a standard `session/request_permission` request
-with:
+unknown/MCP tool in `workspace_write` mode, Sparrow sends a standard
+`session/request_permission` request with:
 
 - `toolCall.toolCallId`: the same ID used by the preceding `tool_call` update;
 - `toolCall.kind`: the corresponding `read`, `search`, `edit`, `execute`, or
-  `other` kind; `write` and `edit` include absolute `locations`;
+  `other` kind; `read`, `write`, and `edit` include absolute `locations`;
 - `rawInput`: the tool arguments; when an explicit sandbox escalation is
   requested, `toolCall.title` includes the justification;
 - `options`: `allow_once`, `allow_session`, and `deny`, mapped to AllowOnce,
   AllowAlways, and RejectOnce.
 
-`allow_once` permits only the current tool call. `allow_session` enables Full
-Access for the session, so later tools do not ask. `deny` prevents the tool from
-executing and returns an error as the tool result; the turn continues.
+`allow_once` permits only the current tool call. `allow_session` switches the
+session to `full_access` (`permission_mode = "full_access"`, `full_access = true`),
+so later tools do not ask. `deny` prevents the tool from executing and returns
+an error as the tool result; the turn continues.
 
-Permission requests govern whether a tool call may execute; they are not a
-filesystem read ACL. Read-only tools never request permission. The
-workspace-write sandbox limits writes only; shell commands, network access, and
-MCP servers are outside the read boundary. A client can deny a mutating call, but
-cannot enforce a read-only filesystem through ACP. T3's `Full access` mode
-auto-approves requests; it does not itself disable Sparrow's shell write sandbox.
-Sparrow's own Full Access is enabled by selecting the session-wide allow option
-or pressing `Ctrl+Y` / using `/full-access`. See [Write sandbox and approvals](sandbox.md).
+Sessions expose a standard `permission_mode` selector (`category: "mode"`):
 
-T3 Code's Claude Code and Codex providers use their own native adapters and do
-not go through this ACP path. This ACP path applies to T3's ACP provider, such
-as Sparrow. For Claude Code and Codex, T3 passes provider-specific permission
-modes and sandbox policies; for Sparrow it can only answer the standard
-permission requests described here. T3's thread approval modes map onto these
-requests without a Sparrow-specific session mode:
+| `permission_mode` | Write sandbox | Non-read tools (`write`, `edit`, `bash`, `mcp`, `stop_background`) | Read/search tools |
+| --- | --- | --- | --- |
+| `read_only` | Active | Blocked without prompting | Run locally, or request ACP permission when `gateReads` is opted in |
+| `workspace_write` (default) | Active | Request ACP permission (`allow_once` retains shell write sandbox) | Run locally, or request ACP permission when `gateReads` is opted in |
+| `full_access` | Disabled (`full_access = true`) | Execute directly without prompting | Execute directly |
 
-| T3 mode | Behavior for `session/request_permission` |
-| --- | --- |
-| Supervised | Ask for every non-read-only tool; the user chooses once, session, or deny. |
-| Auto-accept edits | Allow `edit` automatically; still ask for `execute` and `other`. |
-| Auto | Allow every request automatically. |
-| Full access | Allow every request automatically. |
+If `initialize` passes
+`clientCapabilities._meta.sparrow.permissions.gateReads: true`, Sparrow also
+routes `Read` and `Search` calls through `session/request_permission` when
+`permission_mode` is `read_only` or `workspace_write`, letting ACP clients
+enforce readable path roots and network-access policies. Generic ACP clients
+without `gateReads` retain prompt-free local reads and searches.
 
-## Model and thinking selectors
+The model-facing system prompt describes all three modes but never names the
+active one. The active mode is injected as a bounded runtime permission notice
+before the first user message and appended whenever the mode changes, including
+at a tool-call boundary during generation. A mode change therefore takes effect
+for the next tool authorization immediately, without rewriting the system
+prompt or earlier conversation content.
+
+## Model, thinking, and permission selectors
 
 `session/new`, `session/load`, and `session/resume` return standard
-`configOptions`; clients do not need Sparrow-specific metadata to discover model
-or thinking choices.
+`configOptions`; clients do not need Sparrow-specific metadata to discover model,
+thinking, or permission choices.
 
 - `id: "model"`, `category: "model"`: the current model and model list. Values
   use `provider/model`; `%` and `/` in a provider name are encoded as `%25` and
@@ -162,6 +162,10 @@ or thinking choices.
   levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The
   model's `thinkingLevelMap` supplies display labels; a map value of `null`
   removes that level. Non-reasoning models expose only `off`.
+- `id: "permission_mode"`, `category: "mode"`: `read_only`, `workspace_write`,
+  or `full_access`. Switching `permission_mode` via `session/set_config_option`
+  synchronizes `sandbox.full_access` (`false` when switching away from
+  `full_access`).
 
 Model choices follow the same candidate rules as TUI model cycling. They follow
 the order and scope of `enabledModels`, fall back to the full catalog when no

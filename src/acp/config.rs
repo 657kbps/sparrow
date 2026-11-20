@@ -1,6 +1,6 @@
 //! Standard ACP selectors, independent from Sparrow's state metadata.
 use super::*;
-use crate::core::{InvalidSetting, SessionSettings};
+use crate::core::{InvalidSetting, PermissionMode, SessionSettings};
 
 #[derive(Default)]
 pub(super) struct ConfigUpdates {
@@ -46,6 +46,21 @@ fn options(settings: SessionSettings) -> Vec<SessionConfigOption> {
                 .collect::<Vec<_>>(),
         )
         .category(SessionConfigOptionCategory::ThoughtLevel),
+        SessionConfigOption::select(
+            "permission_mode",
+            "Permission mode",
+            settings.permission_mode.as_str(),
+            vec![
+                SessionConfigSelectOption::new("read_only", "Read-only")
+                    .description("Allow read and search tools only"),
+                SessionConfigSelectOption::new("workspace_write", "Workspace write").description(
+                    "Confine writes and shell commands to the workspace and private temp",
+                ),
+                SessionConfigSelectOption::new("full_access", "Full access")
+                    .description("Disable the write sandbox and skip permission prompts"),
+            ],
+        )
+        .category(SessionConfigOptionCategory::Mode),
     ]
 }
 async fn publish(
@@ -121,6 +136,10 @@ impl Server {
         let operation = match request.config_id.to_string().as_str() {
             "model" => Operation::SetModel(value.to_string()),
             "thought_level" => Operation::SetThinking(value.to_string()),
+            "permission_mode" => Operation::SetPermissionMode(
+                PermissionMode::parse(&value.to_string())
+                    .ok_or_else(|| invalid("Unknown permission mode"))?,
+            ),
             _ => return Err(invalid("Unknown configuration option ID")),
         };
         session.service.execute(operation).await.map_err(|error| {

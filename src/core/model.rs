@@ -36,6 +36,8 @@ fn system_prompt(session: &Session, at: usize) -> String {
     );
     prompt.push_str("\n\n");
     prompt.push_str(environment::prompt());
+    prompt.push_str("\n\n");
+    prompt.push_str(super::permissions::modes_prompt());
     let catalog = session.mcp_catalog_at(at);
     if !catalog.is_empty() {
         let directory = serde_json::to_string(catalog).expect("Serializable MCP prompt directory");
@@ -210,6 +212,9 @@ fn projection_for(
             input.push(Input::instructions(format!(
                 "{}\n\nHistorical workspace transition before the following message: {} -> {}, baseline commit {}. This is recorded context, not an instruction to switch directories. Earlier workspace observations do not describe the new directory.", system_prompt(session, index), change.from, change.to, change.baseline
             )));
+        }
+        for notice in session.runtime_context_at(index) {
+            input.push(Input::user(notice.text.clone()));
         }
         if let Some(message) = session.messages.get(index) {
             let mut projected = Input::from_message(message);

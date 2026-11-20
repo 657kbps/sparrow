@@ -63,22 +63,30 @@ fn transcript_entry(input: Input) -> Option<String> {
     match input {
         Input::Instructions { text, .. } if text.starts_with("[Recorded workspace") => Some(text),
         Input::Instructions { .. } => None, // Policy is not transcript data.
-        Input::User(parts) => Some(format!(
-            "[User]\n{}",
-            parts
+        Input::User(parts) => {
+            let text = parts
                 .into_iter()
                 .map(|part| match part {
                     Content::Text(text) => text,
-                    Content::Image(_) =>
-                        "[Image omitted from text summary; original remains in session]".into(),
-                    Content::Audio(_) =>
-                        "[Audio omitted from text summary; original remains in session]".into(),
-                    Content::Document(_) =>
-                        "[Document omitted from text summary; original remains in session]".into(),
+                    Content::Image(_) => {
+                        "[Image omitted from text summary; original remains in session]".into()
+                    }
+                    Content::Audio(_) => {
+                        "[Audio omitted from text summary; original remains in session]".into()
+                    }
+                    Content::Document(_) => {
+                        "[Document omitted from text summary; original remains in session]".into()
+                    }
                 })
                 .collect::<Vec<_>>()
-                .join("\n")
-        )),
+                .join("\n");
+            let label = if text.starts_with(super::super::RUNTIME_CONTEXT_PREFIX) {
+                "[Runtime notice]"
+            } else {
+                "[User]"
+            };
+            Some(format!("{label}\n{text}"))
+        }
         Input::Assistant { text, calls, .. } => {
             // Do not serialize historical reasoning, signatures or ciphertext.
             if text.is_empty() && calls.is_empty() {

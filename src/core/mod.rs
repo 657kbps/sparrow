@@ -36,9 +36,13 @@ mod title;
 pub(crate) mod tools;
 mod web;
 mod worktree;
+pub(crate) use context::{
+    RUNTIME_CONTEXT_PREFIX, RuntimeContextNotice, RuntimeContextSource, RuntimeContextUpdate,
+    runtime_notice,
+};
 pub(crate) use operation::{Operation, Prompt};
 pub(crate) use permissions::{
-    PermissionDecision, PermissionKind, PermissionPrompt, PermissionRequest,
+    PermissionDecision, PermissionKind, PermissionMode, PermissionPrompt, PermissionRequest,
 };
 pub(crate) use service::{Response, Service};
 pub(crate) use settings::{InvalidSetting, SessionSettings};

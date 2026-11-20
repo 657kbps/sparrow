@@ -39,9 +39,6 @@ impl Sandbox {
     pub(crate) fn set_full_access(&self, enabled: bool) {
         self.full_access.store(enabled, Ordering::Release);
     }
-    pub(crate) fn toggle(&self) -> bool {
-        !self.full_access.fetch_xor(true, Ordering::AcqRel)
-    }
     pub(crate) fn allows_write(&self, target: &Path) -> Result<bool> {
         let target = super::paths::canonical(target)?;
         for root in [&self.workspace, &std::env::temp_dir()] {

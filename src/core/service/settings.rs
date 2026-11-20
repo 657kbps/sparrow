@@ -87,6 +87,7 @@ impl Service {
             thinking_levels,
             thinking_labels,
             current_thinking: active.selection.thinking.clone(),
+            permission_mode: active.permissions.mode,
         })
     }
     pub(super) async fn set_model(&self, id: &str) -> Result<()> {

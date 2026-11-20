@@ -54,6 +54,7 @@ pub enum Operation {
     },
     SetModel(String),
     SetThinking(String),
+    SetPermissionMode(super::PermissionMode),
     SetMcpEnabled {
         server: String,
         enabled: bool,

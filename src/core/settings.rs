@@ -14,6 +14,7 @@ pub struct SessionSettings {
     pub thinking_levels: Vec<String>,
     pub thinking_labels: std::collections::BTreeMap<String, String>,
     pub current_thinking: String,
+    pub(crate) permission_mode: super::PermissionMode,
 }
 
 /// Invalid selector input, distinct from persistence/lifecycle failures.

@@ -605,3 +605,273 @@ async fn closing_active_session_completes_cancelled_turn_and_rejects_future_prom
     assert_eq!(core.response(rejected).await["error"]["code"], -32602);
     core.stop().await;
 }
+
+#[tokio::test]
+async fn permission_mode_controls_read_only_and_full_access_sandbox() {
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("outside-mode.txt");
+    let fixture = Fixture::write_file(&target, "written outside").await;
+    let project = fixture.home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let mut core = Core::spawn(fixture.home.path());
+    let initialized = core
+        .call(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+        )
+        .await;
+    assert_eq!(
+        initialized["agentCapabilities"]["_meta"]["sparrow/permissions"]["modes"],
+        json!(["read_only", "workspace_write", "full_access"])
+    );
+
+    let session = core
+        .call("session/new", json!({"cwd": project, "mcpServers": []}))
+        .await;
+    let id = session["sessionId"].as_str().unwrap().to_owned();
+    let mode_option = session["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["id"] == "permission_mode")
+        .expect("permission_mode selector must be advertised");
+    assert_eq!(mode_option["currentValue"], "workspace_write");
+
+    let ro = core
+        .call(
+            "session/set_config_option",
+            json!({"sessionId": id, "configId": "permission_mode", "value": "read_only"}),
+        )
+        .await;
+    assert_eq!(
+        ro["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["id"] == "permission_mode")
+            .unwrap()["currentValue"],
+        "read_only"
+    );
+
+    let denied_turn = core
+        .request("session/prompt", prompt(&id, "blocked write"))
+        .await;
+    fixture.wait_requests(2).await;
+    fixture.release.notify_one();
+    assert_eq!(
+        core.response(denied_turn).await["result"]["stopReason"],
+        "end_turn"
+    );
+    assert!(
+        !target.exists(),
+        "read_only must block writes without prompting"
+    );
+    assert!(
+        core.events
+            .iter()
+            .all(|event| event["method"] != "session/request_permission")
+    );
+
+    core.call(
+        "session/set_config_option",
+        json!({"sessionId": id, "configId": "permission_mode", "value": "full_access"}),
+    )
+    .await;
+    fixture.count.store(0, Ordering::SeqCst);
+    let full_turn = core
+        .request("session/prompt", prompt(&id, "full access outside write"))
+        .await;
+    fixture.wait_requests(2).await;
+    fixture.release.notify_one();
+    assert_eq!(
+        core.response(full_turn).await["result"]["stopReason"],
+        "end_turn"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "written outside");
+    assert!(
+        core.events
+            .iter()
+            .all(|event| event["method"] != "session/request_permission"),
+        "full_access must execute without requesting permission"
+    );
+
+    // Switching back out of full_access re-enables the sandbox and ACP prompts.
+    core.call(
+        "session/set_config_option",
+        json!({"sessionId": id, "configId": "permission_mode", "value": "workspace_write"}),
+    )
+    .await;
+    std::fs::remove_file(&target).unwrap();
+    fixture.count.store(0, Ordering::SeqCst);
+    let prompt_turn = core
+        .request("session/prompt", prompt(&id, "ask again"))
+        .await;
+    let request = core.wait_for_permission().await;
+    let request_id = request["id"].clone();
+    core.send(json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {"outcome": {"outcome": "selected", "optionId": "deny"}}
+    }))
+    .await;
+    fixture.wait_requests(2).await;
+    fixture.release.notify_one();
+    assert_eq!(
+        core.response(prompt_turn).await["result"]["stopReason"],
+        "end_turn"
+    );
+    assert!(!target.exists());
+    core.stop().await;
+}
+
+#[tokio::test]
+async fn gate_reads_client_capability_routes_reads_through_acp_permissions() {
+    let fixture = Fixture::skill("secret.txt").await;
+    let secret = fixture.home.path().join("secret.txt");
+    std::fs::write(&secret, "top-secret-content").unwrap();
+
+    let mut core = Core::spawn(fixture.home.path());
+    core.call(
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "_meta": {
+                    "sparrow": {
+                        "permissions": {
+                            "gateReads": true
+                        }
+                    }
+                }
+            },
+            "clientInfo": {"name": "test", "version": "1"}
+        }),
+    )
+    .await;
+    let id = core.new_session(fixture.home.path()).await;
+    let turn = core
+        .request("session/prompt", prompt(&id, "try reading secret"))
+        .await;
+    let permission = core.wait_for_permission().await;
+    assert_eq!(permission["params"]["toolCall"]["kind"], "read");
+    assert!(
+        permission["params"]["toolCall"]["locations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|location| location["path"] == secret.to_string_lossy().as_ref())
+    );
+    let request_id = permission["id"].clone();
+    core.send(json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {"outcome": {"outcome": "selected", "optionId": "deny"}}
+    }))
+    .await;
+    fixture.wait_requests(2).await;
+    fixture.release.notify_one();
+    assert_eq!(
+        core.response(turn).await["result"]["stopReason"],
+        "end_turn"
+    );
+    assert!(
+        core.events.iter().all(|event| {
+            !event["params"]["update"]["rawOutput"]
+                .as_str()
+                .is_some_and(|output| output.contains("top-secret-content"))
+        }),
+        "denied gated read must not leak file contents: {:?}",
+        core.events
+    );
+    core.stop().await;
+}
+
+#[tokio::test]
+async fn permission_mode_can_change_during_generation_and_reaches_the_next_request() {
+    let fixture = Fixture::new(true).await;
+    let project = fixture.home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut core = Core::start(fixture.home.path()).await;
+    let id = core.new_session(&project).await;
+
+    let turn = core
+        .request("session/prompt", prompt(&id, "run and wait"))
+        .await;
+    fixture.wait_requests(1).await;
+    core.approve_next_permission().await;
+    // The tool result has been recorded and the follow-up model call is gated.
+    fixture.wait_requests(2).await;
+    let changed = core
+        .call(
+            "session/set_config_option",
+            json!({"sessionId": id, "configId": "permission_mode", "value": "read_only"}),
+        )
+        .await;
+    assert_eq!(
+        changed["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["id"] == "permission_mode")
+            .unwrap()["currentValue"],
+        "read_only"
+    );
+    fixture.release.notify_one();
+    assert_eq!(
+        core.response(turn).await["result"]["stopReason"],
+        "end_turn"
+    );
+
+    let next = core
+        .request("session/prompt", prompt(&id, "next turn"))
+        .await;
+    fixture.wait_requests(3).await;
+    fixture.release.notify_one();
+    assert_eq!(
+        core.response(next).await["result"]["stopReason"],
+        "end_turn"
+    );
+
+    let (text, first_user, next_first_user, next_user) = {
+        let bodies = fixture.bodies.lock().unwrap();
+        let first = bodies.first().expect("first request must reach the model");
+        let next = bodies.last().expect("next request must reach the model");
+        let users = |body: &Value| {
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .map(|message| message["content"].clone())
+                .collect::<Vec<_>>()
+        };
+        let next_users = users(next);
+        (
+            serde_json::to_string(next).unwrap(),
+            users(first).into_iter().next().unwrap(),
+            next_users.first().unwrap().clone(),
+            next_users.into_iter().last().unwrap(),
+        )
+    };
+    assert!(
+        text.contains("Permission mode changed from `workspace_write` to `read_only`"),
+        "mode change must be injected into the next request: {text}"
+    );
+    assert_eq!(
+        first_user, next_first_user,
+        "the original user content must not be rewritten"
+    );
+    assert!(
+        first_user.to_string().contains("run and wait"),
+        "the first request must carry the original user content: {first_user}"
+    );
+    assert!(
+        next_user
+            .to_string()
+            .contains("Permission mode changed from `workspace_write` to `read_only`")
+            && next_user.to_string().contains("next turn"),
+        "the change notice must be appended before the next user content part: {next_user}"
+    );
+    core.stop().await;
+}

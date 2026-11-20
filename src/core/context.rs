@@ -3,6 +3,12 @@ use super::{mcp::PromptServer, registry::Declaration, session::Session, tools};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod runtime;
+pub(crate) use runtime::{
+    RUNTIME_CONTEXT_PREFIX, RuntimeContextNotice, RuntimeContextSource, RuntimeContextUpdate,
+    runtime_notice,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workspace {

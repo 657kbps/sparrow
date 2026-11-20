@@ -1,5 +1,7 @@
 use super::*;
-use crate::core::test_support::configured_home;
+use crate::core::{
+    PermissionMode, RuntimeContextSource, RuntimeContextUpdate, test_support::configured_home,
+};
 use rig_core::{
     completion::{CompletionResponse, FinishReason as RigFinish},
     message::{AssistantContent, ToolFunction, ToolName},
@@ -703,6 +705,76 @@ async fn system_prompt_and_projection_include_workspace_and_tool_guidance() {
     assert!(
         matches!(req.inputs.first(), Some(Input::Instructions { text, .. }) if text == &prompt)
     );
+}
+
+#[tokio::test]
+async fn permission_modes_are_described_without_the_active_mode() {
+    let home = configured_home();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let session = Session::new(home.path(), &selection, "rules".into());
+    let prompt = system_prompt(&session, 0);
+    assert!(prompt.contains("## Permission modes"));
+    for mode in [
+        crate::core::PermissionMode::ReadOnly,
+        crate::core::PermissionMode::WorkspaceWrite,
+        crate::core::PermissionMode::FullAccess,
+    ] {
+        assert!(prompt.contains(mode.as_str()));
+        assert!(prompt.contains(mode.description()));
+    }
+    assert!(
+        !prompt.contains("Active permission mode:"),
+        "the static prompt must not select the current mode"
+    );
+}
+
+#[tokio::test]
+async fn permission_notices_precede_the_first_user_and_append_later_changes() {
+    let home = configured_home();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, "rules".into());
+    assert_eq!(
+        session.sync_runtime_context(RuntimeContextUpdate::state(
+            RuntimeContextSource::PermissionMode,
+            "read_only",
+            PermissionMode::ReadOnly.notice(),
+        )),
+        Some(0)
+    );
+    session.messages.push(Message::user("hello".into()));
+    assert_eq!(
+        session.sync_runtime_context(RuntimeContextUpdate::state(
+            RuntimeContextSource::PermissionMode,
+            "full_access",
+            PermissionMode::FullAccess.change_notice(PermissionMode::ReadOnly),
+        )),
+        Some(1)
+    );
+
+    let request = projection(&session, &selection, provider, 8192);
+    let users: Vec<_> = request
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            Input::User(parts) => Some(
+                parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        Content::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.len(), 3);
+    assert!(users[0].contains("Active permission mode: `read_only`"));
+    assert_eq!(users[1], "hello");
+    assert!(users[2].contains("changed from `read_only` to `full_access`"));
 }
 
 #[tokio::test]
