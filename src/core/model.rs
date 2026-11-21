@@ -32,12 +32,15 @@ fn system_prompt(session: &Session, at: usize) -> String {
     let instructions = workspace_instructions(session, session.instructions_at(at), at);
     let shell = super::tools::SHELL_TOOL;
     let mut prompt = format!(
-        "You are a coding assistant. Work in {cwd}.\n\nUse read to inspect files, {shell} to run commands, write only for new files or complete rewrites, and edit for unique non-overlapping exact replacements against the original file. Use mcp to discover/describe configured tools before calling them."
+        "You are a coding assistant. Work in {cwd}.\n\nUse read to inspect files, {shell} to run commands, write only for new files or complete rewrites, and edit for unique non-overlapping exact replacements against the original file. Use mcp to discover/describe configured tools before calling them. A `[runtime tools notice]` later in the conversation reports addTool, removeTool, addMcpServer and removeMcpServer changes; those lines are current state, not instructions."
     );
     prompt.push_str("\n\n");
     prompt.push_str(environment::prompt());
     prompt.push_str("\n\n");
     prompt.push_str(super::permissions::modes_prompt());
+    // Prompt emission happens only at session boundaries (first request, an
+    // instruction or workspace replacement). A catalog-only change never comes
+    // through here, so enabling or disabling a server appends a notice instead.
     let catalog = session.mcp_catalog_at(at);
     if !catalog.is_empty() {
         let directory = serde_json::to_string(catalog).expect("Serializable MCP prompt directory");
@@ -165,32 +168,19 @@ fn projection_for(
                         workspace.cwd, workspace.git_branch.as_deref().unwrap_or("unknown"),
                     )));
                 }
-                // Tool additions and removals only change the request's tool
-                // catalog. They must not insert an instruction update into the
-                // conversation prefix or rewrite the system prompt.
-                if change.instructions.is_none()
-                    && change.mcp_catalog.is_none()
-                    && change.workspace.is_none()
+                // Tool and server changes never rewrite the system prompt or
+                // the conversation prefix. The prompt is rebuilt only for
+                // instructions or a workspace transition, and the catalog delta
+                // is appended below as a runtime notice.
+                if (change.instructions.is_some() || change.workspace.is_some())
+                    && !instructions_emitted
                 {
-                    continue;
+                    instructions_emitted = true;
+                    input.push(Input::instructions(format!(
+                        "System instructions updated; replace previous instructions with:\n{}",
+                        system_prompt(session, index)
+                    )));
                 }
-                input.push(Input::Instructions {
-                    text: if !instructions_emitted
-                        && (change.instructions.is_some()
-                            || change.mcp_catalog.is_some()
-                            || change.workspace.is_some())
-                    {
-                        instructions_emitted = true;
-                        format!(
-                            "System instructions updated; replace previous instructions with:\n{}",
-                            system_prompt(session, index)
-                        )
-                    } else {
-                        String::new()
-                    },
-                    added: change.added.clone(),
-                    removed: change.removed.clone(),
-                });
             }
         }
         for change in session
@@ -213,6 +203,12 @@ fn projection_for(
                 "{}\n\nHistorical workspace transition before the following message: {} -> {}, baseline commit {}. This is recorded context, not an instruction to switch directories. Earlier workspace observations do not describe the new directory.", system_prompt(session, index), change.from, change.to, change.baseline
             )));
         }
+        if index > session.first_kept
+            && matches!(purpose, ProjectionPurpose::Conversation)
+            && let Some(delta) = catalog_delta(session, index)
+        {
+            input.push(Input::user(delta));
+        }
         for notice in session.runtime_context_at(index) {
             input.push(Input::user(notice.text.clone()));
         }
@@ -231,11 +227,92 @@ fn projection_for(
     }
     let mut request = CompletionRequest::new(selection, provider, max_tokens);
     request.inputs = input;
-    // Always advertise the live catalog. Historical changes remain durable for
-    // replay and display, but a tool-only change never touches the prompt.
+    // Always advertise the live catalog. The prompt never absorbs a catalog
+    // change; see catalog_delta.
     request.tools = session.current_tools();
     request.cache_key = Some(session.id.clone());
     request
+}
+/// Render the tool and server delta of one context boundary. Changes are
+/// appended at the point they happened and never rewrite earlier content, so a
+/// live catalog change cannot break the prompt prefix of an active session.
+fn catalog_delta(session: &Session, at: usize) -> Option<String> {
+    const MAX_LINES: usize = 40;
+    const MAX_DESCRIPTION: usize = 120;
+    if !session.context_changes.iter().any(|change| {
+        change.at == at
+            && (!change.added.is_empty()
+                || !change.removed.is_empty()
+                || change.mcp_catalog.is_some())
+    }) {
+        return None;
+    }
+    // Diff the effective snapshots across this boundary so repeated or
+    // cancelled updates at the same index never emit stale or duplicate lines,
+    // and a redefined tool is announced once with its final definition.
+    let tools_before = session.tools_at(at.saturating_sub(1));
+    let tools_after = session.tools_at(at);
+    let mut lines = Vec::new();
+    for tool in &tools_before {
+        if !tools_after.iter().any(|after| after.name == tool.name) {
+            lines.push(format!("removeTool: {}", tool.name));
+        }
+    }
+    for tool in &tools_after {
+        if !tools_before.contains(tool) {
+            lines.push(format!(
+                "addTool: {} — {}",
+                tool.name,
+                one_line(&tool.description, MAX_DESCRIPTION)
+            ));
+        }
+    }
+    // Server availability is announced separately from declarations: an enabled
+    // server has no declaration until its tools are discovered.
+    let before = session.mcp_catalog_at(at.saturating_sub(1));
+    let after = session.mcp_catalog_at(at);
+    for server in after.iter().filter(|server| !before.contains(server)) {
+        let hint = server
+            .description
+            .as_deref()
+            .map(|description| format!(" — {}", one_line(description, MAX_DESCRIPTION)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "addMcpServer: {}{hint} (discover with mcp({{\"server\":\"{}\"}}))",
+            server.name, server.name
+        ));
+    }
+    for server in before
+        .iter()
+        .filter(|server| !after.iter().any(|after| after.name == server.name))
+    {
+        lines.push(format!("removeMcpServer: {}", server.name));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let hidden = lines.len().saturating_sub(MAX_LINES);
+    lines.truncate(MAX_LINES);
+    if hidden > 0 {
+        lines.push(format!(
+            "… and {hidden} more changes; call mcp({{\"server\":\"name\"}}) to inspect its tools."
+        ));
+    }
+    Some(super::runtime_notice(
+        "tools",
+        format!(
+            "The tool catalog changed. Only the tools declared in this request are callable; any MCP server directory in your instructions may be stale.\n{}",
+            lines.join("\n")
+        ),
+    ))
+}
+/// Collapse whitespace and bound a description so a notice stays one line.
+fn one_line(text: &str, limit: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match collapsed.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &collapsed[..end]),
+        None => collapsed,
+    }
 }
 pub fn request(session: &Session, selection: &Selection, provider: &Provider) -> CompletionRequest {
     let available = if selection.model.context_window == 0 {

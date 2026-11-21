@@ -131,6 +131,8 @@ impl Session {
     pub fn current_tools(&self) -> Vec<Declaration> {
         self.tools_at(self.messages.len())
     }
+    /// The recorded server directory at `at`, for history and catalog notices.
+    /// A catalog change never re-emits the prompt by itself.
     pub fn mcp_catalog_at(&self, at: usize) -> &[PromptServer] {
         self.context_changes
             .iter()
@@ -139,6 +141,9 @@ impl Session {
             .and_then(|change| change.mcp_catalog.as_deref())
             .unwrap_or(&self.initial_mcp_catalog)
     }
+    /// Record a server directory transition. The prompt is rebuilt only at
+    /// instruction or workspace boundaries; catalog changes are appended to
+    /// the conversation as a catalog notice without rewriting the prompt.
     pub fn sync_mcp_catalog(&mut self, catalog: Vec<PromptServer>) -> bool {
         if self.mcp_catalog_at(self.messages.len()) == catalog {
             return false;
@@ -182,6 +187,8 @@ impl Session {
             self.initial_tools = Some(tools);
             return true;
         }
+        // A live session appends the delta at this boundary. The system prompt
+        // and every earlier request prefix stay unchanged.
         let removed = current
             .iter()
             .filter(|old| !tools.contains(old))

@@ -642,36 +642,14 @@ impl Service {
                     .sync_workspace(active.session.cwd.clone(), Some(branch));
             }
         }
-        let previous_input = active.session.restored_input.clone();
-        if !manual_compaction {
-            active.session.restored_input = None;
-        }
-        // Keep the current mode ahead of a first prompt. Later changes append at
-        // the tail; this boundary is safe because no tool-call group is open.
-        let messages_before = active.session.messages.len();
-        let runtime_context_before = active.session.runtime_context.clone();
-        active.sync_runtime_context();
-        match job {
+        let message = match job {
             Job::Prompt(prompt) => {
                 ensure!(
                     !prompt.text.trim().is_empty() || !prompt.attachments.is_empty(),
                     "Prompt text is empty"
                 );
                 if worktree_input.is_some() {
-                    let mut notice = item(ItemKind::Notice, "Creating worktree".into());
-                    notice.status = Some("creatingWorktree".into());
-                    notice.started_at = Some(now());
-                    let notice_index = active.session.notices.len();
-                    active
-                        .session
-                        .notices
-                        .push((active.session.messages.len(), notice));
-                    active.session.worktree_attempt = Some(super::session::WorktreeAttempt {
-                        input: prompt.text,
-                        original_cwd: active.session.cwd.clone(),
-                        notice_index,
-                        ..Default::default()
-                    });
+                    None
                 } else {
                     // Skills load their instructions and prompt templates expand
                     // before their text enters the agent. A skill nobody
@@ -692,18 +670,64 @@ impl Service {
                     } else if expanded.is_some() {
                         message.display_text = Some(prompt.text);
                     }
-                    active.session.messages.push(message);
+                    Some(message)
                 }
             }
-            Job::Compact => ensure!(
-                !active.session.messages.is_empty(),
-                "No conversation to compact"
-            ),
+            Job::Compact => {
+                ensure!(
+                    !active.session.messages.is_empty(),
+                    "No conversation to compact"
+                );
+                None
+            }
+        };
+        // Keep the current mode and tool catalog ahead of a prompt. Before any
+        // conversation exists, catalog changes update the initial baseline;
+        // later changes append at this boundary before the new user message.
+        let previous_input = active.session.restored_input.clone();
+        let messages_before = active.session.messages.len();
+        let runtime_context_before = active.session.runtime_context.clone();
+        let initial_mcp_catalog_before = active.session.initial_mcp_catalog.clone();
+        let initial_tools_before = active.session.initial_tools.clone();
+        let context_changes_before = active.session.context_changes.len();
+        active.sync_runtime_context();
+        if worktree_input.is_none()
+            && let Err(error) = sync_model_context(&mut active.session, &active.config, &active.mcp)
+        {
+            active.session.runtime_context = runtime_context_before;
+            return Err(error);
+        }
+        if !manual_compaction {
+            active.session.restored_input = None;
+        }
+        if let Some(ref input) = worktree_input {
+            let mut notice = item(ItemKind::Notice, "Creating worktree".into());
+            notice.status = Some("creatingWorktree".into());
+            notice.started_at = Some(now());
+            let notice_index = active.session.notices.len();
+            active
+                .session
+                .notices
+                .push((active.session.messages.len(), notice));
+            active.session.worktree_attempt = Some(super::session::WorktreeAttempt {
+                input: input.clone(),
+                original_cwd: active.session.cwd.clone(),
+                notice_index,
+                ..Default::default()
+            });
+        } else if let Some(message) = message {
+            active.session.messages.push(message);
         }
         active.session.select(&active.selection);
         if let Err(error) = active.store.save(&active.session).await {
             active.session.messages.truncate(messages_before);
             active.session.runtime_context = runtime_context_before;
+            active.session.initial_mcp_catalog = initial_mcp_catalog_before;
+            active.session.initial_tools = initial_tools_before;
+            active
+                .session
+                .context_changes
+                .truncate(context_changes_before);
             if worktree_input.is_some() {
                 active.session.notices.pop();
                 active.session.worktree_attempt = None;

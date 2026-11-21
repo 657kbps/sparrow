@@ -144,11 +144,25 @@ async fn discovered_schema_tools_run_without_approval_persist_and_fall_back_afte
             );
             if action == "disable" {
                 // The switch reaches the next tool-loop request without changing
-                // the request that dispatched the already-running MCP call.
-                let latest = captured[2]["instructions"].as_str().unwrap();
-                assert!(latest.contains("You are a coding assistant"));
-                assert!(!latest.contains("Available MCP servers"));
-                assert!(!latest.contains("Echo server purpose"));
+                // the request that dispatched the already-running MCP call. The
+                // session prompt is frozen, so the removal is appended as a
+                // catalog notice instead of rewriting it.
+                assert_eq!(
+                    captured[2]["instructions"], captured[0]["instructions"],
+                    "disabling a server must not rewrite the system prompt"
+                );
+                let tail = captured[2]["input"].to_string();
+                assert!(tail.contains("removeMcpServer: server"), "{tail}");
+                assert!(tail.contains("removeTool: mcp_server_echo_"), "{tail}");
+                assert!(
+                    !captured[2]["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["name"]
+                            .as_str()
+                            .is_some_and(|name| name.starts_with("mcp_server_echo_")))
+                );
             }
         }
         let saved = Store::new(home.path(), home.path())

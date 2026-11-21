@@ -92,8 +92,6 @@ pub enum Content {
 pub enum Input {
     Instructions {
         text: String,
-        added: Vec<Declaration>,
-        removed: Vec<String>,
     },
     User(Vec<Content>),
     Assistant {
@@ -173,11 +171,7 @@ pub enum StreamEvent {
 }
 impl Input {
     pub fn instructions(text: String) -> Self {
-        Self::Instructions {
-            text,
-            added: Vec::new(),
-            removed: Vec::new(),
-        }
+        Self::Instructions { text }
     }
     pub fn user(text: String) -> Self {
         Self::User(vec![Content::Text(text)])
@@ -228,16 +222,6 @@ impl CompletionRequest {
         }
     }
     pub fn current_tools(&self) -> Vec<Declaration> {
-        let mut tools = self.tools.clone();
-        for input in &self.inputs {
-            if let Input::Instructions { added, removed, .. } = input {
-                tools.retain(|tool| {
-                    !removed.contains(&tool.name)
-                        && !added.iter().any(|added| added.name == tool.name)
-                });
-                tools.extend(added.iter().cloned());
-            }
-        }
-        tools
+        self.tools.clone()
     }
 }

@@ -754,6 +754,7 @@ async fn system_prompt_and_projection_include_workspace_and_tool_guidance() {
     let prompt = system_prompt(&session, 0);
     assert!(prompt.contains(&session.cwd));
     assert!(prompt.contains("Use read to inspect files"));
+    assert!(prompt.contains("[runtime tools notice]"));
     assert!(prompt.contains(environment::prompt()));
     assert!(prompt.contains("Custom base instructions"));
     let req = projection(&session, &selection, provider, 8192);
@@ -832,8 +833,42 @@ async fn permission_notices_precede_the_first_user_and_append_later_changes() {
     assert!(users[2].contains("changed from `read_only` to `full_access`"));
 }
 
+fn instructions_texts(request: &CompletionRequest) -> Vec<String> {
+    request
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            Input::Instructions { text, .. } if !text.is_empty() => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The appended tool-catalog notices, in request order.
+fn catalog_notices(request: &CompletionRequest) -> Vec<String> {
+    request
+        .inputs
+        .iter()
+        .flat_map(|input| match input {
+            Input::User(parts) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    Content::Text(text)
+                        if text.starts_with(crate::core::RUNTIME_CONTEXT_PREFIX)
+                            && text.contains("tool catalog changed") =>
+                    {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn tool_catalog_changes_update_only_the_request_catalog_not_the_prompt() {
+async fn tool_catalog_changes_append_notices_and_keep_the_prompt_frozen() {
     let home = configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();
     let selection = models.default_selection(&config).unwrap();
@@ -844,24 +879,33 @@ async fn tool_catalog_changes_update_only_the_request_catalog_not_the_prompt() {
         .push(Message::user("ordinary history".into()));
     let before = projection(&session, &selection, provider, 8192);
     let before_inputs = serde_json::to_value(&before.inputs).unwrap();
-    let before_prompt = system_prompt(&session, 0);
+    let before_prompt = instructions_texts(&before);
 
     let mut tools = session.current_tools();
     tools.extend(crate::core::web::definitions());
     assert!(session.sync_tools(tools));
     let added = projection(&session, &selection, provider, 8192);
     assert_eq!(
-        serde_json::to_value(&added.inputs).unwrap(),
-        before_inputs,
-        "adding tools must not rewrite the instruction projection"
+        instructions_texts(&added),
+        before_prompt,
+        "adding tools must not rewrite the system prompt"
     );
-    assert_eq!(system_prompt(&session, 0), before_prompt);
+    assert_eq!(
+        serde_json::to_value(&added.inputs[..before.inputs.len()]).unwrap(),
+        before_inputs,
+        "adding tools must only append to the request"
+    );
+    let appended = catalog_notices(&added);
+    assert_eq!(appended.len(), 1);
+    assert!(appended[0].contains("addTool: web_search"), "{appended:?}");
+    assert!(appended[0].contains("addTool: web_fetch"), "{appended:?}");
     assert!(
         added
             .current_tools()
             .iter()
             .any(|tool| tool.name == "web_search")
     );
+    assert_eq!(added.cache_key, before.cache_key);
 
     session
         .messages
@@ -870,28 +914,121 @@ async fn tool_catalog_changes_update_only_the_request_catalog_not_the_prompt() {
     tools.retain(|tool| !crate::core::web::is_tool(&tool.name));
     assert!(session.sync_tools(tools));
     let removed = projection(&session, &selection, provider, 8192);
-    assert_eq!(
-        system_prompt(&session, session.messages.len()),
-        before_prompt
-    );
-    assert_eq!(
-        removed
-            .inputs
-            .iter()
-            .filter(|input| matches!(input, Input::Instructions { .. }))
-            .count(),
-        before
-            .inputs
-            .iter()
-            .filter(|input| matches!(input, Input::Instructions { .. }))
-            .count(),
-        "removing tools must not insert an instruction update"
+    assert_eq!(instructions_texts(&removed), before_prompt);
+    let appended = catalog_notices(&removed);
+    assert_eq!(appended.len(), 2, "{appended:?}");
+    assert!(
+        appended[1].contains("removeTool: web_search"),
+        "{appended:?}"
     );
     assert!(
         !removed
             .current_tools()
             .iter()
-            .any(|tool| crate::core::web::is_tool(&tool.name))
+            .any(|tool| tool.name == "web_search")
+    );
+
+    // Multiple tool transitions at the same unacted boundary collapse to their
+    // net difference: an added-then-removed tool is not announced as added, and
+    // a tool redefined twice at the same boundary is announced once.
+    session
+        .messages
+        .push(Message::user("coalesce same-boundary edits".into()));
+    let baseline = session.current_tools();
+    let mut with_web = baseline.clone();
+    with_web.extend(crate::core::web::definitions());
+    assert!(session.sync_tools(with_web.clone()));
+    with_web
+        .iter_mut()
+        .find(|tool| tool.name == "web_search")
+        .unwrap()
+        .description = "Intermediate search description".into();
+    assert!(session.sync_tools(with_web.clone()));
+    with_web.retain(|tool| tool.name != "web_fetch");
+    with_web
+        .iter_mut()
+        .find(|tool| tool.name == "web_search")
+        .unwrap()
+        .description = "Final search description".into();
+    assert!(session.sync_tools(with_web));
+    let collapsed = projection(&session, &selection, provider, 8192);
+    let appended = catalog_notices(&collapsed);
+    assert_eq!(appended.len(), 3, "{appended:?}");
+    assert_eq!(appended[2].matches("web_search").count(), 1, "{appended:?}");
+    assert!(
+        appended[2].contains("addTool: web_search — Final search description"),
+        "{appended:?}"
+    );
+    assert!(
+        !appended[2].contains("web_fetch"),
+        "a tool added and removed at the same boundary must produce no delta line: {appended:?}"
+    );
+    assert!(session.sync_tools(baseline));
+    assert_eq!(
+        catalog_notices(&projection(&session, &selection, provider, 8192)).len(),
+        2,
+        "reverting back to the boundary baseline must emit no notice"
+    );
+
+    // A server directory change is announced the same way: an added server is
+    // discoverable through its notice, and the prompt keeps the session state.
+    session
+        .messages
+        .push(Message::user("share the server".into()));
+    session.sync_mcp_catalog(vec![crate::core::mcp::PromptServer {
+        name: "alpha".into(),
+        description: Some("Web search".into()),
+    }]);
+    let enabled = projection(&session, &selection, provider, 8192);
+    assert_eq!(instructions_texts(&enabled), before_prompt);
+    let appended = catalog_notices(&enabled);
+    assert_eq!(appended.len(), 3, "{appended:?}");
+    assert!(
+        appended[2].contains("addMcpServer: alpha — Web search"),
+        "{appended:?}"
+    );
+    assert!(
+        appended[2].contains("discover with mcp({\"server\":\"alpha\"})"),
+        "{appended:?}"
+    );
+
+    // Updating a server's description announces the updated metadata without a removal.
+    session
+        .messages
+        .push(Message::user("update server description".into()));
+    session.sync_mcp_catalog(vec![crate::core::mcp::PromptServer {
+        name: "alpha".into(),
+        description: Some("Updated web search".into()),
+    }]);
+    let redescribed = projection(&session, &selection, provider, 8192);
+    let appended = catalog_notices(&redescribed);
+    assert_eq!(appended.len(), 4, "{appended:?}");
+    assert!(
+        appended[3].contains("addMcpServer: alpha — Updated web search"),
+        "{appended:?}"
+    );
+    assert!(
+        !appended[3].contains("removeMcpServer: alpha"),
+        "{appended:?}"
+    );
+
+    session
+        .messages
+        .push(Message::user("hide the server".into()));
+    session.sync_mcp_catalog(vec![]);
+    let disabled = projection(&session, &selection, provider, 8192);
+    assert_eq!(instructions_texts(&disabled), before_prompt);
+    let appended = catalog_notices(&disabled);
+    assert_eq!(appended.len(), 5, "{appended:?}");
+    assert!(
+        appended[4].contains("removeMcpServer: alpha"),
+        "{appended:?}"
+    );
+    // The original request prefix stays byte-identical, so the provider cache
+    // above the appended notice remains valid.
+    assert_eq!(
+        serde_json::to_value(&disabled.inputs[..before.inputs.len()]).unwrap(),
+        before_inputs
     );
 }
 
