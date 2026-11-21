@@ -88,126 +88,176 @@ impl Service {
             match run.next_step()? {
                 AgentRunStep::Done(_) => return Ok(()),
                 AgentRunStep::CallModel { turn, .. } => {
-                    self.sync_runtime_context().await?;
-                    {
-                        let mut data = self.shared.data.lock().await;
-                        let active = data.as_mut().context("Agent unavailable")?;
-                        if sync_model_context(&mut active.session, &config, &manager)? {
-                            drop(
-                                self.checkpoint_locked(data)
-                                    .await
-                                    .context("Cannot save MCP context changes")?,
+                    let mut compacted_for_output = false;
+                    let (response, names, at) = loop {
+                        self.sync_runtime_context().await?;
+                        {
+                            let mut data = self.shared.data.lock().await;
+                            let active = data.as_mut().context("Agent unavailable")?;
+                            if sync_model_context(&mut active.session, &config, &manager)? {
+                                drop(
+                                    self.checkpoint_locked(data)
+                                        .await
+                                        .context("Cannot save MCP context changes")?,
+                                );
+                            }
+                        }
+                        let generation_before = {
+                            let data = self.shared.data.lock().await;
+                            data.as_ref()
+                                .context("Agent unavailable")?
+                                .session
+                                .context_generation
+                        };
+                        if compacted_for_output {
+                            self.compact_for_output_budget(&selection, &provider, &config, cancel)
+                                .await?;
+                        } else {
+                            self.compact(&selection, &provider, &config, cancel, false)
+                                .await?;
+                        }
+                        // Compaction can move first_kept past the last notice.
+                        self.sync_runtime_context().await?;
+                        let (body, at, can_compact_for_output) = {
+                            let mut data = self.shared.data.lock().await;
+                            let active = data.as_mut().context("Agent unavailable")?;
+                            if sync_model_context(&mut active.session, &config, &manager)? {
+                                data = self.checkpoint_locked(data).await?;
+                            }
+                            let active = data.as_mut().context("Agent unavailable")?;
+                            let estimate =
+                                model::ContextEstimate::new(&active.session, &selection, &provider);
+                            ensure!(
+                                estimate.usage_source() != model::UsageSource::Unknown,
+                                "Cannot estimate unsupported native context items or media"
                             );
-                        }
-                    }
-                    self.compact(&selection, &provider, &config, cancel, false)
-                        .await?;
-                    // Compaction can move first_kept past the last notice.
-                    self.sync_runtime_context().await?;
-                    let (body, at) = {
-                        let mut data = self.shared.data.lock().await;
-                        let active = data.as_mut().context("Agent unavailable")?;
-                        if sync_model_context(&mut active.session, &config, &manager)? {
-                            data = self.checkpoint_locked(data).await?;
-                        }
-                        let active = data.as_mut().context("Agent unavailable")?;
-                        let estimate =
-                            model::ContextEstimate::new(&active.session, &selection, &provider);
-                        ensure!(
-                            estimate.usage_source() != model::UsageSource::Unknown,
-                            "Cannot estimate unsupported native context items or media"
-                        );
-                        ensure!(
-                            selection.model.context_window == 0
-                                || estimate.tokens() < selection.model.effective_context_window(),
-                            "Context is full; start a new session or enable compaction"
-                        );
-                        let body = model::request(&active.session, &selection, &provider);
-                        let mut message = Message::assistant();
-                        message.context_usage = Some(estimate.measurement());
-                        let at = active.session.messages.len();
-                        active.session.messages.push(message);
-                        (body, at)
-                    };
-                    let prepared = model::rig_request(&body, &provider)?;
-                    let names: std::collections::BTreeSet<String> = prepared
-                        .tools
-                        .iter()
-                        .map(|tool| tool.name.to_string())
-                        .collect();
-                    run.advertise_tools(turn, prepared.tools);
-                    let response = self
-                        .retry_model(at, cancel, || {
-                            let body = body.clone();
-                            let provider = &provider;
-                            let attempt = uuid::Uuid::new_v4().to_string();
-                            async move {
+                            let window =
+                                crate::core::compaction::usable_context_window(&selection.model);
+                            ensure!(
+                                window == 0 || estimate.tokens() < window,
+                                "Context is full; start a new session or enable compaction"
+                            );
+                            let body = model::request(&active.session, &selection, &provider);
+                            let at = active.session.messages.len();
+                            let can_compact_for_output = !compacted_for_output
+                                && config.compaction.enabled
+                                && active.session.context_generation == generation_before
+                                && body.max_output_tokens < selection.model.max_tokens
+                                && at > active.session.first_kept + 1
+                                && estimate.tokens() > crate::core::compaction::MIN_OUTPUT_TOKENS;
+                            let mut message = Message::assistant();
+                            message.context_usage = Some(estimate.measurement());
+                            active.session.messages.push(message);
+                            (body, at, can_compact_for_output)
+                        };
+                        let prepared = model::rig_request(&body, &provider)?;
+                        let names: std::collections::BTreeSet<String> = prepared
+                            .tools
+                            .iter()
+                            .map(|tool| tool.name.to_string())
+                            .collect();
+                        run.advertise_tools(turn, prepared.tools);
+                        let result = self
+                            .retry_model(at, cancel, || {
+                                let body = body.clone();
+                                let provider = &provider;
+                                let attempt = uuid::Uuid::new_v4().to_string();
+                                async move {
+                                    {
+                                        let mut data = self.shared.data.lock().await;
+                                        data.as_mut()
+                                            .context("Agent unavailable")?
+                                            .session
+                                            .messages[at]
+                                            .id = attempt.clone();
+                                    }
+                                    let mut last_update = Instant::now();
+                                    model::stream_response(
+                                        &self.shared.client,
+                                        provider,
+                                        body,
+                                        timeouts,
+                                        cancel,
+                                        |event| {
+                                            let service = self.clone();
+                                            let attempt = attempt.clone();
+                                            let refresh =
+                                                last_update.elapsed() >= Duration::from_millis(33);
+                                            if refresh {
+                                                last_update = Instant::now();
+                                            }
+                                            async move {
+                                                let mut data = service.shared.data.lock().await;
+                                                let active =
+                                                    data.as_mut().context("Agent unavailable")?;
+                                                active
+                                                    .retry_notices
+                                                    .retain(|(index, _)| *index != at);
+                                                let message = &mut active.session.messages[at];
+                                                let old_text = message.text.len();
+                                                let old_reasoning = message.reasoning.len();
+                                                let replace = match &event {
+                                                    model::StreamEvent::Content {
+                                                        text,
+                                                        reasoning,
+                                                    } => {
+                                                        !text.starts_with(&message.text)
+                                                            || !reasoning
+                                                                .starts_with(&message.reasoning)
+                                                    }
+                                                    _ => false,
+                                                };
+                                                model::apply_event(message, &event)?;
+                                                if service.shared.events.receiver_count() > 0
+                                                    && (replace
+                                                        || message.text.len() != old_text
+                                                        || message.reasoning.len() != old_reasoning)
+                                                {
+                                                    service.emit(crate::core::Event::Content {
+                                                        index: at,
+                                                        attempt,
+                                                        replace,
+                                                        text: message.text
+                                                            [if replace { 0 } else { old_text }..]
+                                                            .to_owned(),
+                                                        reasoning: message.reasoning[if replace {
+                                                            0
+                                                        } else {
+                                                            old_reasoning
+                                                        }..]
+                                                            .to_owned(),
+                                                    });
+                                                }
+                                                if refresh {
+                                                    service.changed();
+                                                }
+                                                Ok(())
+                                            }
+                                        },
+                                    )
+                                    .await
+                                }
+                            })
+                            .await;
+                        match result {
+                            Ok(response) => break (response, names, at),
+                            Err(error)
+                                if error.is::<model::OutputTokenLimit>()
+                                    && !cancel.is_cancelled()
+                                    && can_compact_for_output =>
+                            {
                                 {
                                     let mut data = self.shared.data.lock().await;
-                                    data.as_mut().context("Agent unavailable")?.session.messages
-                                        [at]
-                                        .id = attempt.clone();
+                                    let active = data.as_mut().context("Agent unavailable")?;
+                                    active.session.messages.truncate(at);
+                                    active.retry_notices.retain(|(index, _)| *index != at);
                                 }
-                                let mut last_update = Instant::now();
-                                model::stream_response(
-                                    &self.shared.client,
-                                    provider,
-                                    body,
-                                    timeouts,
-                                    cancel,
-                                    |event| {
-                                        let service = self.clone();
-                                        let attempt = attempt.clone();
-                                        let refresh =
-                                            last_update.elapsed() >= Duration::from_millis(33);
-                                        if refresh {
-                                            last_update = Instant::now();
-                                        }
-                                        async move {
-                                            let mut data = service.shared.data.lock().await;
-                                            let active =
-                                                data.as_mut().context("Agent unavailable")?;
-                                            active.retry_notices.retain(|(index, _)| *index != at);
-                                            let message = &mut active.session.messages[at];
-                                            let old_text = message.text.len();
-                                            let old_reasoning = message.reasoning.len();
-                                            let replace = match &event {
-                                                model::StreamEvent::Content { text, reasoning } => {
-                                                    !text.starts_with(&message.text)
-                                                        || !reasoning
-                                                            .starts_with(&message.reasoning)
-                                                }
-                                                _ => false,
-                                            };
-                                            model::apply_event(message, &event)?;
-                                            if service.shared.events.receiver_count() > 0
-                                                && (replace
-                                                    || message.text.len() != old_text
-                                                    || message.reasoning.len() != old_reasoning)
-                                            {
-                                                service.emit(crate::core::Event::Content {
-                                                    index: at,
-                                                    attempt,
-                                                    replace,
-                                                    text: message.text
-                                                        [if replace { 0 } else { old_text }..]
-                                                        .to_owned(),
-                                                    reasoning: message.reasoning
-                                                        [if replace { 0 } else { old_reasoning }..]
-                                                        .to_owned(),
-                                                });
-                                            }
-                                            if refresh {
-                                                service.changed();
-                                            }
-                                            Ok(())
-                                        }
-                                    },
-                                )
-                                .await
+                                self.changed();
+                                compacted_for_output = true;
                             }
-                        })
-                        .await?;
+                            Err(error) => return Err(error),
+                        }
+                    };
                     // The Rig service has already rejected truncation and invalid
                     // finish reasons. Complete malformed calls get bounded feedback.
                     // Rig validates the actual advertised tool names for this attempt.

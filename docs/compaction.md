@@ -18,8 +18,15 @@ Automatic compaction follows these rules:
 - `compaction.autoCompactTokenLimit` overrides the model's
   `autoCompactTokenLimit`. The model default is 90% of its context window.
 - The effective context window is `contextWindow × effectiveContextWindowPercent`.
-  The default percentage is 90%. Reaching the effective window triggers
-  compaction even when the automatic token limit has not been reached.
+  The default percentage is 90%. Reaching the usable effective window (which also
+  reserves a minimum 4,096-token output floor inside `contextWindow`, bounded by
+  `maxTokens` and 10% of `contextWindow`) triggers compaction even when the
+  automatic token limit has not been reached.
+- Foreground requests budget `max_output_tokens` against the remaining physical
+  `contextWindow` (capped by `maxTokens`). If a foreground response still reaches
+  the output token limit while its output budget was constrained by uncompacted
+  history, Sparrow automatically compacts the active history and retries the turn
+  once.
 - A measurement equal to a threshold triggers compaction; comparisons use `>=`.
 - Changing to a model with a smaller effective window rechecks the old context
   against the new window.

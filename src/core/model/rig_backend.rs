@@ -333,7 +333,7 @@ where
         }
     }
     let response = stream.finish().await.map_err(request_error)?;
-    validate_response(&response)?;
+    validate_response_with_limit(&response, Some(request.max_output_tokens))?;
     // Deltas are provisional: a provider can restate a part at its end or
     // finalize parts in a different order. Use Rig's authoritative fold rather
     // than maintaining a second part state machine for UI/auxiliary consumers.
@@ -384,7 +384,15 @@ where
     Ok(response)
 }
 
+#[cfg(test)]
 pub(super) fn validate_response(response: &CompletionResponse) -> Result<()> {
+    validate_response_with_limit(response, None)
+}
+
+pub(super) fn validate_response_with_limit(
+    response: &CompletionResponse,
+    max_output_tokens: Option<u64>,
+) -> Result<()> {
     ensure!(
         !response.choice.iter().any(|part| matches!(part, AssistantContent::Opaque(item) if item.kind() == Some("compaction"))),
         "Native remote compaction is no longer supported"
@@ -394,7 +402,10 @@ pub(super) fn validate_response(response: &CompletionResponse) -> Result<()> {
     match response.finish_reason() {
         Some(FinishReason::Stop | FinishReason::ToolCalls) => {}
         Some(FinishReason::Length) => {
-            return Err(anyhow::Error::new(OutputTokenLimit));
+            return Err(anyhow::Error::new(OutputTokenLimit {
+                max_output_tokens,
+                has_tool_calls: response.tool_calls().next().is_some(),
+            }));
         }
         Some(FinishReason::ContentFilter) => {
             bail!("Model response was blocked by content filtering; tool calls were not executed")

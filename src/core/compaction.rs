@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub const SUMMARY_PROMPT: &str = include_str!("../../assets/compact-prompt.md");
 pub const SUMMARY_PREFIX: &str = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 pub const SUMMARY_SUFFIX: &str = "\n</summary>";
+pub const MIN_OUTPUT_TOKENS: u64 = 4096;
 
 /// Source identity used to decide whether a recorded usage measurement is compatible.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -106,6 +107,7 @@ impl ContextCheckpoint {
 pub enum TriggerReason {
     AutomaticBudget,
     EffectiveWindow,
+    OutputBudget,
     SmallerWindow,
     Manual,
 }
@@ -126,6 +128,17 @@ pub enum Decision {
     },
 }
 
+/// Maximum input context budget that still leaves a usable output floor
+/// inside the physical context window.
+pub fn usable_context_window(model: &Model) -> u64 {
+    let reserve = MIN_OUTPUT_TOKENS
+        .min(model.max_tokens)
+        .min(model.context_window / 10);
+    model
+        .effective_context_window()
+        .min(model.context_window.saturating_sub(reserve))
+}
+
 pub fn decide(config: &CompactionConfig, model: &Model, usage: u64, force: bool) -> Decision {
     if force {
         return Decision::Compact {
@@ -141,7 +154,7 @@ pub fn decide(config: &CompactionConfig, model: &Model, usage: u64, force: bool)
     let limit = config
         .auto_compact_token_limit
         .or_else(|| model.auto_compact_limit());
-    let window = model.effective_context_window();
+    let window = usable_context_window(model);
     let reason_limit = if window > 0 && usage >= window {
         Some((TriggerReason::EffectiveWindow, window))
     } else {
@@ -308,6 +321,30 @@ mod tests {
             Decision::Compact {
                 reason: TriggerReason::Manual,
                 phase: Phase::Manual,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn usable_window_reserves_minimum_output_floor_when_effective_window_is_100_percent() {
+        let models: super::super::config::Models =
+            serde_json::from_str(include_str!("../../tests/fixtures/models.json")).unwrap();
+        let mut model = models.providers["deepseek"].models[0].clone();
+        model.context_window = 100_000;
+        model.effective_context_window_percent = 100;
+        assert_eq!(usable_context_window(&model), 100_000 - MIN_OUTPUT_TOKENS);
+        let high_limit: CompactionConfig =
+            serde_json::from_str(r#"{"autoCompactTokenLimit":99950}"#).unwrap();
+        assert_eq!(
+            decide(&high_limit, &model, 100_000 - MIN_OUTPUT_TOKENS - 1, false),
+            Decision::Skip
+        );
+        assert!(matches!(
+            decide(&high_limit, &model, 100_000 - MIN_OUTPUT_TOKENS, false),
+            Decision::Compact {
+                reason: TriggerReason::EffectiveWindow,
+                limit: 95_904,
                 ..
             }
         ));

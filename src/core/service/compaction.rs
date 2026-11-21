@@ -85,6 +85,30 @@ impl Service {
         cancel: &CancellationToken,
         force: bool,
     ) -> Result<()> {
+        self.compact_with_mode(selection, provider, config, cancel, force, false)
+            .await
+    }
+
+    pub(super) async fn compact_for_output_budget(
+        &self,
+        selection: &Selection,
+        provider: &config::Provider,
+        config: &Config,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.compact_with_mode(selection, provider, config, cancel, false, true)
+            .await
+    }
+
+    async fn compact_with_mode(
+        &self,
+        selection: &Selection,
+        provider: &config::Provider,
+        config: &Config,
+        cancel: &CancellationToken,
+        force: bool,
+        output_starved: bool,
+    ) -> Result<()> {
         let plan = {
             let mut data = self.shared.data.lock().await;
             let active = data.as_mut().context("Agent unavailable")?;
@@ -93,13 +117,22 @@ impl Service {
                 checkpoint.validate(&active.session)?;
             }
             let estimate = model::ContextEstimate::new(&active.session, selection, provider);
-            let decision = compaction::decide_with_previous_window(
-                &config.compaction,
-                &selection.model,
-                estimate.tokens(),
-                force,
-                estimate.previous_window(),
-            );
+            let decision = if output_starved && config.compaction.enabled {
+                compaction::Decision::Compact {
+                    reason: compaction::TriggerReason::OutputBudget,
+                    phase: compaction::Phase::BeforeModel,
+                    limit: estimate.tokens(),
+                    usage: estimate.tokens(),
+                }
+            } else {
+                compaction::decide_with_previous_window(
+                    &config.compaction,
+                    &selection.model,
+                    estimate.tokens(),
+                    force,
+                    estimate.previous_window(),
+                )
+            };
             let compaction::Decision::Compact {
                 reason,
                 phase,
@@ -264,7 +297,7 @@ impl Service {
             let tokens = estimate.tokens();
             if !force {
                 ensure!(tokens < plan.revision.tokens(), "Compaction made no effective progress");
-                let window = selection.model.effective_context_window();
+                let window = compaction::usable_context_window(&selection.model);
                 ensure!(window == 0 || tokens < window, "Compacted context still exceeds the effective window; start a new session or reduce the task");
             }
             snapshot.checkpoints.last_mut().expect("Installed checkpoint").estimated_context_tokens = tokens;

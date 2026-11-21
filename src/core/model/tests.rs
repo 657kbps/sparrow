@@ -24,7 +24,22 @@ fn response(arguments: &str, finish: RigFinish) -> CompletionResponse {
 fn truncation_never_executes_tools_even_with_valid_arguments() {
     let error = rig_backend::validate_response(&response("{}", RigFinish::Length)).unwrap_err();
     assert!(error.is::<OutputTokenLimit>());
+    assert!(error.to_string().contains("tool calls were not executed"));
     assert!(!is_network_error(&error));
+
+    let empty = CompletionResponse::new(
+        vec![],
+        Default::default(),
+        rig_core::message::Origin::new("openai-chat", "openai", "test"),
+        json!({}),
+    )
+    .with_finish_reason(RigFinish::Length);
+    let error = rig_backend::validate_response_with_limit(&empty, Some(57)).unwrap_err();
+    assert!(error.is::<OutputTokenLimit>());
+    assert_eq!(
+        error.to_string(),
+        "Model response reached the output token limit (57 tokens)"
+    );
 }
 #[test]
 fn native_remote_compaction_output_is_rejected() {
@@ -244,6 +259,46 @@ async fn summary_output_ceiling_reserves_context_slack_and_respects_the_model_li
     assert_eq!(estimate.output_limit(&request, &selection), 0);
     selection.model.context_window = 0;
     assert_eq!(estimate.output_limit(&request, &selection), 100_000);
+}
+
+#[tokio::test]
+async fn foreground_request_uses_physical_context_window_headroom_below_compaction_limit() {
+    use crate::core::config;
+    let home = configured_home();
+    let (config, models) = config::load(home.path()).await.unwrap();
+    let mut selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    selection.model.context_window = 384_000;
+    selection.model.effective_context_window_percent = 90;
+    selection.model.max_tokens = 384_000;
+    assert_eq!(selection.model.effective_context_window(), 345_600);
+
+    let mut session = Session::new(home.path(), &selection, String::new());
+    session.messages.push(Message::user("task".into()));
+    let mut usage = ContextEstimate::new(&session, &selection, provider).measurement();
+    usage.prompt_tokens = 345_158;
+    session.messages.push(Message {
+        tokens: Some(345_433),
+        calls: vec![ToolCall {
+            id: "call-1".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        }],
+        context_usage: Some(usage),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    session.messages.push(Message {
+        role: "tool".into(),
+        tool_call_id: "call-1".into(),
+        text: "x".repeat(440),
+        finished_at: Some(now()),
+        ..Message::default()
+    });
+    let estimate = ContextEstimate::new(&session, &selection, provider);
+    assert_eq!(estimate.tokens(), 345_543);
+    let projected = request(&session, &selection, provider);
+    assert_eq!(projected.max_output_tokens, 384_000 - 345_543);
 }
 
 #[tokio::test]

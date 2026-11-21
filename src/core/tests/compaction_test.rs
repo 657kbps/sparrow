@@ -1456,3 +1456,135 @@ async fn manual_compaction_succeeds_even_for_short_history() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn context_constrained_output_token_limit_compacts_and_retries_turn_automatically() {
+    use axum::{Json, Router, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let home = crate::core::test_support::configured_home();
+    let (mut config, mut models) = config::load(home.path()).await.unwrap();
+    config.compaction.keep_recent_tokens = 1_000;
+    let model = &mut models.providers.get_mut("deepseek").unwrap().models[0];
+    model.context_window = 384_000;
+    model.effective_context_window_percent = 90;
+    model.max_tokens = 384_000;
+
+    let requests = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let captured = requests.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    models.providers.get_mut("deepseek").unwrap().base_url = url;
+    models.providers.get_mut("deepseek").unwrap().api_key = Some("test".into());
+    for (file, value) in [
+        ("config.json", serde_json::to_value(&config).unwrap()),
+        ("models.json", serde_json::to_value(&models).unwrap()),
+    ] {
+        tokio::fs::write(
+            home.path().join(".config/sparrow").join(file),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let captured = captured.clone();
+            let counter = counter.clone();
+            async move {
+                let index = counter.fetch_add(1, Ordering::Relaxed);
+                let is_summary = body.get("tools").is_none();
+                captured.lock().await.push(body);
+                let payload = if index == 0 {
+                    // First foreground attempt hits FinishReason::Length under the
+                    // context-constrained output ceiling before emitting visible output.
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}],
+                        "usage":{"prompt_tokens":345543,"completion_tokens":38457,"total_tokens":384000}})
+                } else if is_summary {
+                    json!({"choices":[{"index":0,"delta":{"content":"compacted history summary"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}})
+                } else {
+                    json!({"choices":[{"index":0,"delta":{"content":"recovered answer"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":200,"completion_tokens":10,"total_tokens":210}})
+                };
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {payload}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers["deepseek"];
+    let mut saved = Session::new(home.path(), &selection, String::new());
+    saved.messages.push(Message::user("initial task".into()));
+    saved.messages.push(Message {
+        text: "working".into(),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    saved.messages.push(Message::user("x".repeat(40_000)));
+    let mut usage = ContextEstimate::new(&saved, &selection, provider).measurement();
+    usage.prompt_tokens = 345_158;
+    saved.messages.push(Message {
+        tokens: Some(345_433),
+        calls: vec![ToolCall {
+            id: "call-1".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        }],
+        context_usage: Some(usage),
+        finished_at: Some(now()),
+        ..Message::assistant()
+    });
+    saved.messages.push(Message {
+        role: "tool".into(),
+        tool_call_id: "call-1".into(),
+        text: "x".repeat(400),
+        finished_at: Some(now()),
+        ..Message::default()
+    });
+    let store = Store::new(home.path(), home.path());
+    store.save(&saved).await.unwrap();
+
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    service
+        .call("session.resume", json!({"id": saved.id}))
+        .await
+        .unwrap();
+    prompt_and_wait(&service, "next").await;
+
+    let snapshot = state(&service).await;
+    assert_eq!(snapshot.error, None);
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .any(|item| item.status.as_deref() == Some("compacted"))
+    );
+    let requests = requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    // Attempt 1 had the 10% physical headroom (~38,456 tokens), not 57 tokens.
+    assert_eq!(requests[0]["max_tokens"], 384_000 - 345_534);
+    // Attempt 2 compacted the history; Attempt 3 retried with a much larger output budget.
+    assert!(requests[1].get("tools").is_none());
+    assert!(requests[2]["max_tokens"].as_u64().unwrap() > 350_000);
+    drop(requests);
+
+    let after = store.load(Some(&saved.id)).await.unwrap().unwrap();
+    assert_eq!(after.checkpoints.len(), 1);
+    assert_eq!(after.messages.last().unwrap().text, "recovered answer");
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}

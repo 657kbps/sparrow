@@ -243,7 +243,7 @@ pub fn request(session: &Session, selection: &Selection, provider: &Provider) ->
     } else {
         selection
             .model
-            .effective_context_window()
+            .context_window
             .saturating_sub(ContextEstimate::new(session, selection, provider).tokens())
             .max(1)
     };
@@ -419,13 +419,21 @@ impl std::fmt::Display for InputContextLimit {
 }
 impl std::error::Error for InputContextLimit {}
 #[derive(Debug)]
-pub(super) struct OutputTokenLimit;
+pub(super) struct OutputTokenLimit {
+    pub max_output_tokens: Option<u64>,
+    pub has_tool_calls: bool,
+}
 
 impl std::fmt::Display for OutputTokenLimit {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(
-            "Model response reached the output token limit; tool calls were not executed",
-        )
+        formatter.write_str("Model response reached the output token limit")?;
+        if let Some(tokens) = self.max_output_tokens {
+            write!(formatter, " ({tokens} tokens)")?;
+        }
+        if self.has_tool_calls {
+            formatter.write_str("; tool calls were not executed")?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for OutputTokenLimit {}
