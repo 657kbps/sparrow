@@ -128,18 +128,18 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
     DEFINITIONS.clone()
 }
 pub fn declarations() -> Value {
-    let shell_description = "Run shell commands in the session workspace. By default, reads are unrestricted and writes are confined to the workspace and a private temporary directory. For necessary outside writes, request one-call escalation with sandbox_permissions and justification; never blindly replay a command after partial failure. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command. Use wait_background, view_background, and stop_background to manage background jobs. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.";
+    let shell_description = "Run shell commands in the session workspace. By default, reads are unrestricted and writes are confined to the workspace, a private temporary directory, and configured sandbox writable roots. For necessary outside writes, request one-call escalation with sandbox_permissions and justification; never blindly replay a command after partial failure. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command. Use wait_background, view_background, and stop_background to manage background jobs. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.";
     let mut declarations = json!([
         {"type":"function","function":{"name":"read","description":"Read text (first 500 lines/16 KiB), an image, or a sorted, nonrecursive directory page (up to 500 entries/16 KiB; at most 10,000 entries scanned). Use directory reads to discover paths rather than guessing. Child symlinks are listed, not followed. Prefer focused ranges for large files.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to read."},
             "offset":{"type":"integer","minimum":1,"description":"First text line or directory entry to read (1-based)."},
             "limit":{"type":"integer","minimum":1,"description":"Maximum number of text lines or directory entries to read (up to 500)."}
         },"required":["path"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions. Writes outside the session workspace and OS temp require user approval for this call.","parameters":{"type":"object","properties":{
+        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions. Writes outside the session workspace, OS temp, or configured sandbox writable roots require user approval for this call.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to create or replace."},
             "content":{"type":"string","description":"Complete file contents to write."}
         },"required":["path","content"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically. Writes outside the session workspace and OS temp require user approval for this call.","parameters":{"type":"object","properties":{
+        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically. Writes outside the session workspace, OS temp, or configured sandbox writable roots require user approval for this call.","parameters":{"type":"object","properties":{
             "path":{"type":"string","description":"Path of the file to edit."},
             "edits":{"type":"array","description":"Non-overlapping text replacements to apply to the original file.","items":{"type":"object","properties":{
                 "oldText":{"type":"string","description":"Text to match exactly once in the original file."},
@@ -165,7 +165,7 @@ pub fn declarations() -> Value {
         let function = &mut declaration["function"];
         if matches!(function["name"].as_str(), Some("write" | "edit" | "bash")) {
             function["parameters"]["properties"]["sandbox_permissions"] = json!({"type":"string", "enum":["danger-full-access"], "description":"Request user approval to run this exact operation once without the write sandbox. Supply justification too. Never automatically repeat a failed command: inspect partial side effects first."});
-            function["parameters"]["properties"]["justification"] = json!({"type":"string", "minLength":1, "maxLength":4000, "description":"Why this operation needs writes outside the workspace/private shell temp. Required with sandbox_permissions."});
+            function["parameters"]["properties"]["justification"] = json!({"type":"string", "minLength":1, "maxLength":4000, "description":"Why this operation needs writes outside the workspace/private shell temp/configured writable roots. Required with sandbox_permissions."});
         }
     }
     declarations
@@ -848,7 +848,7 @@ async fn run_command(
     // the write fence denied something. Escalation advice would only invite
     // repeating a command the user already stopped.
     if failed && !interrupted && confined {
-        text.push_str("\n[sandbox: workspace-write; writes outside the workspace/private temp are denied. If escalation is necessary, inspect partial side effects, then request this exact operation once with sandbox_permissions: danger-full-access and justification.]");
+        text.push_str("\n[sandbox: workspace-write; writes outside the workspace/private temp/configured writable roots are denied. If escalation is necessary, inspect partial side effects, then request this exact operation once with sandbox_permissions: danger-full-access and justification.]");
     }
     Ok(ToolOutput {
         text,

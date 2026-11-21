@@ -5,7 +5,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -19,10 +19,17 @@ mod macos;
 pub(crate) struct Sandbox {
     pub(crate) workspace: PathBuf,
     temp: tempfile::TempDir,
+    writable_roots: RwLock<Vec<PathBuf>>,
     full_access: AtomicBool,
 }
 impl Sandbox {
     pub(crate) fn new(workspace: &Path) -> Result<Arc<Self>> {
+        Self::with_writable_roots(workspace, &[])
+    }
+    pub(crate) fn with_writable_roots(
+        workspace: &Path,
+        writable_roots: &[PathBuf],
+    ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             workspace: super::paths::canonical(workspace)
                 .context("Cannot resolve sandbox workspace")?,
@@ -30,8 +37,37 @@ impl Sandbox {
                 .prefix("sparrow-sandbox-")
                 .tempdir()
                 .context("Cannot create sandbox temporary directory")?,
+            writable_roots: RwLock::new(Self::resolve_writable_roots(writable_roots)?),
             full_access: AtomicBool::new(false),
         }))
+    }
+    /// Resolve configured roots once so path containment and platform rules use
+    /// the same canonical paths. Missing roots are configuration errors; a
+    /// deleted root fails closed when the next shell is configured.
+    pub(crate) fn resolve_writable_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        let mut resolved: Vec<PathBuf> = Vec::new();
+        for root in roots {
+            ensure!(
+                root.is_absolute(),
+                "sandbox.writableRoots entries must be absolute paths"
+            );
+            let canonical = std::fs::canonicalize(root).with_context(|| {
+                format!("Cannot resolve sandbox writable root {}", root.display())
+            })?;
+            ensure!(
+                canonical.is_dir(),
+                "Sandbox writable root is not a directory: {}",
+                root.display()
+            );
+            if !resolved.contains(&canonical) {
+                resolved.push(canonical);
+            }
+        }
+        Ok(resolved)
+    }
+    /// Replace roots already resolved by `resolve_writable_roots`.
+    pub(crate) fn replace_writable_roots(&self, roots: Vec<PathBuf>) {
+        *self.writable_roots.write().unwrap() = roots;
     }
     pub(crate) fn full_access(&self) -> bool {
         self.full_access.load(Ordering::Acquire)
@@ -52,6 +88,11 @@ impl Sandbox {
         if contains(&target, Path::new("/tmp")) {
             return Ok(true);
         }
+        for root in self.writable_roots.read().unwrap().iter() {
+            if contains(&target, root) {
+                return Ok(true);
+            }
+        }
         Ok(false)
     }
     fn configure(&self, command: &mut Command) -> Result<()> {
@@ -60,10 +101,11 @@ impl Sandbox {
             .env("TMPDIR", self.temp.path())
             .env("TMP", self.temp.path())
             .env("TEMP", self.temp.path());
+        let writable_roots = self.writable_roots.read().unwrap().clone();
         #[cfg(target_os = "linux")]
-        return linux::configure(command, &self.workspace, self.temp.path());
+        return linux::configure(command, &self.workspace, self.temp.path(), &writable_roots);
         #[cfg(target_os = "macos")]
-        return macos::configure(command, &self.workspace, self.temp.path());
+        return macos::configure(command, &self.workspace, self.temp.path(), &writable_roots);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         bail!(
             "SANDBOX_UNAVAILABLE: no write sandbox for this platform; request explicit escalation"
@@ -162,6 +204,54 @@ mod tests {
         );
         assert_eq!(value, serde_json::json!({"path":"a"}));
     }
+    #[test]
+    fn configured_writable_roots_are_canonical_deduplicated_and_writable() {
+        let target = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let extra = tempfile::Builder::new()
+            .prefix("sparrow-sandbox-extra-")
+            .tempdir_in(&target)
+            .unwrap();
+        let outside = tempfile::Builder::new()
+            .prefix("sparrow-sandbox-outside-")
+            .tempdir_in(&target)
+            .unwrap();
+        let sandbox = Sandbox::with_writable_roots(
+            workspace.path(),
+            &[extra.path().to_path_buf(), extra.path().to_path_buf()],
+        )
+        .unwrap();
+        assert_eq!(sandbox.writable_roots.read().unwrap().len(), 1);
+        assert!(
+            sandbox
+                .allows_write(&extra.path().join("new/file"))
+                .unwrap()
+        );
+        assert!(
+            !sandbox
+                .allows_write(&outside.path().join("new/file"))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn configured_writable_roots_must_be_existing_directories() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("file");
+        std::fs::write(&file, "not a directory").unwrap();
+        for root in [workspace.path().join("missing"), file] {
+            let error = match Sandbox::with_writable_roots(workspace.path(), &[root]) {
+                Ok(_) => panic!("invalid writable root was accepted"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().to_lowercase().contains("writable root"),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn canonical_containment_follows_links_and_missing_parents() {
         let root = tempfile::tempdir().unwrap();

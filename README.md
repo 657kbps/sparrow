@@ -7,7 +7,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 - **Terminal-native TUI** — Full-featured terminal interface built on Ratatui + Crossterm with keyboard shortcuts, Markdown rendering, and syntax highlighting.
 - **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and OpenAI Codex Responses, connecting to DeepSeek, OpenAI (including ChatGPT subscriptions), Xiaomi MiMo, and other providers.
 - **Built-in tools** — File operations (`read`, `write`, `edit`), shell execution (`bash`), optional SearXNG web search/page fetching (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and session-owned background shell task management (`wait_background`, `view_background`, `stop_background`).
-- **Write sandbox** — Workspace and temp writes run without prompts; writes outside the workspace or explicit shell escalation require approval. Use `Ctrl+Y` / `/full-access` for the current session. Linux and macOS shell confinement are fail-closed; reads, network access, and MCP are not confined. See [Write sandbox and approvals](docs/sandbox.md).
+- **Write sandbox** — Workspace, temp, and configured writable-root writes run without prompts; writes outside those roots or explicit shell escalation require approval. Use `Ctrl+Y` / `/full-access` for the current session. Linux and macOS shell confinement are fail-closed; reads, network access, and MCP are not confined. See [Write sandbox and approvals](docs/sandbox.md).
 - **Background shell jobs** — Run shell commands in the background; wait on, inspect, and stop jobs with `wait_background`, `view_background`, `stop_background`, `Ctrl+O`, or `/tasks`.
 - **MCP integration** — Connects to external MCP servers via rmcp (stdio and Streamable HTTP transports), with OAuth login, automatic token refresh, and dynamic tool discovery.
 - **Session management** — Automatically persists conversation history. Resume the last session with `--resume` or start a new one.
@@ -95,7 +95,7 @@ Configuration, sessions, default logs, user themes, and UI home-path
 abbreviations all use the system home directory (explicit log-directory
 overrides still apply). The configuration files are:
 
-- **`config.json`** — Default model (`provider/model[/thinkingLevel]`), timeouts, and other global settings.
+- **`config.json`** — Default model (`provider/model[/thinkingLevel]`), timeouts, sandbox writable roots, and other global settings.
 - **`models.json`** — Model providers, API endpoints, keys, and model definitions.
 
 The files `assets/config.example.json` and `assets/models.example.json` are
@@ -987,7 +987,9 @@ surrounding line when the match has no newline.
 Both tools write a complete temporary file beside the resolved target, sync it,
 and atomically replace the target. Relative paths resolve against the session
 working directory; absolute paths may address any file the Sparrow process can
-write. A staging failure or cancellation observed
+write. Writes outside the workspace, OS temp, and configured
+`sandbox.writableRoots` require approval for that call. A staging failure or
+cancellation observed
 before the commit leaves an existing file unchanged. Symbolic links are followed rather
 than replaced, including dangling links when `write` creates their target.
 Existing file permissions are preserved. New files use normal Unix creation
@@ -1031,10 +1033,13 @@ commands run in isolated process groups; cancellation and shutdown terminate the
 group, including descendant processes.
 
 Shell commands inherit the Sparrow process's environment. On Linux and macOS,
-a confined shell can write only inside the session workspace and a private
-temporary directory; other writes fail closed. `Ctrl+Y` / `/full-access`
-disables the write sandbox for the current session. See
-[Write sandbox and approvals](docs/sandbox.md).
+a confined shell can write only inside the session workspace, a private
+temporary directory, and configured `sandbox.writableRoots`; other writes fail
+closed. `sandbox.writableRoots` lists absolute paths to existing directories
+that both file tools and confined shells may write, for example package-manager
+caches or a per-user runtime lock directory. Keep them narrow: each root is
+fully writable. `Ctrl+Y` / `/full-access` disables the write sandbox for the
+current session. See [Write sandbox and approvals](docs/sandbox.md).
 
 ## Project Structure
 

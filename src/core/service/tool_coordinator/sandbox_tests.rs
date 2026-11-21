@@ -81,6 +81,137 @@ async fn workspace_writes_run_without_a_prompt_and_outside_writes_require_approv
 }
 
 #[tokio::test]
+async fn configured_writable_roots_run_without_approval() {
+    let root = crate::core::test_support::configured_home();
+    let target = std::env::current_dir().unwrap().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let extra = tempfile::Builder::new()
+        .prefix("sparrow-sandbox-extra-")
+        .tempdir_in(&target)
+        .unwrap();
+    let config_path = root.path().join(".config/sparrow/config.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({"sandbox":{"writableRoots":[extra.path()]}})).unwrap(),
+    )
+    .unwrap();
+    let service = Service::new(root.path().into(), root.path().into()).unwrap();
+    service
+        .call("agent.initialize", json!({"resume":false}))
+        .await
+        .unwrap();
+    let (config, manager) = {
+        let data = service.shared.data.lock().await;
+        let active = data.as_ref().unwrap();
+        (active.config.clone(), active.mcp.clone())
+    };
+    let cancel = CancellationToken::new();
+    let file = extra.path().join("file");
+    let tool = call("write", json!({"path":file, "content":"configured"}));
+    let prepared = ready(
+        service
+            .prepare_tool(&tool, &config, &manager, &cancel)
+            .await,
+    );
+    assert!(service.state().await.unwrap().permission_request.is_none());
+    let output = service
+        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "configured");
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_applies_changed_writable_roots() {
+    let (root, service, config, manager) = fixture().await;
+    let target = std::env::current_dir().unwrap().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let extra = tempfile::Builder::new()
+        .prefix("sparrow-sandbox-extra-")
+        .tempdir_in(&target)
+        .unwrap();
+    let config_path = root.path().join(".config/sparrow/config.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({"sandbox":{"writableRoots":[extra.path()]}})).unwrap(),
+    )
+    .unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    let cancel = CancellationToken::new();
+    let file = extra.path().join("file");
+    let tool = call("write", json!({"path":file, "content":"reloaded"}));
+    let prepared = ready(
+        service
+            .prepare_tool(&tool, &config, &manager, &cancel)
+            .await,
+    );
+    assert!(service.state().await.unwrap().permission_request.is_none());
+    let output = service
+        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "reloaded");
+
+    let missing = target.join(format!("missing-writable-root-{}", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({"sandbox":{"writableRoots":[missing]}})).unwrap(),
+    )
+    .unwrap();
+    let error = match service.call("agent.reload", json!({})).await {
+        Ok(_) => panic!("reload accepted a missing writable root"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("Cannot resolve sandbox writable root"),
+        "{error}"
+    );
+    let still = extra.path().join("still");
+    let tool = call("write", json!({"path":still, "content":"previous"}));
+    let prepared = ready(
+        service
+            .prepare_tool(&tool, &config, &manager, &cancel)
+            .await,
+    );
+    assert!(service.state().await.unwrap().permission_request.is_none());
+    let output = service
+        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(std::fs::read_to_string(&still).unwrap(), "previous");
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_configured_writable_root_fails_session_start() {
+    let root = crate::core::test_support::configured_home();
+    let missing = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join(format!("missing-writable-root-{}", uuid::Uuid::new_v4()));
+    let config_path = root.path().join(".config/sparrow/config.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&json!({"sandbox":{"writableRoots":[missing]}})).unwrap(),
+    )
+    .unwrap();
+    let service = Service::new(root.path().into(), root.path().into()).unwrap();
+    let error = match service
+        .call("agent.initialize", json!({"resume":false}))
+        .await
+    {
+        Ok(_) => panic!("session started with a missing writable root"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("Cannot resolve sandbox writable root"),
+        "{error}"
+    );
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn denied_outside_write_is_not_executed() {
     let (_root, service, config, manager) = fixture().await;
     let cancel = CancellationToken::new();

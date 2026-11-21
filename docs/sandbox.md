@@ -11,7 +11,7 @@ Sparrow has three session permission modes:
 | Mode | Policy |
 | --- | --- |
 | `read_only` | Only read and search tools are allowed. `write`, `edit`, shell, MCP, and other non-read tools are denied without a permission prompt; a session-wide allow cannot lift the mode. |
-| `workspace_write` | The default. Writes and shell commands are confined to the workspace and a private temporary directory. Outside-workspace writes, explicit shell escalation, and other non-read tools may require approval. |
+| `workspace_write` | The default. Writes and shell commands are confined to the workspace, a private temporary directory, and configured `sandbox.writableRoots`. Outside-workspace writes, explicit shell escalation, and other non-read tools may require approval. |
 | `full_access` | The write sandbox is disabled and non-read tools execute without permission prompts. |
 
 The system prompt lists every mode and its restrictions but never states which
@@ -28,14 +28,43 @@ notice is authoritative.
 
 | Tool | Writable without approval |
 | --- | --- |
-| `write`, `edit` | The session working-directory subtree and the operating-system temp directory (on Unix, including `/tmp`). |
-| `bash` | The session working-directory subtree, a session-private temporary directory, and the platform null device. General OS temp is not writable to a confined command. |
+| `write`, `edit` | The session working-directory subtree, the operating-system temp directory (on Unix, including `/tmp`), and configured `sandbox.writableRoots`. |
+| `bash` | The session working-directory subtree, a session-private temporary directory, configured `sandbox.writableRoots`, and the platform null device. General OS temp is not writable to a confined command. |
 
 There is no implicit Git-root or parent-directory grant: a session started in a
 subdirectory can write only below that subdirectory, not its repository root.
 Relative paths resolve against the session working directory. The boundary is
 checked on canonical paths; symlinks and `..` components do not grant a wider
-boundary.
+boundary. Configured `sandbox.writableRoots` are explicit grants; they are the
+only outside roots that do not prompt.
+
+### Additional writable roots
+
+`sandbox.writableRoots` in `config.json` adds explicit directories that file
+tools and confined shell commands may write without approval:
+
+```json
+{
+  "sandbox": {
+    "writableRoots": ["/run/user/1000", "/home/me/.cache/pnpm"]
+  }
+}
+```
+
+Entries must be absolute paths to existing directories. Sparrow resolves them
+through symlinks, deduplicates them, and validates them at session start and on
+`/reload`; an invalid list fails the session or reload instead of silently
+granting nothing. The roots apply to `write`, `edit`, and foreground and
+background shell commands. They are an explicit widening of the write fence:
+each root is fully writable, including any repository metadata such as `.git`
+inside it. Keep roots narrow and prefer a project-local cache directory when
+one is sufficient.
+
+Package managers often need a lock or cache outside the checkout. For pnpm 12
+on Linux, the store-operation lock is under `$XDG_RUNTIME_DIR`; adding that
+directory here, or setting `XDG_RUNTIME_DIR` to a directory inside the workspace
+for that command, avoids an escalation prompt. Caches under `XDG_CACHE_HOME`,
+`XDG_STATE_HOME`, and `XDG_DATA_HOME` are not granted implicitly.
 
 Writes to any other location are outside the sandbox:
 
@@ -111,13 +140,15 @@ either of which resolves the request as denied.
   run it deliberately. Landlock here covers filesystem writes only. It does not
   mediate every metadata operation: `chmod`, extended-attribute changes, and
   timestamp changes are outside its write rules, and writing through a hard
-  link can affect an inode that is also reachable elsewhere. Treat this as
-  accident prevention, not a hostile-code boundary.
+  link can affect an inode that is also reachable elsewhere. Landlock also
+  receives a path-beneath rule for each configured writable root. Treat this
+  as accident prevention, not a hostile-code boundary.
 - **macOS:** confined shell commands use the Seatbelt sandbox through the
   system `sandbox_init` entry point. The profile allows reads, process creation,
   and networking, but restricts file writes to the workspace, the private
-  temporary directory, and the null device. Initialization happens in the child
-  before `exec`, so the shell and its descendants inherit the restriction.
+  temporary directory, configured writable roots, and the null device.
+  Initialization happens in the child before `exec`, so the shell and its
+  descendants inherit the restriction.
   Seatbelt is a system-provided mechanism; if it cannot be initialized, the
   command fails closed.
 

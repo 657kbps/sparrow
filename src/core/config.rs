@@ -22,6 +22,8 @@ pub struct Config {
     pub search: Option<SearchConfig>,
     pub compaction: CompactionConfig,
     pub permission_timeout_ms: u64,
+    /// Explicit extra directories that confined tools may write.
+    pub sandbox: SandboxConfig,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -35,7 +37,27 @@ impl Default for Config {
             search: None,
             compaction: CompactionConfig::default(),
             permission_timeout_ms: 180_000,
+            sandbox: SandboxConfig::default(),
         }
+    }
+}
+
+/// Codex-style explicit extra write roots. These are not implicit cache grants:
+/// every path is user-configured, absolute, and must resolve to an existing directory.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SandboxConfig {
+    pub writable_roots: Vec<PathBuf>,
+}
+impl SandboxConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        for (index, root) in self.writable_roots.iter().enumerate() {
+            ensure!(
+                root.is_absolute(),
+                "sandbox.writableRoots[{index}] must be an absolute path"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -710,6 +732,7 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
     if let Some(search) = &config.search {
         search.validate()?;
     }
+    config.sandbox.validate()?;
     // A completed manual setup chooses the user's first model, even when its
     // provider overlays a built-in catalog. Do not pick an inherited model or
     // overwrite a user's existing global selection.
@@ -863,6 +886,38 @@ mod tests {
         let serialized = serde_json::to_value(config).unwrap();
         assert!(serialized.get("permission").is_none());
         assert_eq!(serialized["permissionTimeoutMs"], 180_000);
+    }
+
+    #[test]
+    fn sandbox_writable_roots_are_camel_case_and_default_to_empty() {
+        let config = Config::default();
+        assert!(config.sandbox.writable_roots.is_empty());
+        let config: Config = serde_json::from_value(json!({
+            "sandbox": {"writableRoots": ["/run/user/1000"]}
+        }))
+        .unwrap();
+        assert_eq!(
+            config.sandbox.writable_roots,
+            vec![PathBuf::from("/run/user/1000")]
+        );
+        let serialized = serde_json::to_value(config).unwrap();
+        assert_eq!(serialized["sandbox"]["writableRoots"][0], "/run/user/1000");
+    }
+
+    #[tokio::test]
+    async fn load_and_reload_reject_relative_sandbox_writable_roots() {
+        let home = super::super::test_support::configured_home();
+        let path = home.path().join(".config/sparrow/config.json");
+        let bytes = serde_json::to_vec(&json!({
+            "sandbox": {"writableRoots": ["relative/cache"]}
+        }))
+        .unwrap();
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        for result in [load(home.path()).await, reload(home.path()).await] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("sandbox.writableRoots"), "{error}");
+        }
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
     }
 
     #[tokio::test]

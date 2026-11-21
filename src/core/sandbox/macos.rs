@@ -6,7 +6,7 @@ use std::{
     ffi::{CStr, CString},
     io,
     os::unix::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tokio::process::Command;
 
@@ -26,12 +26,13 @@ fn quote(path: &Path) -> String {
         .replace('"', "\\\"")
 }
 
-fn profile(workspace: &Path, temp: &Path) -> String {
+fn profile(workspace: &Path, temp: &Path, writable_roots: &[PathBuf]) -> String {
     // `allow default` keeps reads, exec and networking unrestricted. The global
     // write deny is narrowed only by the explicit writable roots below. The
     // explicit allows are emitted after the deny so they override it for the
     // listed subpaths.
     let mut roots = vec![workspace.to_path_buf(), temp.to_path_buf()];
+    roots.extend(writable_roots.iter().cloned());
     if let Ok(canonical) = std::fs::canonicalize(temp) {
         if canonical != temp {
             roots.push(canonical);
@@ -49,8 +50,13 @@ fn profile(workspace: &Path, temp: &Path) -> String {
     )
 }
 
-pub(super) fn configure(command: &mut Command, workspace: &Path, temp: &Path) -> Result<()> {
-    let profile = CString::new(profile(workspace, temp))
+pub(super) fn configure(
+    command: &mut Command,
+    workspace: &Path,
+    temp: &Path,
+    writable_roots: &[PathBuf],
+) -> Result<()> {
+    let profile = CString::new(profile(workspace, temp, writable_roots))
         .context("Sandbox profile contains an interior NUL byte")?;
     // `sandbox_init` is a public libSystem entry point even though the
     // sandbox-exec(1) command is deprecated. It applies to this child only.
@@ -73,4 +79,22 @@ pub(super) fn configure(command: &mut Command, workspace: &Path, temp: &Path) ->
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_allows_configured_writable_roots() {
+        let profile = profile(
+            Path::new("/work"),
+            Path::new("/private/tmp/session"),
+            &[PathBuf::from("/run/extra")],
+        );
+        assert!(profile.contains("(subpath \"/work\")"));
+        assert!(profile.contains("(subpath \"/private/tmp/session\")"));
+        assert!(profile.contains("(subpath \"/run/extra\")"));
+        assert!(profile.contains("(literal \"/dev/null\")"));
+    }
 }

@@ -19,5 +19,8 @@
     "autoCompactTokenLimit": null,
     "summaryMaxTokens": 8192
   },
-  "permissionTimeoutMs": 180000
+  "permissionTimeoutMs": 180000,
+  "sandbox": {
+    "writableRoots": []
+  }
 }

@@ -13,7 +13,7 @@ use crate::protocol::{PermissionDecision as UiDecision, PermissionRequest as UiP
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -110,9 +110,9 @@ pub(super) struct SessionPermissions {
 }
 
 impl SessionPermissions {
-    pub(super) fn new(workspace: &Path) -> Result<Self> {
+    pub(super) fn new(workspace: &Path, writable_roots: &[PathBuf]) -> Result<Self> {
         Ok(Self {
-            sandbox: Sandbox::new(workspace)?,
+            sandbox: Sandbox::with_writable_roots(workspace, writable_roots)?,
             mode: PermissionMode::WorkspaceWrite,
             pending: None,
         })

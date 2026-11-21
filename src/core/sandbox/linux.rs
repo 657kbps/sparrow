@@ -6,7 +6,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::process::Command;
@@ -85,7 +85,12 @@ fn add_path_if_present(ruleset: &OwnedFd, path: &Path, rights: u64) -> Result<()
         Err(error) => Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
     }
 }
-pub(super) fn configure(command: &mut Command, workspace: &Path, temp: &Path) -> Result<()> {
+pub(super) fn configure(
+    command: &mut Command,
+    workspace: &Path,
+    temp: &Path,
+    writable_roots: &[PathBuf],
+) -> Result<()> {
     let abi = syscall_result(unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
@@ -115,6 +120,9 @@ pub(super) fn configure(command: &mut Command, workspace: &Path, temp: &Path) ->
     let ruleset = Arc::new(unsafe { OwnedFd::from_raw_fd(fd as i32) });
     add_path(&ruleset, workspace, rights)?;
     add_path(&ruleset, temp, rights)?;
+    for root in writable_roots {
+        add_path(&ruleset, root, rights)?;
+    }
     // Shells and ordinary programs commonly redirect output to the null device.
     add_path(
         &ruleset,
@@ -180,7 +188,7 @@ printf ok > "$TMPDIR/private"
             .current_dir(workspace.path())
             .env("OUT", outside.path())
             .env("TMPDIR", temp.path());
-        if let Err(error) = configure(&mut command, workspace.path(), temp.path()) {
+        if let Err(error) = configure(&mut command, workspace.path(), temp.path(), &[]) {
             eprintln!("Landlock unavailable, fail-closed configuration verified: {error:#}");
             assert!(error.to_string().contains("Landlock"));
             return;
@@ -201,6 +209,49 @@ printf ok > "$TMPDIR/private"
             std::fs::read_to_string(outside.path().join("existing")).unwrap(),
             "unchanged"
         );
+    }
+
+    #[tokio::test]
+    async fn configured_writable_roots_are_writable_without_widening_other_paths() {
+        let workspace = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut command = Command::new("bash");
+        command
+            .args([
+                "-c",
+                r#"
+set -eu
+printf ok > "$EXTRA/allowed"
+! printf bad > "$OUTSIDE/denied"
+"#,
+            ])
+            .current_dir(workspace.path())
+            .env("EXTRA", extra.path())
+            .env("OUTSIDE", outside.path())
+            .env("TMPDIR", temp.path());
+        if let Err(error) = configure(
+            &mut command,
+            workspace.path(),
+            temp.path(),
+            &[extra.path().to_path_buf()],
+        ) {
+            eprintln!("Landlock unavailable, fail-closed configuration verified: {error:#}");
+            assert!(error.to_string().contains("Landlock"));
+            return;
+        }
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(extra.path().join("allowed")).unwrap(),
+            "ok"
+        );
+        assert!(!outside.path().join("denied").exists());
     }
 
     // PTY allocation is a real capability, not an accident of the fence: PTY
@@ -254,7 +305,7 @@ exec 3<>/dev/ptmx
             .current_dir(workspace.path())
             .env("OUT", outside.path())
             .env("TMPDIR", temp.path());
-        if let Err(error) = configure(&mut command, workspace.path(), temp.path()) {
+        if let Err(error) = configure(&mut command, workspace.path(), temp.path(), &[]) {
             eprintln!("Landlock unavailable, fail-closed configuration verified: {error:#}");
             assert!(error.to_string().contains("Landlock"));
             return;
@@ -289,7 +340,7 @@ exec 3<>/dev/ptmx
         confined
             .current_dir(workspace.path())
             .env("TMPDIR", temp.path());
-        configure(&mut confined, workspace.path(), temp.path()).unwrap();
+        configure(&mut confined, workspace.path(), temp.path(), &[]).unwrap();
         let output = confined.output().await.unwrap();
         assert!(
             output.status.success(),

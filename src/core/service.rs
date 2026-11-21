@@ -565,7 +565,8 @@ impl Service {
         let (mcp, directory_error, skills) = self.prepare_environment(&mut session).await?;
         mcp.restore_declarations(&session.current_tools())?;
         session.sync_tools(available_tools(&config, &mcp)?);
-        let permissions = SessionPermissions::new(Path::new(&session.cwd))?;
+        let permissions =
+            SessionPermissions::new(Path::new(&session.cwd), &config.sandbox.writable_roots)?;
         let runtime_context = permissions.runtime_context_update(&session);
         session.sync_runtime_context(runtime_context);
         if resume {
@@ -1011,7 +1012,8 @@ impl Service {
         let prompts = prompts::load(&self.shared.home, Path::new(&next.cwd)).await?;
         manager.restore_declarations(&next.current_tools())?;
         next.sync_tools(available_tools(&active.config, &manager)?);
-        let permissions = SessionPermissions::new(Path::new(&next.cwd))?;
+        let permissions =
+            SessionPermissions::new(Path::new(&next.cwd), &active.config.sandbox.writable_roots)?;
         let runtime_context = permissions.runtime_context_update(&next);
         next.sync_runtime_context(runtime_context);
         if id.is_some() {
@@ -1067,6 +1069,8 @@ impl Service {
         }
         // Prepare everything before touching the current manager, settings or history.
         let (config, models) = config::reload(&self.shared.home).await?;
+        let writable_roots =
+            crate::core::sandbox::Sandbox::resolve_writable_roots(&config.sandbox.writable_roots)?;
         let cwd = PathBuf::from(
             self.shared
                 .data
@@ -1135,6 +1139,10 @@ impl Service {
             return Err(error).context("Cannot save reloaded session configuration");
         }
         active.mcp.close().await;
+        active
+            .permissions
+            .sandbox
+            .replace_writable_roots(writable_roots);
         active.config = config;
         active.models = models;
         active.prompts = prompts;
