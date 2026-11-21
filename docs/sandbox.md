@@ -94,8 +94,14 @@ dialog cannot authorize an operation the new mode forbids.
 The switch is not persisted. A new or resumed session starts in
 `workspace_write` with the sandbox enabled again, and receives a new runtime
 notice for that mode. `/reload` keeps the current in-process toggle, but
-restarting Sparrow resets it. `permissionTimeoutMs` controls how long approval
-prompts wait.
+restarting Sparrow resets it.
+
+`permissionTimeoutMs` (180000 by default, and it must be greater than 0)
+bounds only the terminal UI's approval dialog: an unanswered dialog is
+withdrawn and the waiting tool call fails as automatically denied. ACP clients
+are asked through `session/request_permission` instead and answer on their own
+schedule; Sparrow keeps waiting until the turn ends or the connection closes,
+either of which resolves the request as denied.
 
 ## Platform enforcement and limits
 
