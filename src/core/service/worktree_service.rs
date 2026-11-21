@@ -285,6 +285,7 @@ impl Service {
             active.store.save_cancellable(&next, cancel).await.context(
                 "Cannot save completed worktree state; working directory was not switched",
             )?;
+            active.permissions.sandbox.set_workspace(&path)?;
             active.session = next;
             let index = active.session.messages.len() - 1;
             self.emit_message(index, &active.session.messages[index]);

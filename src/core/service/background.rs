@@ -429,6 +429,19 @@ impl Service {
             result,
             job: Mutex::new(None),
         });
+        // Task-local scopes do not cross `tokio::spawn`; capture the launch-time
+        // sandbox context and enter it inside the detached job instead. Direct
+        // service entry points still inherit the active session's configured sandbox.
+        let shell_context = match crate::core::sandbox::shell_context() {
+            Some(context) => context,
+            None => {
+                let sandbox = match self.shared.data.lock().await.as_ref() {
+                    Some(active) => active.permissions.sandbox.clone(),
+                    None => crate::core::sandbox::Sandbox::new(cwd)?,
+                };
+                (sandbox, false)
+            }
+        };
         // Publish the task with its handle lock held: a concurrent user cancel
         // must not miss a shell whose JoinHandle is still being installed.
         let mut handle = task.job.lock().unwrap();
@@ -436,12 +449,6 @@ impl Service {
         let cwd = cwd.to_owned();
         let home = self.shared.home.clone();
         let service = self.clone();
-        // Task-local scopes do not cross `tokio::spawn`; capture the launch-time
-        // sandbox context and enter it inside the detached job instead.
-        let shell_context = match crate::core::sandbox::shell_context() {
-            Some(context) => context,
-            None => (crate::core::sandbox::Sandbox::new(cwd.as_path())?, false),
-        };
         let job = tokio::spawn(self.shared.processes.clone().scope(async move {
             use futures_util::FutureExt;
             let result = std::panic::AssertUnwindSafe(crate::core::sandbox::scope(

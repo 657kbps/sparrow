@@ -28,15 +28,30 @@ notice is authoritative.
 
 | Tool | Writable without approval |
 | --- | --- |
-| `write`, `edit` | The session working-directory subtree, the operating-system temp directory (on Unix, including `/tmp`), and configured `sandbox.writableRoots`. |
-| `bash` | The session working-directory subtree, a session-private temporary directory, configured `sandbox.writableRoots`, and the platform null device. General OS temp is not writable to a confined command. |
+| `write`, `edit` | The session working-directory subtree (excluding `.git/hooks`, `.git/config`, `config.worktree`, and worktree `.git` pointer files), the operating-system temp directory (on Unix, including `/tmp`), configured `sandbox.writableRoots`, and paths approved for the current session. |
+| `bash` | The session working-directory subtree, the enclosing repository's Git metadata directories (`--git-dir` and `--git-common-dir` when inside a linked worktree or repository subdirectory), a session-private temporary directory, configured `sandbox.writableRoots`, session-approved roots, and the platform null device. General OS temp is not writable to a confined command. |
 
-There is no implicit Git-root or parent-directory grant: a session started in a
-subdirectory can write only below that subdirectory, not its repository root.
+There is no implicit working-tree parent grant: a session started in a
+subdirectory or an external Git worktree (such as `~/.t3/worktrees/...` or
+`~/.local/share/sparrow/worktrees/...`) can modify working-tree files only below
+its session working directory, never the main checkout's working tree or sibling
+worktrees. When the session directory belongs to a valid Git repository or
+linked worktree, Sparrow automatically derives the repository's Git metadata
+directories (`gitdir` and `commondir`) so `git status`, `git add`, `git commit`,
+`git rebase`, and `git stash` work inside the sandbox without manual
+`writableRoots` configuration. Switching to a newly created worktree with
+`/worktree` updates the sandbox workspace and derived Git roots together.
+
+Even within a writable workspace or Git metadata directory, `write` and `edit`
+treat `.git/hooks`, `.git/config`, `config.worktree`, and the worktree `.git`
+pointer file as protected targets that always require user approval. On macOS,
+Seatbelt also denies shell writes to those protected Git paths.
+
 Relative paths resolve against the session working directory. The boundary is
 checked on canonical paths; symlinks and `..` components do not grant a wider
-boundary. Configured `sandbox.writableRoots` are explicit grants; they are the
-only outside roots that do not prompt.
+boundary. Configured `sandbox.writableRoots` and user-approved session roots are
+explicit grants; they are the only outside working-tree roots that do not
+prompt.
 
 ### Additional writable roots
 
@@ -46,33 +61,39 @@ tools and confined shell commands may write without approval:
 ```json
 {
   "sandbox": {
-    "writableRoots": ["/run/user/1000", "/home/me/.cache/pnpm"]
+    "writableRoots": ["/home/me/.cache/go-build", "/home/me/.cache/pnpm"]
   }
 }
 ```
 
-Entries must be absolute paths to existing directories. Sparrow resolves them
-through symlinks, deduplicates them, and validates them at session start and on
-`/reload`; an invalid list fails the session or reload instead of silently
-granting nothing. The roots apply to `write`, `edit`, and foreground and
-background shell commands. They are an explicit widening of the write fence:
-each root is fully writable, including any repository metadata such as `.git`
-inside it. Keep roots narrow and prefer a project-local cache directory when
-one is sufficient.
+Entries must be absolute paths whose deepest existing ancestor is a directory.
+Sparrow resolves them through symlinks, deduplicates them, and validates them at
+session start and on `/reload`; an existing non-directory path (such as a
+regular file) fails the session or reload instead of silently granting nothing,
+while a directory that has not been created yet is accepted and takes effect for
+shell confinement as soon as it exists on disk. The roots apply to `write`,
+`edit`, and foreground and background shell commands. Keep roots narrow and
+prefer a project-local cache directory when one is sufficient.
 
 Package managers often need a lock or cache outside the checkout. For pnpm 12
-on Linux, the store-operation lock is under `$XDG_RUNTIME_DIR`; adding that
-directory here, or setting `XDG_RUNTIME_DIR` to a directory inside the workspace
-for that command, avoids an escalation prompt. Caches under `XDG_CACHE_HOME`,
-`XDG_STATE_HOME`, and `XDG_DATA_HOME` are not granted implicitly.
+on Linux, the store-operation lock defaults to `$XDG_RUNTIME_DIR`; prefer
+setting `XDG_RUNTIME_DIR` to a dedicated subdirectory or a directory inside the
+workspace for that command rather than adding all of `/run/user/<uid>` to
+`writableRoots` (see below). Caches under `XDG_CACHE_HOME`, `XDG_STATE_HOME`,
+and `XDG_DATA_HOME` are not granted implicitly.
 
 Writes to any other location are outside the sandbox:
 
-- `write` and `edit` automatically show an approval dialog for one call. No
-  special tool argument is needed. The canonical target is captured for the
-  prompt and checked again before the write. Changed targets are rejected. This
-  trusted-code check narrows but does not eliminate filesystem TOCTOU races;
-  file tools are an in-process fence, not a kernel security boundary.
+- `write` and `edit` automatically show an approval dialog when targeting a path
+  outside the sandbox or a protected Git file. No special tool argument is
+  needed. Choosing **Allow once** permits that call only; choosing **Allow for
+  this session** grants session-scoped write access to that target's directory
+  (or to that exact file when targeting a protected Git path or a direct child
+  of `$HOME` or `/`) without disabling the sandbox for other outside paths. The
+  canonical target is captured for the prompt and checked again before the
+  write. Changed targets are rejected. This trusted-code check narrows but does
+  not eliminate filesystem TOCTOU races; file tools are an in-process fence, not
+  a kernel security boundary.
 - A confined shell cannot write outside its roots. The command may fail with a
   permission error after partial work or other side effects. Sparrow never
   automatically reruns a failed command outside the sandbox; retrying is an
@@ -104,7 +125,10 @@ Writes to any other location are outside the sandbox:
 
 `Ctrl+Y` or `/full-access` toggles **Full Access** for the current session. A
 warning is shown at the right of the path footer while it is active. Approval
-dialogs also offer a session-wide allow choice, which enables Full Access.
+dialogs for explicit shell/tool escalation (`sandbox_permissions:
+"danger-full-access"`) also offer a session-wide allow choice, which enables
+Full Access (whereas approving an outside file write for the session scopes the
+grant to that path without enabling Full Access).
 
 Full Access turns off the write sandbox for file tools and shell commands, so
 writes anywhere the Sparrow process can write no longer prompt. It does not
@@ -145,12 +169,43 @@ either of which resolves the request as denied.
   as accident prevention, not a hostile-code boundary.
 - **macOS:** confined shell commands use the Seatbelt sandbox through the
   system `sandbox_init` entry point. The profile allows reads, process creation,
-  and networking, but restricts file writes to the workspace, the private
-  temporary directory, configured writable roots, and the null device.
-  Initialization happens in the child before `exec`, so the shell and its
-  descendants inherit the restriction.
-  Seatbelt is a system-provided mechanism; if it cannot be initialized, the
-  command fails closed.
+  and networking, but restricts file writes to the workspace, derived Git
+  metadata directories, the private temporary directory, configured and
+  session-approved writable roots, and the null device, while explicitly denying
+  writes to protected Git paths (`.git/hooks`, `.git/config`, `config.worktree`,
+  and worktree `.git` pointer files). Initialization happens in the child before
+  `exec`, so the shell and its descendants inherit the restriction. Seatbelt is
+  a system-provided mechanism; if it cannot be initialized, the command fails
+  closed.
+
+### Differences from Codex and Landlock union-only limits
+
+Sparrow's `writableRoots` shares its configuration name with Codex, but the
+underlying Linux enforcement differs in a critical way:
+
+- **Landlock is purely additive (union-only):** On Linux, Sparrow runs as a
+  single binary and confines child shells directly with Landlock
+  `LANDLOCK_RULE_PATH_BENEATH` rules rather than spawning an external mount
+  namespace wrapper such as `bubblewrap` (`bwrap`). In the Linux kernel's
+  Landlock evaluation (`walk_to_root`), any write permission granted on a parent
+  directory is inherited by every descendant beneath it; Landlock has no deny
+  rule and cannot carve out a read-only subtree inside a writable directory.
+- **Consequences for `.git` on Linux:** Codex switches to `bwrap` on Linux so it
+  can bind-mount `.git` read-only inside a writable workspace. Because Sparrow
+  uses Landlock without mount namespaces on Linux, a writable workspace or
+  derived Git metadata root in a Linux shell (`bash`) also permits writes to
+  `.git/hooks` and `.git/config` inside that `.git` directory (unlike Sparrow's
+  in-process `write`/`edit` tools and macOS Seatbelt profile, both of which deny
+  `.git/hooks` and `.git/config` writes without approval). Treat Linux shell
+  confinement as accident prevention rather than protection against a command
+  that deliberately modifies Git hooks or repository configuration.
+- **Avoid broad runtime roots such as `/run/user/<uid>`:** Because Landlock
+  write rules include `REMOVE_FILE` and `MAKE_SOCK` across the entire granted
+  subtree, adding a shared runtime root like `/run/user/1000` (`$XDG_RUNTIME_DIR`)
+  to `sandbox.writableRoots` allows confined shell commands to unlink and
+  replace live IPC sockets (Wayland, PipeWire, D-Bus, `ssh-agent`, `gpg-agent`)
+  under that directory. Always scope `writableRoots` to a tool-specific cache or
+  subdirectory.
 
 ## Reads, network, and MCP are not confined
 

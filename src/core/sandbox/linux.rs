@@ -121,7 +121,7 @@ pub(super) fn configure(
     add_path(&ruleset, workspace, rights)?;
     add_path(&ruleset, temp, rights)?;
     for root in writable_roots {
-        add_path(&ruleset, root, rights)?;
+        add_path_if_present(&ruleset, root, rights)?;
     }
     // Shells and ordinary programs commonly redirect output to the null device.
     add_path(

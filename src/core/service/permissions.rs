@@ -53,6 +53,7 @@ impl Service {
         kind: PermissionKind,
         decision: PermissionDecision,
         need_sandbox_approval: bool,
+        outside_target: Option<&Path>,
     ) -> Result<bool> {
         let (elevated, settings_updated, state_changed) = {
             let mut data = self.shared.data.lock().await;
@@ -71,6 +72,12 @@ impl Service {
                 PermissionDecision::AllowSession => {
                     if current == PermissionMode::ReadOnly {
                         (false, false, state_changed)
+                    } else if let Some(target) = outside_target {
+                        active
+                            .permissions
+                            .sandbox
+                            .allow_session_target(target, &self.shared.home)?;
+                        (true, false, state_changed)
                     } else {
                         active.permissions.mode = PermissionMode::FullAccess;
                         active.permissions.sandbox.set_full_access(true);
@@ -140,6 +147,7 @@ impl SessionPermissions {
 
 pub(super) struct PendingPermission {
     pub(super) request: UiPermissionRequest,
+    outside_target: Option<PathBuf>,
     reply: oneshot::Sender<UiReply>,
 }
 
@@ -194,6 +202,7 @@ impl Service {
             false
         };
         let need_sandbox_approval = outside || escalation.is_some();
+        let outside_target = outside.then_some(target).flatten();
 
         let sender = self.permissions.sender.lock().unwrap().clone();
         if let Some(sender) = sender {
@@ -203,7 +212,13 @@ impl Service {
                 )
                 .await?;
             return self
-                .complete_tool_authorization(tool, kind, decision, need_sandbox_approval)
+                .complete_tool_authorization(
+                    tool,
+                    kind,
+                    decision,
+                    need_sandbox_approval,
+                    outside_target,
+                )
                 .await;
         }
 
@@ -212,11 +227,13 @@ impl Service {
         if kind.is_read() || !need_sandbox_approval {
             return Ok(false);
         }
-        let approved = self.request_ui(tool, args, escalation, cancel).await?;
+        let approved = self
+            .request_ui(tool, args, outside_target, escalation, cancel)
+            .await?;
         if !approved {
             return Ok(false);
         }
-        self.complete_tool_authorization(tool, kind, PermissionDecision::AllowOnce, true)
+        self.complete_tool_authorization(tool, kind, PermissionDecision::AllowOnce, true, None)
             .await
     }
 
@@ -254,6 +271,7 @@ impl Service {
         &self,
         tool: &str,
         args: &Value,
+        outside_target: Option<&Path>,
         escalation: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
@@ -277,6 +295,7 @@ impl Service {
                     input: args.to_string(),
                     justification: escalation.map(str::to_owned),
                 },
+                outside_target: outside_target.map(Path::to_path_buf),
                 reply: send,
             });
             self.changed();
@@ -342,10 +361,19 @@ impl Service {
         );
         let pending = active.permissions.pending.take().unwrap();
         let allow_session = decision == UiDecision::AllowSession;
+        let mut settings_updated = false;
         if allow_session {
-            active.permissions.mode = PermissionMode::FullAccess;
-            active.permissions.sandbox.set_full_access(true);
-            active.sync_runtime_context();
+            if let Some(target) = pending.outside_target.as_deref() {
+                active
+                    .permissions
+                    .sandbox
+                    .allow_session_target(target, &self.shared.home)?;
+            } else {
+                active.permissions.mode = PermissionMode::FullAccess;
+                active.permissions.sandbox.set_full_access(true);
+                active.sync_runtime_context();
+                settings_updated = true;
+            }
         }
         pending
             .reply
@@ -355,7 +383,7 @@ impl Service {
             })
             .map_err(|_| anyhow::anyhow!("Permission request is no longer active"))?;
         drop(data);
-        if allow_session {
+        if settings_updated {
             self.settings_changed();
         } else {
             self.changed();
@@ -474,12 +502,22 @@ mod tests {
 
     #[tokio::test]
     async fn allow_once_and_allow_session_have_distinct_scope() {
-        for (decision, session_wide) in [
+        for (decision, allow_directory) in [
             (UiDecision::AllowOnce, false),
             (UiDecision::AllowSession, true),
         ] {
             let (_root, service) = fixture().await;
-            let target = outside_target();
+            let outside_dir = tempfile::Builder::new()
+                .prefix("sparrow-permission-scope-")
+                .tempdir_in(std::env::current_dir().unwrap().join("target"))
+                .unwrap();
+            let other_dir = tempfile::Builder::new()
+                .prefix("sparrow-permission-other-")
+                .tempdir_in(std::env::current_dir().unwrap().join("target"))
+                .unwrap();
+            let target = outside_dir.path().join("first.txt");
+            let sibling = outside_dir.path().join("second.txt");
+            let unrelated = other_dir.path().join("unrelated.txt");
             let args = json!({"path":target});
             let cancel = CancellationToken::new();
             let mut approval = Box::pin(service.authorize_tool(
@@ -499,7 +537,54 @@ mod tests {
                 .expect("outside write must request approval");
             service.respond(&request.id, decision, None).await.unwrap();
             assert!(approval.await.unwrap());
-            assert_eq!(service.state().await.unwrap().full_access, session_wide);
+            // Path-scoped session approval keeps the sandbox active for other paths.
+            assert!(!service.state().await.unwrap().full_access);
+
+            let sibling_args = json!({"path":sibling});
+            let mut next = Box::pin(service.authorize_tool(
+                "call-2",
+                "write",
+                &sibling_args,
+                Some(&sibling),
+                None,
+                &cancel,
+            ));
+            if allow_directory {
+                assert!(!next.await.unwrap());
+            } else {
+                assert!(futures_util::poll!(next.as_mut()).is_pending());
+                drop(next);
+                service.clear_generation_permission().await;
+            }
+
+            let unrelated_args = json!({"path":unrelated});
+            let mut other = Box::pin(service.authorize_tool(
+                "call-3",
+                "write",
+                &unrelated_args,
+                Some(&unrelated),
+                None,
+                &cancel,
+            ));
+            assert!(futures_util::poll!(other.as_mut()).is_pending());
+            drop(other);
+            service.clear_generation_permission().await;
+
+            // Explicit shell escalation approved for the session enables Full Access.
+            let bash_args = json!({"command":"true"});
+            let mut escalated = Box::pin(service.authorize_tool(
+                "call-4",
+                "bash",
+                &bash_args,
+                None,
+                Some("need unconfined shell"),
+                &cancel,
+            ));
+            assert!(futures_util::poll!(escalated.as_mut()).is_pending());
+            let request = service.state().await.unwrap().permission_request.unwrap();
+            service.respond(&request.id, decision, None).await.unwrap();
+            assert!(escalated.await.unwrap());
+            assert_eq!(service.state().await.unwrap().full_access, allow_directory);
             service.close().await.unwrap();
         }
     }
