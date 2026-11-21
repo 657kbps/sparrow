@@ -76,20 +76,20 @@ pub(super) fn configure(
     let profile = CString::new(profile(workspace, temp, writable_roots, denied_paths))
         .context("Sandbox profile contains an interior NUL byte")?;
     // `sandbox_init` is a public libSystem entry point even though the
-    // sandbox-exec(1) command is deprecated. It applies to this child only.
+    // sandbox-exec(1) command is deprecated. It applies to this child only:
+    // the closure body inherits this unsafe context and runs in the forked
+    // child before exec.
     unsafe {
         command.pre_exec(move || {
             let mut error = std::ptr::null_mut();
-            if unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) } == 0 {
+            if sandbox_init(profile.as_ptr(), 0, &mut error) == 0 {
                 return Ok(());
             }
             let message = if error.is_null() {
                 "sandbox_init failed".to_owned()
             } else {
-                let message = unsafe { CStr::from_ptr(error) }
-                    .to_string_lossy()
-                    .into_owned();
-                unsafe { sandbox_free_error(error) };
+                let message = CStr::from_ptr(error).to_string_lossy().into_owned();
+                sandbox_free_error(error);
                 message
             };
             Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
