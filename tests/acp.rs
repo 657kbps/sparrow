@@ -1,5 +1,6 @@
 //! Wire-level ACP turns, cancellation and replay.
 mod common;
+use axum::response::IntoResponse;
 use common::{Core, SHELL_TOOL, SHELL_WRITE_EFFECT, isolate_tokio_cmd};
 use serde_json::{Value, json};
 use std::{
@@ -30,7 +31,7 @@ impl Fixture {
                 .to_string(),
             )
         });
-        Self::with_first_call(call).await
+        Self::with_first_call(call, false).await
     }
     /// A session whose first model response writes a file.
     async fn write_file(path: &std::path::Path, content: &str) -> Self {
@@ -38,14 +39,18 @@ impl Fixture {
             "write".to_owned(),
             json!({"path": path, "content": content}).to_string(),
         );
-        Self::with_first_call(Some(call)).await
+        Self::with_first_call(Some(call), false).await
     }
     /// A session whose first model response reads a skill file.
     async fn skill(path: &str) -> Self {
         let call = ("read".to_owned(), json!({"path": path}).to_string());
-        Self::with_first_call(Some(call)).await
+        Self::with_first_call(Some(call), false).await
     }
-    async fn with_first_call(first_call: Option<(String, String)>) -> Self {
+    /// A session whose provider rejects every request.
+    async fn failing() -> Self {
+        Self::with_first_call(None, true).await
+    }
+    async fn with_first_call(first_call: Option<(String, String)>, failing: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -65,19 +70,26 @@ impl Fixture {
                     captured.lock().unwrap().push(value);
                 }
                 let at = requests.fetch_add(1, Ordering::SeqCst);
+                if failing {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(json!({"error":{"message":"mock provider failure"}})),
+                    )
+                        .into_response();
+                }
                 if let Some((name, arguments)) = &first_call
                     && at == 0
                 {
                     let content = json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"Before tool."}}]});
                     let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"effect","type":"function","function":{"name":name,"arguments":arguments}}]}}]});
                     let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
-                    return ([("content-type", "text/event-stream")], format!("data: {content}\n\ndata: {call}\n\ndata: {finish}\n\ndata: [DONE]\n\n"));
+                    return ([("content-type", "text/event-stream")], format!("data: {content}\n\ndata: {call}\n\ndata: {finish}\n\ndata: [DONE]\n\n")).into_response();
                 }
                 gate.notified().await;
                 let first = json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]});
                 let second = json!({"choices":[{"index":0,"delta":{"content":" world."}}]});
                 let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
-                ([("content-type", "text/event-stream")], format!("data: {first}\n\ndata: {second}\n\ndata: {finish}\n\ndata: [DONE]\n\n"))
+                ([("content-type", "text/event-stream")], format!("data: {first}\n\ndata: {second}\n\ndata: {finish}\n\ndata: [DONE]\n\n")).into_response()
             }
         }));
         let server = tokio::spawn(async move {
@@ -498,6 +510,26 @@ async fn denied_permission_prevents_tool_side_effect() {
 }
 
 #[tokio::test]
+async fn provider_turn_failures_are_not_reported_as_authentication_required() {
+    let fixture = Fixture::failing().await;
+    let mut core = Core::start(fixture.home.path()).await;
+    let id = core.new_session(fixture.home.path()).await;
+    let turn = core.request("session/prompt", prompt(&id, "reply")).await;
+    let response = core.response(turn).await;
+    // ACP reserves -32000 for `auth_required`, which clients show as a sign-in
+    // prompt. A failed provider turn must stay an ordinary internal error.
+    assert_eq!(response["error"]["code"], -32603, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("mock provider failure"),
+        "{response}"
+    );
+    core.stop().await;
+}
+
+#[tokio::test]
 async fn concurrent_sessions_cancel_independently_and_reject_duplicate_turns() {
     let fixture = Fixture::new(false).await;
     let mut core = Core::start(fixture.home.path()).await;
@@ -509,7 +541,8 @@ async fn concurrent_sessions_cancel_independently_and_reject_duplicate_turns() {
     let duplicate = core
         .request("session/prompt", prompt(&a, "duplicate"))
         .await;
-    assert_eq!(core.response(duplicate).await["error"]["code"], -32000);
+    // A busy session is an internal error, never ACP's `auth_required`.
+    assert_eq!(core.response(duplicate).await["error"]["code"], -32603);
     core.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":a}}))
         .await;
     assert_eq!(

@@ -5,10 +5,12 @@ mod prompt;
 mod updates;
 
 use crate::core::{
-    Event, Operation, PermissionDecision, PermissionPrompt, Service, auth, mcp, session::Store,
+    Event, JobState, Operation, PermissionDecision, PermissionPrompt, Service, TurnOutcome, auth,
+    mcp,
+    session::{Message, Store},
 };
 use agent_client_protocol::{
-    Agent, ByteStreams, Client, Error,
+    Agent, ByteStreams, Client, Error, ErrorCode,
     schema::ProtocolVersion,
     v1::{ConnectionTo, schema::*},
 };
@@ -24,7 +26,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tokio_util::{
     compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt},
     sync::CancellationToken,
@@ -53,7 +55,13 @@ struct Server {
     setup: Mutex<()>,
 }
 fn domain_error(error: anyhow::Error) -> Error {
-    Error::new(-32000, crate::core::model::error_for_user(&error))
+    internal(crate::core::model::error_for_user(&error))
+}
+/// Internal failures are not authentication challenges. ACP reserves `-32000`
+/// for `auth_required` and clients turn that code into a sign-in prompt, so
+/// every non-authentication failure is reported as an internal error.
+fn internal(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::INTERNAL_ERROR.value(), message.into())
 }
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid_params().data(message.into())
@@ -65,6 +73,103 @@ fn raw(value: &impl serde::Serialize) -> AcpResult<Arc<serde_json::value::RawVal
 }
 fn notify(cx: &ConnectionTo<Client>, id: &str, update: SessionUpdate) -> AcpResult<()> {
     cx.send_notification(SessionNotification::new(SessionId::new(id), update))
+}
+/// Sends the updates the client is missing relative to an authoritative
+/// transcript snapshot. [`Updates`] drops everything it already delivered, so a
+/// replay only sends real changes.
+async fn catch_up(
+    id: &str,
+    cx: &ConnectionTo<Client>,
+    updates: &Mutex<Updates>,
+    history: &[Message],
+) -> AcpResult<()> {
+    let batch = updates.lock().await.replay(history);
+    for update in batch {
+        notify(cx, id, update)?;
+    }
+    Ok(())
+}
+/// Reads the finished outcome out of a job-state value.
+fn finished(state: &JobState) -> Option<TurnOutcome> {
+    match state {
+        JobState::Finished(outcome) => Some(outcome.clone()),
+        JobState::Idle | JobState::Running => None,
+    }
+}
+/// The next thing a turn's transport must do.
+enum Step {
+    /// Deliver one streamed transcript update.
+    Forward(Event),
+    /// The advisory stream dropped updates; re-anchor and replay the transcript.
+    Lagged(u64),
+    /// The foreground job finished with this outcome.
+    Finished(TurnOutcome),
+    /// The connection is closing; the turn is abandoned.
+    Closing,
+}
+/// One turn's advisory event stream and the job that produces it.
+///
+/// The broadcast drops updates for a slow receiver, so a [`Step::Lagged`]
+/// re-derives the transcript from session state instead of failing the turn.
+/// The terminal status arrives on a watch that cannot lose it.
+struct TurnStream {
+    events: broadcast::Receiver<Event>,
+    job: watch::Receiver<JobState>,
+}
+impl TurnStream {
+    /// Replaces the receiver after a lag. The caller obtains the replacement
+    /// together with the transcript snapshot that precedes it
+    /// ([`Service::transcript`]), so replaying the snapshot and then following
+    /// this stream covers every update exactly once.
+    fn reanchor(&mut self, events: broadcast::Receiver<Event>) {
+        self.events = events;
+    }
+    /// Awaits the next step. Queued events are preferred over the terminal
+    /// status, so trailing updates still reach the client before the turn ends.
+    async fn next(&mut self, closing: &CancellationToken) -> AcpResult<Step> {
+        loop {
+            // Closing wins over a backlog: shutdown must not wait behind queued
+            // updates the client is about to lose anyway.
+            if closing.is_cancelled() {
+                return Ok(Step::Closing);
+            }
+            match self.events.try_recv() {
+                Ok(event) => return Ok(Step::Forward(event)),
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    return Ok(Step::Lagged(skipped));
+                }
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    return Err(internal(
+                        "Session event stream closed before the turn finished",
+                    ));
+                }
+                Err(broadcast::error::TryRecvError::Empty) => {}
+            }
+            if let Some(outcome) = finished(&self.job.borrow()) {
+                return Ok(Step::Finished(outcome));
+            }
+            tokio::select! {
+                biased;
+                _ = closing.cancelled() => return Ok(Step::Closing),
+                event = self.events.recv() => match event {
+                    Ok(event) => return Ok(Step::Forward(event)),
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        return Ok(Step::Lagged(skipped));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(internal("Session event stream closed before the turn finished"));
+                    }
+                },
+                changed = self.job.changed() => {
+                    // A finished job whose sender is gone still has its status;
+                    // only a missing status is a failure.
+                    if changed.is_err() && finished(&self.job.borrow()).is_none() {
+                        return Err(internal("Generation status was dropped"));
+                    }
+                }
+            }
+        }
+    }
 }
 fn client_servers(servers: &[McpServer]) -> AcpResult<BTreeMap<String, mcp::Definition>> {
     let mut definitions = BTreeMap::new();
@@ -157,7 +262,7 @@ impl Server {
             return Err(Error::invalid_request().data("initialize must complete first"));
         }
         if self.closing.is_cancelled() {
-            return Err(Error::new(-32000, "Agent is shutting down"));
+            return Err(internal("Agent is shutting down"));
         }
         Ok(())
     }
@@ -263,7 +368,7 @@ impl Server {
         let Some(mut receiver) = session
             .permissions
             .try_lock()
-            .map_err(|_| Error::new(-32000, "Session is busy"))?
+            .map_err(|_| internal("Session is busy"))?
             .take()
         else {
             return Ok(());
@@ -349,7 +454,7 @@ impl Server {
         let _turn = session
             .turn
             .try_lock()
-            .map_err(|_| Error::new(-32000, "Session is busy"))?;
+            .map_err(|_| internal("Session is busy"))?;
         let id = session
             .service
             .state()
@@ -381,7 +486,7 @@ impl Server {
         let _turn = session
             .turn
             .try_lock()
-            .map_err(|_| Error::new(-32000, "Session already has an active turn"))?;
+            .map_err(|_| internal("Session already has an active turn"))?;
         self.run_turn(&session, id, operation, cx).await
     }
     async fn run_turn(
@@ -396,38 +501,68 @@ impl Server {
         }
         let permission_cancel = CancellationToken::new();
         *session.permission_cancel.lock().await = permission_cancel.clone();
-        let mut events = session.service.subscribe_events();
-        let updates = Arc::new(Mutex::new(Updates::seed(
-            &session.service.history().await.map_err(domain_error)?,
-        )));
+        // Seed and subscribe together so no update can be both seeded and
+        // delivered as an event.
+        let (events, history) = session.service.transcript().await.map_err(domain_error)?;
+        let updates = Arc::new(Mutex::new(Updates::seed(&history)));
         *session.updates.lock().await = Some(updates.clone());
         session
             .service
             .execute(operation)
             .await
             .map_err(domain_error)?;
+        // `execute` installs this turn's job slot. Its watch keeps the outcome
+        // even when the advisory event broadcast drops the end of the turn.
+        let mut stream = TurnStream {
+            events,
+            job: session.service.job_state().await.map_err(domain_error)?,
+        };
         let result = async {
             self.metadata(session, &cx).await?;
             loop {
-                let event = tokio::select! {
-                    biased;
-                    _ = self.closing.cancelled() => return Ok(PromptResponse::new(StopReason::Cancelled)),
-                    event = events.recv() => event.map_err(|error| Error::new(-32000, format!("Session event stream lost synchronization: {error}")))?,
+                let outcome = match stream.next(&self.closing).await? {
+                    Step::Forward(event) => {
+                        let batch = updates.lock().await.event(&event);
+                        for update in batch {
+                            notify(&cx, &id, update)?;
+                        }
+                        continue;
+                    }
+                    Step::Lagged(skipped) => {
+                        crate::logging::log(
+                            crate::logging::Level::Warn,
+                            "ACP turn event stream lagged",
+                            json!({"sessionId":id,"skipped":skipped}),
+                        );
+                        // Re-anchor past the updates still queued behind the gap:
+                        // the snapshot already contains them, so replaying the
+                        // snapshot and then forwarding them again would duplicate
+                        // text. Everything the new receiver delivers is newer
+                        // than the snapshot, so the two never overlap.
+                        let (events, history) =
+                            session.service.transcript().await.map_err(domain_error)?;
+                        stream.reanchor(events);
+                        catch_up(&id, &cx, &updates, &history).await?;
+                        continue;
+                    }
+                    Step::Closing => return Ok(PromptResponse::new(StopReason::Cancelled)),
+                    Step::Finished(outcome) => outcome,
                 };
-                let batch = { updates.lock().await.event(&event) };
-                for update in batch { notify(&cx, &id, update)?; }
-                if let Event::Finished { cancelled, error } = event {
-                    self.metadata(session, &cx).await?;
-                    if cancelled {
-                        return Ok(PromptResponse::new(StopReason::Cancelled));
-                    }
-                    if let Some(error) = error {
-                        return Err(Error::new(-32000, error));
-                    }
-                    return Ok(PromptResponse::new(StopReason::EndTurn));
+                // The stream is advisory: reconcile the transcript before
+                // reporting the outcome so in-place changes still arrive.
+                let history = session.service.history().await.map_err(domain_error)?;
+                catch_up(&id, &cx, &updates, &history).await?;
+                self.metadata(session, &cx).await?;
+                if outcome.cancelled {
+                    return Ok(PromptResponse::new(StopReason::Cancelled));
                 }
+                if let Some(error) = outcome.error {
+                    return Err(internal(error));
+                }
+                return Ok(PromptResponse::new(StopReason::EndTurn));
             }
-        }.await;
+        }
+        .await;
         permission_cancel.cancel();
         if result.is_err() {
             let _ = session.service.cancel_prompt().await;
@@ -722,7 +857,7 @@ impl Server {
                 session
                     .turn
                     .try_lock()
-                    .map_err(|_| Error::new(-32000, "Session is busy"))?,
+                    .map_err(|_| internal("Session is busy"))?,
             )
         };
         if session.closed.load(Ordering::Acquire) {
@@ -838,4 +973,144 @@ pub(crate) async fn run(home: PathBuf) -> Result<()> {
     let result = tokio::select! { result = connection => result.context("ACP connection failed"), _ = signals.recv() => Ok(()) };
     server.shutdown().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::session::Message;
+    use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
+    use std::collections::BTreeSet;
+
+    fn content(text: &str) -> Event {
+        Event::Content {
+            index: 0,
+            attempt: "attempt".into(),
+            text: text.into(),
+            reasoning: String::new(),
+            replace: false,
+        }
+    }
+
+    /// Assembles the client's view the way an ACP client does: text chunks
+    /// appended in order, attributed to their message IDs.
+    fn append(text: &mut String, ids: &mut BTreeSet<String>, updates: &[SessionUpdate]) {
+        for update in updates {
+            let SessionUpdate::AgentMessageChunk(chunk) = update else {
+                continue;
+            };
+            let ContentBlock::Text(content) = &chunk.content else {
+                continue;
+            };
+            text.push_str(&content.text);
+            if let Some(id) = &chunk.message_id {
+                ids.insert(id.0.to_string());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lagged_turn_replays_queued_text_exactly_once() {
+        // Arrange: a slow receiver that lags while five more chunks are queued,
+        // then the generation reports its outcome.
+        let (events, receiver) = broadcast::channel(4);
+        let (job, job_receiver) = watch::channel(JobState::Running);
+        let mut stream = TurnStream {
+            events: receiver,
+            job: job_receiver,
+        };
+        let closing = CancellationToken::new();
+        let updates = std::sync::Mutex::new(Updates::default());
+        let (mut text, mut ids) = (String::new(), BTreeSet::new());
+
+        events.send(content("abc")).unwrap();
+        let Step::Forward(event) = stream.next(&closing).await.unwrap() else {
+            panic!("the first chunk must be forwarded");
+        };
+        append(&mut text, &mut ids, &updates.lock().unwrap().event(&event));
+        // The generation appends these to the transcript while publishing them.
+        for chunk in ["def", "ghi", "jkl", "mno", "pqr"] {
+            events.send(content(chunk)).unwrap();
+        }
+        job.send(JobState::Finished(TurnOutcome {
+            cancelled: false,
+            error: None,
+        }))
+        .unwrap();
+
+        // Act: recover exactly as the turn does after a lag. The transcript
+        // snapshot and the replacement receiver are one atomic unit in
+        // production (`Service::transcript`).
+        let Step::Lagged(skipped) = stream.next(&closing).await.unwrap() else {
+            panic!("a lag must be reported for reconciliation");
+        };
+        assert_eq!(skipped, 1);
+        let snapshot = Message {
+            id: "attempt".into(),
+            text: "abcdefghijklmnopqr".into(),
+            ..Message::assistant()
+        };
+        stream.reanchor(events.subscribe());
+        append(
+            &mut text,
+            &mut ids,
+            &updates.lock().unwrap().replay(&[snapshot]),
+        );
+
+        // Assert: the updates still queued behind the gap must not be forwarded
+        // again, because the snapshot already contains them.
+        let mut forwarded = 0;
+        loop {
+            match stream.next(&closing).await.unwrap() {
+                Step::Forward(event) => {
+                    forwarded += 1;
+                    append(&mut text, &mut ids, &updates.lock().unwrap().event(&event));
+                }
+                Step::Finished(_) => break,
+                Step::Lagged(skipped) => panic!("lag after re-anchoring: {skipped}"),
+                Step::Closing => panic!("the connection is not closing"),
+            }
+        }
+        assert_eq!(forwarded, 0, "queued updates were replayed after recovery");
+        assert_eq!(text, "abcdefghijklmnopqr");
+        assert_eq!(ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn closing_abandons_queued_updates() {
+        let (events, receiver) = broadcast::channel(1);
+        let (_job, job_receiver) = watch::channel(JobState::Running);
+        events.send(content("queued")).unwrap();
+        let mut stream = TurnStream {
+            events: receiver,
+            job: job_receiver,
+        };
+        let closing = CancellationToken::new();
+        closing.cancel();
+        assert!(matches!(
+            stream.next(&closing).await.unwrap(),
+            Step::Closing
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_job_ends_the_turn_as_cancelled() {
+        let (events, receiver) = broadcast::channel(1);
+        let (job, job_receiver) = watch::channel(JobState::Running);
+        job.send(JobState::Finished(TurnOutcome {
+            cancelled: true,
+            error: None,
+        }))
+        .unwrap();
+        let mut stream = TurnStream {
+            events: receiver,
+            job: job_receiver,
+        };
+        let closing = CancellationToken::new();
+        let Step::Finished(outcome) = stream.next(&closing).await.unwrap() else {
+            panic!("a finished job must end the turn");
+        };
+        assert!(outcome.cancelled);
+        drop(events);
+    }
 }

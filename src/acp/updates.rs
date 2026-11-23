@@ -43,8 +43,16 @@ fn title(name: &str, input: &serde_json::Value) -> String {
 impl Updates {
     pub fn seed(history: &[Message]) -> Self {
         let mut updates = Self::default();
+        updates.replay(history);
+        updates
+    }
+    /// Replays authoritative history into updates the client has not seen yet.
+    /// Transports use this when the advisory event stream lagged and when a turn
+    /// ends, since in-place message changes are not streamed individually.
+    pub fn replay(&mut self, history: &[Message]) -> Vec<SessionUpdate> {
+        let mut updates = vec![];
         for (index, message) in history.iter().enumerate() {
-            updates.message(index, message);
+            updates.extend(self.message(index, message));
         }
         updates
     }
@@ -91,7 +99,6 @@ impl Updates {
                 updates
             }
             Event::Message { index, message } => self.message(*index, message),
-            _ => vec![],
         }
     }
     fn content(

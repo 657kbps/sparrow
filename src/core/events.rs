@@ -1,5 +1,6 @@
 //! Ordered, bounded protocol events, separate from coalesced TUI snapshots.
-//! Receivers must treat lag as an error, never silently discard updates.
+//! The stream is advisory: a receiver that falls behind must re-derive the
+//! transcript from session state instead of working from dropped events.
 use super::session::Message;
 
 #[derive(Clone, Debug)]
@@ -14,9 +15,5 @@ pub enum Event {
     Message {
         index: usize,
         message: Box<Message>,
-    },
-    Finished {
-        cancelled: bool,
-        error: Option<String>,
     },
 }

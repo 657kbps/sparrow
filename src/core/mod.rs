@@ -44,5 +44,5 @@ pub(crate) use operation::{Operation, Prompt};
 pub(crate) use permissions::{
     PermissionDecision, PermissionKind, PermissionMode, PermissionPrompt, PermissionRequest,
 };
-pub(crate) use service::{Response, Service};
+pub(crate) use service::{JobState, Response, Service, TurnOutcome};
 pub(crate) use settings::{InvalidSetting, SessionSettings};

@@ -38,6 +38,7 @@ mod rewind_test;
 mod skills_service_test;
 mod steer_test;
 mod tool_batch_test;
+mod turn_events_test;
 mod worktree_test;
 async fn state(service: &Service) -> crate::protocol::AgentState {
     service.state().await.unwrap()

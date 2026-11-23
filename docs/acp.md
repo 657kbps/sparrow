@@ -29,9 +29,9 @@ External integration is stdio-only: there is no HTTP `/rpc`, `--rpc`,
 `agent.state` over HTTP.
 
 The ACP adapter lives in `src/acp/`. `src/core/operation.rs` defines typed
-operations and input validation, `src/core/events.rs` defines model content,
-message, tool, and turn events, and `src/runtime/worker.rs` keeps TUI
-communication in-process.
+operations and input validation, `src/core/events.rs` defines model content and
+message events, `src/core/service.rs` owns the turn's job state, and
+`src/runtime/worker.rs` keeps TUI communication in-process.
 
 Each ACP session has its own `Service`, working directory, model selection, and
 MCP manager. Sessions run independently. A session accepts one active turn at a
@@ -282,9 +282,21 @@ restart or resume. See [Background Shell Tasks](background-tasks.md).
 - TUI state watches coalesce updates; ACP uses a separate ordered event queue and
   does not treat a watch value as a complete event stream.
 - Model text is sent as incremental events rather than by copying the full
-  session for each chunk. The event queue is bounded; if a receiver falls behind
-  far enough to overflow it, the turn fails and is cancelled instead of silently
-  losing notifications.
+  session for each chunk. The event queue is bounded and advisory: a receiver
+  that falls behind re-subscribes past the gap and replays a consistent history
+  snapshot taken under the session lock. Updates already queued behind the gap
+  are part of that snapshot and are not sent twice, and the turn never fails
+  just because a receiver fell behind. The queue carries no replica of the whole
+  transcript, so a long conversation does not replay itself onto it when a turn
+  ends.
+- The turn's terminal status travels on a per-job watch channel, not through the
+  lossy queue. A transport therefore learns whether the turn ended, was
+  cancelled, or failed even if it missed every queued update, and it reconciles
+  the transcript before answering `session/prompt`.
+- Internal failures use the JSON-RPC/ACP internal error code (`-32603`). ACP
+  reserves `-32000` for `auth_required`; clients turn that code into a sign-in
+  prompt, so Sparrow never reports a busy session, an internal fault, or a
+  provider failure with it.
 - Messages carry stable IDs. Older snapshots without an ID remain readable. Tool
   wire IDs combine message identity and model call ID so reused model call IDs
   and rewinds cannot collide.
@@ -293,8 +305,9 @@ restart or resume. See [Background Shell Tasks](background-tasks.md).
   failed attempts are not falsely deleted. The core's final saved history remains
   authoritative.
 - Tool intents are published only after Rig validates and persists them; tool
-  results are published after persistence. Notifications queued before a
-  completion event are delivered before the prompt response.
+  results are published after persistence. The transcript is reconciled from
+  saved history before the prompt response, so queued notifications and the
+  response never disagree.
 - stdin EOF, SIGINT, and SIGTERM cancel all sessions, stop the connection and
   child processes, and use the last saved checkpoint. Cleanup is bounded; after
   the timeout remaining process groups are terminated.

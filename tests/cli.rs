@@ -129,7 +129,8 @@ async fn acp_headless_reload_catalog_and_eof() {
         )
         .await;
     let error = core.response(request).await;
-    assert_eq!(error["error"]["code"], -32000);
+    // Internal failure, not ACP's `auth_required` (`-32000`).
+    assert_eq!(error["error"]["code"], -32603);
     assert!(
         error["error"]["message"]
             .as_str()

@@ -46,6 +46,21 @@ enum Job {
     Prompt(Prompt),
     Compact,
 }
+/// How the foreground job ended. Transports end a turn from this value, not
+/// from the advisory event broadcast, so a slow receiver cannot lose it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnOutcome {
+    pub cancelled: bool,
+    pub error: Option<String>,
+}
+/// Progress of the foreground job slot. `Finished` stays observable after the
+/// job is gone, so a subscriber that connects late still sees the outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JobState {
+    Idle,
+    Running,
+    Finished(TurnOutcome),
+}
 
 struct Active {
     config: Config,
@@ -63,7 +78,7 @@ struct Active {
     permissions: SessionPermissions,
     cancel: CancellationToken,
     job: Option<tokio::task::JoinHandle<()>>,
-    job_done: watch::Receiver<bool>,
+    job_state: watch::Receiver<JobState>,
     directory_error: Option<String>,
 }
 
@@ -71,6 +86,8 @@ struct Shared {
     home: PathBuf,
     cwd: PathBuf,
     client_servers: std::collections::BTreeMap<String, mcp::Definition>,
+    // Published only while holding `data`, so `Service::transcript` can
+    // subscribe and snapshot the transcript atomically.
     events: broadcast::Sender<Event>,
     data: Mutex<Option<Active>>,
     operations: Arc<Mutex<()>>,
@@ -93,10 +110,10 @@ struct Shared {
 /// A dropped generation future must never leave a live session marked busy.
 /// A separate recovery task survives abort/unwind of the generation itself.
 struct JobCompletionGuard {
-    recovery: Option<(Service, watch::Sender<bool>)>,
+    recovery: Option<(Service, watch::Sender<JobState>)>,
 }
 impl JobCompletionGuard {
-    fn new(service: Service, done: watch::Sender<bool>) -> Self {
+    fn new(service: Service, done: watch::Sender<JobState>) -> Self {
         Self {
             recovery: Some((service, done)),
         }
@@ -150,16 +167,23 @@ impl Drop for JobCompletionGuard {
                 }
             }
             let mut data = service.shared.data.lock().await;
-            if let Some(active) = data.as_mut() {
-                active.error = Some(error.into());
-                active.busy = false;
-                service.emit(Event::Finished {
-                    cancelled: false,
-                    error: active.error.clone(),
-                });
-            }
+            let outcome = match data.as_mut() {
+                Some(active) => {
+                    active.error = Some(error.into());
+                    active.busy = false;
+                    TurnOutcome {
+                        cancelled: false,
+                        error: active.error.clone(),
+                    }
+                }
+                // The session was replaced or closed; there is nothing to fail.
+                None => TurnOutcome {
+                    cancelled: true,
+                    error: None,
+                },
+            };
             drop(data);
-            done.send_replace(true);
+            done.send_replace(JobState::Finished(outcome));
             service.task_changed();
             log(Level::Warn, "Generation lifecycle interrupted", json!({}));
         });
@@ -224,10 +248,19 @@ impl Service {
             .client_servers = servers;
         Ok(service)
     }
+    /// Transcript updates for streaming transports. The channel is bounded and
+    /// lossy: a receiver that falls behind must re-anchor with
+    /// [`Service::transcript`] instead of trusting its queued updates.
     pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
         self.shared.events.subscribe()
     }
     fn emit(&self, event: Event) {
+        // The atomic snapshot in `transcript` depends on every publish happening
+        // inside the session lock.
+        debug_assert!(
+            self.shared.data.try_lock().is_err(),
+            "transcript events must be published under the session lock"
+        );
         let _ = self.shared.events.send(event);
     }
     fn emit_message(&self, index: usize, message: &Message) {
@@ -280,6 +313,31 @@ impl Service {
             .iter()
             .cloned()
             .collect())
+    }
+    /// Atomically subscribes to transcript events and snapshots the messages they
+    /// describe.
+    ///
+    /// Events published before the snapshot are already part of it and are never
+    /// delivered by the returned receiver; later events are. Publishing happens
+    /// under the session lock, which keeps the subscription and the snapshot on
+    /// the same side of every update, so a transport that fell behind can replay
+    /// the snapshot and then follow this receiver without repeating or skipping
+    /// an update.
+    pub(crate) async fn transcript(&self) -> Result<(broadcast::Receiver<Event>, Vec<Message>)> {
+        let data = self.shared.data.lock().await;
+        let active = data.as_ref().context("Initialize the agent first")?;
+        let events = self.subscribe_events();
+        Ok((events, active.session.messages.iter().cloned().collect()))
+    }
+    /// Foreground job progress. Unlike [`Service::subscribe_events`] this cannot
+    /// drop the terminal status, so transports end a turn from it.
+    pub(crate) async fn job_state(&self) -> Result<watch::Receiver<JobState>> {
+        let data = self.shared.data.lock().await;
+        Ok(data
+            .as_ref()
+            .context("Initialize the agent first")?
+            .job_state
+            .clone())
     }
     /// Exit must not wait for a session lock held by stalled I/O. The caller
     /// can fall back to its last state snapshot when the lock is unavailable.
@@ -589,7 +647,7 @@ impl Service {
             permissions,
             cancel: CancellationToken::new(),
             job: None,
-            job_done: watch::channel(true).1,
+            job_state: watch::channel(JobState::Idle).1,
             directory_error,
         });
         if resume {
@@ -760,8 +818,8 @@ impl Service {
         let session_id = active.session.id.clone();
         let service = self.clone();
         let cancel = active.cancel.clone();
-        let (done, completion) = watch::channel(false);
-        active.job_done = completion;
+        let (done, state) = watch::channel(JobState::Running);
+        active.job_state = state;
         let trace = json!({
             "sessionId": session_id,
             "generationId": uuid::Uuid::new_v4().to_string(),
@@ -858,9 +916,6 @@ impl Service {
                 active.session.select(&active.selection);
                 let final_save = (!service.shared.exit.is_cancelled())
                     .then(|| active.store.checkpoint(&active.session));
-                for (index, message) in active.session.messages.iter().enumerate() {
-                    service.emit_message(index, message);
-                }
                 drop(data);
                 if let Some(receipt) = final_save
                     && let Err(error) = receipt.wait().await
@@ -879,11 +934,22 @@ impl Service {
             service.clear_generation_permission().await;
             {
                 let mut data = service.shared.data.lock().await;
-                if let Some(active) = data.as_mut() {
-                    active.busy = false;
-                    service.emit(Event::Finished { cancelled:cancel.is_cancelled(), error:active.error.clone() });
-                }
-                let _ = done.send(true);
+                let outcome = match data.as_mut() {
+                    Some(active) => {
+                        active.busy = false;
+                        TurnOutcome {
+                            cancelled: cancel.is_cancelled(),
+                            error: active.error.clone(),
+                        }
+                    }
+                    None => TurnOutcome {
+                        cancelled: true,
+                        error: None,
+                    },
+                };
+                // Publish under the session lock: a watcher that sees the outcome
+                // also sees the final transcript it should reconcile against.
+                let _ = done.send(JobState::Finished(outcome));
             }
             completion_guard.disarm();
             service.task_changed();
@@ -902,16 +968,18 @@ impl Service {
     async fn cancel(&self) -> Result<()> {
         // Signal immediately, even while the job holds the session lock to save a checkpoint.
         self.shared.job_cancel.lock().unwrap().cancel();
-        let mut completion = {
+        let mut state = {
             let mut data = self.shared.data.lock().await;
             let active = data.as_mut().context("Initialize the agent first")?;
             active.cancel.cancel();
             active.permissions.pending = None;
-            active.job_done.clone()
+            active.job_state.clone()
         };
         // Keep the join handle owned by core while waiting. Dropping an HTTP/UI
         // cancellation future must not detach the task before shutdown can await it.
-        let _ = completion.wait_for(|done| *done).await;
+        let _ = state
+            .wait_for(|state| !matches!(state, JobState::Running))
+            .await;
         let job = self
             .shared
             .data
@@ -1490,28 +1558,80 @@ mod worker_tests {
         let home = tempfile::tempdir().unwrap();
         let service = Service::new(home.path().into(), home.path().into()).unwrap();
         let mut events = service.subscribe_events();
+        let content = |index: usize, text: &str| Event::Content {
+            index,
+            attempt: "attempt".into(),
+            text: text.into(),
+            reasoning: String::new(),
+            replace: false,
+        };
         for index in 0..2 {
-            service.emit(Event::Finished {
-                cancelled: false,
-                error: Some(index.to_string()),
-            });
+            let _data = service.shared.data.lock().await;
+            service.emit(content(index, &index.to_string()));
             service.changed();
         }
         for index in 0..2 {
             assert!(
-                matches!(events.recv().await.unwrap(), Event::Finished { error: Some(error), .. } if error == index.to_string())
+                matches!(events.recv().await.unwrap(), Event::Content { text, .. } if text == index.to_string())
             );
         }
-        for _ in 0..1025 {
-            service.emit(Event::Finished {
-                cancelled: false,
-                error: None,
-            });
+        {
+            let _data = service.shared.data.lock().await;
+            for _ in 0..1025 {
+                service.emit(content(0, ""));
+            }
         }
         assert!(matches!(
             events.recv().await,
             Err(broadcast::error::RecvError::Lagged(1))
         ));
+    }
+
+    #[tokio::test]
+    async fn transcript_snapshot_leaves_no_duplicate_events_queued() {
+        let home = crate::core::test_support::configured_home();
+        let service = Service::new(home.path().into(), home.path().into()).unwrap();
+        service.call("agent.initialize", json!({})).await.unwrap();
+        // Publish an update the way generation does: mutate and emit under the
+        // session lock.
+        {
+            let mut data = service.shared.data.lock().await;
+            let active = data.as_mut().unwrap();
+            active.session.messages.push(Message::assistant());
+            active.session.messages[0].text = "hello".into();
+            service.emit(Event::Content {
+                index: 0,
+                attempt: "attempt".into(),
+                text: "hello".into(),
+                reasoning: String::new(),
+                replace: false,
+            });
+        }
+
+        let (mut events, history) = service.transcript().await.unwrap();
+        assert_eq!(history[0].text, "hello");
+        // The snapshot already contains the update, so the receiver that starts
+        // with it must not deliver it again.
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        {
+            let _data = service.shared.data.lock().await;
+            service.emit(Event::Content {
+                index: 0,
+                attempt: "attempt".into(),
+                text: " world".into(),
+                reasoning: String::new(),
+                replace: false,
+            });
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Content { text, .. }) if text == " world"
+        ));
+        service.close().await.unwrap();
     }
 
     #[tokio::test]
