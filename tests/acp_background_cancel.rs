@@ -101,7 +101,6 @@ async fn assert_abort_preserves_background_shell() {
     let original = core
         .request("session/prompt", prompt(&id, "hold-parent"))
         .await;
-    core.approve_next_permission().await;
     wait_file(&home.path().join("parent-ready")).await;
     let steered = core
         .extension(&id, json!({"type":"steer","text":"replacement"}))
@@ -124,7 +123,6 @@ async fn assert_abort_preserves_background_shell() {
     let turn = core
         .request("session/prompt", prompt(&id, "hold-parent"))
         .await;
-    core.approve_next_permission().await;
     wait_file(&home.path().join("parent-ready")).await;
     core.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}))
         .await;

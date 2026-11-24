@@ -11,7 +11,7 @@ Sparrow has three session permission modes:
 | Mode | Policy |
 | --- | --- |
 | `read_only` | Only read and search tools are allowed. `write`, `edit`, shell, MCP, and other non-read tools are denied without a permission prompt; a session-wide allow cannot lift the mode. |
-| `workspace_write` | The default. Writes and shell commands are confined to the workspace, a private temporary directory, and configured `sandbox.writableRoots`. Outside-workspace writes, explicit shell escalation, and other non-read tools may require approval. |
+| `workspace_write` | The default. Writes and shell commands are confined to the workspace, a private temporary directory, and configured `sandbox.writableRoots`. Writes outside those roots and explicit escalation may require approval. |
 | `full_access` | The write sandbox is disabled and non-read tools execute without permission prompts. |
 
 The system prompt lists every mode and its restrictions but never states which
@@ -219,6 +219,9 @@ The sandbox limits writes only:
 - MCP servers and their tools run outside this sandbox. Their commands, file
   access, credentials, and network calls are governed by their own
   configuration and runtime behavior, not by the workspace-write boundary.
+  Sparrow therefore never asks for approval before an MCP tool call, in the
+  terminal UI or over ACP; review the server itself, and use `read_only` to
+  block non-read tools including MCP.
 - Shell commands inherit the process environment. The sandbox does not hide
   secrets from readable files or environment variables.
 

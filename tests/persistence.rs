@@ -60,7 +60,6 @@ async fn completed_tools_survive_abrupt_exit_without_replay_on_resume() {
         json!({"sessionId":session_id,"prompt":[{"type":"text","text":"record an effect"}]}),
     )
     .await;
-    core.approve_next_permission().await;
     tokio::time::timeout(Duration::from_secs(3), async {
         while requests.load(Ordering::SeqCst) < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;

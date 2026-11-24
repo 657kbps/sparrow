@@ -72,17 +72,17 @@ impl Service {
                 PermissionDecision::AllowSession => {
                     if current == PermissionMode::ReadOnly {
                         (false, false, state_changed)
-                    } else if let Some(target) = outside_target {
-                        active
-                            .permissions
-                            .sandbox
-                            .allow_session_target(target, &self.shared.home)?;
-                        (true, false, state_changed)
                     } else {
-                        active.permissions.mode = PermissionMode::FullAccess;
-                        active.permissions.sandbox.set_full_access(true);
-                        state_changed |= active.sync_runtime_context();
-                        (true, true, state_changed)
+                        let grant = apply_session_approval(
+                            &mut active.permissions,
+                            kind,
+                            outside_target,
+                            &self.shared.home,
+                        )?;
+                        if grant.full_access {
+                            state_changed |= active.sync_runtime_context();
+                        }
+                        (grant.elevated, grant.full_access, state_changed)
                     }
                 }
                 PermissionDecision::Deny => {
@@ -107,6 +107,43 @@ impl Service {
             .gate_reads
             .store(enabled, Ordering::Release);
     }
+}
+
+/// Apply "allow for this session" to a call the user approved.
+///
+/// A read grants nothing: reads are only gated when a client opts in, and
+/// approving one must never lift the write fence. An outside target grants that
+/// directory, or the exact file for a protected Git path or a direct child of
+/// `$HOME` or `/`. Anything else is an explicit escalation, which lifts the
+/// sandbox for the rest of the session.
+fn apply_session_approval(
+    permissions: &mut SessionPermissions,
+    kind: PermissionKind,
+    outside_target: Option<&Path>,
+    home: &Path,
+) -> Result<SessionGrant> {
+    if kind.is_read() {
+        return Ok(SessionGrant::default());
+    }
+    if let Some(target) = outside_target {
+        permissions.sandbox.allow_session_target(target, home)?;
+        return Ok(SessionGrant {
+            elevated: true,
+            full_access: false,
+        });
+    }
+    permissions.mode = PermissionMode::FullAccess;
+    permissions.sandbox.set_full_access(true);
+    Ok(SessionGrant {
+        elevated: true,
+        full_access: true,
+    })
+}
+
+#[derive(Default)]
+struct SessionGrant {
+    elevated: bool,
+    full_access: bool,
 }
 
 /// Per-session state: the sandbox, permission mode, and at most one outstanding TUI approval.
@@ -203,9 +240,16 @@ impl Service {
         };
         let need_sandbox_approval = outside || escalation.is_some();
         let outside_target = outside.then_some(target).flatten();
+        // One policy for both transports: only a call that leaves the write
+        // fence, asks for escalation, or is a read the client chose to gate
+        // leaves Sparrow. Confined edits and shells run directly, so
+        // `sandbox.writableRoots` keeps its meaning instead of being re-judged
+        // by a client that cannot see it. MCP tools are not fenced at all and
+        // are not gated here on either transport.
+        let ask_client = kind.is_read() || need_sandbox_approval;
 
         let sender = self.permissions.sender.lock().unwrap().clone();
-        if let Some(sender) = sender {
+        if ask_client && let Some(sender) = sender {
             let decision = self
                 .request_acp(
                     sender, call_id, tool, kind, args, target, escalation, cancel,
@@ -363,14 +407,13 @@ impl Service {
         let allow_session = decision == UiDecision::AllowSession;
         let mut settings_updated = false;
         if allow_session {
-            if let Some(target) = pending.outside_target.as_deref() {
-                active
-                    .permissions
-                    .sandbox
-                    .allow_session_target(target, &self.shared.home)?;
-            } else {
-                active.permissions.mode = PermissionMode::FullAccess;
-                active.permissions.sandbox.set_full_access(true);
+            let grant = apply_session_approval(
+                &mut active.permissions,
+                permission_kind(&pending.request.tool),
+                pending.outside_target.as_deref(),
+                &self.shared.home,
+            )?;
+            if grant.full_access {
                 active.sync_runtime_context();
                 settings_updated = true;
             }
@@ -494,10 +537,34 @@ mod tests {
             .unwrap();
         (root, service)
     }
-    fn outside_target() -> PathBuf {
+    /// Reject a test fixture directory that the write fence already allows,
+    /// which would make every fence-crossing test meaningless.
+    fn assert_outside_write_fence(path: &Path) {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        for fence in [std::env::temp_dir(), PathBuf::from("/tmp")] {
+            let fence = std::fs::canonicalize(&fence).unwrap_or(fence);
+            assert!(
+                !canonical.starts_with(&fence),
+                "{} is inside the write fence: check the repository out outside the \
+                 operating-system temp directory",
+                path.display()
+            );
+        }
+    }
+    fn outside_root() -> PathBuf {
         let directory = std::env::current_dir().unwrap().join("target");
         std::fs::create_dir_all(&directory).unwrap();
-        directory.join("permission-timeout-test")
+        assert_outside_write_fence(&directory);
+        directory
+    }
+    fn outside_target() -> PathBuf {
+        outside_root().join("permission-timeout-test")
+    }
+    fn outside_dir(prefix: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(outside_root())
+            .unwrap()
     }
 
     #[tokio::test]
@@ -507,16 +574,10 @@ mod tests {
             (UiDecision::AllowSession, true),
         ] {
             let (_root, service) = fixture().await;
-            let outside_dir = tempfile::Builder::new()
-                .prefix("sparrow-permission-scope-")
-                .tempdir_in(std::env::current_dir().unwrap().join("target"))
-                .unwrap();
-            let other_dir = tempfile::Builder::new()
-                .prefix("sparrow-permission-other-")
-                .tempdir_in(std::env::current_dir().unwrap().join("target"))
-                .unwrap();
-            let target = outside_dir.path().join("first.txt");
-            let sibling = outside_dir.path().join("second.txt");
+            let outside = outside_dir("sparrow-permission-scope-");
+            let other_dir = outside_dir("sparrow-permission-other-");
+            let target = outside.path().join("first.txt");
+            let sibling = outside.path().join("second.txt");
             let unrelated = other_dir.path().join("unrelated.txt");
             let args = json!({"path":target});
             let cancel = CancellationToken::new();
@@ -677,6 +738,185 @@ mod tests {
             .await
             .unwrap();
         assert!(!service.state().await.unwrap().full_access);
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_gate_skips_confined_edits_and_shells() {
+        let (root, service) = fixture().await;
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        service.set_permission_gate(tx);
+
+        async fn runs_directly(service: &Service, tool: &str, args: &Value, target: Option<&Path>) {
+            let cancel = CancellationToken::new();
+            let mut approval =
+                Box::pin(service.authorize_tool("call", tool, args, target, None, &cancel));
+            assert!(
+                matches!(
+                    futures_util::poll!(approval.as_mut()),
+                    std::task::Poll::Ready(Ok(false))
+                ),
+                "{tool} must resolve without asking the client"
+            );
+        }
+
+        let inside = root.path().join("note.txt");
+        let workspace_args = json!({"path": inside, "content": "hi"});
+        runs_directly(&service, "write", &workspace_args, Some(&inside)).await;
+        let temp = std::env::temp_dir().join("sparrow-acp-gate.txt");
+        let temp_args = json!({"path": temp, "content": "hi"});
+        runs_directly(&service, "write", &temp_args, Some(&temp)).await;
+        let bash_args = json!({"command": "true"});
+        runs_directly(&service, "bash", &bash_args, None).await;
+        let stop_args = json!({"id": "task"});
+        runs_directly(&service, "stop_background", &stop_args, None).await;
+        // MCP tools reach the coordinator under their model-facing name and have
+        // no sandbox verdict, so they follow the same rule as the terminal UI.
+        let mcp_args = json!({"path":"secret.txt"});
+        runs_directly(&service, "filesystem__read_file", &mcp_args, None).await;
+
+        assert!(
+            requests.try_recv().is_err(),
+            "a confined call must not reach the client"
+        );
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_gate_requests_permission_for_a_fence_crossing_write() {
+        let (_root, service) = fixture().await;
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        service.set_permission_gate(tx);
+        let target = outside_target();
+        let args = json!({"path":target});
+        let cancel = CancellationToken::new();
+        let mut approval =
+            Box::pin(service.authorize_tool("call", "write", &args, Some(&target), None, &cancel));
+        assert!(futures_util::poll!(approval.as_mut()).is_pending());
+        let prompt = requests.recv().await.unwrap();
+        assert_eq!(prompt.request.kind, PermissionKind::Edit);
+        prompt.respond.send(PermissionDecision::AllowOnce).unwrap();
+        assert!(approval.await.unwrap());
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_allow_session_grants_only_the_approved_directory() {
+        let (_root, service) = fixture().await;
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        service.set_permission_gate(tx);
+        let target_dir = outside_dir("sparrow-acp-scope-");
+        let other_dir = outside_dir("sparrow-acp-other-");
+        let cancel = CancellationToken::new();
+
+        let target = target_dir.path().join("first.txt");
+        let args = json!({"path":target});
+        let mut approval =
+            Box::pin(service.authorize_tool("c1", "write", &args, Some(&target), None, &cancel));
+        assert!(futures_util::poll!(approval.as_mut()).is_pending());
+        let prompt = requests.recv().await.unwrap();
+        assert_eq!(prompt.request.kind, PermissionKind::Edit);
+        prompt
+            .respond
+            .send(PermissionDecision::AllowSession)
+            .unwrap();
+        assert!(approval.await.unwrap());
+        assert!(!service.state().await.unwrap().full_access);
+
+        let sibling = target_dir.path().join("second.txt");
+        let args = json!({"path": sibling});
+        assert!(
+            !service
+                .authorize_tool("c2", "write", &args, Some(&sibling), None, &cancel)
+                .await
+                .unwrap()
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "a granted directory must not ask again"
+        );
+
+        let unrelated = other_dir.path().join("third.txt");
+        let args = json!({"path": unrelated});
+        let mut approval =
+            Box::pin(service.authorize_tool("c3", "write", &args, Some(&unrelated), None, &cancel));
+        assert!(futures_util::poll!(approval.as_mut()).is_pending());
+        let prompt = requests.recv().await.unwrap();
+        prompt.respond.send(PermissionDecision::AllowOnce).unwrap();
+        assert!(approval.await.unwrap());
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_allow_session_on_an_escalated_shell_grants_full_access() {
+        let (_root, service) = fixture().await;
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        service.set_permission_gate(tx);
+        let cancel = CancellationToken::new();
+        let args = json!({"command":"true"});
+        let mut approval = Box::pin(service.authorize_tool(
+            "call",
+            "bash",
+            &args,
+            None,
+            Some("need an unconfined shell"),
+            &cancel,
+        ));
+        assert!(futures_util::poll!(approval.as_mut()).is_pending());
+        let prompt = requests.recv().await.unwrap();
+        assert_eq!(prompt.request.kind, PermissionKind::Execute);
+        prompt
+            .respond
+            .send(PermissionDecision::AllowSession)
+            .unwrap();
+        assert!(approval.await.unwrap());
+        assert!(service.state().await.unwrap().full_access);
+        // The session-wide lift must reach the model as a runtime notice, not
+        // only as a UI state change.
+        {
+            let data = service.shared.data.lock().await;
+            let notices = &data.as_ref().unwrap().session.runtime_context;
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].value, "full_access");
+        }
+        service.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn allow_session_on_a_gated_read_never_lifts_the_write_fence() {
+        let (_root, service) = fixture().await;
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        service.set_permission_gate(tx);
+        service.set_gate_reads(true);
+        let cancel = CancellationToken::new();
+
+        let read_args = json!({"path":"note.txt"});
+        let mut gate =
+            Box::pin(service.authorize_tool("c1", "read", &read_args, None, None, &cancel));
+        assert!(futures_util::poll!(gate.as_mut()).is_pending());
+        let prompt = requests.recv().await.unwrap();
+        assert_eq!(prompt.request.kind, PermissionKind::Read);
+        prompt
+            .respond
+            .send(PermissionDecision::AllowSession)
+            .unwrap();
+        assert!(!gate.await.unwrap());
+        assert!(!service.state().await.unwrap().full_access);
+
+        let target = outside_target();
+        let args = json!({"path":target});
+        let mut approval =
+            Box::pin(service.authorize_tool("c2", "write", &args, Some(&target), None, &cancel));
+        assert!(
+            futures_util::poll!(approval.as_mut()).is_pending(),
+            "the outside write must still ask after a read grant"
+        );
+        let prompt = requests.recv().await.unwrap();
+        assert_eq!(prompt.request.kind, PermissionKind::Edit);
+        prompt.respond.send(PermissionDecision::AllowOnce).unwrap();
+        assert!(approval.await.unwrap());
+        assert!(!service.state().await.unwrap().full_access);
+
         service.close().await.unwrap();
     }
 

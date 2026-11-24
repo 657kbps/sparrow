@@ -71,7 +71,7 @@ impl PermissionMode {
                 "Only read and search tools are allowed. write, edit, shell, MCP, and other non-read tools are denied without a permission prompt; selecting a session-wide allow does not lift this mode."
             }
             Self::WorkspaceWrite => {
-                "Writes and shell commands are confined to the workspace, a private temporary directory, and configured sandbox writable roots. Writes outside those roots, explicit shell escalation, and other non-read tools may require approval."
+                "Writes and shell commands are confined to the workspace, a private temporary directory, and configured sandbox writable roots. Writes outside those roots and explicit escalation may require approval."
             }
             Self::FullAccess => {
                 "The write sandbox is disabled and non-read tools execute without permission prompts."

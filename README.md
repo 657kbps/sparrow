@@ -548,7 +548,7 @@ On exit, Sparrow prints `Resume this session with: sparrow --resume <session-id>
 in the terminal, using the active session's ID. A new session with no sent
 messages does not print this hint.
 
-ACP clients initialize the connection, create or load a session, and send `session/prompt` requests with text, images, audio, or embedded resources. Sparrow streams `session/update` notifications for content, tool calls, and state changes, and asks `session/request_permission` before mutating tools so clients can implement Supervised, Auto-accept edits, Auto, and Full access policies. Multiple sessions are independent; each session accepts one active turn. The old HTTP `/rpc` endpoint, `--rpc`, and `--port` have been removed. See [ACP integration](docs/acp.md) for capabilities, authentication, T3 Code setup, and extensions.
+ACP clients initialize the connection, create or load a session, and send `session/prompt` requests with text, images, audio, or embedded resources. Sparrow streams `session/update` notifications for content, tool calls, and state changes, and asks `session/request_permission` only for writes outside the write sandbox and for explicit shell escalation, the same rule the terminal UI applies; MCP tools run without asking on both. Multiple sessions are independent; each session accepts one active turn. The old HTTP `/rpc` endpoint, `--rpc`, and `--port` have been removed. See [ACP integration](docs/acp.md) for capabilities, authentication, T3 Code setup, and extensions.
 
 ### Terminal title
 

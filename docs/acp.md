@@ -109,30 +109,49 @@ run locally under Sparrow's own policy.
 ## Tool permissions and `permission_mode`
 
 Read-only tools are `read`, `wait_background`, `view_background`,
-`web_search`, and `web_fetch`. Before executing `write`, `edit`, `bash`, or an
-unknown/MCP tool in `workspace_write` mode, Sparrow sends a standard
-`session/request_permission` request with:
+`web_search`, and `web_fetch`. In `workspace_write` mode Sparrow asks through
+`session/request_permission` only when its own sandbox cannot decide the call:
+
+- `write` and `edit` whose canonical target lies outside the write sandbox (the
+  session workspace, the operating-system temp directory, on Unix including
+  `/tmp`, configured `sandbox.writableRoots`, the repository's Git metadata
+  directories, and session-approved paths), or hits a protected Git file such as
+  `.git/hooks`, `.git/config`, `config.worktree`, or a worktree `.git` pointer;
+- `bash` that requests explicit escalation; a confined shell runs directly;
+- `read` and `search` when the client opts into read gating.
+
+A confined edit or shell command therefore runs exactly as it does in the
+terminal UI, and `sandbox.writableRoots` keeps its meaning on both transports
+instead of being re-judged by a client that cannot see it. MCP tools are not
+fenced at all, so they also run without asking on both transports.
+
+Each request carries:
 
 - `toolCall.toolCallId`: the same ID used by the preceding `tool_call` update;
-- `toolCall.kind`: the corresponding `read`, `search`, `edit`, `execute`, or
-  `other` kind; `read`, `write`, and `edit` include absolute `locations`;
+- `toolCall.kind`: `read`, `search`, `edit`, or `execute`; `read`, `write`, and
+  `edit` include absolute `locations`;
 - `rawInput`: the tool arguments; when an explicit sandbox escalation is
   requested, `toolCall.title` includes the justification;
 - `options`: `allow_once`, `allow_session`, and `deny`, mapped to AllowOnce,
   AllowAlways, and RejectOnce.
 
-`allow_once` permits only the current tool call. `allow_session` switches the
-session to `full_access` (`permission_mode = "full_access"`, `full_access = true`),
-so later tools do not ask. `deny` prevents the tool from executing and returns
-an error as the tool result; the turn continues.
+`allow_once` permits only the current tool call. For a write outside the
+sandbox, `allow_session` grants that target's directory (or the exact file for
+a protected Git path or a direct child of `$HOME` or `/`) for the rest of the
+session without disabling the sandbox for other paths (a write that is both
+outside the sandbox and escalated grants that target, not full access). For an
+escalated tool call it switches the session to `full_access`
+(`permission_mode = "full_access"`, `full_access = true`), so later tools do not
+ask. On a gated read it grants nothing. `deny` prevents the tool from executing
+and returns an error as the tool result; the turn continues.
 
 Sessions expose a standard `permission_mode` selector (`category: "mode"`):
 
-| `permission_mode` | Write sandbox | Non-read tools (`write`, `edit`, `bash`, `mcp`, `stop_background`) | Read/search tools |
-| --- | --- | --- | --- |
-| `read_only` | Active | Blocked without prompting | Run locally, or request ACP permission when `gateReads` is opted in |
-| `workspace_write` (default) | Active | Request ACP permission (`allow_once` retains shell write sandbox) | Run locally, or request ACP permission when `gateReads` is opted in |
-| `full_access` | Disabled (`full_access = true`) | Execute directly without prompting | Execute directly |
+| `permission_mode` | Write sandbox | `write`/`edit`/`bash` inside the sandbox, MCP tools | Fence-crossing writes, escalated shells | Read/search tools |
+| --- | --- | --- | --- | --- |
+| `read_only` | Active | Blocked without prompting | Blocked without prompting | Run locally, or request ACP permission when `gateReads` is opted in |
+| `workspace_write` (default) | Active | Execute directly without prompting | Request ACP permission (`allow_once` retains the write sandbox) | Run locally, or request ACP permission when `gateReads` is opted in |
+| `full_access` | Disabled (`full_access = true`) | Execute directly without prompting | Execute directly without prompting | Execute directly |
 
 If `initialize` passes
 `clientCapabilities._meta.sparrow.permissions.gateReads: true`, Sparrow also
