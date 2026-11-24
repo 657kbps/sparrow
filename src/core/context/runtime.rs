@@ -4,7 +4,8 @@
 //!
 //! To add a source, add a variant here, render its body with `runtime_notice`,
 //! return a `RuntimeContextUpdate::state` from a producer, and register the
-//! producer in `service::runtime_context`'s update collection.
+//! producer in `SessionPermissions::runtime_context_updates` for session state,
+//! or in `service::runtime_context` for one-shot updates.
 use super::Session;
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,7 @@ pub(crate) fn runtime_notice(source: &str, body: impl std::fmt::Display) -> Stri
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RuntimeContextSource {
     PermissionMode,
+    Sandbox,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

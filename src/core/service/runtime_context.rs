@@ -5,14 +5,13 @@ use crate::core::RuntimeContextUpdate;
 use anyhow::Context;
 
 impl Active {
-    /// Collect every producer update before mutating the session. New runtime
-    /// context sources belong here so callers do not need to know which
-    /// sources exist.
+    /// Collect every producer update before mutating the session. Session state
+    /// sources are built by `SessionPermissions::runtime_context_updates`; one-shot
+    /// producers may be added or drained here.
     fn runtime_context_updates(&mut self) -> Vec<RuntimeContextUpdate> {
-        let updates = vec![self.permissions.runtime_context_update(&self.session)];
-        // Future producers may add or drain one-shot updates here; give each
-        // occurrence a unique value so state deduplication does not hide it.
-        updates
+        // Future one-shot producers may append here; give each occurrence a
+        // unique value so state deduplication does not hide it.
+        self.permissions.runtime_context_updates(&self.session)
     }
 
     pub(super) fn sync_runtime_context(&mut self) -> bool {

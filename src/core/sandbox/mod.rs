@@ -151,6 +151,11 @@ impl Sandbox {
         }
         Ok(())
     }
+    /// The session-private temporary directory, exported to confined shells as
+    /// `TMPDIR` and the one temp location the OS fence grants them.
+    pub(crate) fn temp_path(&self) -> &Path {
+        self.temp.path()
+    }
     pub(crate) fn full_access(&self) -> bool {
         self.full_access.load(Ordering::Acquire)
     }

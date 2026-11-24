@@ -24,6 +24,14 @@ from its results. Later notices are appended after the existing conversation,
 so mode changes do not rewrite earlier context or the system prompt. The latest
 notice is authoritative.
 
+The session's private temporary directory is announced the same way: one
+`[runtime sandbox notice]` before the first user message carries its absolute
+path, and a replacement sandbox (for example after switching sessions) appends
+`changed from ... to ...` at the next message boundary, so the model neither
+guesses a scratch path nor keeps using a removed one. The path never enters the
+system prompt, whose sandbox section only describes the policy and points at
+`$TMPDIR`.
+
 ## Writable locations
 
 | Tool | Writable without approval |

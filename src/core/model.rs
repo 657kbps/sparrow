@@ -38,6 +38,8 @@ fn system_prompt(session: &Session, at: usize) -> String {
     prompt.push_str(environment::prompt());
     prompt.push_str("\n\n");
     prompt.push_str(super::permissions::modes_prompt());
+    prompt.push_str("\n\n");
+    prompt.push_str(super::permissions::sandbox_prompt());
     // Prompt emission happens only at session boundaries (first request, an
     // instruction or workspace replacement). A catalog-only change never comes
     // through here, so enabling or disabling a server appends a notice instead.

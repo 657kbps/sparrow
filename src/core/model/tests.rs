@@ -786,6 +786,23 @@ async fn permission_modes_are_described_without_the_active_mode() {
 }
 
 #[tokio::test]
+async fn the_write_sandbox_section_is_static_and_points_at_tmpdir() {
+    let home = configured_home();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let session = Session::new(home.path(), &selection, "rules".into());
+    let sandbox = crate::core::sandbox::Sandbox::new(home.path()).unwrap();
+    let prompt = system_prompt(&session, 0);
+    assert!(prompt.contains("## Write sandbox"));
+    assert!(prompt.contains("`$TMPDIR`"));
+    assert!(prompt.contains("A denied write is final for that path"));
+    assert!(
+        !prompt.contains(&sandbox.temp_path().display().to_string()),
+        "the prompt cache prefix must not carry a session temporary path"
+    );
+}
+
+#[tokio::test]
 async fn permission_notices_precede_the_first_user_and_append_later_changes() {
     let home = configured_home();
     let (config, models) = crate::core::config::load(home.path()).await.unwrap();

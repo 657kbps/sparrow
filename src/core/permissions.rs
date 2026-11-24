@@ -133,6 +133,16 @@ pub(crate) fn modes_prompt() -> &'static str {
     &PROMPT
 }
 
+/// Where writes may land, and how scratch files reach the session-private
+/// temporary directory instead of the shared OS temp. Static on purpose: the
+/// directory's actual path is announced once as a runtime notice.
+pub(crate) fn sandbox_prompt() -> &'static str {
+    "## Write sandbox\n\n\
+     File and shell writes run inside a write sandbox. A confined `bash` command may write the working directory and its Git metadata directories, the session temporary directory, configured writable roots, and session-approved roots. `write` and `edit` additionally accept the operating-system temp directory.\n\n\
+     - In a confined `bash` command, `$TMPDIR` points at this session's private temporary directory, which is always writable; prefer it for scratch files. The general OS temp (`/tmp`, `$HOME`, and other shared locations) is not writable to a confined command unless it is configured or approved for the session, so a denial there is expected, not a transient failure. The runtime sandbox notice gives the absolute path to use with `write` and `edit`, which do not expand shell variables.\n\
+     - A denied write is final for that path. Do not retry it, try sibling paths, `..` variants, symlinks, or another shared directory. Report the denial, and escalate only when the task cannot proceed without that path."
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PermissionDecision {
     AllowOnce,

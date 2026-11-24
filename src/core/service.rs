@@ -625,8 +625,9 @@ impl Service {
         session.sync_tools(available_tools(&config, &mcp)?);
         let permissions =
             SessionPermissions::new(Path::new(&session.cwd), &config.sandbox.writable_roots)?;
-        let runtime_context = permissions.runtime_context_update(&session);
-        session.sync_runtime_context(runtime_context);
+        for update in permissions.runtime_context_updates(&session) {
+            session.sync_runtime_context(update);
+        }
         if resume {
             store.save(&session).await?;
         }
@@ -1106,8 +1107,9 @@ impl Service {
         next.sync_tools(available_tools(&active.config, &manager)?);
         let permissions =
             SessionPermissions::new(Path::new(&next.cwd), &active.config.sandbox.writable_roots)?;
-        let runtime_context = permissions.runtime_context_update(&next);
-        next.sync_runtime_context(runtime_context);
+        for update in permissions.runtime_context_updates(&next) {
+            next.sync_runtime_context(update);
+        }
         if id.is_some() {
             active.store.save(&next).await?;
         }
