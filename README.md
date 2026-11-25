@@ -886,6 +886,12 @@ Configure MCP servers in `~/.config/sparrow/mcp.json`:
 }
 ```
 
+### Tool discovery
+
+The `mcp` tool lists a server's tools and searches across enabled servers concurrently. Terms are matched case-insensitively by token prefix (splitting separators, camelCase, and acronyms) against tool names, descriptions, and input-argument names and descriptions including local `$ref` definitions; tools matching more terms rank first, with exact tokens and tool-name matches above argument matches and description matches. Search defaults to 8 results and listing to 20; `limit` (up to 100) and `offset` paginate through large catalogs, with `matched` and `nextOffset` distinguishing truncated pages from complete results.
+
+Listing browses without modifying the model's callable tool catalog; `search` (up to the top 32 matches on the page), `describe`, and `tool` calls load or refresh schemas in the catalog, announced as a catalog change instead of rewriting the prompt prefix. The catalog keeps the 32 most recently searched or called MCP tools from enabled servers and retires the oldest beyond that; a retired tool stays reachable through a new search or `describe`.
+
 ### OAuth login
 
 For HTTP servers requiring OAuth, run these commands from the same working directory as Sparrow (so the same project overrides apply):

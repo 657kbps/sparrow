@@ -151,14 +151,15 @@ pub fn declarations() -> Value {
             "background":{"type":"boolean","default":false,"description":"Run in the background and return a job ID immediately."},
             "timeout":{"type":"number","exclusiveMinimum":0,"default":60,"description":"Maximum execution time in seconds."}
         },"required":["command"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"mcp","description":"Discover and call configured MCP tools; an empty request returns connection status. Choose at most one action: connect, search, describe, or tool. Search, list and describe load selected schemas as directly callable model tools. Do not automatically retry failed calls.","parameters":{"type":"object","properties":{
+        {"type":"function","function":{"name":"mcp","description":"Discover and call configured MCP tools; an empty request returns connection status. Choose at most one action: connect, search, describe, or tool. Search (top 32 matches) and describe load selected schemas as directly callable model tools; server listing browses tools without loading them. Do not automatically retry failed calls.","parameters":{"type":"object","properties":{
             "server":{"type":"string","description":"Server name to scope discovery or tool lookup. Used alone, lists that server's tools."},
             "connect":{"type":"string","description":"Name of the server to connect to."},
-            "search":{"type":"string","description":"Text to search for in tool names and descriptions."},
+            "search":{"type":"string","description":"Search terms ranked by term coverage, exact word, and name/argument/description match; each whitespace-separated term matches case-insensitively by prefix."},
             "describe":{"type":"string","description":"Name of the tool whose schema to load, optionally qualified as server:tool."},
             "tool":{"type":"string","description":"Name of the tool to call, optionally qualified as server:tool."},
             "args":{"type":"object","description":"Arguments to pass to the selected tool."},
-            "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum number of tools to return when listing or searching."}
+            "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum number of tools returned (1-100); defaults to 8 when searching and 20 when listing."},
+            "offset":{"type":"integer","minimum":0,"description":"0-based offset into matching tools for pagination."}
         },"additionalProperties":false}}}
     ]);
     for declaration in declarations.as_array_mut().unwrap() {

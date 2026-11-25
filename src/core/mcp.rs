@@ -18,9 +18,9 @@ use rmcp::{
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -205,6 +205,7 @@ struct Args {
     tool: Option<String>,
     args: Option<serde_json::Map<String, Value>>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 pub fn validate_args(args: &Value) -> Result<()> {
     let args: Args = serde_json::from_value(args.clone())?;
@@ -236,6 +237,12 @@ pub fn validate_args(args: &Value) -> Result<()> {
         }
     }
     ensure!(
+        args.search
+            .as_deref()
+            .is_none_or(|search| !tokens(search).is_empty()),
+        "Empty MCP search query"
+    );
+    ensure!(
         [
             &args.server,
             &args.connect,
@@ -250,12 +257,12 @@ pub fn validate_args(args: &Value) -> Result<()> {
     Ok(())
 }
 struct Entry {
+    name: String,
     definition: Definition,
     enabled: AtomicBool,
     snapshot: Mutex<McpServerState>,
     connection: AsyncMutex<Option<RunningService<RoleClient, ()>>>,
     tools: Mutex<Vec<Tool>>,
-    exposed: Mutex<BTreeSet<String>>,
     last_used: Mutex<Instant>,
     cancel: Mutex<CancellationToken>,
     idle_cancel: Mutex<CancellationToken>,
@@ -271,6 +278,8 @@ pub struct PromptServer {
 
 pub struct Manager {
     entries: BTreeMap<String, Arc<Entry>>,
+    /// Model-visible MCP tools, least recently selected or called first.
+    exposed: Mutex<VecDeque<(String, String)>>,
     cwd: PathBuf,
     home: PathBuf,
     timeout: Duration,
@@ -388,14 +397,14 @@ impl Manager {
                 tools: vec![],
             };
             entries.insert(
-                name,
+                name.clone(),
                 Arc::new(Entry {
+                    name,
                     enabled: AtomicBool::new(!definition.disabled),
                     definition,
                     snapshot: Mutex::new(snapshot),
                     connection: AsyncMutex::new(None),
                     tools: Mutex::new(vec![]),
-                    exposed: Mutex::new(BTreeSet::new()),
                     last_used: Mutex::new(Instant::now()),
                     cancel: Mutex::new(CancellationToken::new()),
                     idle_cancel: Mutex::new(CancellationToken::new()),
@@ -404,6 +413,7 @@ impl Manager {
         }
         Ok(Arc::new(Self {
             entries,
+            exposed: Mutex::new(VecDeque::new()),
             cwd: cwd.to_owned(),
             home: home.to_owned(),
             timeout: Duration::from_millis(config.settings.timeout_ms),
@@ -485,16 +495,20 @@ impl Manager {
     }
     pub fn declarations(&self) -> Vec<Declaration> {
         let mut declarations = Vec::new();
+        let exposed = self.exposed.lock().unwrap();
         for (server, entry) in &self.entries {
             if !entry.enabled.load(Ordering::Relaxed) {
                 continue;
             }
             let tools = entry.tools.lock().unwrap();
-            let exposed = entry.exposed.lock().unwrap();
             declarations.extend(
                 tools
                     .iter()
-                    .filter(|tool| exposed.contains(tool.name.as_ref()))
+                    .filter(|tool| {
+                        exposed.iter().any(|(current_server, current_tool)| {
+                            current_server == server && current_tool.as_str() == tool.name.as_ref()
+                        })
+                    })
                     .map(|tool| Self::declaration(server, entry, tool)),
             );
         }
@@ -535,11 +549,13 @@ impl Manager {
                 Self::declaration(server, entry, &cached).name == declaration.name,
                 "Invalid cached MCP alias"
             );
-            let mut tools = entry.tools.lock().unwrap();
-            if !tools.iter().any(|cached| cached.name.as_ref() == tool) {
-                tools.push(cached);
+            {
+                let mut tools = entry.tools.lock().unwrap();
+                if !tools.iter().any(|cached| cached.name.as_ref() == tool) {
+                    tools.push(cached);
+                }
             }
-            entry.exposed.lock().unwrap().insert(tool.clone());
+            self.expose_tool(server, tool);
         }
         Ok(())
     }
@@ -553,21 +569,49 @@ impl Manager {
         let Target::Mcp { server, tool, .. } = &declaration.target else {
             unreachable!()
         };
+        // A call proves the tool is in use; refresh it before a later search can evict it.
+        self.expose_tool(server, tool);
         let input = json!({"tool":format!("{server}:{tool}"),"args":args});
         Ok((declaration, input))
     }
-    fn expose(&self, found: &[(String, Tool)]) -> Result<()> {
-        for (_, tool) in found {
-            input_validator(&Value::Object((*tool.input_schema).clone()))?;
+    fn expose(&self, found: &[Match]) -> Result<()> {
+        for candidate in found {
+            input_validator(&Value::Object((*candidate.tool.input_schema).clone()))?;
         }
-        for (server, tool) in found {
-            self.entry(server)?
-                .exposed
-                .lock()
-                .unwrap()
-                .insert(tool.name.to_string());
+        // Best match last: within one result the freshest entry is the one that
+        // has to survive the next eviction.
+        for candidate in found.iter().rev() {
+            self.expose_tool(&candidate.server, candidate.tool.name.as_ref());
         }
         Ok(())
+    }
+    /// Expose valid search hits up to the catalog bound, skipping broken schemas
+    /// so one malformed tool does not break discovery across healthy tools.
+    fn expose_search_results(&self, page: &[Match]) {
+        for candidate in page[..page.len().min(EXPOSED_LIMIT)].iter().rev() {
+            if input_validator(&Value::Object((*candidate.tool.input_schema).clone())).is_ok() {
+                self.expose_tool(&candidate.server, candidate.tool.name.as_ref());
+            }
+        }
+    }
+    fn is_exposed(&self, server: &str, tool: &str) -> bool {
+        self.exposed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(current_server, current_tool)| current_server == server && current_tool == tool)
+    }
+    /// Make a tool callable and refresh its recency, retiring the tool that was
+    /// selected longest ago once the catalog exceeds its bound.
+    fn expose_tool(&self, server: &str, tool: &str) {
+        let mut exposed = self.exposed.lock().unwrap();
+        exposed.retain(|(current_server, current_tool)| {
+            current_server != server || current_tool != tool
+        });
+        exposed.push_back((server.to_owned(), tool.to_owned()));
+        while exposed.len() > EXPOSED_LIMIT {
+            exposed.pop_front();
+        }
     }
     fn entry(&self, name: &str) -> Result<Arc<Entry>> {
         ensure!(!self.closing.is_cancelled(), "MCP manager is closed");
@@ -602,6 +646,12 @@ impl Manager {
         if enabled == entry.enabled.swap(enabled, Ordering::Relaxed) {
             return Ok(());
         }
+        if !enabled {
+            self.exposed
+                .lock()
+                .unwrap()
+                .retain(|(current_server, _)| current_server != name);
+        }
         entry.cancel.lock().unwrap().cancel();
         entry.idle_cancel.lock().unwrap().cancel();
         self.status(&entry, McpStatus::NotConnected);
@@ -623,10 +673,8 @@ impl Manager {
         self.status(&entry, McpStatus::Connecting);
         let manager = self.clone();
         tokio::spawn(async move {
-            if manager
-                .ensure_connected(&entry, &manager.closing)
-                .await
-                .is_ok()
+            if let Ok(connected_now) = manager.ensure_connected(&entry, &manager.closing).await
+                && !connected_now
             {
                 let _ = manager.refresh_tools(&entry, &manager.closing).await;
             }
@@ -715,7 +763,7 @@ impl Manager {
         self: &Arc<Self>,
         entry: &Arc<Entry>,
         cancel: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let disabled = entry.cancel.lock().unwrap().clone();
         let mut connection = tokio::select! {
             biased;
@@ -731,7 +779,7 @@ impl Manager {
         );
         if connection.is_some() {
             *entry.last_used.lock().unwrap() = Instant::now();
-            return Ok(());
+            return Ok(false);
         }
         self.status(entry, McpStatus::Connecting);
         let deadline = tokio::time::Instant::now() + self.timeout;
@@ -768,7 +816,7 @@ impl Manager {
                     snapshot.tools = tools.iter().map(|t| t.name.to_string()).collect();
                     snapshot.tools_known = true;
                 }
-                replace_tools(entry, tools);
+                replace_tools(self, entry, tools);
                 *connection = Some(client);
                 *entry.last_used.lock().unwrap() = Instant::now();
                 self.status(entry, McpStatus::Connected);
@@ -798,7 +846,7 @@ impl Manager {
                         }
                     });
                 }
-                Ok(())
+                Ok(true)
             }
             Err(_) => {
                 self.status(entry, McpStatus::Failed);
@@ -830,7 +878,7 @@ impl Manager {
         match result {
             Ok(tools) => {
                 let names = tools.iter().map(|tool| tool.name.to_string()).collect();
-                replace_tools(entry, tools);
+                replace_tools(self, entry, tools);
                 let mut snapshot = entry.snapshot.lock().unwrap();
                 snapshot.tools = names;
                 snapshot.tools_known = true;
@@ -846,6 +894,44 @@ impl Manager {
                 bail!("MCP tool discovery failed or was cancelled");
             }
         }
+    }
+    async fn fetch_server_tools(
+        self: &Arc<Self>,
+        entry: &Arc<Entry>,
+        refresh: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let connected_now = self.ensure_connected(entry, cancel).await?;
+        if refresh && !connected_now {
+            self.refresh_tools(entry, cancel).await?;
+        }
+        Ok(())
+    }
+    fn score_entry_tools(
+        entry: &Entry,
+        query_terms: Option<&[String]>,
+        tool_name: Option<&str>,
+    ) -> Vec<Match> {
+        let tools = entry.tools.lock().unwrap();
+        tools
+            .iter()
+            .filter_map(|tool| {
+                let score = match query_terms {
+                    Some(terms) => search_score(
+                        tool.name.as_ref(),
+                        tool.description.as_deref(),
+                        &tool.input_schema,
+                        terms,
+                    ),
+                    None => SearchScore::from_match(tool_name.is_none_or(|t| t == tool.name)),
+                };
+                (score.matched_terms > 0).then(|| Match {
+                    score,
+                    server: entry.name.clone(),
+                    tool: tool.clone(),
+                })
+            })
+            .collect()
     }
     pub async fn execute(
         self: &Arc<Self>,
@@ -877,51 +963,70 @@ impl Manager {
         let target = args.describe.as_ref().or(args.tool.as_ref());
         let qualified = target.and_then(|t| t.split_once(':'));
         let server = qualified.map(|(s, _)| s).or(args.server.as_deref());
-        let names: Vec<_> = if let Some(server) = server {
-            vec![server.to_owned()]
-        } else {
-            self.entries
-                .iter()
-                .filter(|(_, e)| e.enabled.load(Ordering::Relaxed))
-                .map(|(name, _)| name.clone())
-                .collect()
-        };
         let tool_name = qualified.map(|(_, t)| t).or(target.map(String::as_str));
-        let mut found = vec![];
-        for name in names {
-            let entry = self.entry(&name)?;
-            self.ensure_connected(&entry, cancel).await?;
-            if args.tool.is_none() {
-                self.refresh_tools(&entry, cancel).await?;
-            }
-            let tools = entry.tools.lock().unwrap();
-            for tool in tools.iter() {
-                let matches = if let Some(query) = &args.search {
-                    format!(
-                        "{} {}",
-                        tool.name,
-                        tool.description.as_deref().unwrap_or("")
-                    )
-                    .to_lowercase()
-                    .contains(&query.to_lowercase())
-                } else {
-                    tool_name.is_none_or(|t| t == tool.name)
-                };
-                if matches {
-                    found.push((name.clone(), tool.clone()));
+        let terms = args.search.as_deref().map(search_terms).unwrap_or_default();
+        let mut unavailable: Vec<Value> = vec![];
+        let mut found: Vec<Match> = vec![];
+        if let Some(server) = server {
+            let entry = self.entry(server)?;
+            self.fetch_server_tools(&entry, args.tool.is_none(), cancel)
+                .await?;
+            found = Self::score_entry_tools(
+                &entry,
+                args.search.as_deref().map(|_| terms.as_slice()),
+                tool_name,
+            );
+        } else {
+            ensure!(!self.closing.is_cancelled(), "MCP manager is closed");
+            let entries: Vec<_> = self
+                .entries
+                .values()
+                .filter(|entry| entry.enabled.load(Ordering::Relaxed))
+                .cloned()
+                .collect();
+            let outcomes = futures_util::future::join_all(entries.iter().map(|entry| async {
+                let name = entry.name.clone();
+                let result = self
+                    .fetch_server_tools(entry, true, cancel)
+                    .await
+                    .map(|()| Self::score_entry_tools(entry, Some(&terms), None));
+                (name, result)
+            }))
+            .await;
+            ensure!(!cancel.is_cancelled(), "MCP discovery cancelled");
+            ensure!(!self.closing.is_cancelled(), "MCP manager is closed");
+            let mut succeeded = 0usize;
+            let mut first_error = None;
+            for (name, outcome) in outcomes {
+                match outcome {
+                    Ok(matches) => {
+                        succeeded += 1;
+                        found.extend(matches);
+                    }
+                    Err(error) => {
+                        unavailable.push(json!({"server": name, "error": error.to_string()}));
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
                 }
             }
+            if succeeded == 0
+                && let Some(error) = first_error
+            {
+                return Err(error);
+            }
         }
-        if args.tool.is_none() && args.describe.is_none() {
-            found.truncate(args.limit.unwrap_or(20));
-        }
-        self.expose(&found)?;
+        // Stable: equally scored tools keep their discovery order.
+        found.sort_by_key(|found| std::cmp::Reverse(found.score));
         if args.tool.is_some() {
             ensure!(
                 found.len() == 1,
                 "MCP tool not found or ambiguous; use server:tool"
             );
-            let (name, tool) = found.pop().unwrap();
+            self.expose(&found)?;
+            let candidate = found.pop().unwrap();
+            let (name, tool) = (candidate.server, candidate.tool);
             let entry = self.entry(&name)?;
             let disabled = entry.cancel.lock().unwrap().clone();
             let mut connection = tokio::select! {
@@ -997,16 +1102,54 @@ impl Manager {
                 found.len() == 1,
                 "MCP tool not found or ambiguous; use server:tool"
             );
+            self.expose(&found)?;
             Ok(ToolOutput::text(super::tools::truncate(
-                serde_json::to_string(&found[0].1)?,
+                serde_json::to_string(&found[0].tool)?,
             )))
         } else {
-            let results:Vec<_> = found.into_iter().map(|(server,tool)| {
-                let alias = Self::declaration(&server, &self.entries[&server], &tool).name;
-                json!({"name":format!("{server}:{}",tool.name),"modelName":alias,"description":tool.description})
-            }).collect();
+            let matched = found.len();
+            let offset = args.offset.unwrap_or(0);
+            let limit = args.limit.unwrap_or(match args.search {
+                Some(_) => SEARCH_LIMIT,
+                None => LIST_LIMIT,
+            });
+            let page: Vec<_> = found.into_iter().skip(offset).take(limit).collect();
+            if args.search.is_some() {
+                self.expose_search_results(&page);
+            }
+            let results: Vec<_> = page
+                .into_iter()
+                .map(|candidate| {
+                    let server = candidate.server;
+                    let tool = candidate.tool;
+                    let mut item = json!({
+                        "name": format!("{server}:{}", tool.name),
+                        "description": tool.description,
+                    });
+                    if self.is_exposed(&server, tool.name.as_ref()) {
+                        let alias = Self::declaration(&server, &self.entries[&server], &tool).name;
+                        item["modelName"] = json!(alias);
+                    } else if input_validator(&Value::Object((*tool.input_schema).clone())).is_err()
+                    {
+                        item["invalidSchema"] = json!(true);
+                    }
+                    item
+                })
+                .collect();
+            let mut payload = json!({
+                "matched": matched,
+                "returned": results.len(),
+                "tools": results,
+            });
+            if offset + results.len() < matched {
+                payload["nextOffset"] = json!(offset + results.len());
+            }
+            if !unavailable.is_empty() {
+                payload["unavailable"] = json!(unavailable);
+            }
+            // `matched` counts every hit; `tools` holds the requested page.
             Ok(ToolOutput::text(super::tools::truncate(
-                serde_json::to_string(&results)?,
+                serde_json::to_string(&payload)?,
             )))
         }
     }
@@ -1052,6 +1195,206 @@ fn validate_tool_arguments(schema: &Value, args: &Value) -> Result<()> {
     );
     Ok(())
 }
+/// Ranking score: matches on more query terms always outrank partial matches,
+/// and within the same term coverage exact token and name matches rank highest.
+#[derive(Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
+struct SearchScore {
+    matched_terms: usize,
+    points: usize,
+}
+impl SearchScore {
+    fn from_match(matched: bool) -> Self {
+        Self {
+            matched_terms: usize::from(matched),
+            points: 0,
+        }
+    }
+}
+/// A tool that matched a search or a name lookup, with its ranking score.
+struct Match {
+    score: SearchScore,
+    server: String,
+    tool: Tool,
+}
+/// Ranked search answers with its best matches; a plain listing returns the
+/// catalog page instead.
+const SEARCH_LIMIT: usize = 8;
+const LIST_LIMIT: usize = 20;
+/// Weights of one query term matching the tool name, an argument, or a description.
+/// Exact token matches strictly outrank prefixes, and any name match outweighs
+/// matching only in arguments and descriptions.
+const NAME_EXACT_WEIGHT: usize = 10;
+const NAME_PREFIX_WEIGHT: usize = 7;
+const ARGUMENT_EXACT_WEIGHT: usize = 4;
+const ARGUMENT_PREFIX_WEIGHT: usize = 3;
+const DESCRIPTION_EXACT_WEIGHT: usize = 2;
+const DESCRIPTION_PREFIX_WEIGHT: usize = 1;
+/// Model-visible MCP tools. Tool selection degrades past 30-50 tools, so the
+/// catalog keeps the most recently selected or called ones inside that band.
+const EXPOSED_LIMIT: usize = 32;
+/// Lowercase word tokens: split on non-alphanumeric separators, camelCase, and
+/// acronym boundaries, so `getHTTPResponse` and `get http response` agree.
+fn tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for word in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        let chars: Vec<char> = word.chars().collect();
+        let mut start = 0;
+        for index in 1..chars.len() {
+            let previous = chars[index - 1];
+            let current = chars[index];
+            let next_lower = chars.get(index + 1).is_some_and(|c| c.is_lowercase());
+            let camel_boundary =
+                current.is_uppercase() && (previous.is_lowercase() || previous.is_numeric());
+            let acronym_boundary = previous.is_uppercase() && current.is_uppercase() && next_lower;
+            if camel_boundary || acronym_boundary {
+                let segment: String = chars[start..index].iter().collect();
+                tokens.push(segment.to_lowercase());
+                start = index;
+            }
+        }
+        let tail: String = chars[start..].iter().collect();
+        tokens.push(tail.to_lowercase());
+    }
+    tokens
+}
+fn resolve_local_ref<'a>(root: &'a Map<String, Value>, reference: &str) -> Option<&'a Value> {
+    let pointer = reference.strip_prefix('#')?;
+    let segments = pointer.strip_prefix('/')?;
+    let mut current: Option<&Value> = None;
+    for (index, segment) in segments.split('/').enumerate() {
+        let key = if segment.contains('~') {
+            std::borrow::Cow::Owned(segment.replace("~1", "/").replace("~0", "~"))
+        } else {
+            std::borrow::Cow::Borrowed(segment)
+        };
+        current = match (index, current) {
+            (0, None) => root.get(key.as_ref()),
+            (_, Some(Value::Object(map))) => map.get(key.as_ref()),
+            (_, Some(Value::Array(items))) => key.parse::<usize>().ok().and_then(|i| items.get(i)),
+            _ => return None,
+        };
+        current?;
+    }
+    current
+}
+/// Argument names and descriptions of an input schema, tokenized (resolving local `$ref`).
+fn schema_tokens(
+    schema: &Map<String, Value>,
+    root: &Map<String, Value>,
+    visited_refs: &mut BTreeSet<String>,
+    names: &mut Vec<String>,
+    descriptions: &mut Vec<String>,
+) {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+        && visited_refs.insert(reference.to_owned())
+        && let Some(target) = resolve_local_ref(root, reference)
+    {
+        schema_value(target, root, visited_refs, names, descriptions);
+    }
+    if let Some(description) = schema.get("description").and_then(Value::as_str) {
+        descriptions.extend(tokens(description));
+    }
+    for (argument, subschema) in schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        names.extend(tokens(argument));
+        schema_value(subschema, root, visited_refs, names, descriptions);
+    }
+    if let Some(Value::Object(additional)) = schema.get("additionalProperties") {
+        schema_tokens(additional, root, visited_refs, names, descriptions);
+    }
+    for keyword in ["items", "prefixItems", "anyOf", "oneOf", "allOf"] {
+        match schema.get(keyword) {
+            Some(Value::Array(variants)) => {
+                for variant in variants {
+                    schema_value(variant, root, visited_refs, names, descriptions);
+                }
+            }
+            Some(schema) => schema_value(schema, root, visited_refs, names, descriptions),
+            None => {}
+        }
+    }
+}
+fn schema_value(
+    value: &Value,
+    root: &Map<String, Value>,
+    visited_refs: &mut BTreeSet<String>,
+    names: &mut Vec<String>,
+    descriptions: &mut Vec<String>,
+) {
+    match value {
+        Value::Object(schema) => schema_tokens(schema, root, visited_refs, names, descriptions),
+        Value::Array(items) => {
+            for item in items {
+                schema_value(item, root, visited_refs, names, descriptions);
+            }
+        }
+        _ => {}
+    }
+}
+/// Query terms, deduplicated: order and repetition cannot change the ranking.
+fn search_terms(query: &str) -> Vec<String> {
+    let mut terms = tokens(query);
+    terms.sort();
+    terms.dedup();
+    terms
+}
+fn field_score(tokens: &[String], term: &str, exact_weight: usize, prefix_weight: usize) -> usize {
+    if tokens.iter().any(|token| token == term) {
+        exact_weight
+    } else if tokens.iter().any(|token| token.starts_with(term)) {
+        prefix_weight
+    } else {
+        0
+    }
+}
+/// Rank a tool for a query by term coverage first, then exact/prefix field weights.
+fn search_score(
+    name: &str,
+    description: Option<&str>,
+    schema: &Map<String, Value>,
+    terms: &[String],
+) -> SearchScore {
+    let name_tokens = tokens(name);
+    let mut description_tokens = tokens(description.unwrap_or(""));
+    let mut argument_tokens = Vec::new();
+    let mut visited_refs = BTreeSet::new();
+    schema_tokens(
+        schema,
+        schema,
+        &mut visited_refs,
+        &mut argument_tokens,
+        &mut description_tokens,
+    );
+    let mut score = SearchScore::default();
+    for term in terms {
+        let term = term.as_str();
+        let points = field_score(&name_tokens, term, NAME_EXACT_WEIGHT, NAME_PREFIX_WEIGHT)
+            + field_score(
+                &argument_tokens,
+                term,
+                ARGUMENT_EXACT_WEIGHT,
+                ARGUMENT_PREFIX_WEIGHT,
+            )
+            + field_score(
+                &description_tokens,
+                term,
+                DESCRIPTION_EXACT_WEIGHT,
+                DESCRIPTION_PREFIX_WEIGHT,
+            );
+        if points > 0 {
+            score.matched_terms += 1;
+            score.points += points;
+        }
+    }
+    score
+}
 fn validate_tool_names(tools: &[Tool]) -> Result<()> {
     let mut names = BTreeSet::new();
     ensure!(
@@ -1062,18 +1405,19 @@ fn validate_tool_names(tools: &[Tool]) -> Result<()> {
     );
     Ok(())
 }
-fn replace_tools(entry: &Entry, tools: Vec<Tool>) {
+fn replace_tools(manager: &Manager, entry: &Entry, tools: Vec<Tool>) {
     // Keep the same lock order as declarations(). Invalid or removed schemas cannot leak
     // into the next model request through a previously exposed name.
+    let mut exposed = manager.exposed.lock().unwrap();
     let mut cached = entry.tools.lock().unwrap();
-    let mut exposed = entry.exposed.lock().unwrap();
-    exposed.retain(|name| {
-        tools
-            .iter()
-            .find(|tool| tool.name.as_ref() == name)
-            .is_some_and(|tool| {
-                input_validator(&Value::Object((*tool.input_schema).clone())).is_ok()
-            })
+    exposed.retain(|(current_server, current_tool)| {
+        current_server != &entry.name
+            || tools
+                .iter()
+                .find(|tool| tool.name.as_ref() == current_tool.as_str())
+                .is_some_and(|tool| {
+                    input_validator(&Value::Object((*tool.input_schema).clone())).is_ok()
+                })
     });
     *cached = tools;
 }
