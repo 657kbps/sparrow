@@ -4234,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "sparrow"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
