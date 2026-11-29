@@ -4,7 +4,7 @@ pub(crate) mod config;
 mod context;
 mod events;
 mod file_identity;
-pub(crate) use events::Event;
+pub(crate) use events::{CompactionState, Event};
 
 /// Lowercase hexadecimal SHA-256 digest used for stable short identities.
 pub(crate) fn digest_hex(bytes: impl AsRef<[u8]>) -> String {
@@ -44,5 +44,5 @@ pub(crate) use operation::{Operation, Prompt};
 pub(crate) use permissions::{
     PermissionDecision, PermissionKind, PermissionMode, PermissionPrompt, PermissionRequest,
 };
-pub(crate) use service::{JobState, Response, Service, TurnOutcome};
+pub(crate) use service::{JobState, Response, Service, Transcript, TurnOutcome};
 pub(crate) use settings::{InvalidSetting, SessionSettings};

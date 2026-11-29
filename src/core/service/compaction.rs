@@ -6,6 +6,7 @@ mod tests;
 use super::Service;
 use crate::{
     core::{
+        CompactionState,
         compaction::{self, ContextCheckpoint},
         config::{self, Config, Selection},
         model,
@@ -65,6 +66,7 @@ where
 }
 
 struct PreparedCompaction {
+    id: String,
     session_id: String,
     generation: u64,
     revision: model::ContextEstimate,
@@ -186,6 +188,7 @@ impl Service {
             let mut notice = item(ItemKind::Notice, "Compacting context".into());
             notice.status = Some("compacting".into());
             notice.started_at = Some(now());
+            let id = uuid::Uuid::new_v4().to_string();
             let at = pending.messages.len();
             pending.notices.push((at, notice));
             pending.select(&active.selection);
@@ -207,7 +210,9 @@ impl Service {
                 }),
             );
             self.changed();
+            self.emit_compaction(active, id.clone(), CompactionState::Started);
             PreparedCompaction {
+                id,
                 session_id: active.session.id.clone(),
                 generation: active.session.context_generation,
                 source,
@@ -282,7 +287,7 @@ impl Service {
             snapshot.context_generation = snapshot.context_generation.saturating_add(1);
             let checkpoint = ContextCheckpoint {
                 format_version: 1,
-                id: uuid::Uuid::new_v4().to_string(),
+                id: plan.id.clone(),
                 generation: snapshot.context_generation,
                 covers_through_message_id: plan.covers,
                 replacement,
@@ -310,21 +315,34 @@ impl Service {
             active.session = snapshot;
             crate::logging::log(crate::logging::Level::Info, "Compaction completed", json!({"sessionId": plan.session_id, "contextGeneration": active.session.context_generation, "estimatedTokens": tokens}));
             self.changed();
+            self.emit_compaction(active, plan.id.clone(), CompactionState::Completed);
             Ok(())
         }.await;
         if let Err(error) = commit {
-            let notice = &mut active.session.notices[plan.notice_index].1;
-            notice.finished_at = Some(now());
-            notice.status = Some("compactionError".into());
-            notice.text = if cancel.is_cancelled() {
+            let cancelled = cancel.is_cancelled();
+            let text = if cancelled {
                 "Context compaction cancelled"
             } else {
                 "Context compaction failed"
-            }
-            .into();
+            };
+            let notice = &mut active.session.notices[plan.notice_index].1;
+            notice.finished_at = Some(now());
+            notice.status = Some("compactionError".into());
+            notice.text = text.to_owned();
             // Failure notices do not replace the old authoritative context.
             let saved = active.store.save(&active.session).await;
             self.changed();
+            self.emit_compaction(
+                active,
+                plan.id.clone(),
+                if cancelled {
+                    CompactionState::Cancelled
+                } else {
+                    CompactionState::Failed {
+                        error: model::error_for_user(&error),
+                    }
+                },
+            );
             saved.context("Cannot save compaction failure")?;
             return Err(error);
         }

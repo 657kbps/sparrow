@@ -1,7 +1,95 @@
 use super::*;
+use crate::core::Event;
 use serde_json::json;
 use std::cell::Cell;
 use tokio::time::{Instant, sleep};
+
+enum MockSummary {
+    Success,
+    Failure(axum::http::StatusCode),
+    Gate(std::sync::Arc<tokio::sync::Notify>),
+}
+
+/// A configured session whose selected provider answers summary requests with
+/// a complete SSE stream, a fixed provider failure, or a gated hang.
+async fn compacting_service(
+    mock: MockSummary,
+) -> (
+    tempfile::TempDir,
+    Service,
+    tokio::task::JoinHandle<()>,
+    (config::Selection, config::Provider, config::Config),
+) {
+    use axum::{Router, response::IntoResponse, routing::post};
+    let mock = std::sync::Arc::new(mock);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let mock = mock.clone();
+            async move {
+                match mock.as_ref() {
+                    MockSummary::Success => (
+                        [("content-type", "text/event-stream")],
+                        format!(
+                            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                            json!({"choices":[{"index":0,"delta":{"content":"complete summary"},"finish_reason":null}]}),
+                            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                        ),
+                    )
+                        .into_response(),
+                    MockSummary::Failure(status) => (
+                        *status,
+                        axum::Json(json!({"error":{"message":"mock summary failure"}})),
+                    )
+                        .into_response(),
+                    MockSummary::Gate(started) => {
+                        started.notify_one();
+                        std::future::pending::<axum::response::Response>().await
+                    }
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let root = crate::core::test_support::configured_home();
+    let service = Service::new(root.path().into(), root.path().into()).unwrap();
+    service.call("agent.initialize", json!({})).await.unwrap();
+    let prepared = {
+        let mut data = service.shared.data.lock().await;
+        let active = data.as_mut().unwrap();
+        let provider = active
+            .models
+            .providers
+            .get_mut(&active.selection.provider)
+            .unwrap();
+        provider.base_url = url;
+        provider.rig_provider = Some("openai".into());
+        provider.api_key = Some("test".into());
+        let provider = provider.clone();
+        active.selection.thinking = "off".into();
+        active.session.messages.push(Message::user("first".into()));
+        (active.selection.clone(), provider, active.config.clone())
+    };
+    (root, service, server, prepared)
+}
+
+fn reported_compactions(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+) -> Vec<(String, CompactionState)> {
+    let mut reported = vec![];
+    loop {
+        match events.try_recv() {
+            Ok(Event::Compaction { id, state }) => reported.push((id, state)),
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => return reported,
+        }
+    }
+}
 
 #[tokio::test(start_paused = true)]
 async fn compaction_allows_a_summary_taking_longer_than_the_old_deadline() {
@@ -125,41 +213,11 @@ async fn already_cancelled_compaction_does_not_start_a_summary() {
 
 #[tokio::test]
 async fn successful_compaction_clears_notices_left_by_an_abandoned_attempt() {
-    use axum::{Router, routing::post};
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let app = Router::new().route(
-        "/v1/chat/completions",
-        post(|| async {
-            (
-                [("content-type", "text/event-stream")],
-                format!(
-                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-                    json!({"choices":[{"index":0,"delta":{"content":"complete summary"},"finish_reason":null}]}),
-                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-                ),
-            )
-        }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let root = crate::core::test_support::configured_home();
-    let service = Service::new(root.path().into(), root.path().into()).unwrap();
-    service.call("agent.initialize", json!({})).await.unwrap();
-    let (selection, provider, config) = {
+    let (_root, service, server, (selection, provider, config)) =
+        compacting_service(MockSummary::Success).await;
+    {
         let mut data = service.shared.data.lock().await;
         let active = data.as_mut().unwrap();
-        let provider = active
-            .models
-            .providers
-            .get_mut(&active.selection.provider)
-            .unwrap();
-        provider.base_url = url;
-        provider.rig_provider = Some("openai".into());
-        provider.api_key = Some("test".into());
-        let provider = provider.clone();
-        active.selection.thinking = "off".into();
-        active.session.messages.push(Message::user("first".into()));
         // Dropping retry_model at the total deadline can leave an in-flight
         // network-retry notice. The next attempt succeeds without network retries.
         let mut notice = item(ItemKind::Notice, "Abandoned retry".into());
@@ -167,8 +225,7 @@ async fn successful_compaction_clears_notices_left_by_an_abandoned_attempt() {
         active
             .retry_notices
             .push((active.session.messages.len(), notice));
-        (active.selection.clone(), provider, active.config.clone())
-    };
+    }
     service
         .compact(
             &selection,
@@ -274,4 +331,112 @@ async fn manual_compaction_bypasses_disabled_setting_but_requires_a_cut() {
             .is_empty()
     );
     service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_compaction_reports_the_checkpoint_it_installs() {
+    let (_root, service, server, (selection, provider, config)) =
+        compacting_service(MockSummary::Success).await;
+    let mut events = service.subscribe_events();
+    service
+        .compact(
+            &selection,
+            &provider,
+            &config,
+            &CancellationToken::new(),
+            true,
+        )
+        .await
+        .unwrap();
+    let checkpoint = {
+        let data = service.shared.data.lock().await;
+        data.as_ref()
+            .unwrap()
+            .session
+            .active_checkpoint()
+            .unwrap()
+            .id
+            .clone()
+    };
+    assert_eq!(
+        reported_compactions(&mut events),
+        vec![
+            (checkpoint.clone(), CompactionState::Started),
+            (checkpoint, CompactionState::Completed),
+        ]
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn failed_compaction_reports_the_failure_under_the_same_id() {
+    let (_root, service, server, (selection, provider, config)) =
+        compacting_service(MockSummary::Failure(axum::http::StatusCode::BAD_REQUEST)).await;
+    let mut events = service.subscribe_events();
+    let error = service
+        .compact(
+            &selection,
+            &provider,
+            &config,
+            &CancellationToken::new(),
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("mock summary failure"),
+        "{error:#}"
+    );
+    let mut reported = reported_compactions(&mut events);
+    assert_eq!(reported.len(), 2, "{reported:?}");
+    let (id, started) = reported.remove(0);
+    assert_eq!(started, CompactionState::Started);
+    assert_eq!(reported[0].0, id);
+    assert!(
+        matches!(
+            &reported[0].1,
+            CompactionState::Failed { error } if error.contains("mock summary failure")
+        ),
+        "{reported:?}"
+    );
+    let data = service.shared.data.lock().await;
+    assert!(data.as_ref().unwrap().session.active_checkpoint().is_none());
+    drop(data);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cancelled_compaction_reports_cancellation_under_the_same_id() {
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (_root, service, server, (selection, provider, config)) =
+        compacting_service(MockSummary::Gate(started.clone())).await;
+    let mut events = service.subscribe_events();
+    let cancel = CancellationToken::new();
+    let run = service.compact(&selection, &provider, &config, &cancel, true);
+    let cancel_when_started = async {
+        started.notified().await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(run, cancel_when_started);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Compaction cancelled")
+    );
+    let mut reported = reported_compactions(&mut events);
+    assert_eq!(reported.len(), 2, "{reported:?}");
+    let (id, state) = reported.remove(0);
+    assert_eq!(state, CompactionState::Started);
+    assert_eq!(reported, vec![(id, CompactionState::Cancelled)]);
+    let data = service.shared.data.lock().await;
+    assert!(data.as_ref().unwrap().session.active_checkpoint().is_none());
+    drop(data);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
 }

@@ -5,9 +5,8 @@ mod prompt;
 mod updates;
 
 use crate::core::{
-    Event, JobState, Operation, PermissionDecision, PermissionPrompt, Service, TurnOutcome, auth,
-    mcp,
-    session::{Message, Store},
+    Event, JobState, Operation, PermissionDecision, PermissionPrompt, Service, Transcript,
+    TurnOutcome, auth, mcp, session::Store,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error, ErrorCode,
@@ -39,6 +38,8 @@ struct Session {
     servers: Value,
     turn: Mutex<()>,
     closed: AtomicBool,
+    /// The client advertised `session.compaction` during initialize.
+    compaction: bool,
     config: Arc<config::ConfigUpdates>,
     permissions: Mutex<Option<mpsc::UnboundedReceiver<PermissionPrompt>>>,
     permission_cancel: Mutex<CancellationToken>,
@@ -48,6 +49,7 @@ struct Server {
     home: PathBuf,
     initialized: AtomicBool,
     gate_reads: AtomicBool,
+    compaction: AtomicBool,
     closing: CancellationToken,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     // Includes sessions still initializing, so disconnect cannot orphan processes.
@@ -81,9 +83,12 @@ async fn catch_up(
     id: &str,
     cx: &ConnectionTo<Client>,
     updates: &Mutex<Updates>,
-    history: &[Message],
+    transcript: &Transcript,
 ) -> AcpResult<()> {
-    let batch = updates.lock().await.replay(history);
+    let batch = updates
+        .lock()
+        .await
+        .replay(&transcript.messages, &transcript.compactions);
     for update in batch {
         notify(cx, id, update)?;
     }
@@ -251,6 +256,7 @@ impl Server {
             home,
             initialized: AtomicBool::new(false),
             gate_reads: AtomicBool::new(false),
+            compaction: AtomicBool::new(false),
             closing: CancellationToken::new(),
             sessions: Mutex::new(HashMap::new()),
             services: Mutex::new(vec![]),
@@ -342,6 +348,7 @@ impl Server {
                 servers: encoded,
                 turn: Mutex::new(()),
                 closed: AtomicBool::new(false),
+                compaction: self.compaction.load(Ordering::Acquire),
                 config: Arc::new(config::ConfigUpdates::default()),
                 permissions: Mutex::new(Some(permission_receiver)),
                 permission_cancel: Mutex::new(CancellationToken::new()),
@@ -503,8 +510,12 @@ impl Server {
         *session.permission_cancel.lock().await = permission_cancel.clone();
         // Seed and subscribe together so no update can be both seeded and
         // delivered as an event.
-        let (events, history) = session.service.transcript().await.map_err(domain_error)?;
-        let updates = Arc::new(Mutex::new(Updates::seed(&history)));
+        let (events, transcript) = session.service.transcript().await.map_err(domain_error)?;
+        let updates = Arc::new(Mutex::new(Updates::seed(
+            &transcript.messages,
+            &transcript.compactions,
+            session.compaction,
+        )));
         *session.updates.lock().await = Some(updates.clone());
         session
             .service
@@ -539,10 +550,10 @@ impl Server {
                         // snapshot and then forwarding them again would duplicate
                         // text. Everything the new receiver delivers is newer
                         // than the snapshot, so the two never overlap.
-                        let (events, history) =
+                        let (events, transcript) =
                             session.service.transcript().await.map_err(domain_error)?;
                         stream.reanchor(events);
-                        catch_up(&id, &cx, &updates, &history).await?;
+                        catch_up(&id, &cx, &updates, &transcript).await?;
                         continue;
                     }
                     Step::Closing => return Ok(PromptResponse::new(StopReason::Cancelled)),
@@ -550,8 +561,12 @@ impl Server {
                 };
                 // The stream is advisory: reconcile the transcript before
                 // reporting the outcome so in-place changes still arrive.
-                let history = session.service.history().await.map_err(domain_error)?;
-                catch_up(&id, &cx, &updates, &history).await?;
+                let transcript = session
+                    .service
+                    .transcript_snapshot()
+                    .await
+                    .map_err(domain_error)?;
+                catch_up(&id, &cx, &updates, &transcript).await?;
                 self.metadata(session, &cx).await?;
                 if outcome.cancelled {
                     return Ok(PromptResponse::new(StopReason::Cancelled));
@@ -589,6 +604,12 @@ impl Server {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 self.gate_reads.store(gate_reads, Ordering::Release);
+                let compaction = request
+                    .client_capabilities
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.compaction.is_some());
+                self.compaction.store(compaction, Ordering::Release);
                 let capabilities = AgentCapabilities::new()
                     .load_session(true)
                     .prompt_capabilities(
@@ -1054,7 +1075,7 @@ mod tests {
         append(
             &mut text,
             &mut ids,
-            &updates.lock().unwrap().replay(&[snapshot]),
+            &updates.lock().unwrap().replay(&[snapshot], &[]),
         );
 
         // Assert: the updates still queued behind the gap must not be forwarded
@@ -1112,5 +1133,71 @@ mod tests {
         };
         assert!(outcome.cancelled);
         drop(events);
+    }
+
+    #[tokio::test]
+    async fn a_lagged_turn_reconciles_missed_compaction_completion() {
+        let (events, receiver) = broadcast::channel(4);
+        let (job, job_receiver) = watch::channel(JobState::Running);
+        let mut stream = TurnStream {
+            events: receiver,
+            job: job_receiver,
+        };
+        let closing = CancellationToken::new();
+        let mut updates = Updates::seed(&[], &[], true);
+
+        events
+            .send(Event::Compaction {
+                id: "cmp-1".into(),
+                state: crate::core::CompactionState::Started,
+            })
+            .unwrap();
+        let Step::Forward(started) = stream.next(&closing).await.unwrap() else {
+            panic!("compaction start must be forwarded");
+        };
+        let started = serde_json::to_value(updates.event(&started)).unwrap();
+        assert_eq!(started[0]["status"], "in_progress");
+
+        // The completion event is followed by enough text chunks to overflow the
+        // bounded stream before the transport polls again.
+        events
+            .send(Event::Compaction {
+                id: "cmp-1".into(),
+                state: crate::core::CompactionState::Completed,
+            })
+            .unwrap();
+        for chunk in ["a", "b", "c", "d", "e"] {
+            events.send(content(chunk)).unwrap();
+        }
+        job.send(JobState::Finished(TurnOutcome {
+            cancelled: false,
+            error: None,
+        }))
+        .unwrap();
+
+        let Step::Lagged(_) = stream.next(&closing).await.unwrap() else {
+            panic!("lag must be reported");
+        };
+        let snapshot = Message {
+            id: "attempt".into(),
+            text: "abcde".into(),
+            ..Message::assistant()
+        };
+        stream.reanchor(events.subscribe());
+        let replayed = updates.replay(
+            &[snapshot],
+            &[("cmp-1".into(), crate::core::CompactionState::Completed)],
+        );
+        let json = serde_json::to_value(&replayed).unwrap();
+        assert_eq!(json[0]["sessionUpdate"], "compaction_update");
+        assert_eq!(json[0]["compactionId"], "cmp-1");
+        assert_eq!(json[0]["status"], "completed");
+        assert_eq!(json[1]["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(json[1]["content"]["text"], "abcde");
+
+        assert!(matches!(
+            stream.next(&closing).await.unwrap(),
+            Step::Finished(_)
+        ));
     }
 }

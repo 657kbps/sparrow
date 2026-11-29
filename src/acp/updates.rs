@@ -1,5 +1,5 @@
 //! Translate domain events into ACP updates without exposing ACP to the engine.
-use crate::core::{Event, session::Message, skills::loaded_skill};
+use crate::core::{CompactionState, Event, session::Message, skills::loaded_skill};
 use agent_client_protocol::v1::schema::{self as acp, ContentBlock, ContentChunk, SessionUpdate};
 use std::collections::HashMap;
 
@@ -12,9 +12,13 @@ struct Content {
 }
 #[derive(Default)]
 pub(super) struct Updates {
+    /// The client advertised `session.compaction`; the protocol forbids the
+    /// compaction updates before it does.
+    compaction: bool,
     content: HashMap<usize, Content>,
     calls: HashMap<String, String>,
     tools: HashMap<String, (acp::ToolCallStatus, String)>,
+    compactions: HashMap<String, CompactionState>,
 }
 
 fn chunk(id: String, text: String) -> ContentChunk {
@@ -41,16 +45,34 @@ fn title(name: &str, input: &serde_json::Value) -> String {
     name.to_owned()
 }
 impl Updates {
-    pub fn seed(history: &[Message]) -> Self {
-        let mut updates = Self::default();
-        updates.replay(history);
+    pub fn new(compaction: bool) -> Self {
+        Self {
+            compaction,
+            ..Self::default()
+        }
+    }
+    pub fn seed(
+        history: &[Message],
+        compactions: &[(String, CompactionState)],
+        compaction: bool,
+    ) -> Self {
+        let mut updates = Self::new(compaction);
+        updates.replay(history, compactions);
         updates
     }
     /// Replays authoritative history into updates the client has not seen yet.
     /// Transports use this when the advisory event stream lagged and when a turn
-    /// ends, since in-place message changes are not streamed individually.
-    pub fn replay(&mut self, history: &[Message]) -> Vec<SessionUpdate> {
+    /// ends, since in-place message changes and missed compaction transitions
+    /// are not otherwise recovered.
+    pub fn replay(
+        &mut self,
+        history: &[Message],
+        compactions: &[(String, CompactionState)],
+    ) -> Vec<SessionUpdate> {
         let mut updates = vec![];
+        for (id, state) in compactions {
+            updates.extend(self.compaction_update(id, state));
+        }
         for (index, message) in history.iter().enumerate() {
             updates.extend(self.message(index, message));
         }
@@ -99,7 +121,29 @@ impl Updates {
                 updates
             }
             Event::Message { index, message } => self.message(*index, message),
+            Event::Compaction { id, state } => self.compaction_update(id, state),
         }
+    }
+    fn compaction_update(&mut self, id: &str, state: &CompactionState) -> Vec<SessionUpdate> {
+        if self.compactions.get(id) == Some(state) {
+            return vec![];
+        }
+        self.compactions.insert(id.to_owned(), state.clone());
+        if !self.compaction {
+            return vec![];
+        }
+        let status = match state {
+            CompactionState::Started => acp::CompactionStatus::InProgress,
+            CompactionState::Completed => acp::CompactionStatus::Completed,
+            CompactionState::Failed { .. } => acp::CompactionStatus::Failed,
+            CompactionState::Cancelled => acp::CompactionStatus::Cancelled,
+        };
+        let update = acp::CompactionUpdate::new(acp::CompactionId::new(id), status);
+        let update = match state {
+            CompactionState::Failed { error } => update.error(error.as_str()),
+            _ => update,
+        };
+        vec![SessionUpdate::CompactionUpdate(update)]
     }
     fn content(
         &mut self,
@@ -296,5 +340,77 @@ mod tests {
         assert_eq!(call("file")["title"], "read");
         assert_eq!(call("shell")["title"], "bash");
         assert_eq!(call("shell")["kind"], "execute");
+    }
+    #[test]
+    fn compaction_updates_require_the_client_capability() {
+        let event = Event::Compaction {
+            id: "compaction-1".into(),
+            state: CompactionState::Started,
+        };
+        assert!(Updates::default().event(&event).is_empty());
+        let update = serde_json::to_value(Updates::new(true).event(&event)).unwrap();
+        assert_eq!(update[0]["sessionUpdate"], "compaction_update");
+    }
+    #[test]
+    fn compaction_lifecycle_maps_to_protocol_statuses() {
+        let mut updates = Updates::new(true);
+        let states = [
+            (CompactionState::Started, "in_progress", None),
+            (CompactionState::Completed, "completed", None),
+            (
+                CompactionState::Failed {
+                    error: "summary request failed".into(),
+                },
+                "failed",
+                Some("summary request failed"),
+            ),
+            (CompactionState::Cancelled, "cancelled", None),
+        ];
+        for (state, status, error) in states {
+            let update = serde_json::to_value(updates.event(&Event::Compaction {
+                id: "compaction-1".into(),
+                state,
+            }))
+            .unwrap();
+            assert_eq!(update[0]["compactionId"], "compaction-1");
+            assert_eq!(update[0]["status"], status);
+            assert_eq!(
+                update[0].get("error").and_then(|error| error.as_str()),
+                error
+            );
+        }
+    }
+    #[test]
+    fn lag_replay_reconciles_compaction_without_duplicating_unchanged_ones() {
+        let mut updates = Updates::seed(&[], &[("old".into(), CompactionState::Completed)], true);
+        assert_eq!(
+            updates
+                .event(&Event::Compaction {
+                    id: "current".into(),
+                    state: CompactionState::Started,
+                })
+                .len(),
+            1
+        );
+        let replayed = serde_json::to_value(updates.replay(
+            &[],
+            &[
+                ("old".into(), CompactionState::Completed),
+                ("current".into(), CompactionState::Completed),
+            ],
+        ))
+        .unwrap();
+        let replayed = replayed.as_array().unwrap();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0]["compactionId"], "current");
+        assert_eq!(replayed[0]["status"], "completed");
+        assert!(
+            updates
+                .event(&Event::Compaction {
+                    id: "current".into(),
+                    state: CompactionState::Completed,
+                })
+                .is_empty()
+        );
     }
 }

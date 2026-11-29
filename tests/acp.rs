@@ -1041,3 +1041,163 @@ async fn permission_mode_can_change_during_generation_and_reaches_the_next_reque
     );
     core.stop().await;
 }
+
+/// Runs a prompt whose automatic compaction precedes the model call and returns
+/// the compaction updates the client received.
+async fn compaction_updates_for(client_capabilities: Value) -> Vec<Value> {
+    let fixture = Fixture::new(false).await;
+    let path = fixture.home.path().join(".config/sparrow/config.json");
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    config["compaction"] = json!({"enabled": true, "autoCompactTokenLimit": 1});
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut core = Core::spawn(fixture.home.path());
+    core.call(
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": client_capabilities,
+            "clientInfo": {"name": "test", "version": "1"},
+        }),
+    )
+    .await;
+    let session = core.new_session(fixture.home.path()).await;
+    let turn = core
+        .request("session/prompt", prompt(&session, "hello"))
+        .await;
+    // Auto compaction summarizes before the prompt's own model call.
+    fixture.wait_requests(1).await;
+    fixture.release.notify_one();
+    fixture.wait_requests(2).await;
+    fixture.release.notify_one();
+    let response = core.response(turn).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let updates = core
+        .events
+        .iter()
+        .map(|event| &event["params"]["update"])
+        .filter(|update| update["sessionUpdate"] == "compaction_update")
+        .cloned()
+        .collect();
+    core.stop().await;
+    updates
+}
+
+#[tokio::test]
+async fn automatic_compaction_is_reported_to_capable_clients() {
+    let updates = compaction_updates_for(json!({"session": {"compaction": {}}})).await;
+    assert_eq!(updates.len(), 2, "{updates:?}");
+    assert_eq!(updates[0]["status"], "in_progress");
+    assert_eq!(updates[1]["status"], "completed");
+    assert_eq!(updates[0]["compactionId"], updates[1]["compactionId"]);
+}
+
+#[tokio::test]
+async fn compaction_updates_are_withheld_without_client_support() {
+    let updates = compaction_updates_for(json!({})).await;
+    assert!(updates.is_empty(), "{updates:?}");
+}
+
+#[tokio::test]
+async fn manual_compaction_extension_reports_completion() {
+    let fixture = Fixture::new(false).await;
+    let mut core = Core::spawn(fixture.home.path());
+    core.call(
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {"session": {"compaction": {}}},
+            "clientInfo": {"name": "test", "version": "1"},
+        }),
+    )
+    .await;
+    let session = core.new_session(fixture.home.path()).await;
+
+    let prompt_turn = core
+        .request("session/prompt", prompt(&session, "hello"))
+        .await;
+    fixture.wait_requests(1).await;
+    fixture.release.notify_one();
+    assert_eq!(
+        core.response(prompt_turn).await["result"]["stopReason"],
+        "end_turn"
+    );
+    let baseline = core.events.len();
+
+    let compact = core
+        .request(
+            "_sparrow/session",
+            json!({"sessionId": session, "action": {"type": "compact"}}),
+        )
+        .await;
+    fixture.wait_requests(2).await;
+    fixture.release.notify_one();
+    assert_eq!(
+        core.response(compact).await["result"]["stopReason"],
+        "end_turn"
+    );
+
+    let updates: Vec<&Value> = core.events[baseline..]
+        .iter()
+        .map(|event| &event["params"]["update"])
+        .filter(|update| update["sessionUpdate"] == "compaction_update")
+        .collect();
+    assert_eq!(updates.len(), 2, "{updates:?}");
+    assert_eq!(updates[0]["status"], "in_progress");
+    assert_eq!(updates[1]["status"], "completed");
+    assert_eq!(updates[0]["compactionId"], updates[1]["compactionId"]);
+    core.stop().await;
+}
+
+#[tokio::test]
+async fn manual_compaction_extension_reports_cancellation() {
+    let fixture = Fixture::new(false).await;
+    let mut core = Core::spawn(fixture.home.path());
+    core.call(
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {"session": {"compaction": {}}},
+            "clientInfo": {"name": "test", "version": "1"},
+        }),
+    )
+    .await;
+    let session = core.new_session(fixture.home.path()).await;
+
+    let prompt_turn = core
+        .request("session/prompt", prompt(&session, "hello"))
+        .await;
+    fixture.wait_requests(1).await;
+    fixture.release.notify_one();
+    assert_eq!(
+        core.response(prompt_turn).await["result"]["stopReason"],
+        "end_turn"
+    );
+    let baseline = core.events.len();
+
+    let compact = core
+        .request(
+            "_sparrow/session",
+            json!({"sessionId": session, "action": {"type": "compact"}}),
+        )
+        .await;
+    fixture.wait_requests(2).await;
+    core.send(
+        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+    )
+    .await;
+    assert_eq!(
+        core.response(compact).await["result"]["stopReason"],
+        "cancelled"
+    );
+
+    let updates: Vec<&Value> = core.events[baseline..]
+        .iter()
+        .map(|event| &event["params"]["update"])
+        .filter(|update| update["sessionUpdate"] == "compaction_update")
+        .collect();
+    assert_eq!(updates.len(), 2, "{updates:?}");
+    assert_eq!(updates[0]["status"], "in_progress");
+    assert_eq!(updates[1]["status"], "cancelled");
+    assert_eq!(updates[0]["compactionId"], updates[1]["compactionId"]);
+    core.stop().await;
+}

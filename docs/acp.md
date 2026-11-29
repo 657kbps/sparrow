@@ -236,6 +236,20 @@ server name that cannot be used directly as a Sparrow tool alias is converted to
 a stable `acp_<hash>` internal name while the original name remains in the
 description.
 
+## Context compaction
+
+Automatic compaction and the `compact` extension action share one lifecycle.
+When the client advertises `session.compaction` in `clientCapabilities.session`,
+Sparrow publishes the standard `compaction_update` session update: `in_progress`
+before the summary request, then `completed`, `failed` (with `error`), or
+`cancelled`. A completed compaction reports the ID of the checkpoint it
+installs.
+
+Clients without the capability receive no compaction updates; the compaction is
+visible only through the smaller `usage_update` that follows it. Sparrow does
+not stream `compaction_summary_chunk`: the original transcript stays in place and
+the summary replaces only the context sent to the model.
+
 ## Sparrow extension
 
 The initialization response advertises extension version 1 at
@@ -348,8 +362,8 @@ input requires `document`.
 ## Verification
 
 `tests/acp.rs` covers official SDK client interoperability, tool-call updates,
-turn completion, cancellation, parallel sessions, steer, disconnects, and
-history replay. `tests/acp_config.rs` covers standard `configOptions`, strict
+turn completion, cancellation, parallel sessions, steer, disconnects, compaction
+notifications, and history replay. `tests/acp_config.rs` covers standard `configOptions`, strict
 selection, session isolation, restart recovery, reload and cycle notifications,
 selection during a turn, and idle catalog updates. `tests/cli.rs` covers
 negotiation, CLI behavior, working directories, session catalog and deletion,

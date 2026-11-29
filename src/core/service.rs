@@ -13,7 +13,7 @@ mod tool_coordinator;
 mod worktree_service;
 
 use self::{permissions::SessionPermissions, title_manager::TitleManager};
-use super::{Event, Operation, Prompt};
+use super::{CompactionState, Event, Operation, Prompt};
 use super::{
     config::{self, Config, Models, Selection},
     mcp::{self, Manager},
@@ -62,6 +62,12 @@ pub(crate) enum JobState {
     Finished(TurnOutcome),
 }
 
+/// Atomic transcript snapshot used to seed or reconcile streaming transports.
+pub(crate) struct Transcript {
+    pub messages: Vec<Message>,
+    pub compactions: Vec<(String, CompactionState)>,
+}
+
 struct Active {
     config: Config,
     models: Models,
@@ -75,6 +81,8 @@ struct Active {
     error: Option<String>,
     // Display-only notices: excluded from Session, saved history, and model inputs.
     retry_notices: Vec<(usize, crate::protocol::ConversationItem)>,
+    // Runtime compaction lifecycles for the active session; reconciles lagged streams.
+    compactions: Vec<(String, CompactionState)>,
     permissions: SessionPermissions,
     cancel: CancellationToken,
     job: Option<tokio::task::JoinHandle<()>>,
@@ -271,6 +279,18 @@ impl Service {
             });
         }
     }
+    fn emit_compaction(&self, active: &mut Active, id: String, state: CompactionState) {
+        if let Some((_, existing)) = active
+            .compactions
+            .iter_mut()
+            .find(|(existing_id, _)| *existing_id == id)
+        {
+            *existing = state.clone();
+        } else {
+            active.compactions.push((id.clone(), state.clone()));
+        }
+        self.emit(Event::Compaction { id, state });
+    }
     pub async fn checkpoint(&self) -> Result<()> {
         let data = self.shared.data.lock().await;
         let active = data.as_ref().context("Initialize the agent first")?;
@@ -323,11 +343,25 @@ impl Service {
     /// the same side of every update, so a transport that fell behind can replay
     /// the snapshot and then follow this receiver without repeating or skipping
     /// an update.
-    pub(crate) async fn transcript(&self) -> Result<(broadcast::Receiver<Event>, Vec<Message>)> {
+    pub(crate) async fn transcript(&self) -> Result<(broadcast::Receiver<Event>, Transcript)> {
         let data = self.shared.data.lock().await;
         let active = data.as_ref().context("Initialize the agent first")?;
         let events = self.subscribe_events();
-        Ok((events, active.session.messages.iter().cloned().collect()))
+        Ok((
+            events,
+            Transcript {
+                messages: active.session.messages.iter().cloned().collect(),
+                compactions: active.compactions.clone(),
+            },
+        ))
+    }
+    pub(crate) async fn transcript_snapshot(&self) -> Result<Transcript> {
+        let data = self.shared.data.lock().await;
+        let active = data.as_ref().context("Initialize the agent first")?;
+        Ok(Transcript {
+            messages: active.session.messages.iter().cloned().collect(),
+            compactions: active.compactions.clone(),
+        })
     }
     /// Foreground job progress. Unlike [`Service::subscribe_events`] this cannot
     /// drop the terminal status, so transports end a turn from it.
@@ -645,6 +679,7 @@ impl Service {
             busy: false,
             error: None,
             retry_notices: Vec::new(),
+            compactions: Vec::new(),
             permissions,
             cancel: CancellationToken::new(),
             job: None,
@@ -907,6 +942,21 @@ impl Service {
                         notice.finished_at = Some(finished_at);
                     }
                 }
+                let interrupted: Vec<String> = active
+                    .compactions
+                    .iter()
+                    .filter(|(_, state)| matches!(state, CompactionState::Started))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in interrupted {
+                    service.emit_compaction(
+                        active,
+                        id,
+                        CompactionState::Failed {
+                            error: "Context compaction interrupted".into(),
+                        },
+                    );
+                }
                 if !manual_compaction && result.is_ok() && !cancel.is_cancelled() {
                     let mut worked = item(ItemKind::Notice, "Worked for".into());
                     worked.status = Some("worked".into());
@@ -1047,6 +1097,7 @@ impl Service {
         let previous = active.session.clone();
         active.session.rewind_to(cut);
         active.retry_notices.clear();
+        active.compactions.clear();
         active.permissions.pending = None;
         active.error = None;
         if let Err(error) = active.store.save_rewound(&active.session).await {
@@ -1117,6 +1168,7 @@ impl Service {
         active.mcp = manager;
         active.session = next;
         active.retry_notices.clear();
+        active.compactions.clear();
         active.prompts = prompts;
         active.skills = skills;
         active.selection = selection;
@@ -1610,8 +1662,8 @@ mod worker_tests {
             });
         }
 
-        let (mut events, history) = service.transcript().await.unwrap();
-        assert_eq!(history[0].text, "hello");
+        let (mut events, snapshot) = service.transcript().await.unwrap();
+        assert_eq!(snapshot.messages[0].text, "hello");
         // The snapshot already contains the update, so the receiver that starts
         // with it must not deliver it again.
         assert!(matches!(
