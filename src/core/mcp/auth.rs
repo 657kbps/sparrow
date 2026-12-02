@@ -299,7 +299,7 @@ impl CredentialStore for Store {
             let metadata = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    *registration.lock().unwrap() = None;
+                    *registration.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     return Ok(None);
                 }
                 Err(error) => return Err(store_error(error)),
@@ -354,7 +354,7 @@ impl CredentialStore for Store {
             {
                 crate::logging::register_secret(secret);
             }
-            *registration.lock().unwrap() = client;
+            *registration.lock().unwrap_or_else(|e| e.into_inner()) = client;
             Ok(Some(document.credentials))
         })
         .await
@@ -383,9 +383,14 @@ impl CredentialStore for Store {
                 .set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(store_error)?;
         }
-        let client_registration = self.registration.lock().unwrap().clone().filter(|client| {
-            client.client_id == credentials.client_id && client.issuer == credentials.issuer
-        });
+        let client_registration = self
+            .registration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|client| {
+                client.client_id == credentials.client_id && client.issuer == credentials.issuer
+            });
         let document = CacheDocument {
             credentials,
             client_registration,
@@ -405,11 +410,11 @@ impl CredentialStore for Store {
         // Likewise, deletion must finish before cancellation can release the lock.
         match std::fs::remove_file(&self.path) {
             Ok(()) => {
-                *self.registration.lock().unwrap() = None;
+                *self.registration.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                *self.registration.lock().unwrap() = None;
+                *self.registration.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 Ok(())
             }
             Err(error) => Err(store_error(error)),

@@ -106,7 +106,10 @@ impl Sandbox {
     }
     /// Replace roots already resolved by `resolve_writable_roots`.
     pub(crate) fn replace_writable_roots(&self, roots: Vec<PathBuf>) {
-        self.state.write().unwrap().configured_roots = roots;
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .configured_roots = roots;
     }
     /// Switch the sandbox workspace (e.g. after `/worktree`) and recompute
     /// derived Git metadata roots while keeping session grants and configuration.
@@ -114,7 +117,7 @@ impl Sandbox {
         let workspace =
             super::paths::canonical(workspace).context("Cannot resolve sandbox workspace")?;
         let (git_roots, git_protected) = discover_git(&workspace);
-        let mut state = self.state.write().unwrap();
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         state.workspace = workspace;
         state.git_roots = git_roots;
         state.git_protected = git_protected;
@@ -124,7 +127,7 @@ impl Sandbox {
     /// enclosing directory without disabling the sandbox globally.
     pub(crate) fn allow_session_target(&self, target: &Path, home: &Path) -> Result<()> {
         let target = super::paths::canonical(target)?;
-        let mut state = self.state.write().unwrap();
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         if is_protected_git_path(&target, &state.git_protected) {
             if !state.session_files.contains(&target) {
                 state.session_files.push(target);
@@ -164,7 +167,7 @@ impl Sandbox {
     }
     pub(crate) fn allows_write(&self, target: &Path) -> Result<bool> {
         let target = super::paths::canonical(target)?;
-        let state = self.state.read().unwrap();
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         if state
             .session_files
             .iter()
@@ -206,7 +209,7 @@ impl Sandbox {
             .env("TMP", self.temp.path())
             .env("TEMP", self.temp.path());
         let (workspace, writable_roots, denied_paths) = {
-            let state = self.state.read().unwrap();
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             let mut roots = Vec::new();
             for root in state
                 .git_roots

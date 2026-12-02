@@ -102,7 +102,6 @@ mod tests {
         );
         assert!(Options::try_parse_from(["sparrow", "--acp"]).unwrap().acp);
         assert!(Options::try_parse_from(["sparrow", "--rpc"]).is_err());
-        assert!(Options::try_parse_from(["sparrow", "repair-windows-sandbox", "."]).is_err());
         assert!(Options::try_parse_from(["sparrow", "--sparrow-sandbox-runner"]).is_err());
         assert!(Options::try_parse_from(["sparrow", "--new", "--resume"]).is_err());
         assert!(Options::try_parse_from(["sparrow", "--acp", "--resume"]).is_err());

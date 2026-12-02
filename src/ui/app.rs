@@ -383,146 +383,116 @@ impl App {
     }
 
     fn set_state(&mut self, mut state: AgentState, action: Option<Action>) {
-        let patch_from = if let Some(from) = state.items_patch_from.take() {
-            if state.session_id != self.state.session_id || from > self.state.items.len() {
-                self.state.error = Some("Timeline patch is out of sync; reload the session".into());
-                return;
-            }
-            Some(from)
-        } else {
-            None
+        let Some((from, old_tail)) = self.apply_timeline_patch(&mut state) else {
+            return;
         };
-        let (from, old_tail) = match patch_from {
-            Some(from) => {
-                // Move the unchanged prefix in O(1) without cloning historical items.
-                let old_tail = self.state.items.split_off(from);
-                let mut merged = std::mem::take(&mut self.state.items);
-                merged.append(&mut state.items);
-                state.items = merged;
-                (from, Some(old_tail))
-            }
-            None => (0, None),
-        };
-        let (
-            new_tail_users,
-            old_tail_users,
-            worktree_created,
-            worktree_errors,
-            old_worktree_boundary,
-        ) = {
-            let old_slice: &[ConversationItem] =
-                old_tail.as_deref().unwrap_or(self.state.items.as_slice());
-            let new_tail_users = state.items[from..]
-                .iter()
-                .filter(|item| item.kind == ItemKind::User)
-                .count();
-            let old_tail_users = old_slice
-                .iter()
-                .filter(|item| item.kind == ItemKind::User)
-                .count();
-            let new_session = state.session_id != self.state.session_id;
-            let worktree_created =
-                state.items[from..]
-                    .iter()
-                    .enumerate()
-                    .find_map(|(offset, item)| {
-                        (!new_session
-                            && item.kind == ItemKind::Notice
-                            && item.status.as_deref() == Some("worktreeCreated")
-                            && !state.items[..from].contains(item)
-                            && !old_slice.contains(item))
-                        .then_some(from + offset)
-                    });
-            let mut worktree_errors = Vec::new();
-            if !new_session && action != Some(Action::Session) {
-                for (offset, item) in state.items[from..].iter().enumerate() {
-                    if item.kind == ItemKind::Notice
-                        && item.status.as_deref() == Some("worktreeError")
-                        && old_slice.get(offset) != Some(item)
-                    {
-                        worktree_errors
-                            .push(item.output.as_deref().unwrap_or(&item.text).to_owned());
-                    }
-                }
-            }
-            let old_worktree_boundary = if worktree_created.is_some()
-                && state.items[..from]
-                    .iter()
-                    .chain(old_slice.iter())
-                    .any(|item| item.kind == ItemKind::User)
-            {
-                old_slice
-                    .iter()
-                    .rposition(|item| item.kind != ItemKind::Notice)
-                    .map(|offset| from + offset + 1)
-                    .or_else(|| {
-                        state.items[..from]
-                            .iter()
-                            .rposition(|item| item.kind != ItemKind::Notice)
-                            .map(|index| index + 1)
-                    })
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            (
-                new_tail_users,
-                old_tail_users,
-                worktree_created,
-                worktree_errors,
-                old_worktree_boundary,
-            )
-        };
-        let mut full_invalidate = patch_from.is_none();
-        let prompt_accepted = matches!(
-            action,
-            Some(Action::Prompt | Action::QueuedPrompt | Action::Compact)
+        let diff = StateDiff::compute(&self.state, &state, from, old_tail.as_deref(), action);
+        let mut full_invalidate = diff.full_patch_reset;
+        if self.reconcile_turn_and_notifications(&state, action, &diff) {
+            full_invalidate = true;
+        }
+        self.sync_mcp_screen(&state);
+        let new_error = state.error.clone().filter(|error| {
+            diff.new_session || diff.prompt_accepted || self.state.error.as_ref() != Some(error)
+        });
+        if diff.new_session {
+            self.reset_session_ui_state();
+        } else if self.reconcile_local_anchors(&state, action, &diff) {
+            full_invalidate = true;
+        }
+        if self.state.cwd != state.cwd {
+            self.git_branch = None;
+            self.path_scroll = 0;
+        }
+        self.sync_restored_input(&state, action, &diff);
+        self.working.observe_from(
+            self.state.busy,
+            old_tail.as_deref().unwrap_or(self.state.items.as_slice()),
+            &state,
+            from,
+            super::display::now_ms(),
         );
-        let new_session = state.session_id != self.state.session_id;
+        self.state = state;
+        if diff.new_session || full_invalidate {
+            self.cache.invalidate();
+        } else {
+            self.cache.invalidate_from(from);
+        }
+        if let Some(error) = new_error {
+            self.record_scoped_error(error, false);
+        }
+    }
+
+    fn apply_timeline_patch(
+        &mut self,
+        state: &mut AgentState,
+    ) -> Option<(usize, Option<Vec<ConversationItem>>)> {
+        let Some(from) = state.items_patch_from.take() else {
+            return Some((0, None));
+        };
+        if state.session_id != self.state.session_id || from > self.state.items.len() {
+            self.state.error = Some("Timeline patch is out of sync; reload the session".into());
+            return None;
+        }
+        // Move the unchanged prefix in O(1) without cloning historical items.
+        let old_tail = self.state.items.split_off(from);
+        let mut merged = std::mem::take(&mut self.state.items);
+        merged.append(&mut state.items);
+        state.items = merged;
+        Some((from, Some(old_tail)))
+    }
+
+    fn reconcile_turn_and_notifications(
+        &mut self,
+        state: &AgentState,
+        action: Option<Action>,
+        diff: &StateDiff,
+    ) -> bool {
+        let mut full_invalidate = false;
         // A change notification can contain the accepted user message before the
         // explicit acknowledgement. Count user turns rather than comparing text:
         // templates may expand it, and consecutive prompts may be identical.
         if self.pending_message.is_some()
-            && (new_session
+            && (diff.new_session
                 || matches!(
                     action,
                     Some(Action::Prompt | Action::QueuedPrompt | Action::Session | Action::Rewind)
                 )
-                || new_tail_users > old_tail_users)
+                || diff.new_tail_users > diff.old_tail_users)
         {
             self.pending_message = None;
             full_invalidate = true;
         }
-        if new_session {
+        if diff.new_session {
             self.pending_draft = None;
             self.esc = super::rewind::EscTap::default();
         } else if (self.state.busy && !state.busy)
             || matches!(action, Some(Action::Session | Action::Rewind))
-            || (prompt_accepted && !state.busy)
+            || (diff.prompt_accepted && !state.busy)
         {
             self.esc.disarm_abort();
         }
-        for error in worktree_errors {
+        for error in &diff.worktree_errors {
             // The core notice already supplies the transcript message.
             // Notify without adding a duplicate local diagnostic.
-            self.notifications.push(Notification::error(&error));
+            self.notifications.push(Notification::error(error));
         }
+        let permission_changed = state.permission_request.as_ref().map(|request| &request.id)
+            != self
+                .state
+                .permission_request
+                .as_ref()
+                .map(|request| &request.id);
         if let Some(request) = &state.permission_request
-            && (new_session
-                || state.permission_request.as_ref().map(|request| &request.id)
-                    != self
-                        .state
-                        .permission_request
-                        .as_ref()
-                        .map(|request| &request.id))
+            && (diff.new_session || permission_changed)
         {
             self.notifications.push(Notification::permission(request));
         }
         // The prompt acknowledgement may already be idle for a very fast response.
         // Polls alone must not interpret startup/session restoration as completion.
-        let finished = !new_session
+        let finished = !diff.new_session
             && action != Some(Action::Rewind)
-            && (self.state.busy || prompt_accepted)
+            && (self.state.busy || diff.prompt_accepted)
             && !state.busy;
         let failed_notice = state.items.last().is_some_and(|item| {
             item.kind == ItemKind::Notice
@@ -538,7 +508,7 @@ impl App {
         }
         if finished && state.error.is_none() && state.permission_request.is_none() && !failed_notice
         {
-            self.notifications.push(Notification::completed(&state));
+            self.notifications.push(Notification::completed(state));
             // A completed turn restarts automatic sending an earlier failure held.
             // Cancellation is not a completed turn: the hold survives until the
             // user sends the next message.
@@ -546,25 +516,23 @@ impl App {
                 self.queue.resume();
             }
         }
-        if state.permission_request.as_ref().map(|request| &request.id)
-            != self
-                .state
-                .permission_request
-                .as_ref()
-                .map(|request| &request.id)
-        {
+        if permission_changed {
             self.permission = super::permission::Dialog::default();
             self.selection.clear();
         }
-        self.tasks.sync(&self.state, &state);
+        self.tasks.sync(&self.state, state);
         if self.viewed_task.as_ref().is_some_and(|id| {
-            new_session || !state.background_tasks.iter().any(|task| &task.id == id)
+            diff.new_session || !state.background_tasks.iter().any(|task| &task.id == id)
         }) {
             self.return_to_main();
-            if new_session {
+            if diff.new_session {
                 self.editor = editor();
             }
         }
+        full_invalidate
+    }
+
+    fn sync_mcp_screen(&mut self, state: &AgentState) {
         if state.mcp_servers != self.state.mcp_servers && matches!(self.screen, Screen::Mcp { .. })
         {
             self.selection.clear();
@@ -591,79 +559,90 @@ impl App {
                     .any(|server| &server.name == name && server.status != McpStatus::Disabled)
             });
         }
-        let new_error = state.error.clone().filter(|error| {
-            new_session || prompt_accepted || self.state.error.as_ref() != Some(error)
-        });
-        if new_session {
-            self.tasks = super::tasks::Menu::default();
-            self.queue = super::message_queue::MessageQueue::default();
-            self.slash = super::slash::Menu::default();
-            self.mention = super::mention::Menu::default();
-            self.rewind = None;
-            self.input_history.reset();
-            self.mcp_pending = false;
-            self.confirm = None;
-            if matches!(self.screen, Screen::Mcp { .. }) {
-                self.screen = Screen::Conversation;
+    }
+
+    fn reset_session_ui_state(&mut self) {
+        self.tasks = super::tasks::Menu::default();
+        self.queue = super::message_queue::MessageQueue::default();
+        self.slash = super::slash::Menu::default();
+        self.mention = super::mention::Menu::default();
+        self.rewind = None;
+        self.input_history.reset();
+        self.mcp_pending = false;
+        self.confirm = None;
+        if matches!(self.screen, Screen::Mcp { .. }) {
+            self.screen = Screen::Conversation;
+        }
+        self.selection.clear();
+        self.diagnostics.clear();
+        self.help = None;
+        self.connection_error = None;
+        self.working.begin(super::display::now_ms());
+    }
+
+    fn reconcile_local_anchors(
+        &mut self,
+        state: &AgentState,
+        action: Option<Action>,
+        diff: &StateDiff,
+    ) -> bool {
+        let mut full_invalidate = false;
+        if let Some(created_index) = diff.worktree_created {
+            full_invalidate = true;
+            // Remove preparation messages at the current boundary, but
+            // keep diagnostics from established conversation turns (even
+            // errors anchored after the last reply).
+            let boundary = diff.old_worktree_boundary;
+            self.diagnostics.retain(|message| {
+                message.after < boundary || (boundary > 0 && !message.worktree_preparation)
+            });
+            if self.help.as_ref().is_some_and(|message| {
+                message.after >= boundary && (boundary == 0 || message.worktree_preparation)
+            }) {
+                self.help = None;
+            }
+            for message in self.diagnostics.iter_mut().chain(self.help.iter_mut()) {
+                if message.after >= boundary {
+                    message.after = created_index;
+                }
             }
             self.selection.clear();
-            self.diagnostics.clear();
-            self.help = None;
-            self.connection_error = None;
-            self.working.begin(super::display::now_ms());
-        } else {
-            if let Some(created_index) = worktree_created {
-                full_invalidate = true;
-                // Remove preparation messages at the current boundary, but
-                // keep diagnostics from established conversation turns (even
-                // errors anchored after the last reply).
-                let boundary = old_worktree_boundary;
-                self.diagnostics.retain(|message| {
-                    message.after < boundary || (boundary > 0 && !message.worktree_preparation)
-                });
-                if self.help.as_ref().is_some_and(|message| {
-                    message.after >= boundary && (boundary == 0 || message.worktree_preparation)
-                }) {
-                    self.help = None;
-                }
-                for message in self.diagnostics.iter_mut().chain(self.help.iter_mut()) {
-                    if message.after >= boundary {
-                        message.after = created_index;
-                    }
-                }
-                self.selection.clear();
-                self.scroll_from_bottom = 0;
-            }
-            if action == Some(Action::Rewind) || new_tail_users < old_tail_users {
-                full_invalidate = true;
-                // Rewinding truncates the conversation: local errors anchored
-                // behind the new end described the turns that were removed. An
-                // anchor at the boundary stays, as the core keeps its own notices
-                // at the cut until the selected message returns.
-                let kept = state.items.len();
-                self.diagnostics.retain(|message| message.after <= kept);
-                if self
-                    .help
-                    .as_ref()
-                    .is_some_and(|message| message.after > kept)
-                {
-                    self.help = None;
-                }
-            }
-            // A streamed/temporary item can disappear in a later snapshot.
-            // Keep existing diagnostics in order, before any future items.
-            for message in self.diagnostics.iter_mut().chain(self.help.iter_mut()) {
-                if message.after > state.items.len() {
-                    message.after = state.items.len();
-                    full_invalidate = true;
-                }
+            self.scroll_from_bottom = 0;
+        }
+        if action == Some(Action::Rewind) || diff.new_tail_users < diff.old_tail_users {
+            full_invalidate = true;
+            // Rewinding truncates the conversation: local errors anchored
+            // behind the new end described the turns that were removed. An
+            // anchor at the boundary stays, as the core keeps its own notices
+            // at the cut until the selected message returns.
+            let kept = state.items.len();
+            self.diagnostics.retain(|message| message.after <= kept);
+            if self
+                .help
+                .as_ref()
+                .is_some_and(|message| message.after > kept)
+            {
+                self.help = None;
             }
         }
-        if self.state.cwd != state.cwd {
-            self.git_branch = None;
-            self.path_scroll = 0;
+        // A streamed/temporary item can disappear in a later snapshot.
+        // Keep existing diagnostics in order, before any future items.
+        for message in self.diagnostics.iter_mut().chain(self.help.iter_mut()) {
+            if message.after > state.items.len() {
+                message.after = state.items.len();
+                full_invalidate = true;
+            }
         }
-        if (new_session
+        full_invalidate
+    }
+
+    fn sync_restored_input(
+        &mut self,
+        state: &AgentState,
+        action: Option<Action>,
+        diff: &StateDiff,
+    ) {
+        if (diff.new_session
             || action == Some(Action::Session)
             || matches!(action, Some(Action::Prompt | Action::Compact))
             || (action != Some(Action::QueuedPrompt)
@@ -672,22 +651,6 @@ impl App {
         {
             self.editor = editor();
             self.insert_paste(input);
-        }
-        self.working.observe_from(
-            self.state.busy,
-            old_tail.as_deref().unwrap_or(self.state.items.as_slice()),
-            &state,
-            from,
-            super::display::now_ms(),
-        );
-        self.state = state;
-        if new_session || full_invalidate {
-            self.cache.invalidate();
-        } else {
-            self.cache.invalidate_from(from);
-        }
-        if let Some(error) = new_error {
-            self.record_scoped_error(error, false);
         }
     }
 
@@ -1096,6 +1059,93 @@ impl App {
                 self.record_error(format!("Cannot send command: {error}"));
                 false
             }
+        }
+    }
+}
+
+struct StateDiff {
+    new_session: bool,
+    prompt_accepted: bool,
+    full_patch_reset: bool,
+    new_tail_users: usize,
+    old_tail_users: usize,
+    worktree_created: Option<usize>,
+    worktree_errors: Vec<String>,
+    old_worktree_boundary: usize,
+}
+
+impl StateDiff {
+    fn compute(
+        previous: &AgentState,
+        next: &AgentState,
+        from: usize,
+        old_tail: Option<&[ConversationItem]>,
+        action: Option<Action>,
+    ) -> Self {
+        let old_slice = old_tail.unwrap_or(previous.items.as_slice());
+        let new_tail_users = next.items[from..]
+            .iter()
+            .filter(|item| item.kind == ItemKind::User)
+            .count();
+        let old_tail_users = old_slice
+            .iter()
+            .filter(|item| item.kind == ItemKind::User)
+            .count();
+        let new_session = next.session_id != previous.session_id;
+        let worktree_created = next.items[from..]
+            .iter()
+            .enumerate()
+            .find_map(|(offset, item)| {
+                (!new_session
+                    && item.kind == ItemKind::Notice
+                    && item.status.as_deref() == Some("worktreeCreated")
+                    && !next.items[..from].contains(item)
+                    && !old_slice.contains(item))
+                .then_some(from + offset)
+            });
+        let mut worktree_errors = Vec::new();
+        if !new_session && action != Some(Action::Session) {
+            for (offset, item) in next.items[from..].iter().enumerate() {
+                if item.kind == ItemKind::Notice
+                    && item.status.as_deref() == Some("worktreeError")
+                    && old_slice.get(offset) != Some(item)
+                {
+                    worktree_errors.push(item.output.as_deref().unwrap_or(&item.text).to_owned());
+                }
+            }
+        }
+        let old_worktree_boundary = if worktree_created.is_some()
+            && next.items[..from]
+                .iter()
+                .chain(old_slice.iter())
+                .any(|item| item.kind == ItemKind::User)
+        {
+            old_slice
+                .iter()
+                .rposition(|item| item.kind != ItemKind::Notice)
+                .map(|offset| from + offset + 1)
+                .or_else(|| {
+                    next.items[..from]
+                        .iter()
+                        .rposition(|item| item.kind != ItemKind::Notice)
+                        .map(|index| index + 1)
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Self {
+            new_session,
+            prompt_accepted: matches!(
+                action,
+                Some(Action::Prompt | Action::QueuedPrompt | Action::Compact)
+            ),
+            full_patch_reset: old_tail.is_none(),
+            new_tail_users,
+            old_tail_users,
+            worktree_created,
+            worktree_errors,
+            old_worktree_boundary,
         }
     }
 }

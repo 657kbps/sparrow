@@ -693,15 +693,34 @@ impl SessionHeader {
 }
 
 fn normalize_store_directory_str(path: &str) -> String {
-    path.to_owned()
+    normalize_store_directory(Path::new(path))
 }
 
 fn normalize_store_directory(path: &Path) -> String {
-    normalize_store_directory_str(&path.to_string_lossy())
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => canonical.to_string_lossy().into_owned(),
+        Err(_) => {
+            // Resolve through any symlinked ancestor (such as `/var` -> `/private/var`
+            // on macOS) even when the leaf directory has been removed or mocked.
+            let mut prefix = path;
+            let mut tail = Vec::new();
+            while let (Some(name), Some(parent)) = (prefix.file_name(), prefix.parent()) {
+                tail.push(name);
+                prefix = parent;
+                if let Ok(mut canonical) = std::fs::canonicalize(prefix) {
+                    for component in tail.into_iter().rev() {
+                        canonical.push(component);
+                    }
+                    return canonical.to_string_lossy().into_owned();
+                }
+            }
+            path.to_string_lossy().into_owned()
+        }
+    }
 }
 
 fn same_store_directory(a: &str, b: &str) -> bool {
-    a == b
+    a == b || normalize_store_directory_str(a) == normalize_store_directory_str(b)
 }
 
 #[derive(Clone)]
@@ -2655,5 +2674,33 @@ mod tests {
         std::fs::write(&wal_path, format!("{}\n", lines.join("\n"))).unwrap();
         assert!(second_store.load(Some(&session.id)).await.is_err());
         assert!(inspect::inspect(&base_path, None, 10, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_cwd_shares_the_canonical_session_store() {
+        let home = configured_home();
+        let (config, models) = config::load(home.path()).await.unwrap();
+        let selection = models.default_selection(&config).unwrap();
+        let real = home.path().join("real-project");
+        let link = home.path().join("linked-project");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let canonical_store = Store::new(home.path(), &real);
+        let linked_store = Store::new(home.path(), &link);
+        assert_eq!(canonical_store.directory, linked_store.directory);
+
+        let mut session = Session::new(&link, &selection, String::new());
+        session.messages.push(Message::user("hello".into()));
+        linked_store.save(&session).await.unwrap();
+
+        let loaded = canonical_store
+            .load(Some(&session.id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.id, session.id);
+        assert_eq!(canonical_store.list().await.unwrap().len(), 1);
     }
 }

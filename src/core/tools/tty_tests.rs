@@ -23,8 +23,8 @@ async fn bash_cannot_steal_controlling_terminal() {
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         },
         0,
@@ -53,7 +53,9 @@ async fn bash_cannot_steal_controlling_terminal() {
     // not the test runner, acquires the PTY as its controlling terminal.
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1 {
+            #[allow(clippy::useless_conversion)]
+            let tiocsctty = libc::TIOCSCTTY.into();
+            if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, tiocsctty, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())

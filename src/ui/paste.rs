@@ -269,33 +269,28 @@ fn contents(
 }
 
 fn cleanup_failed_image(path: &Path, extension: &str) {
-    #[cfg(unix)]
-    {
-        if let Ok(home) = crate::paths::home() {
-            let trash = home.join(".local/share/Trash/files");
-            if std::fs::create_dir_all(&trash).is_ok() {
-                let destination = trash.join(format!(
-                    "sparrow-image-{}.{extension}",
-                    uuid::Uuid::new_v4()
-                ));
-                if std::fs::rename(path, &destination).is_ok() {
-                    return;
-                }
-                // /tmp and home can be on different filesystems.
-                if std::process::Command::new("mv")
-                    .arg("-n")
-                    .arg(path)
-                    .arg(&destination)
-                    .status()
-                    .is_ok_and(|status| status.success())
-                {
-                    return;
-                }
+    if let Ok(home) = crate::paths::home() {
+        let trash = home.join(".local/share/Trash/files");
+        if std::fs::create_dir_all(&trash).is_ok() {
+            let destination = trash.join(format!(
+                "sparrow-image-{}.{extension}",
+                uuid::Uuid::new_v4()
+            ));
+            if std::fs::rename(path, &destination).is_ok() {
+                return;
+            }
+            // /tmp and home can be on different filesystems.
+            if std::process::Command::new("mv")
+                .arg("-n")
+                .arg(path)
+                .arg(&destination)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                return;
             }
         }
     }
-    #[cfg(not(unix))]
-    let _ = extension;
     let _ = std::fs::remove_file(path);
 }
 

@@ -38,7 +38,7 @@ struct Task {
 }
 impl Tasks {
     fn insert(&self, id: String, task: Arc<Task>) -> Result<()> {
-        let mut tasks = self.0.lock().unwrap();
+        let mut tasks = self.0.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
             tasks
                 .values()
@@ -57,7 +57,7 @@ impl Tasks {
                 break;
             };
             tasks.remove(&id);
-            let mut evicted = self.1.lock().unwrap();
+            let mut evicted = self.1.lock().unwrap_or_else(|e| e.into_inner());
             if evicted.len() == MAX_RETAINED_SHELLS {
                 evicted.pop_front();
             }
@@ -67,17 +67,28 @@ impl Tasks {
         Ok(())
     }
     fn get(&self, id: &str) -> Result<Arc<Task>> {
-        if let Some(task) = self.0.lock().unwrap().get(id).cloned() {
+        if let Some(task) = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+        {
             return Ok(task);
         }
         ensure!(
-            !self.1.lock().unwrap().iter().any(|expired| expired == id),
+            !self
+                .1
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|expired| expired == id),
             "Completed background result was evicted by the 256-result retention limit; it was NOT cancelled or restarted. Retain required outputs in workspace artifacts."
         );
         bail!("Unknown id (ids are scoped to this live session)")
     }
     pub(super) fn cancel_all(&self, _exiting: bool) {
-        for task in self.0.lock().unwrap().values() {
+        for task in self.0.lock().unwrap_or_else(|e| e.into_inner()).values() {
             task.cancel.cancel();
         }
     }
@@ -88,7 +99,7 @@ impl Task {
         // concurrent closer already owns the JoinHandle.
         let mut result = self.result.clone();
         let _ = result.wait_for(|output| output.is_some()).await;
-        let job = self.job.lock().unwrap().take();
+        let job = self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(job) = job {
             job.await.context("Background command task failed")?;
         }
@@ -444,7 +455,7 @@ impl Service {
         };
         // Publish the task with its handle lock held: a concurrent user cancel
         // must not miss a shell whose JoinHandle is still being installed.
-        let mut handle = task.job.lock().unwrap();
+        let mut handle = task.job.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.background.insert(id.clone(), task.clone())?;
         let cwd = cwd.to_owned();
         let home = self.shared.home.clone();
@@ -490,7 +501,12 @@ impl Service {
             ));
         }
         {
-            let mut tasks = self.shared.background.0.lock().unwrap();
+            let mut tasks = self
+                .shared
+                .background
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             // Session replacement may already have removed this task.
             if tasks
                 .get(id)
@@ -560,7 +576,7 @@ impl Service {
                             .background
                             .0
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|e| e.into_inner())
                             .iter()
                             .map(|(id, task)| (id.clone(), task.clone()))
                             .collect()
@@ -651,7 +667,7 @@ impl Service {
                 .background
                 .0
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .values()
                 .cloned()
                 .collect();
@@ -661,7 +677,12 @@ impl Service {
                     error.get_or_insert(failure);
                 }
             }
-            self.shared.background.0.lock().unwrap().clear();
+            self.shared
+                .background
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             self.changed();
             if let Some(error) = error {
                 return Err(error);

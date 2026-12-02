@@ -356,7 +356,10 @@ pub(super) async fn mark_identity(cwd: &Path, cancel: &CancellationToken) -> Res
 }
 pub(super) async fn register(home: &Path, cwd: &Path, owner: &str, identity: &str) -> Result<()> {
     let path = origin_path(home, cwd);
-    tokio::fs::create_dir_all(path.parent().unwrap()).await?;
+    let parent = path
+        .parent()
+        .context("Worktree origin path has no parent directory")?;
+    tokio::fs::create_dir_all(parent).await?;
     atomic_json(
         &path,
         Origin {

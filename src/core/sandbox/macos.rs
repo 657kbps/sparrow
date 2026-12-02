@@ -39,10 +39,10 @@ fn profile(
     // `.git/config`) are denied after the allows so they stay read-only.
     let mut roots = vec![workspace.to_path_buf(), temp.to_path_buf()];
     roots.extend(writable_roots.iter().cloned());
-    if let Ok(canonical) = std::fs::canonicalize(temp) {
-        if canonical != temp {
-            roots.push(canonical);
-        }
+    if let Ok(canonical) = std::fs::canonicalize(temp)
+        && canonical != temp
+    {
+        roots.push(canonical);
     }
     let mut rules = String::new();
     for root in roots {

@@ -1,6 +1,6 @@
 //! Exercise the real TUI on a private controlling terminal, with a model that
 //! starts a background bash task just as an agent would start a dev server.
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
@@ -117,6 +117,7 @@ fn read_pids(path: &Path) -> Option<[u32; 2]> {
     Some([lines.next()?.parse().ok()?, lines.next()?.parse().ok()?])
 }
 
+#[cfg(target_os = "linux")]
 fn alive(pid: u32) -> bool {
     match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => !stat
@@ -125,6 +126,20 @@ fn alive(pid: u32) -> bool {
         Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => false,
         Err(error) => panic!("Cannot inspect process {pid}: {error}"),
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn alive(pid: u32) -> bool {
+    let output = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "state="])
+        .output()
+        .expect("Cannot inspect process with ps");
+    if !output.status.success() {
+        return false;
+    }
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with(['Z', 'X'])
 }
 
 fn until(mut ready: impl FnMut() -> bool, message: &str) {
@@ -159,12 +174,13 @@ fn configure(home: &Path, url: &str) {
 
 fn pty() -> (File, File) {
     let (mut master, mut slave) = (-1, -1);
-    let size = libc::winsize {
+    let mut size = libc::winsize {
         ws_row: 24,
         ws_col: 80,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    let winp: *mut libc::winsize = &mut size;
     // SAFETY: valid output pointers, no existing descriptors are replaced.
     assert_eq!(
         unsafe {
@@ -172,8 +188,8 @@ fn pty() -> (File, File) {
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &size,
+                std::ptr::null_mut(),
+                winp,
             )
         },
         0
@@ -241,7 +257,9 @@ fn test_shutdown(close_terminal: bool) {
     // own controlling terminal; neither the test runner's session nor TTY changes.
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1 {
+            #[allow(clippy::useless_conversion)]
+            let tiocsctty = libc::TIOCSCTTY.into();
+            if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, tiocsctty, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -365,7 +383,9 @@ impl SessionUi {
         // SAFETY: only async-signal-safe syscalls; the child owns a private PTY.
         unsafe {
             command.pre_exec(|| {
-                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                #[allow(clippy::useless_conversion)]
+                let tiocsctty = libc::TIOCSCTTY.into();
+                if libc::setsid() == -1 || libc::ioctl(0, tiocsctty, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())

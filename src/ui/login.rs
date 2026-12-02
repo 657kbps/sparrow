@@ -68,7 +68,9 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
     if key.code == KeyCode::Esc
         || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
     {
-        let id = app.login.as_ref().expect("Open login dialog").id;
+        let Some(id) = app.login.as_ref().map(|dialog| dialog.id) else {
+            return false;
+        };
         if app.send(commands, Command::CancelLogin(id)) {
             app.login = None;
         }
@@ -94,8 +96,9 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
                         id,
                         method: LoginMethod::DeviceCode,
                     },
-                ) {
-                    app.login.as_mut().unwrap().phase = Phase::Starting;
+                ) && let Some(dialog) = app.login.as_mut()
+                {
+                    dialog.phase = Phase::Starting;
                 }
             }
             Phase::Finished(_) => app.login = None,
@@ -116,8 +119,10 @@ pub(super) fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Comma
     false
 }
 pub(super) fn render(frame: &mut Frame, app: &mut App) -> (Rect, Wraps) {
-    let dialog = app.login.as_mut().expect("Open login dialog");
     let area = frame.area();
+    let Some(dialog) = app.login.as_mut() else {
+        return (area, Vec::new());
+    };
     frame.render_widget(Block::default().style(Theme::text()), area);
     let (lines, hint) = match &dialog.phase {
         Phase::Provider => (

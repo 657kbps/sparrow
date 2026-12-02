@@ -708,7 +708,8 @@ mod tests {
         assert_eq!(parent["entries"][0]["type"], "dir");
     }
 
-    #[cfg(unix)]
+    // APFS rejects non-UTF-8 filenames at creation time with EILSEQ.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn non_utf8_names_are_counted_but_not_fabricated() {
         use std::os::unix::ffi::OsStrExt;

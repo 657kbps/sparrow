@@ -114,7 +114,9 @@ fn supervise(test: &str, st: bool) {
     let (mut master, slave) = pty();
     let fd = slave.as_raw_fd();
     // SAFETY: only the isolated session leader's newly created PTY is affected.
-    assert_ne!(unsafe { libc::ioctl(fd, libc::TIOCSCTTY, 0) }, -1);
+    #[allow(clippy::useless_conversion)]
+    let tiocsctty = libc::TIOCSCTTY.into();
+    assert_ne!(unsafe { libc::ioctl(fd, tiocsctty, 0) }, -1);
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     use std::os::unix::process::CommandExt;
     command
@@ -140,7 +142,7 @@ fn supervise(test: &str, st: bool) {
     // print each typed character separated by cursor/SGR escape sequences.
     master.write_all(BEFORE.as_bytes()).unwrap();
     delay(&mut master, &mut output);
-    resize(fd, 101);
+    resize(&master, 101);
     until("typed draft before replies", || {
         drain(&mut master, &mut output);
         contains(&output, BEFORE.trim_end().as_bytes())
@@ -190,7 +192,7 @@ fn supervise(test: &str, st: bool) {
     }
     master.write_all(AFTER.as_bytes()).unwrap();
     delay(&mut master, &mut output);
-    resize(fd, 102);
+    resize(&master, 102);
     until("typed draft after replies", || {
         drain(&mut master, &mut output);
         contains(&output, AFTER.trim_start().as_bytes())
@@ -262,12 +264,13 @@ fn color_queries(output: &[u8]) -> Vec<u8> {
 
 fn pty() -> (std::fs::File, std::fs::File) {
     let (mut master, mut slave) = (-1, -1);
-    let size = libc::winsize {
+    let mut size = libc::winsize {
         ws_row: 24,
         ws_col: 100,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    let winp: *mut libc::winsize = &mut size;
     // SAFETY: valid output pointers and a valid winsize; no existing fds owned.
     assert_eq!(
         unsafe {
@@ -275,8 +278,8 @@ fn pty() -> (std::fs::File, std::fs::File) {
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &size,
+                std::ptr::null_mut(),
+                winp,
             )
         },
         0
@@ -296,15 +299,20 @@ fn pty() -> (std::fs::File, std::fs::File) {
     (master, slave)
 }
 
-fn resize(fd: i32, columns: u16) {
+fn resize(master: &std::fs::File, columns: u16) {
     let size = libc::winsize {
         ws_row: 24,
         ws_col: columns,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    // SAFETY: fd is our live PTY slave; size is a valid winsize.
-    assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) }, 0);
+    // Resize via the master side, matching real terminal emulators; on macOS,
+    // TIOCSWINSZ on the slave from an orphaned background pgrp returns EIO.
+    // SAFETY: master is our live PTY controller; size is a valid winsize.
+    assert_eq!(
+        unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+        0
+    );
 }
 
 fn foreground(fd: i32, group: libc::pid_t) {

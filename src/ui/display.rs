@@ -220,7 +220,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_display_paths_preserve_backslash_filenames() {
-        assert_eq!(path_text(r"\\?\C:\Users\lwq"), r"\\?\C:\Users\lwq");
+        assert_eq!(path_text(r"\\?\C:\Users\example"), r"\\?\C:\Users\example");
     }
 
     #[test]

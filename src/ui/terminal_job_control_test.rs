@@ -149,7 +149,9 @@ async fn csi_u_repeat_does_not_exit_before_second_press() {
 fn supervise_exit_repeat() {
     let (mut master, slave) = pty();
     let fd = slave.as_raw_fd();
-    assert_ne!(unsafe { libc::ioctl(fd, libc::TIOCSCTTY, 0) }, -1);
+    #[allow(clippy::useless_conversion)]
+    let tiocsctty = libc::TIOCSCTTY.into();
+    assert_ne!(unsafe { libc::ioctl(fd, tiocsctty, 0) }, -1);
     let original = termios(fd);
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     use std::os::unix::process::CommandExt;
@@ -206,7 +208,9 @@ fn supervise() {
     let fd = slave.as_raw_fd();
     // SAFETY: the isolated supervisor is a session leader with no controlling
     // terminal yet. It exclusively owns this PTY, not the developer's terminal.
-    assert_ne!(unsafe { libc::ioctl(fd, libc::TIOCSCTTY, 0) }, -1);
+    #[allow(clippy::useless_conversion)]
+    let tiocsctty = libc::TIOCSCTTY.into();
+    assert_ne!(unsafe { libc::ioctl(fd, tiocsctty, 0) }, -1);
     let original = termios(fd);
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     use std::os::unix::process::CommandExt;
@@ -304,7 +308,10 @@ fn supervise() {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) }, 0);
+        assert_eq!(
+            unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+            0
+        );
         // `fg` restores foreground ownership, then sends SIGCONT. The UI must
         // rebuild the screen even if its cached content has not changed.
         output.clear();
@@ -342,20 +349,21 @@ fn supervise() {
 
 fn pty() -> (std::fs::File, std::fs::File) {
     let (mut master, mut slave) = (-1, -1);
-    let size = libc::winsize {
+    let mut size = libc::winsize {
         ws_row: 24,
         ws_col: 80,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    let winp: *mut libc::winsize = &mut size;
     assert_eq!(
         unsafe {
             libc::openpty(
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &size,
+                std::ptr::null_mut(),
+                winp,
             )
         },
         0

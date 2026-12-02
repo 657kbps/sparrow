@@ -426,7 +426,7 @@ impl Manager {
     pub fn snapshots(&self) -> Vec<McpServerState> {
         self.entries
             .values()
-            .map(|e| e.snapshot.lock().unwrap().clone())
+            .map(|e| e.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone())
             .collect()
     }
     /// Reading the directory never connects a server or loads tool schemas.
@@ -495,12 +495,12 @@ impl Manager {
     }
     pub fn declarations(&self) -> Vec<Declaration> {
         let mut declarations = Vec::new();
-        let exposed = self.exposed.lock().unwrap();
+        let exposed = self.exposed.lock().unwrap_or_else(|e| e.into_inner());
         for (server, entry) in &self.entries {
             if !entry.enabled.load(Ordering::Relaxed) {
                 continue;
             }
-            let tools = entry.tools.lock().unwrap();
+            let tools = entry.tools.lock().unwrap_or_else(|e| e.into_inner());
             declarations.extend(
                 tools
                     .iter()
@@ -550,7 +550,7 @@ impl Manager {
                 "Invalid cached MCP alias"
             );
             {
-                let mut tools = entry.tools.lock().unwrap();
+                let mut tools = entry.tools.lock().unwrap_or_else(|e| e.into_inner());
                 if !tools.iter().any(|cached| cached.name.as_ref() == tool) {
                     tools.push(cached);
                 }
@@ -597,14 +597,14 @@ impl Manager {
     fn is_exposed(&self, server: &str, tool: &str) -> bool {
         self.exposed
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .any(|(current_server, current_tool)| current_server == server && current_tool == tool)
     }
     /// Make a tool callable and refresh its recency, retiring the tool that was
     /// selected longest ago once the catalog exceeds its bound.
     fn expose_tool(&self, server: &str, tool: &str) {
-        let mut exposed = self.exposed.lock().unwrap();
+        let mut exposed = self.exposed.lock().unwrap_or_else(|e| e.into_inner());
         exposed.retain(|(current_server, current_tool)| {
             current_server != server || current_tool != tool
         });
@@ -627,7 +627,7 @@ impl Manager {
         Ok(entry)
     }
     fn status(&self, entry: &Entry, status: McpStatus) {
-        let mut snapshot = entry.snapshot.lock().unwrap();
+        let mut snapshot = entry.snapshot.lock().unwrap_or_else(|e| e.into_inner());
         snapshot.status = if entry.enabled.load(Ordering::Relaxed) {
             status
         } else {
@@ -649,25 +649,39 @@ impl Manager {
         if !enabled {
             self.exposed
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .retain(|(current_server, _)| current_server != name);
         }
-        entry.cancel.lock().unwrap().cancel();
-        entry.idle_cancel.lock().unwrap().cancel();
+        entry
+            .cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
+        entry
+            .idle_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
         self.status(&entry, McpStatus::NotConnected);
         let mut connection = entry.connection.lock().await;
         if let Some(mut client) = connection.take() {
             let _ = client.close().await;
         }
         if enabled {
-            *entry.cancel.lock().unwrap() = CancellationToken::new();
+            *entry.cancel.lock().unwrap_or_else(|e| e.into_inner()) = CancellationToken::new();
         }
         self.status(&entry, McpStatus::NotConnected);
         Ok(())
     }
     pub fn discover(self: &Arc<Self>, name: &str) -> Result<()> {
         let entry = self.entry(name)?;
-        if entry.snapshot.lock().unwrap().status == McpStatus::Connecting {
+        if entry
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            == McpStatus::Connecting
+        {
             return Ok(());
         }
         self.status(&entry, McpStatus::Connecting);
@@ -740,7 +754,12 @@ impl Manager {
             .max_concurrent_requests(1)
             .reinit_on_expired_session(false)
             .max_sse_event_size(2 * 1024 * 1024);
-            let name = entry.snapshot.lock().unwrap().name.clone();
+            let name = entry
+                .snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .name
+                .clone();
             if let Some(auth) = auth::cached(&self.home, &name, definition).await? {
                 // Do not apply the OAuth endpoint timeout to long-lived SSE streams.
                 let http = reqwest::Client::builder()
@@ -764,7 +783,11 @@ impl Manager {
         entry: &Arc<Entry>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
-        let disabled = entry.cancel.lock().unwrap().clone();
+        let disabled = entry
+            .cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut connection = tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("MCP operation cancelled"),
@@ -778,7 +801,7 @@ impl Manager {
             "MCP server is disabled"
         );
         if connection.is_some() {
-            *entry.last_used.lock().unwrap() = Instant::now();
+            *entry.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             return Ok(false);
         }
         self.status(entry, McpStatus::Connecting);
@@ -812,18 +835,19 @@ impl Manager {
         match result {
             Ok((client, tools)) => {
                 {
-                    let mut snapshot = entry.snapshot.lock().unwrap();
+                    let mut snapshot = entry.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     snapshot.tools = tools.iter().map(|t| t.name.to_string()).collect();
                     snapshot.tools_known = true;
                 }
                 replace_tools(self, entry, tools);
                 *connection = Some(client);
-                *entry.last_used.lock().unwrap() = Instant::now();
+                *entry.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 self.status(entry, McpStatus::Connected);
                 if !self.idle.is_zero() {
                     let idle_cancel = CancellationToken::new();
                     {
-                        let mut previous = entry.idle_cancel.lock().unwrap();
+                        let mut previous =
+                            entry.idle_cancel.lock().unwrap_or_else(|e| e.into_inner());
                         previous.cancel();
                         *previous = idle_cancel.clone();
                     }
@@ -836,7 +860,13 @@ impl Manager {
                             if connection.is_none() {
                                 break;
                             }
-                            if entry.last_used.lock().unwrap().elapsed() >= manager.idle {
+                            if entry
+                                .last_used
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .elapsed()
+                                >= manager.idle
+                            {
                                 if let Some(mut client) = connection.take() {
                                     let _ = client.close().await;
                                 }
@@ -857,7 +887,11 @@ impl Manager {
         }
     }
     async fn refresh_tools(&self, entry: &Arc<Entry>, cancel: &CancellationToken) -> Result<()> {
-        let disabled = entry.cancel.lock().unwrap().clone();
+        let disabled = entry
+            .cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut connection = tokio::select! {
             _ = cancel.cancelled() => bail!("MCP discovery cancelled"),
             _ = self.closing.cancelled() => bail!("MCP manager is closed"),
@@ -879,7 +913,7 @@ impl Manager {
             Ok(tools) => {
                 let names = tools.iter().map(|tool| tool.name.to_string()).collect();
                 replace_tools(self, entry, tools);
-                let mut snapshot = entry.snapshot.lock().unwrap();
+                let mut snapshot = entry.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 snapshot.tools = names;
                 snapshot.tools_known = true;
                 drop(snapshot);
@@ -912,7 +946,7 @@ impl Manager {
         query_terms: Option<&[String]>,
         tool_name: Option<&str>,
     ) -> Vec<Match> {
-        let tools = entry.tools.lock().unwrap();
+        let tools = entry.tools.lock().unwrap_or_else(|e| e.into_inner());
         tools
             .iter()
             .filter_map(|tool| {
@@ -1028,7 +1062,11 @@ impl Manager {
             let candidate = found.pop().unwrap();
             let (name, tool) = (candidate.server, candidate.tool);
             let entry = self.entry(&name)?;
-            let disabled = entry.cancel.lock().unwrap().clone();
+            let disabled = entry
+                .cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let mut connection = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => bail!("MCP call cancelled"),
@@ -1041,7 +1079,7 @@ impl Manager {
             let tool = entry
                 .tools
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .find(|current| current.name == tool.name)
                 .cloned()
@@ -1066,7 +1104,7 @@ impl Manager {
                 _ = disabled.cancelled() => Err(anyhow::anyhow!("MCP server disabled")),
                 result = tokio::time::timeout(self.timeout,connection.as_ref().context("MCP disconnected")?.call_tool(request)) => result.context("MCP call timed out").and_then(|r| r.map_err(Into::into)),
             };
-            *entry.last_used.lock().unwrap() = Instant::now();
+            *entry.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             match result {
                 Ok(result) => {
                     let mut text = String::new();
@@ -1156,7 +1194,11 @@ impl Manager {
     pub async fn close(&self) {
         self.closing.cancel();
         for entry in self.entries.values() {
-            entry.cancel.lock().unwrap().cancel();
+            entry
+                .cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel();
         }
         for entry in self.entries.values() {
             if let Some(mut connection) = entry.connection.lock().await.take() {

@@ -7,12 +7,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[cfg(unix)]
 use std::collections::HashSet;
 
 /// Detach tool/server children from Sparrow's controlling terminal on Unix.
 pub(super) fn isolate_command(command: &mut tokio::process::Command) {
-    #[cfg(unix)]
     // SAFETY: the post-fork hook only calls the async-signal-safe setsid syscall
     // and retrieves errno on failure. Do not combine this with process_group(0):
     // a process-group leader cannot create a new session.
@@ -24,8 +22,6 @@ pub(super) fn isolate_command(command: &mut tokio::process::Command) {
             Ok(())
         });
     }
-    #[cfg(not(unix))]
-    let _ = command;
 }
 
 tokio::task_local! {
@@ -35,7 +31,6 @@ tokio::task_local! {
 #[derive(Default)]
 struct State {
     stopped: bool,
-    #[cfg(unix)]
     groups: HashSet<u32>,
 }
 
@@ -109,11 +104,9 @@ impl ChildProcesses {
     pub fn register(&self, pid: u32) -> Result<ProcessGroup> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped {
-            #[cfg(unix)]
             kill_group(pid);
             bail!("Child processes stopped for exit");
         }
-        #[cfg(unix)]
         state.groups.insert(pid);
         crate::logging::log(
             crate::logging::Level::Debug,
@@ -132,7 +125,6 @@ impl ChildProcesses {
     pub fn terminate(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.stopped = true;
-        #[cfg(unix)]
         for pid in state.groups.drain() {
             kill_group(pid);
         }
@@ -153,7 +145,6 @@ impl Drop for ProcessGroup {
             .unwrap_or_else(|e| e.into_inner());
         // Forced exit already removed the registration. Never signal it again after a
         // subsequent await/reap, when the OS might have reused it.
-        #[cfg(unix)]
         if state.groups.remove(&self.pid) {
             kill_group(self.pid);
         }
@@ -166,7 +157,6 @@ impl Drop for ProcessGroup {
     }
 }
 
-#[cfg(unix)]
 fn kill_group(pid: u32) {
     // Registrations own exclusively-created process groups, never the parent's.
     unsafe {

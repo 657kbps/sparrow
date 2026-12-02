@@ -138,12 +138,13 @@ mod interactive {
 
     fn pty() -> (File, File) {
         let (mut master, mut slave) = (-1, -1);
-        let size = libc::winsize {
+        let mut size = libc::winsize {
             ws_row: 24,
             ws_col: 80,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        let winp: *mut libc::winsize = &mut size;
         // SAFETY: valid output pointers; no existing descriptors are replaced.
         assert_eq!(
             unsafe {
@@ -151,8 +152,8 @@ mod interactive {
                     &mut master,
                     &mut slave,
                     std::ptr::null_mut(),
-                    std::ptr::null(),
-                    &size,
+                    std::ptr::null_mut(),
+                    winp,
                 )
             },
             0
@@ -191,9 +192,9 @@ mod interactive {
             // SAFETY: only async-signal-safe syscalls after fork.
             unsafe {
                 command.pre_exec(|| {
-                    if libc::setsid() == -1
-                        || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1
-                    {
+                    #[allow(clippy::useless_conversion)]
+                    let tiocsctty = libc::TIOCSCTTY.into();
+                    if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, tiocsctty, 0) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
                     Ok(())

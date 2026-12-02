@@ -59,7 +59,7 @@ pub(super) fn load_user_theme() -> std::io::Result<()> {
     let result = crate::paths::home()
         .map_err(std::io::Error::other)
         .and_then(|home| Recipes::load(&home.join(".config/sparrow/theme.json")));
-    let mut state = STATE.write().expect("theme lock poisoned");
+    let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
     let (recipes, result) = match result {
         Ok(recipes) => (recipes, Ok(())),
         Err(error) => (Recipes::default(), Err(error)),
@@ -73,7 +73,7 @@ pub(super) fn load_user_theme() -> std::io::Result<()> {
 /// event streams, but share the terminal palette: a handoff must not discard
 /// colors already learned while waiting for a new round of asynchronous replies.
 pub(super) fn initialize() -> std::io::Result<()> {
-    let mut state = STATE.write().expect("theme lock poisoned");
+    let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
     if state.initialized {
         drop(state);
         return refresh().map(|_| ());
@@ -109,7 +109,7 @@ impl ColorProbe {
     /// Apply late replies as well as immediate ones. Invalidate rendered text
     /// when this returns true; terminal colors are not keyboard input.
     pub fn apply(&mut self, body: &str) -> bool {
-        let mut state = STATE.write().expect("theme lock poisoned");
+        let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
         let changed = self.0.apply(body, &mut state.palette);
         if changed {
             state.rebuild();
@@ -248,12 +248,12 @@ pub(super) struct Theme;
 
 impl Theme {
     pub fn style(role: Role) -> Style {
-        STATE.read().expect("theme lock poisoned").styles[&role].full
+        STATE.read().unwrap_or_else(|e| e.into_inner()).styles[&role].full
     }
 
     /// Inherited channels must not override the enclosing text region or row.
     pub fn overlay(role: Role) -> Style {
-        STATE.read().expect("theme lock poisoned").styles[&role].overlay
+        STATE.read().unwrap_or_else(|e| e.into_inner()).styles[&role].overlay
     }
 
     pub fn text() -> Style {
@@ -274,12 +274,12 @@ impl Theme {
     }
 
     fn fragment(role: Role) -> Style {
-        STATE.read().expect("theme lock poisoned").styles[&role].fragment
+        STATE.read().unwrap_or_else(|e| e.into_inner()).styles[&role].fragment
     }
 
     /// Inline semantic color on a particular region, without repainting its background.
     pub fn on(role: Role, region: Role) -> Style {
-        let state = STATE.read().expect("theme lock poisoned");
+        let state = STATE.read().unwrap_or_else(|e| e.into_inner());
         on(role, region, &state.palette, &state.recipes)
     }
 

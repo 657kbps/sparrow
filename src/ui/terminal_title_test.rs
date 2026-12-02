@@ -49,7 +49,9 @@ async fn resumed_title_changes_after_new_and_first_message() {
     // fresh controlling PTY and never touches the developer's terminal.
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+            #[allow(clippy::useless_conversion)]
+            let tiocsctty = libc::TIOCSCTTY.into();
+            if libc::setsid() == -1 || libc::ioctl(0, tiocsctty, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -180,12 +182,13 @@ async fn wait_for(master: &mut std::fs::File, output: &mut Vec<u8>, needle: &[u8
 
 fn pty() -> (std::fs::File, std::fs::File) {
     let (mut master, mut slave) = (-1, -1);
-    let size = libc::winsize {
+    let mut size = libc::winsize {
         ws_row: 24,
         ws_col: 100,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    let winp: *mut libc::winsize = &mut size;
     // SAFETY: valid output pointers; openpty returns fresh owned descriptors.
     unsafe {
         assert_eq!(
@@ -193,8 +196,8 @@ fn pty() -> (std::fs::File, std::fs::File) {
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &size
+                std::ptr::null_mut(),
+                winp
             ),
             0
         );

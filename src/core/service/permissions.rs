@@ -32,7 +32,11 @@ pub(super) struct PermissionState {
 
 impl Service {
     pub(crate) fn set_permission_gate(&self, sender: mpsc::UnboundedSender<PermissionPrompt>) {
-        *self.permissions.sender.lock().unwrap() = Some(sender);
+        *self
+            .permissions
+            .sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(sender);
     }
 
     async fn prepare_tool_authorization(&self) -> Result<(Arc<Sandbox>, PermissionMode)> {
@@ -283,7 +287,12 @@ impl Service {
         // are not gated here on either transport.
         let ask_client = kind.is_read() || need_sandbox_approval;
 
-        let sender = self.permissions.sender.lock().unwrap().clone();
+        let sender = self
+            .permissions
+            .sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if ask_client && let Some(sender) = sender {
             let decision = self
                 .request_acp(

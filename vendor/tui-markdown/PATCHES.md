@@ -1,32 +1,28 @@
-# 本地补丁
+# Local Patches
 
-本目录是 `tui-markdown` 0.3.10 的 vendored 副本（上游：<https://github.com/joshka/tui-markdown>，
-MIT OR Apache-2.0，许可证文本见同目录 `LICENSE-MIT` 与 `LICENSE-APACHE`），
-根 `Cargo.toml` 通过 `[patch.crates-io]` 引用。上游把语法集写死为 syntect 自带的 75 种语法，
-没有注入入口，所以这里只做最小改动：`Options::syntax_set` 注入点和表格表体行间分隔线。
+This directory is a vendored copy of `tui-markdown` 0.3.10 (upstream: <https://github.com/joshka/tui-markdown>, dual-licensed under `MIT OR Apache-2.0`; see `LICENSE-MIT` and `LICENSE-APACHE`), referenced from the root `Cargo.toml` via `[patch.crates-io]`. Upstream hardcodes syntect's built-in 75-syntax set with no injection hook, so this fork carries two minimal local patches: `Options::syntax_set` and table body row separators.
+
+## Upstream Status
+
+- **Upstream PRs**: Neither patch has been submitted upstream yet; both are maintained locally in this repository.
+- **Upgrade impact**: `tui-markdown` version bumps must be synchronized manually against `vendor/tui-markdown/` until equivalent syntax-set injection and table row separator options are available upstream.
 
 ## `Options::syntax_set`
 
-- `src/options.rs`：新增 `syntax_set: Option<&'static SyntaxSet>` 字段、
-  `Options::syntax_set` 与 `Options::selected_syntax_set`。
-- `src/renderer/mod.rs`：把选项里的语法集传给 `TextWriter`。
-- `src/renderer/code.rs`：查找语法（`set_code_highlighter`）和高亮（`push_highlighted_text`）
-  都改用配置的语法集，未配置时回退到 syntect 内置集合。
+- `src/options.rs`: Adds `syntax_set: Option<&'static SyntaxSet>`, `Options::syntax_set`, and `Options::selected_syntax_set`.
+- `src/renderer/mod.rs`: Passes the configured syntax set through to `TextWriter`.
+- `src/renderer/code.rs`: Uses the configured syntax set in `set_code_highlighter` and `push_highlighted_text`, falling back to syntect's built-in `SYNTAX_SET` when `None`.
 
-sparrow 传入的是启动时构建一次、进程内共享的语法集，所以这里取 `&'static SyntaxSet`；
-如果需要支持调用方自己构造的临时语法集，可改成借用或持有所有权的形式。
+Sparrow constructs its syntax set once at startup and shares it for the process lifetime, so `&'static SyntaxSet` avoids extra lifetimes or allocations. Supporting caller-owned temporary syntax sets later would require borrowing or owning the set on `Options`.
 
-## 表格行分隔线
+## Table Body Row Separators
 
-- `src/renderer/table.rs`：`TableBuilder::render` 在表体每行之后插入一条与表头相同的分隔线
-  （`SEPARATOR`，原 `HEADER_SEPARATOR`），最后一行以底边框结束，不重复画线；同一逻辑行的
-  折行内容保持在同一行块内。
-- 表体逻辑行之间使用统一分隔线。sparrow 沿用本地 `StyleSheet::table_border` 给分隔线
-  着色，与表头分隔线和边框一致。
+- `src/renderer/table.rs`: Updates `TableBuilder::render` to insert a `SEPARATOR` line (`├┼┤`, formerly `HEADER_SEPARATOR`) after each logical body row while ending the final row with the bottom border without duplicate lines. Wrapped lines within the same logical row remain in one block.
+- Separators reuse `StyleSheet::table_border`, matching the header separator and outer table borders.
 
-## 重新同步上游
+## Re-syncing Upstream
 
-升级 `tui-markdown` 时，用发布包覆盖本目录后在补丁处重新应用上面的改动：
+When upgrading `tui-markdown`, overlay the published crate over this directory and re-apply the two patches above:
 
 ```bash
 version=0.3.10
@@ -36,5 +32,4 @@ cp "tui-markdown-$version/README.md" "tui-markdown-$version/CHANGELOG.md" vendor
 sed '1,10d' "tui-markdown-$version/Cargo.toml" > vendor/tui-markdown/Cargo.toml
 ```
 
-发布包的 `Cargo.toml` 带有 cargo 自动生成的头部注释，上面用 `sed` 去掉前 10 行；
-许可证文本需要从上游仓库单独下载。改完后同步根 `Cargo.toml` 的版本号并运行 `cargo test`。
+The published `.crate` tarball prepends a 10-line Cargo-generated header to `Cargo.toml`, which `sed` strips above. Fetch `LICENSE-MIT` and `LICENSE-APACHE` from the upstream repository if they change, update the version in the root `Cargo.toml`, and run `cargo test --locked`.
