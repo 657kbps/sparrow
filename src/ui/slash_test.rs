@@ -78,10 +78,10 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
             "/help",
             "/mcp",
             "/new",
+            "/queued",
             "/reload",
             "/resume",
-            "/rewind",
-            "/tasks"
+            "/rewind"
         ]
     );
     let menu_row = text.lines().position(|line| line.contains("/new")).unwrap();
@@ -110,7 +110,6 @@ fn arrows_wrap_tab_completes_without_sending_and_enter_executes_selection() {
     let mut app = app();
     app.editor.insert_str("/");
     press(&mut app, &tx, KeyCode::Up); // Wrap to /worktree, then walk to /reload.
-    press(&mut app, &tx, KeyCode::Up); // /tasks
     press(&mut app, &tx, KeyCode::Up);
     press(&mut app, &tx, KeyCode::Up);
     press(&mut app, &tx, KeyCode::Up);
@@ -543,7 +542,7 @@ fn menu_layout_handles_tiny_terminals_and_scrolls_selection_into_view() {
             if width == 80 && height == 9 {
                 assert!(screen(&terminal).contains("/worktree"));
                 assert!(!screen(&terminal).contains("/new"));
-                assert!(screen(&terminal).contains("/tasks"));
+                assert!(screen(&terminal).contains("/rewind"));
             }
         }
     }

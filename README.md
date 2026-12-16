@@ -98,7 +98,7 @@ On exit, Sparrow prints `Resume this session with: sparrow --resume <session-id>
 | `/new` / `/resume` | Start a new session / switch sessions |
 | `/reload` | Reload configuration, prompts, skills, and MCP servers |
 | `/mcp` | Open the MCP servers panel |
-| `/tasks` | Open queued messages picker |
+| `/queued` | Open queued messages picker |
 | `/worktree` | Create and switch to an isolated Git worktree |
 | `/full-access` | Disable write sandbox for the current session |
 | `/skill:name` | Load a skill's instructions into the next prompt |

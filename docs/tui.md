@@ -91,6 +91,6 @@ While a task is running (including tool calls), `Enter` queues messages in FIFO 
 
 Cancelling manually with `Esc` or ending the turn with an error (including a failed submission) holds queued messages instead of starting the next turn automatically. Send one manually with `Ctrl+↑`, or type a new message to start a recovery turn directly; after that turn completes successfully, automatic sending resumes.
 
-The queue is collapsed by default above the input (`[+] 2 queued messages`). `Ctrl+O` (or `/tasks`) opens a picker over the input area showing up to eight numbered single-line previews with scrolling for longer queues. `Enter` edits a queued draft (`Enter` saves, `Esc` discards, `Alt+Enter` steers). `Esc` or the clickable `Esc` label closes the picker. `Ctrl+↓` removes the last message and restores its complete draft to the editor; `Ctrl+↑` removes and immediately steers with the first message.
+The queue is collapsed by default above the input (`[+] 2 queued messages`). `Ctrl+O` (or `/queued`) opens a picker over the input area showing up to eight numbered single-line previews with scrolling for longer queues. `Enter` edits a queued draft (`Enter` saves, `Esc` discards, `Alt+Enter` steers). `Esc` or the clickable `Esc` label closes the picker. `Ctrl+↓` removes the last message and restores its complete draft to the editor; `Ctrl+↑` removes and immediately steers with the first message.
 
 The queue is local to the current TUI session and is cleared when switching sessions.

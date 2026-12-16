@@ -21,7 +21,7 @@ pub(super) enum Action {
     Reload,
     Rewind,
     Mcp,
-    Tasks,
+    Queued,
     Resume,
     Help,
 }
@@ -98,10 +98,10 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
         action: Action::Mcp,
     },
     SlashCommand {
-        name: "/tasks",
+        name: "/queued",
         description: "Show queued messages",
         shortcut: None,
-        action: Action::Tasks,
+        action: Action::Queued,
     },
     SlashCommand {
         name: "/resume",

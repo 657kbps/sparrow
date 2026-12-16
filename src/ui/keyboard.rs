@@ -323,7 +323,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
         action,
         Some(
             SlashAction::Mcp
-                | SlashAction::Tasks
+                | SlashAction::Queued
                 | SlashAction::Resume
                 | SlashAction::Help
                 | SlashAction::Rewind
@@ -336,7 +336,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
                 super::mcp::toggle(app);
                 true
             }
-            Some(SlashAction::Tasks) => {
+            Some(SlashAction::Queued) => {
                 super::tasks::open(app);
                 true
             }
