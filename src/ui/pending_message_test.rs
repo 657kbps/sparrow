@@ -295,8 +295,8 @@ fn pending_message_theme_style_uses_muted_foreground() {
     };
     let normal_user_item = user_item("pending test");
 
-    let pending_block = MessageBlock::new(&pending_item, 80, false, 0);
-    let normal_block = MessageBlock::new(&normal_user_item, 80, false, 0);
+    let pending_block = MessageBlock::new(&pending_item, 80, false, 0, "");
+    let normal_block = MessageBlock::new(&normal_user_item, 80, false, 0, "");
 
     let mut expected_style = normal_block.style();
     expected_style.fg = Theme::muted().fg;

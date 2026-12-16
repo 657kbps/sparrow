@@ -35,10 +35,10 @@ impl MessageBlock {
             + 1
     }
 
-    pub fn new(item: &ConversationItem, width: u16, expanded: bool, now: u64) -> Self {
+    pub fn new(item: &ConversationItem, width: u16, expanded: bool, now: u64, cwd: &str) -> Self {
         let expanded = expanded
             && (item.kind == ItemKind::Thinking || (tool::is_tool(item) && tool::finished(item)));
-        let heading = heading(item, expanded, width, now);
+        let heading = heading(item, expanded, width, now, cwd);
         // A collapsed block shows its heading alone: do not render or offer a
         // body the reader cannot see yet.
         let retry_details = tool::is_retry(item) && item.output.is_some();
@@ -113,11 +113,17 @@ pub(super) fn body_inset(item: &ConversationItem) -> u16 {
     }
 }
 
-fn heading(item: &ConversationItem, expanded: bool, width: u16, now: u64) -> Option<Line<'static>> {
+fn heading(
+    item: &ConversationItem,
+    expanded: bool,
+    width: u16,
+    now: u64,
+    cwd: &str,
+) -> Option<Line<'static>> {
     if item.kind == ItemKind::Thinking {
         Some(Line::from(thinking::heading(item, expanded, now)))
     } else if tool::is_tool(item) {
-        Some(tool::heading(item, expanded, width, now))
+        Some(tool::heading(item, expanded, width, now, cwd))
     } else if tool::is_retry(item) {
         Some(tool::retry_heading(item, width, now))
     } else if compaction::is_compaction(item) {
@@ -276,7 +282,7 @@ mod tests {
                 "output":body, "startedAt":100
             }))
             .unwrap();
-            let mut block = MessageBlock::new(&item, 80, false, 150);
+            let mut block = MessageBlock::new(&item, 80, false, 150, "");
             assert!(block.rows() > 0);
             assert!(!block.toggleable());
             assert_eq!(block_source(&item).as_deref(), Some(body));
@@ -314,8 +320,12 @@ mod tests {
         let item: ConversationItem = serde_json::from_value(json!({"kind":"thinking",
             "text":"a private thought","startedAt":100}))
         .unwrap();
-        assert!(MessageBlock::new(&item, 40, false, 150).source.is_none());
-        let source = MessageBlock::new(&item, 40, true, 150)
+        assert!(
+            MessageBlock::new(&item, 40, false, 150, "")
+                .source
+                .is_none()
+        );
+        let source = MessageBlock::new(&item, 40, true, 150, "")
             .source
             .expect("an expanded block offers its body");
         assert!(

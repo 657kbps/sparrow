@@ -192,7 +192,7 @@ fn work_finishing_after_midnight_uses_the_finish_date_not_the_start_date() {
         "startedAt":finished - 141_000, "finishedAt":finished
     }))
     .unwrap();
-    let block = MessageBlock::new(&worked, 80, false, finished);
+    let block = MessageBlock::new(&worked, 80, false, finished, "");
     assert_eq!(block.body.lines[0].to_string(), "Worked for 2m21s at 00:01");
 }
 
@@ -891,6 +891,40 @@ fn tool_and_mcp_output_exclude_border_from_selection() {
     assert_eq!(
         app_mcp.clipboard.take().as_deref(),
         Some("mcp result 1\nmcp result 2")
+    );
+}
+
+#[test]
+fn workspace_cwd_change_rerenders_a_shell_heading_in_place() {
+    let mut state = app().state;
+    state.cwd = "/core/project".into();
+    state.items = vec![
+        serde_json::from_value(json!({"kind":"toolCall", "text":"", "toolName":"bash",
+            "command":"cd /core/project && cargo test", "output":"ok", "status":"success"}))
+        .unwrap(),
+    ];
+    let mut cache = TranscriptCache::default();
+    let mut scroll = 0;
+    let area = Rect::new(0, 0, 80, 8);
+    cache.update_at(&state, area, &mut scroll, 0);
+    let heading = cache.blocks[0].heading.clone().unwrap().to_string();
+    assert_eq!(heading, "$ Shell cargo test");
+    assert_eq!(
+        cache.blocks[0].item.command.as_deref(),
+        Some("cd /core/project && cargo test")
+    );
+
+    state.cwd = "/elsewhere".into();
+    cache.update_at(&state, area, &mut scroll, 0);
+    assert_eq!(
+        cache.blocks[0].heading.clone().unwrap().to_string(),
+        "$ Shell cd /core/project && cargo test"
+    );
+    state.cwd = "/core/project".into();
+    cache.update_at(&state, area, &mut scroll, 0);
+    assert_eq!(
+        cache.blocks[0].heading.clone().unwrap().to_string(),
+        "$ Shell cargo test"
     );
 }
 

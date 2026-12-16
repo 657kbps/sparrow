@@ -36,14 +36,27 @@ pub fn finished(item: &ConversationItem) -> bool {
             && !matches!(item.status.as_deref(), Some("pending" | "running")))
 }
 
-pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -> Line<'static> {
+pub fn heading(
+    item: &ConversationItem,
+    expanded: bool,
+    width: u16,
+    _now: u64,
+    cwd: &str,
+) -> Line<'static> {
     let tool_name = markdown::sanitize(item.tool_name.as_deref().unwrap_or("Tool"));
-    let command = markdown::sanitize(item.command.as_deref().unwrap_or(""))
+    let shell = tool_name.eq_ignore_ascii_case("bash") || tool_name.eq_ignore_ascii_case("pwsh");
+    let raw_command = item.command.as_deref().unwrap_or("");
+    let raw_command = if shell {
+        strip_workspace_cd(raw_command, cwd).unwrap_or(raw_command)
+    } else {
+        raw_command
+    };
+    let command = markdown::sanitize(raw_command)
         .replace('\n', " ")
         .trim()
         .to_owned();
     let mut chars = tool_name.chars();
-    let name = if tool_name.eq_ignore_ascii_case("bash") || tool_name.eq_ignore_ascii_case("pwsh") {
+    let name = if shell {
         "Shell".into()
     } else if tool_name.eq_ignore_ascii_case("mcp") {
         "MCP".into()
@@ -77,6 +90,38 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
         spans.push(Span::styled(format!(" {command}"), Theme::tool_command()));
     }
     ellipsize(Line::from(spans), width)
+}
+
+/// The workspace switch the shell tool repeats before the actual command stays
+/// out of the title; execution still receives the command as written.
+fn strip_workspace_cd<'a>(command: &'a str, cwd: &str) -> Option<&'a str> {
+    let rest = command.trim_start().strip_prefix("cd")?;
+    let rest = rest.strip_prefix(char::is_whitespace)?.trim_start();
+    let (target, rest) = if let Some(quoted) = rest.strip_prefix('"') {
+        let (target, rest) = quoted.split_once('"')?;
+        (target, rest)
+    } else if let Some(quoted) = rest.strip_prefix('\'') {
+        let (target, rest) = quoted.split_once('\'')?;
+        (target, rest)
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '&' || c == ';')
+            .unwrap_or(rest.len());
+        rest.split_at(end)
+    };
+    if cwd.is_empty() || directory(target) != directory(cwd) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix("&&")?.trim_start();
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn directory(path: &str) -> &str {
+    if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    }
 }
 
 fn collapsed_marker(name: &str) -> &'static str {
@@ -149,6 +194,10 @@ pub(super) fn trim_blank_edges(text: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn heading(item: &ConversationItem, expanded: bool, width: u16, now: u64) -> Line<'static> {
+        super::heading(item, expanded, width, now, "")
+    }
 
     fn item(status: &str) -> ConversationItem {
         serde_json::from_value(json!({"kind":"toolCall", "text":"", "toolName":"bash",
@@ -310,6 +359,90 @@ mod tests {
     }
 
     #[test]
+    fn shell_titles_hide_a_leading_cd_into_the_workspace_without_touching_the_command() {
+        let mut tool = item("success");
+        tool.command = Some("cd /core/project && cargo test".into());
+        assert_eq!(
+            super::heading(&tool, false, 100, 100, "/core/project").to_string(),
+            "$ Shell cargo test"
+        );
+        assert_eq!(
+            tool.command.as_deref(),
+            Some("cd /core/project && cargo test")
+        );
+        for (command, cwd, expected) in [
+            (
+                "  cd /core/project && cargo test",
+                "/core/project",
+                "$ Shell cargo test",
+            ),
+            (
+                "cd \"/core/project\" && cargo test",
+                "/core/project",
+                "$ Shell cargo test",
+            ),
+            (
+                "cd '/core/project' && cargo test",
+                "/core/project",
+                "$ Shell cargo test",
+            ),
+            (
+                "cd /core/project/ && cargo test",
+                "/core/project",
+                "$ Shell cargo test",
+            ),
+            (
+                "cd /core/project &&\n cargo test",
+                "/core/project",
+                "$ Shell cargo test",
+            ),
+            (
+                "cd /core/project && cd sub && ls",
+                "/core/project",
+                "$ Shell cd sub && ls",
+            ),
+            (
+                "cd /core/project/ && ls",
+                "/",
+                "$ Shell cd /core/project/ && ls",
+            ),
+            ("cd / && ls", "/", "$ Shell ls"),
+            (
+                "cd /other && cargo test",
+                "/core/project",
+                "$ Shell cd /other && cargo test",
+            ),
+            (
+                "cd /core/project && cargo test",
+                "/other",
+                "$ Shell cd /core/project && cargo test",
+            ),
+            (
+                "cd /core/project &&",
+                "/core/project",
+                "$ Shell cd /core/project &&",
+            ),
+        ] {
+            tool.command = Some(command.into());
+            assert_eq!(
+                super::heading(&tool, false, 100, 100, cwd).to_string(),
+                expected
+            );
+        }
+        tool.command = Some("cd /core/project && cargo test".into());
+        tool.tool_name = Some("mcp".into());
+        assert_eq!(
+            super::heading(&tool, false, 100, 100, "/core/project").to_string(),
+            "# MCP cd /core/project && cargo test"
+        );
+        tool.tool_name = Some("pwsh".into());
+        assert_eq!(
+            super::heading(&tool, true, 100, 100, "/core/project").to_string(),
+            "- Shell cargo test"
+        );
+    }
+
+    #[test]
     fn titles_separate_the_marker_name_and_command_colors() {
         use ratatui::style::Color;
         for (name, command, expected) in [
@@ -383,7 +516,7 @@ mod tests {
         let mut item = item("running");
         item.command = Some("git log 中文 e\u{301} 👩‍💻 👍🏽 🇨🇳 --format='a  b'".into());
         for width in 0..80 {
-            let mut block = MessageBlock::new(&item, width, false, 100);
+            let mut block = MessageBlock::new(&item, width, false, 100, "");
             let spans = block.heading.as_ref().unwrap().spans.as_ptr();
             for index in 0..10 {
                 let now = 100 + index * 80;

@@ -19,6 +19,15 @@ use std::{collections::HashSet, ops::Range};
 #[path = "transcript_test.rs"]
 mod tests;
 
+struct Reflow<'a> {
+    start_from: usize,
+    width: u16,
+    now: u64,
+    day_changed: bool,
+    cwd_changed: bool,
+    cwd: &'a str,
+}
+
 #[derive(Default)]
 pub(super) struct TranscriptCache {
     session: String,
@@ -31,6 +40,7 @@ pub(super) struct TranscriptCache {
     total: usize,
     viewport: usize,
     width: u16,
+    cwd: String,
     /// Relative completion labels must age even when no state update arrives.
     day: Option<chrono::NaiveDate>,
     expanded: HashSet<usize>,
@@ -102,9 +112,10 @@ impl TranscriptCache {
         let width = area.width.saturating_sub(HORIZONTAL_PADDING * 2).max(1);
         let day = display::local_time(now).map(|date| date.date_naive());
         let day_changed = self.day != day;
+        let cwd_changed = self.cwd != state.cwd;
         let mut first_changed = self.blocks.len();
-        if self.dirty || !same || self.width != width || day_changed {
-            let item_from = if !same || self.width != width || day_changed {
+        if self.dirty || !same || self.width != width || day_changed || cwd_changed {
+            let item_from = if !same || self.width != width || day_changed || cwd_changed {
                 0
             } else {
                 self.dirty_from
@@ -123,7 +134,17 @@ impl TranscriptCache {
                         })
                 })
             });
-            first_changed = self.update_blocks(&items, start_from, width, now, day_changed);
+            first_changed = self.update_blocks(
+                &items,
+                &Reflow {
+                    start_from,
+                    width,
+                    now,
+                    day_changed,
+                    cwd_changed,
+                    cwd: &state.cwd,
+                },
+            );
             self.dirty = false;
             self.dirty_from = 0;
         }
@@ -147,16 +168,18 @@ impl TranscriptCache {
         self.viewport = height;
         self.width = width;
         self.day = day;
+        self.cwd.clone_from(&state.cwd);
     }
 
-    fn update_blocks(
-        &mut self,
-        items: &[&ConversationItem],
-        start_from: usize,
-        width: u16,
-        now: u64,
-        day_changed: bool,
-    ) -> usize {
+    fn update_blocks(&mut self, items: &[&ConversationItem], reflow: &Reflow) -> usize {
+        let Reflow {
+            start_from,
+            width,
+            now,
+            day_changed,
+            cwd_changed,
+            cwd,
+        } = *reflow;
         let mut first_changed = self.blocks.len().min(items.len());
         self.active.retain(|&index| index < start_from);
         for (offset, &item) in items[start_from..].iter().enumerate() {
@@ -177,7 +200,8 @@ impl TranscriptCache {
             }
             let expanded = self.expanded.contains(&index);
             let changed = self.blocks.get(index).is_none_or(|block| {
-                block.item != *item
+                cwd_changed
+                    || block.item != *item
                     || block.width != width
                     || block.expanded != expanded
                     || (day_changed
@@ -185,7 +209,7 @@ impl TranscriptCache {
                         && item.status.as_deref() == Some("worked"))
             });
             if changed {
-                let block = MessageBlock::new(item, width, expanded, now);
+                let block = MessageBlock::new(item, width, expanded, now, cwd);
                 if index < self.blocks.len() {
                     if block.height() != self.blocks[index].height() {
                         first_changed = first_changed.min(index);
