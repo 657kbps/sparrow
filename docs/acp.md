@@ -19,8 +19,7 @@ Core Service / storage ──┤
 
 The client starts Sparrow as a child process and exchanges UTF-8,
 newline-delimited JSON-RPC 2.0 messages over stdin/stdout. Stdout carries ACP
-messages only. Logs go to the log file; ChatGPT login prompts and device codes go
-to stderr. The initialization response exposes the log path at
+messages only. Logs go to the log file. The initialization response exposes the log path at
 `agentCapabilities._meta["sparrow/logFile"]`.
 
 External integration is stdio-only: there is no HTTP `/rpc`, `--rpc`,
@@ -40,32 +39,27 @@ response.
 
 ## Initialization
 
-`initialize` returns `agentInfo`, authentication methods, and these capabilities:
+`initialize` returns `agentInfo` and these capabilities:
 
 - `loadSession: true`;
 - `promptCapabilities`: image, audio, and embedded context;
 - `mcpCapabilities.http: true`;
-- `sessionCapabilities`: list, delete, resume, and close;
-- one `chatgpt` authentication method.
+- `sessionCapabilities`: list, delete, resume, and close.
 
 `agentCapabilities._meta["sparrow/session"].version` is `1`. A second
-`initialize` request returns an error.
-
-`authenticate` accepts only `methodId: "chatgpt"`. It runs ChatGPT device-code
-login, writes the URL and code to stderr, and refreshes authentication state for
-all open sessions. API keys are configured only through the configuration file.
+`initialize` request returns an error. Provider credentials are configured only
+through the configuration file.
 
 ## Methods
 
 | Method | Behavior |
 | --- | --- |
 | `initialize` | Negotiates ACP v1 and returns agent capabilities; creates no session. |
-| `authenticate` | Runs the `chatgpt` device-code login. |
 | `session/new` | Creates and saves a session at an absolute `cwd`, attaching client MCP servers. |
 | `session/load` | Restores a session and replays its history through `session/update` before responding. |
 | `session/resume` | Restores a session without replaying history and sends current session metadata. |
 | `session/list` | Returns saved session metadata, optionally filtered by absolute `cwd`; returns the whole result without a cursor. |
-| `session/close` | Cancels an active turn, releases resources, and stops background commands while keeping saved history. |
+| `session/close` | Cancels an active turn, releases resources, and keeps saved history. |
 | `session/delete` | Deletes a closed saved session. An active session must be closed first. |
 | `session/set_config_option` | Sets the model or thinking level and returns the complete `configOptions` set. |
 | `session/prompt` | Runs a turn and returns `stopReason` after it ends. |
@@ -96,7 +90,7 @@ waits for an active turn; the closed session ID accepts no further prompts.
   its MIME type identifies one; other decodable text MIME types are embedded as
   text, and unknown binary content remains a resource reference;
 - `resource_link`: adds the resource name, URI, MIME type, and description; the
-  model can use a local read tool to access it.
+  model can read it with the shell tool.
 
 Each attachment is limited to 10 MiB and a prompt may contain at most 20
 attachments. Text is limited to 1,000,000 UTF-16 characters. Oversized
@@ -108,59 +102,48 @@ run locally under Sparrow's own policy.
 
 ## Tool permissions and `permission_mode`
 
-Read-only tools are `read`, `wait_background`, `view_background`,
-`web_search`, and `web_fetch`. In `workspace_write` mode Sparrow asks through
-`session/request_permission` only when its own sandbox cannot decide the call:
+Sparrow asks through `session/request_permission` only when its own sandbox
+cannot decide the call:
 
-- `write` and `edit` whose canonical target lies outside the write sandbox (the
-  session workspace, the operating-system temp directory, on Unix including
-  `/tmp`, configured `sandbox.writableRoots`, the repository's Git metadata
-  directories, and session-approved paths), or hits a protected Git file such as
-  `.git/hooks`, `.git/config`, `config.worktree`, or a worktree `.git` pointer;
-- `bash` that requests explicit escalation; a confined shell runs directly;
-- `read` and `search` when the client opts into read gating.
+- `bash` that requests explicit escalation; a confined shell runs directly, and
+  writes outside the sandbox fail without prompting;
+- `web_search` and `web_fetch` when the client opts into read gating.
 
-A confined edit or shell command therefore runs exactly as it does in the
-terminal UI, and `sandbox.writableRoots` keeps its meaning on both transports
-instead of being re-judged by a client that cannot see it. MCP tools are not
-fenced at all, so they also run without asking on both transports.
+A confined shell command therefore runs exactly as it does in the terminal UI,
+and `sandbox.writableRoots` keeps its meaning on both transports instead of
+being re-judged by a client that cannot see it. MCP tools are not fenced at all,
+so they also run without asking on both transports.
 
 Each request carries:
 
 - `toolCall.toolCallId`: the same ID used by the preceding `tool_call` update;
-- `toolCall.kind`: `read`, `search`, `edit`, or `execute`; `read`, `write`, and
-  `edit` include absolute `locations`;
+- `toolCall.kind`: `search` for gated web tools or `execute` for shell escalation;
 - `rawInput`: the tool arguments; when an explicit sandbox escalation is
   requested, `toolCall.title` includes the justification;
 - `options`: `allow_once`, `allow_session`, and `deny`, mapped to AllowOnce,
   AllowAlways, and RejectOnce.
 
-`allow_once` permits only the current tool call. For a write outside the
-sandbox, `allow_session` grants that target's directory (or the exact file for
-a protected Git path or a direct child of `$HOME` or `/`) for the rest of the
-session without disabling the sandbox for other paths (a write that is both
-outside the sandbox and escalated grants that target, not full access). For an
-escalated tool call it switches the session to `full_access`
+`allow_once` permits only the current tool call. For an escalated tool call,
+`allow_session` switches the session to `full_access`
 (`permission_mode = "full_access"`, `full_access = true`), so later tools do not
-ask. On a gated read it grants nothing. `deny` prevents the tool from executing
+ask. On a gated search it grants nothing. `deny` prevents the tool from executing
 and returns an error as the tool result; the turn continues.
 
 Sessions expose a standard `permission_mode` selector (`category: "mode"`):
 
-| `permission_mode` | Write sandbox | `write`/`edit`/`bash` inside the sandbox, MCP tools | Fence-crossing writes, escalated shells | Read/search tools |
+| `permission_mode` | Write sandbox | `bash` inside the sandbox, MCP tools | Escalated shells | Web tools |
 | --- | --- | --- | --- | --- |
-| `read_only` | Active | Blocked without prompting | Blocked without prompting | Run locally, or request ACP permission when `gateReads` is opted in |
 | `workspace_write` (default) | Active | Execute directly without prompting | Request ACP permission (`allow_once` retains the write sandbox) | Run locally, or request ACP permission when `gateReads` is opted in |
 | `full_access` | Disabled (`full_access = true`) | Execute directly without prompting | Execute directly without prompting | Execute directly |
 
 If `initialize` passes
 `clientCapabilities._meta.sparrow.permissions.gateReads: true`, Sparrow also
-routes `Read` and `Search` calls through `session/request_permission` when
-`permission_mode` is `read_only` or `workspace_write`, letting ACP clients
-enforce readable path roots and network-access policies. Generic ACP clients
-without `gateReads` retain prompt-free local reads and searches.
+routes `web_search` and `web_fetch` (`Search` calls) through
+`session/request_permission` when `permission_mode` is `workspace_write`, letting
+ACP clients enforce network-access policies. Generic ACP clients without
+`gateReads` retain prompt-free searches and fetches.
 
-The model-facing system prompt describes all three modes but never names the
+The model-facing system prompt describes both modes but never names the
 active one. The active mode is injected as a bounded runtime permission notice
 before the first user message and appended whenever the mode changes, including
 at a tool-call boundary during generation. A mode change therefore takes effect
@@ -181,14 +164,14 @@ thinking, or permission choices.
   levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The
   model's `thinkingLevelMap` supplies display labels; a map value of `null`
   removes that level. Non-reasoning models expose only `off`.
-- `id: "permission_mode"`, `category: "mode"`: `read_only`, `workspace_write`,
-  or `full_access`. Switching `permission_mode` via `session/set_config_option`
+- `id: "permission_mode"`, `category: "mode"`: `workspace_write` or
+  `full_access`. Switching `permission_mode` via `session/set_config_option`
   synchronizes `sandbox.full_access` (`false` when switching away from
   `full_access`).
 
 Model choices follow the same candidate rules as TUI model cycling. They follow
 the order and scope of `enabledModels`, fall back to the full catalog when no
-scope matches, and exclude providers without configured credentials or login.
+scope matches, and exclude providers without configured credentials.
 Explicitly credential-free local providers remain available. The current model is
 retained even when it is outside the scope or temporarily unavailable so
 `currentValue` always names an option. Selectability does not guarantee that a
@@ -197,7 +180,7 @@ remote account is authorized for the model.
 Example requests:
 
 ```json
-{"jsonrpc":"2.0","id":5,"method":"session/set_config_option","params":{"sessionId":"<session-id>","configId":"model","value":"openai-codex/gpt-5.5"}}
+{"jsonrpc":"2.0","id":5,"method":"session/set_config_option","params":{"sessionId":"<session-id>","configId":"model","value":"deepseek/deepseek-flash"}}
 {"jsonrpc":"2.0","id":6,"method":"session/set_config_option","params":{"sessionId":"<session-id>","configId":"thought_level","value":"high"}}
 ```
 
@@ -213,8 +196,8 @@ restart, load, and resume, and never rewrites global configuration. A selection
 made during a turn applies to the next turn while the running turn continues with
 the original model.
 
-Model or thinking changes, configuration reloads, login completion, and
-background catalog changes publish the complete option set through a
+Model or thinking changes, configuration reloads, and background catalog
+changes publish the complete option set through a
 `session/update` `config_option_update`. Unchanged configurations do not produce
 duplicate notifications. The options are rebuilt from a dedicated settings
 subscription rather than from every text delta.
@@ -263,8 +246,7 @@ underscore-prefixed method `_sparrow/session`; the SDK may also dispatch it as
 
 | `action.type` | Extra fields | Response |
 | --- | --- | --- |
-| `state` | none | Current Sparrow state, including `backgroundTasks`; available during a turn. |
-| `stop_background` | `id` | Stops and removes a background shell task; available during a turn. |
+| `state` | none | Current Sparrow state; available during a turn. |
 | `steer` | `text` | Cancels the old turn, then runs the new turn and returns its stop reason. |
 | `compact` | none | Runs manual compaction and returns the stop reason. |
 | `reload` | none | Reloads configuration and returns state. |
@@ -274,8 +256,7 @@ underscore-prefixed method `_sparrow/session`; the SDK may also dispatch it as
 | `set_mcp_enabled` | `server`, `enabled` | Updates an MCP server and returns state. |
 | `discover_mcp` | `server` | Starts MCP discovery and returns state. |
 
-Except for `state`, `steer`, and `stop_background`, extension operations require
-an idle session. `steer` validates its input before cancelling the old turn.
+Except for `state` and `steer`, extension operations require an idle session. `steer` validates its input before cancelling the old turn.
 Rewind changes Sparrow's history without a standard ACP history-deletion
 notification; clients implementing rewind should rebuild their local history
 from the returned state.
@@ -284,31 +265,6 @@ from the returned state.
 `thinkingLevel`, `busy`, and `cacheHitRate`. Context usage is sent through the
 standard `usage_update`; prompt commands and skills use
 `available_commands_update`.
-
-## Background shell commands
-
-The model starts a background command with `bash` and `background: true`; the
-tool immediately returns a standard UUID `id`. The `backgroundTasks` state lists
-command IDs, kinds, statuses, descriptions, and output previews.
-
-- `wait_background` accepts one `id` or up to 64 `ids` (not both), with
-  `timeout_ms` defaulting to 10,000 and a maximum of 86,400,000. `mode` is `any`
-  or `all`, and `until_done: true` waits without a deadline. The response contains
-  `backgrounds` and `timed_out`. A timeout or cancelled wait leaves commands
-  running and publishes a state heartbeat every second.
-- `view_background` reads immediately and accepts no wait parameters. The
-  summary view returns `backgrounds` with `offset`, `total_count`, and
-  `next_offset`, at most 64 entries per page; `limit` controls only output pages.
-  With one `id`, `view: "output"` pages retained output by Unicode-character
-  `offset` and `limit`, returning `page.next_offset`.
-- `stop_background` accepts one `id`, terminates its process group, waits for
-  cleanup, and removes it from the list. Unknown IDs return an error.
-
-Foreground completion, `steer`, and `session/cancel` do not stop background
-commands. `session/close`, session replacement or resume, reload, rewind,
-workspace switching, and process exit stop running commands and clear the active
-registry. IDs are scoped to the live session and cannot be reattached after a
-restart or resume. See [Background Shell Tasks](background-tasks.md).
 
 ## Event ordering and shutdown
 

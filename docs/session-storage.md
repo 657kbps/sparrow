@@ -100,8 +100,9 @@ entry instead of accumulating notices.
 
 - **User:** a text payload reference, an optional display-text override, and
   images.
-- **Tool:** call ID, name, text payload reference, structured JSON, images, error
-  status, and optional line ranges and file preview.
+- **Tool:** call ID, name, text payload reference, structured JSON, images, and
+  error status. Retired `line_ranges` and `file_preview` fields from older
+  snapshots are accepted on read and never written again.
 - **Assistant:**
   - `canonical`: normalized text, reasoning, and tool calls;
   - `native`: protocol, model, source fingerprint, and a Rig native assistant

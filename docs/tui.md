@@ -21,7 +21,7 @@ sparrow inspect /path/to/session.jsonl
 
 On exit, Sparrow prints `Resume this session with: sparrow --resume <session-id>` in the terminal, using the active session's ID. A new session with no sent messages does not print this hint.
 
-For ACP mode details, capabilities, authentication, and T3 Code setup, see [ACP v1 Integration](acp.md).
+For ACP mode details, capabilities, and T3 Code setup, see [ACP v1 Integration](acp.md).
 
 ## Terminal Title and Notifications
 
@@ -46,7 +46,7 @@ Exiting cancels active work immediately and skips the final session save. Resumi
 | --- | --- |
 | `Enter` | Send message / queue while busy |
 | `Alt+Enter` | Cancel current task and send now |
-| `Ctrl+O` | Activity menu: queue / background shell |
+| `Ctrl+O` | Queued messages picker |
 | `Ctrl+↓` | Restore last queued message to input |
 | `Ctrl+↑` | Cancel task and send first queued message |
 | `Shift+Enter` / `Ctrl+J` | New line |
@@ -72,7 +72,6 @@ Type `/` in the input box to open the command menu:
 | Command | Description |
 | --- | --- |
 | `/help` | Show keyboard shortcut help |
-| `/login` | Sign in to an OpenAI Codex subscription |
 | `/rewind` | Rewind the conversation to an earlier message |
 | `/compact` | Compact the current conversation |
 | `/copy` | Copy the last completed agent reply |
@@ -86,22 +85,12 @@ Type `/` in the input box to open the command menu:
 
 `/copy` copies the final reply from the most recent successfully completed task in the current conversation, preserving its original Markdown. Thinking, tool output, and unfinished replies are excluded. While a new task is running, it copies the previous completed reply. Clipboard access uses the terminal's OSC 52 support, like selection copying.
 
-## Background Shell UI
-
-In the TUI, activity is summarized at the right above the input, for example `[+] 1 queued message | 2 background tasks` or `[+] 1 background task`. Only running background tasks count toward this summary. `Ctrl+O` (or `/tasks`) opens the shared **Queued messages / Background shell** picker over the input area.
-
-- `Tab`/`Shift+Tab` or `Left`/`Right` switches tabs, `↑`/`↓` selects, `Ctrl+A` toggles inactive tasks, and `Del` cancels a shell task (removing it). `Esc` closes the popup, and `Ctrl+D` remains the double-press exit shortcut.
-- `Enter` on a shell task opens its output in the transcript area (read-only), without changing or cancelling the main session. Closing the picker returns to the main conversation with its draft and scroll position intact. `PageUp`/`PageDown` and `Alt+↑`/`Alt+↓` scroll the inspected output as in the main conversation.
-- Status text is cyan for Running, green for Completed, red for Failed, and yellow/amber for Cancelled.
-
-See [Background Shell Tasks](background-tasks.md) for tool-level semantics (`bash`, `wait_background`, `view_background`, `stop_background`).
-
-## Queued Input
+## Queued Input and Picker
 
 While a task is running (including tool calls), `Enter` queues messages in FIFO order. After the entire task finishes, the first queued message starts automatically. `Alt+Enter` uses **Steer** instead: it cancels the current generation and tool calls, waits for their cleanup, then sends the input immediately while keeping other queued messages in order.
 
 Cancelling manually with `Esc` or ending the turn with an error (including a failed submission) holds queued messages instead of starting the next turn automatically. Send one manually with `Ctrl+↑`, or type a new message to start a recovery turn directly; after that turn completes successfully, automatic sending resumes.
 
-The queue is collapsed by default above the input (`[+] 2 queued messages`). `Ctrl+O` opens the activity picker, whose Queued messages tab shows up to eight numbered single-line previews with scrolling for longer queues. `Enter` edits a queued draft (`Enter` saves, `Esc` discards, `Alt+Enter` steers). `Ctrl+↓` removes the last message and restores its complete draft to the editor; `Ctrl+↑` removes and immediately steers with the first message.
+The queue is collapsed by default above the input (`[+] 2 queued messages`). `Ctrl+O` (or `/tasks`) opens a picker over the input area showing up to eight numbered single-line previews with scrolling for longer queues. `Enter` edits a queued draft (`Enter` saves, `Esc` discards, `Alt+Enter` steers). `Esc` or the clickable `Esc` label closes the picker. `Ctrl+↓` removes the last message and restores its complete draft to the editor; `Ctrl+↑` removes and immediately steers with the first message.
 
 The queue is local to the current TUI session and is cleared when switching sessions.

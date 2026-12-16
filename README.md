@@ -1,15 +1,15 @@
 # Sparrow
 
-Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs the core engine, Ratatui terminal interface, and optional ACP v1 stdio adapter in a single Tokio process, streaming OpenAI-compatible model calls to read and edit code, run shell commands, and manage projects.
+Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs the core engine, Ratatui terminal interface, and optional ACP v1 stdio adapter in a single Tokio process, streaming OpenAI-compatible model calls to inspect code, run shell commands, and manage projects.
 
 ![Sparrow Terminal UI](docs/assets/tui-preview.png)
 
 ## Features
 
 - **Terminal-native TUI** — Built on Ratatui + Crossterm with adaptive terminal-relative theming, Markdown rendering, syntax highlighting, and mouse selection.
-- **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and OpenAI Codex Responses (including ChatGPT subscription device login) via Rig Core 0.44.0.
-- **Built-in tools** — File operations (`read`, `write`, `edit`), shell execution (`bash`), optional SearXNG search/fetch (`web_search`, `web_fetch`), MCP discovery/calls (`mcp`), and background shell management (`wait_background`, `view_background`, `stop_background`).
-- **Write sandbox** — Workspace, private temp, and `sandbox.writableRoots` run without prompts; outside writes and shell escalations prompt for approval (`Ctrl+Y` / `/full-access` toggles session full access). Confined fail-closed on Linux (Landlock) and macOS (Seatbelt).
+- **Multi-model, multi-protocol** — Supports OpenAI Chat Completions and OpenAI Responses via Rig Core 0.44.0.
+- **Built-in tools** — Shell execution (`bash`), optional SearXNG search/fetch (`web_search`, `web_fetch`), and MCP discovery/calls (`mcp`).
+- **Write sandbox** — Shell commands are confined to the workspace, its Git metadata, a private temp directory, and `sandbox.writableRoots`; outside writes fail unless the model requests one-call escalation and you approve it (`Ctrl+Y` / `/full-access` toggles session full access). Hard confinement on Linux (Landlock) and macOS (Seatbelt).
 - **Sessions & compaction** — Durable JSONL/WAL session storage (`--resume`) and local context compaction with bounded recent tails.
 - **Skills, prompts & worktrees** — Progressive-disclosure [Agent Skills](https://agentskills.io/specification), Markdown slash prompts, and `/worktree` Git isolation.
 - **ACP v1 integration** — Headless `--acp` stdio server with multimodal prompts, permission requests, and live model/thinking/mode configuration.
@@ -45,7 +45,6 @@ Always keep `--locked` when building or installing so Cargo uses the pinned depe
 Run `sparrow` in a project directory. When `~/.config/sparrow/models.json` is absent, an interactive two-step setup wizard configures a provider preset or custom OpenAI-compatible endpoint, discovers available models, and saves `~/.config/sparrow/config.json` and `models.json`.
 
 - **API keys**: Prefer `$ENV_VAR` or `${ENV_VAR}` references over literal secrets in `models.json`.
-- **ChatGPT subscription**: Run `/login` inside Sparrow and follow the device-code flow.
 - **Headless ACP**: Complete interactive setup or create `models.json` before running `sparrow --acp`.
 
 ## Usage
@@ -75,7 +74,7 @@ On exit, Sparrow prints `Resume this session with: sparrow --resume <session-id>
 | --- | --- |
 | `Enter` | Send message / queue while busy |
 | `Alt+Enter` | Cancel current task and steer immediately |
-| `Ctrl+O` | Activity menu: queued messages & background shells |
+| `Ctrl+O` | Queued messages picker |
 | `Ctrl+↓` / `Ctrl+↑` | Restore last queued draft / steer first queued message |
 | `Shift+Enter` / `Ctrl+J` | Insert newline |
 | `Ctrl+V` / `Ctrl+C` | Paste text or image / copy and clear input |
@@ -93,26 +92,24 @@ On exit, Sparrow prints `Resume this session with: sparrow --resume <session-id>
 | Command | Description |
 | --- | --- |
 | `/help` | Show keyboard shortcut help |
-| `/login` | Sign in to an OpenAI Codex subscription |
 | `/rewind` | Rewind conversation to an earlier user message |
 | `/compact` | Compact current conversation context |
 | `/copy` | Copy last completed agent reply |
 | `/new` / `/resume` | Start a new session / switch sessions |
 | `/reload` | Reload configuration, prompts, skills, and MCP servers |
 | `/mcp` | Open the MCP servers panel |
-| `/tasks` | Open queued messages & background shell picker |
+| `/tasks` | Open queued messages picker |
 | `/worktree` | Create and switch to an isolated Git worktree |
 | `/full-access` | Disable write sandbox for the current session |
 | `/skill:name` | Load a skill's instructions into the next prompt |
 
 ## Documentation
 
-- [Configuration & Theming](docs/configuration.md) — setup wizard, `config.json`, `models.json`, `enabledModels`, `theme.json`, Codex catalog, compaction & retry controls
-- [Terminal UI & CLI](docs/tui.md) — title/OSC 777 notifications, queued input, background task UI, selection copy, exit semantics
-- [Built-in Tools & Skills](docs/tools.md) — `read`/`write`/`edit`, `bash`, SearXNG `web_search`/`web_fetch`, Agent Skills, `sparrow inspect`
+- [Configuration & Theming](docs/configuration.md) — setup wizard, `config.json`, `models.json`, `enabledModels`, `theme.json`, compaction & retry controls
+- [Terminal UI & CLI](docs/tui.md) — title/OSC 777 notifications, queued input, selection copy, exit semantics
+- [Built-in Tools & Skills](docs/tools.md) — `bash`, SearXNG `web_search`/`web_fetch`, MCP `mcp`, Agent Skills, `sparrow inspect`
 - [MCP Servers](docs/mcp.md) — `mcp.json`, ranked tool search, OAuth PKCE/DCR login, `.sparrow/mcp.json` project overrides
 - [Write Sandbox & Approvals](docs/sandbox.md) — permission modes, Linux Landlock & macOS Seatbelt enforcement, writable roots
-- [Background Shell Tasks](docs/background-tasks.md) — `wait_background`, `view_background`, `stop_background`, output retention & lifecycle
 - [Context Compaction](docs/compaction.md) — token budgeting, summary requests, checkpoints
 - [Session Storage](docs/session-storage.md) — JSONL/WAL commit path, recovery, integrity boundaries
 - [Terminal Color Probing](docs/terminal-colors.md) — OSC 10/11 probing, SSH delays, adaptive contrast
@@ -130,7 +127,7 @@ src/
 │   ├── service.rs       #   Transport-independent Service boundary
 │   ├── service/         #   Job lifecycle, session lifecycle, compaction, permissions, MCP/tools
 │   ├── session.rs       #   Session state and JSONL/WAL persistence
-│   ├── tools.rs         #   Built-in file, directory, and shell tools
+│   ├── tools.rs         #   Shell tool (bash)
 │   ├── mcp.rs           #   MCP server lifecycle and OAuth management
 │   ├── sandbox/         #   Linux Landlock and macOS Seatbelt confinement
 │   └── worktree.rs      #   Git worktree isolation
@@ -139,7 +136,7 @@ src/
 ├── acp/                 # ACP v1 stdio adapter (official Rust SDK)
 ├── runtime/             # CLI argument parsing, setup wizard, and run-mode dispatch
 └── logging/             # Structured logging with sensitive-data redaction
-assets/                  # Embedded model catalog/prompts and manual examples
+assets/                  # Embedded prompts and manual examples
 tests/                   # Process, ACP, CLI, setup, and PTY integration tests
 vendor/tui-markdown/     # Locally patched tui-markdown fork (see PATCHES.md)
 ```

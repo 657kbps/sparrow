@@ -1,18 +1,17 @@
 # Write sandbox and approvals
 
-Sparrow runs file-changing tools in a **workspace-write sandbox** by default.
+Sparrow runs shell commands in a **workspace-write sandbox** by default.
 It limits where writes can land; it is not a read, confidentiality, or network
-boundary. The same policy applies to foreground and background shell commands.
+boundary. The shell tool (`bash`) is the single file-writing primitive.
 
 ## Permission modes
 
-Sparrow has three session permission modes:
+Sparrow has two session permission modes:
 
 | Mode | Policy |
 | --- | --- |
-| `read_only` | Only read and search tools are allowed. `write`, `edit`, shell, MCP, and other non-read tools are denied without a permission prompt; a session-wide allow cannot lift the mode. |
-| `workspace_write` | The default. Writes and shell commands are confined to the workspace, a private temporary directory, and configured `sandbox.writableRoots`. Writes outside those roots and explicit escalation may require approval. |
-| `full_access` | The write sandbox is disabled and non-read tools execute without permission prompts. |
+| `workspace_write` | The default. Shell commands are confined to the workspace, its Git metadata directories, a private temporary directory, and configured `sandbox.writableRoots`. Writes outside those roots fail, and explicit escalation may require approval. |
+| `full_access` | The write sandbox is disabled and shell commands execute without permission prompts. |
 
 The system prompt lists every mode and its restrictions but never states which
 mode is active. Instead, a bounded `[runtime permission notice]` is injected
@@ -34,10 +33,16 @@ system prompt, whose sandbox section only describes the policy and points at
 
 ## Writable locations
 
-| Tool | Writable without approval |
-| --- | --- |
-| `write`, `edit` | The session working-directory subtree (excluding `.git/hooks`, `.git/config`, `config.worktree`, and worktree `.git` pointer files), the operating-system temp directory (on Unix, including `/tmp`), configured `sandbox.writableRoots`, and paths approved for the current session. |
-| `bash` | The session working-directory subtree, the enclosing repository's Git metadata directories (`--git-dir` and `--git-common-dir` when inside a linked worktree or repository subdirectory), a session-private temporary directory, configured `sandbox.writableRoots`, session-approved roots, and the platform null device. General OS temp is not writable to a confined command. |
+A confined `bash` command may write to:
+
+- the session working-directory subtree;
+- the enclosing repository's Git metadata directories (`--git-dir` and
+  `--git-common-dir` when inside a linked worktree or repository subdirectory);
+- a session-private temporary directory (`$TMPDIR`, `$TMP`, `$TEMP`);
+- configured `sandbox.writableRoots`; and
+- the platform null device.
+
+General OS temp is not writable to a confined command.
 
 There is no implicit working-tree parent grant: a session started in a
 subdirectory or an external Git worktree (such as `~/.t3/worktrees/...` or
@@ -50,21 +55,15 @@ directories (`gitdir` and `commondir`) so `git status`, `git add`, `git commit`,
 `writableRoots` configuration. Switching to a newly created worktree with
 `/worktree` updates the sandbox workspace and derived Git roots together.
 
-Even within a writable workspace or Git metadata directory, `write` and `edit`
-treat `.git/hooks`, `.git/config`, `config.worktree`, and the worktree `.git`
-pointer file as protected targets that always require user approval. On macOS,
-Seatbelt also denies shell writes to those protected Git paths.
-
 Relative paths resolve against the session working directory. The boundary is
 checked on canonical paths; symlinks and `..` components do not grant a wider
-boundary. Configured `sandbox.writableRoots` and user-approved session roots are
-explicit grants; they are the only outside working-tree roots that do not
-prompt.
+boundary. Configured `sandbox.writableRoots` are explicit grants; they are the
+only outside working-tree roots that do not prompt.
 
 ### Additional writable roots
 
-`sandbox.writableRoots` in `config.json` adds explicit directories that file
-tools and confined shell commands may write without approval:
+`sandbox.writableRoots` in `config.json` adds explicit directories that confined
+shell commands may write without approval:
 
 ```json
 {
@@ -79,9 +78,8 @@ Sparrow resolves them through symlinks, deduplicates them, and validates them at
 session start and on `/reload`; an existing non-directory path (such as a
 regular file) fails the session or reload instead of silently granting nothing,
 while a directory that has not been created yet is accepted and takes effect for
-shell confinement as soon as it exists on disk. The roots apply to `write`,
-`edit`, and foreground and background shell commands. Keep roots narrow and
-prefer a project-local cache directory when one is sufficient.
+shell confinement as soon as it exists on disk. Keep roots narrow and prefer a
+project-local cache directory when one is sufficient.
 
 Package managers often need a lock or cache outside the checkout. For pnpm 12
 on Linux, the store-operation lock defaults to `$XDG_RUNTIME_DIR`; prefer
@@ -92,24 +90,18 @@ and `XDG_DATA_HOME` are not granted implicitly.
 
 Writes to any other location are outside the sandbox:
 
-- `write` and `edit` automatically show an approval dialog when targeting a path
-  outside the sandbox or a protected Git file. No special tool argument is
-  needed. Choosing **Allow once** permits that call only; choosing **Allow for
-  this session** grants session-scoped write access to that target's directory
-  (or to that exact file when targeting a protected Git path or a direct child
-  of `$HOME` or `/`) without disabling the sandbox for other outside paths. The
-  canonical target is captured for the prompt and checked again before the
-  write. Changed targets are rejected. This trusted-code check narrows but does
-  not eliminate filesystem TOCTOU races; file tools are an in-process fence, not
-  a kernel security boundary.
 - A confined shell cannot write outside its roots. The command may fail with a
   permission error after partial work or other side effects. Sparrow never
   automatically reruns a failed command outside the sandbox; retrying is an
   explicit decision by the model and the user.
+- The sandbox boundary is enforced per command before execution. It does not
+  inspect the command. The model can request one-call escalation explicitly, as
+  described below; that is the only way a shell command runs outside the roots
+  in `workspace_write` mode.
 
 ## Requesting one-call escalation
 
-`write`, `edit`, and the shell tool accept optional escalation arguments:
+`bash` accepts optional escalation arguments:
 
 ```json
 {
@@ -122,24 +114,23 @@ Writes to any other location are outside the sandbox:
 - `justification` must be a non-empty, concise explanation of at most 4000
   characters describing why the call needs to run outside the sandbox. It is
   shown in the approval request.
-- Approval applies to that tool call only. Denial leaves the sandbox in place.
-- For a shell command, escalation reruns the command unconfined. This is a new
-  execution, not a replay of the confined attempt: the earlier attempt may have
-  already changed remote state, made network requests, or partially written
-  files. Request escalation explicitly rather than assuming a sandbox failure
-  is safe to retry.
+- Approval applies to that call: choosing **Allow once** runs the command
+  unconfined once. Denial leaves the sandbox in place.
+- Escalated execution is a new execution, not a replay of an earlier confined
+  attempt. If an earlier attempt failed or was interrupted, it may have already
+  changed remote state, made network requests, or partially written files.
+  Inspect those side effects before retrying.
 
 ## Session Full Access
 
 `Ctrl+Y` or `/full-access` toggles **Full Access** for the current session. A
 warning is shown at the right of the path footer while it is active. Approval
-dialogs for explicit shell/tool escalation (`sandbox_permissions:
+dialogs for explicit shell escalation (`sandbox_permissions:
 "danger-full-access"`) also offer a session-wide allow choice, which enables
-Full Access (whereas approving an outside file write for the session scopes the
-grant to that path without enabling Full Access).
+Full Access; allowing only once keeps the sandbox in place for later calls.
 
-Full Access turns off the write sandbox for file tools and shell commands, so
-writes anywhere the Sparrow process can write no longer prompt. It does not
+Full Access turns off the write sandbox for shell commands, so writes anywhere
+the Sparrow process can write no longer fail on the fence or prompt. It does not
 change what the process can read, what the network allows, or how MCP servers
 run.
 
@@ -148,9 +139,8 @@ allow-once reply. The waiting tool was asking for permission to cross the
 sandbox boundary, which Full Access already grants; leaving the dialog open
 would block the tool on a decision that can no longer change the outcome. The
 reply is scoped to that call, not recorded as a new session-wide choice, and the
-mode change itself is announced by the next runtime notice. Switching to
-`read_only` does the opposite: a pending non-read approval is denied so the old
-dialog cannot authorize an operation the new mode forbids.
+mode change itself is announced by the next runtime notice. Switching back to
+`workspace_write` re-enables the sandbox for later calls.
 
 The switch is not persisted. A new or resumed session starts in
 `workspace_write` with the sandbox enabled again, and receives a new runtime
@@ -178,12 +168,12 @@ either of which resolves the request as denied.
 - **macOS:** confined shell commands use the Seatbelt sandbox through the
   system `sandbox_init` entry point. The profile allows reads, process creation,
   and networking, but restricts file writes to the workspace, derived Git
-  metadata directories, the private temporary directory, configured and
-  session-approved writable roots, and the null device, while explicitly denying
-  writes to protected Git paths (`.git/hooks`, `.git/config`, `config.worktree`,
-  and worktree `.git` pointer files). Initialization happens in the child before
-  `exec`, so the shell and its descendants inherit the restriction. Seatbelt is
-  a system-provided mechanism; if it cannot be initialized, the command fails
+  metadata directories, the private temporary directory, configured writable
+  roots, and the null device, while explicitly denying writes to protected Git
+  paths (`.git/hooks`, `.git/config`, `config.worktree`, and worktree `.git`
+  pointer files). Initialization happens in the child before `exec`, so the
+  shell and its descendants inherit the restriction. Seatbelt is a
+  system-provided mechanism; if it cannot be initialized, the command fails
   closed.
 
 ### Differences from Codex and Landlock union-only limits
@@ -202,11 +192,10 @@ underlying Linux enforcement differs in a critical way:
   can bind-mount `.git` read-only inside a writable workspace. Because Sparrow
   uses Landlock without mount namespaces on Linux, a writable workspace or
   derived Git metadata root in a Linux shell (`bash`) also permits writes to
-  `.git/hooks` and `.git/config` inside that `.git` directory (unlike Sparrow's
-  in-process `write`/`edit` tools and macOS Seatbelt profile, both of which deny
-  `.git/hooks` and `.git/config` writes without approval). Treat Linux shell
-  confinement as accident prevention rather than protection against a command
-  that deliberately modifies Git hooks or repository configuration.
+  `.git/hooks` and `.git/config` inside that `.git` directory, whereas the macOS
+  Seatbelt profile denies those protected paths. Treat Linux shell confinement
+  as accident prevention rather than protection against a command that
+  deliberately modifies Git hooks or repository configuration.
 - **Avoid broad runtime roots such as `/run/user/<uid>`:** Because Landlock
   write rules include `REMOVE_FILE` and `MAKE_SOCK` across the entire granted
   subtree, adding a shared runtime root like `/run/user/1000` (`$XDG_RUNTIME_DIR`)
@@ -219,8 +208,8 @@ underlying Linux enforcement differs in a critical way:
 
 The sandbox limits writes only:
 
-- `read` and file inspection performed by shell commands can access anything the
-  Sparrow process can read. Reads never prompt.
+- Shell commands can read anything the Sparrow process can read. Reads never
+  prompt.
 - Shell commands, `web_search`, `web_fetch`, and MCP servers have unrestricted
   network access. There is no network sandbox, DNS filtering, or proxy policy
   imposed by Sparrow.
@@ -228,8 +217,7 @@ The sandbox limits writes only:
   access, credentials, and network calls are governed by their own
   configuration and runtime behavior, not by the workspace-write boundary.
   Sparrow therefore never asks for approval before an MCP tool call, in the
-  terminal UI or over ACP; review the server itself, and use `read_only` to
-  block non-read tools including MCP.
+  terminal UI or over ACP; review the server itself.
 - Shell commands inherit the process environment. The sandbox does not hide
   secrets from readable files or environment variables.
 
