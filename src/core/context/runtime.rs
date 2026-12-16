@@ -159,11 +159,11 @@ mod tests {
             Some(0)
         );
         assert_eq!(
-            session.sync_runtime_context(state_update("read_only", "second")),
+            session.sync_runtime_context(state_update("full_access", "second")),
             Some(0)
         );
         assert_eq!(session.runtime_context.len(), 1);
-        assert_eq!(session.runtime_context[0].value, "read_only");
+        assert_eq!(session.runtime_context[0].value, "full_access");
         assert_eq!(session.runtime_context[0].at, 0);
     }
 
@@ -183,7 +183,7 @@ mod tests {
         );
         session.messages.push(Message::assistant());
         assert_eq!(
-            session.sync_runtime_context(state_update("read_only", "second")),
+            session.sync_runtime_context(state_update("full_access", "second")),
             Some(1)
         );
         assert_eq!(session.runtime_context.len(), 2);
@@ -192,11 +192,11 @@ mod tests {
         // Switching again at the same unacted boundary replaces the trailing notice,
         // and reverting back to the prior committed state removes the noise altogether.
         assert_eq!(
-            session.sync_runtime_context(state_update("full_access", "third")),
+            session.sync_runtime_context(state_update("custom", "third")),
             Some(1)
         );
         assert_eq!(session.runtime_context.len(), 2);
-        assert_eq!(session.runtime_context[1].value, "full_access");
+        assert_eq!(session.runtime_context[1].value, "custom");
         assert!(
             session
                 .sync_runtime_context(state_update("workspace_write", "revert"))

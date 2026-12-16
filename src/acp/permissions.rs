@@ -7,8 +7,8 @@ use agent_client_protocol::{
         ConnectionTo,
         schema::{
             Meta, PermissionOption, PermissionOptionKind, RequestPermissionOutcome,
-            RequestPermissionRequest, SessionId, ToolCallId, ToolCallLocation, ToolCallUpdate,
-            ToolCallUpdateFields, ToolKind,
+            RequestPermissionRequest, SessionId, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+            ToolKind,
         },
     },
 };
@@ -28,17 +28,6 @@ pub(super) async fn request(
         .title(title)
         .kind(tool_kind(request.kind))
         .raw_input(request.input.clone());
-    let mut fields = fields;
-    if !request.locations.is_empty() {
-        fields = fields.locations(
-            request
-                .locations
-                .iter()
-                .cloned()
-                .map(ToolCallLocation::new)
-                .collect::<Vec<_>>(),
-        );
-    }
     let mut permission_request = RequestPermissionRequest::new(
         SessionId::new(session_id),
         ToolCallUpdate::new(ToolCallId::new(call_id), fields),
@@ -75,9 +64,7 @@ pub(super) async fn request(
 
 fn tool_kind(kind: PermissionKind) -> ToolKind {
     match kind {
-        PermissionKind::Read => ToolKind::Read,
         PermissionKind::Search => ToolKind::Search,
-        PermissionKind::Edit => ToolKind::Edit,
         PermissionKind::Execute => ToolKind::Execute,
         PermissionKind::Other => ToolKind::Other,
     }

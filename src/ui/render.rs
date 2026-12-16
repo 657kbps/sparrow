@@ -30,9 +30,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App) {
 }
 
 pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position> {
-    if app.login.is_none()
-        && let Some(notice) = app.worktree_creation()
-    {
+    if let Some(notice) = app.worktree_creation() {
         let now = super::display::now_ms();
         let elapsed = now.saturating_sub(notice.started_at.unwrap_or(now));
         let label = format!("{} Creating worktree", thinking::spinner(elapsed));
@@ -59,39 +57,19 @@ pub(super) fn render_frame(frame: &mut Frame, app: &mut App) -> Option<Position>
             *frame.buffer_mut() = frozen.clone();
             app.selection.highlight(frame.buffer_mut());
             draw_notice(frame, app);
-            if app.login.is_none() {
-                draw_menu(frame, app);
-            }
+            draw_menu(frame, app);
             super::input::draw_exit_hint(frame, app);
             return None;
         }
         app.selection.clear();
     }
 
-    let (cursor, selectable, drawn) = if app.login.is_some() {
-        app.message_area = Rect::default();
-        app.path_area = Rect::default();
-        app.path_text_width = 0;
-        app.menu_region = Rect::default();
-        let (body, wraps) = super::login::render(frame, app);
-        (
-            None,
-            vec![body],
-            Drawn {
-                wraps,
-                ..Drawn::default()
-            },
-        )
-    } else {
-        render_content(frame, app)
-    };
+    let (cursor, selectable, drawn) = render_content(frame, app);
     app.selection
         .capture(frame.buffer_mut(), selectable, drawn.wraps, drawn.blocks);
     app.selection.highlight(frame.buffer_mut());
     draw_notice(frame, app);
-    if app.login.is_none() {
-        draw_menu(frame, app);
-    }
+    draw_menu(frame, app);
     super::input::draw_exit_hint(frame, app);
     cursor
 }
@@ -123,16 +101,9 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         );
         app.message_area = transcript;
         app.cache.update_with_local_messages(
-            app.task_view.as_ref().unwrap_or(&app.state),
-            if app.viewed_task.is_some() {
-                &app.view_diagnostics
-            } else {
-                &app.diagnostics
-            },
-            app.help
-                .iter()
-                .chain(app.pending_message.iter())
-                .filter(|_| app.viewed_task.is_none()),
+            &app.state,
+            &app.diagnostics,
+            app.help.iter().chain(app.pending_message.iter()),
             transcript,
             &mut app.scroll_from_bottom,
         );
@@ -230,16 +201,9 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     app.tasks.opening = opening;
     app.message_area = layout.transcript;
     app.cache.update_with_local_messages(
-        app.task_view.as_ref().unwrap_or(&app.state),
-        if app.viewed_task.is_some() {
-            &app.view_diagnostics
-        } else {
-            &app.diagnostics
-        },
-        app.help
-            .iter()
-            .chain(app.pending_message.iter())
-            .filter(|_| app.viewed_task.is_none()),
+        &app.state,
+        &app.diagnostics,
+        app.help.iter().chain(app.pending_message.iter()),
         layout.transcript,
         &mut app.scroll_from_bottom,
     );
@@ -329,15 +293,7 @@ fn draw_working_band(frame: &mut Frame, app: &mut App, area: Rect) {
                 .saturating_sub(heading_width + u16::from(heading_width > 0)),
             1,
         );
-        let line = if app.viewed_task.is_some() {
-            ratatui::text::Line::from(format!(
-                "{} {}",
-                thinking::spinner(super::display::now_ms()),
-                "Shell task running"
-            ))
-        } else {
-            app.working.line(super::display::now_ms())
-        };
+        let line = app.working.line(super::display::now_ms());
         frame.render_widget(Paragraph::new(line), left);
     }
 }

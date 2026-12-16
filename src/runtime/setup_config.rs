@@ -108,7 +108,6 @@ pub(super) fn provider(name: &str, base_url: &str, api: &str, api_key: &str) -> 
         api: api.to_string(),
         base_url: clean_base_url,
         api_key,
-        auth_path: None,
         models: Vec::new(),
     })
 }
@@ -149,10 +148,6 @@ fn normalized_base_url(provider: &Provider) -> Result<String> {
 /// Errors avoid reflecting server response bodies or credentials.
 pub(super) async fn discover(provider: &Provider) -> Result<Vec<Model>> {
     let dialect = provider.rig_provider.as_deref().unwrap_or("openai");
-
-    if dialect == "chatgpt" || provider.api == "openai-codex-responses" {
-        bail!("ChatGPT subscription has no model discovery endpoint; configure models manually");
-    }
 
     let resolved_key = credential(provider.api_key.as_deref())?;
     let key_str = resolved_key.as_deref().unwrap_or("");
@@ -533,14 +528,6 @@ fn validate_manual_provider(name: &str, provider: &Provider) -> Result<()> {
     }
 
     ensure!(
-        provider
-            .auth_path
-            .as_ref()
-            .is_none_or(|path| path.is_absolute()),
-        "oauthCachePath must be absolute"
-    );
-
-    ensure!(
         provider.models.is_empty(),
         "Provider models must be empty for manual setup"
     );
@@ -644,7 +631,7 @@ pub(super) async fn pending_manual(home: &Path) -> Result<Option<String>> {
 /// Commits `models.json` LAST so that cancellation or crash beforehand causes
 /// the wizard to rerun on the next launch.
 pub(super) async fn save(home: &Path, config: &Config, models: &Value) -> Result<()> {
-    let catalog = catalog_models(home, models).context("Failed to validate models catalog")?;
+    let catalog = catalog_models(models).context("Failed to validate models catalog")?;
     catalog
         .default_selection(config)
         .context("Configured default model is invalid in the model catalog")?;

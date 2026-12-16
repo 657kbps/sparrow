@@ -35,8 +35,6 @@ pub enum Operation {
     Compact,
     Reload,
     Cancel,
-    CancelTask(String),
-    StopBackground(String),
     Rewind {
         index: usize,
     },
@@ -84,11 +82,7 @@ impl Operation {
                     return Err(super::InvalidSetting("Invalid selection value").into());
                 }
             }
-            Self::InitializeSession(id)
-            | Self::ResumeSession(id)
-            | Self::DeleteSession(id)
-            | Self::CancelTask(id)
-            | Self::StopBackground(id) => {
+            Self::InitializeSession(id) | Self::ResumeSession(id) | Self::DeleteSession(id) => {
                 uuid::Uuid::parse_str(id)?;
             }
             Self::RespondPermission {
@@ -133,16 +127,6 @@ mod tests {
         );
         assert!(
             Operation::InitializeSession(uuid::Uuid::new_v4().to_string())
-                .validate()
-                .is_ok()
-        );
-        assert!(
-            Operation::StopBackground("invalid".into())
-                .validate()
-                .is_err()
-        );
-        assert!(
-            Operation::StopBackground(uuid::Uuid::new_v4().to_string())
                 .validate()
                 .is_ok()
         );

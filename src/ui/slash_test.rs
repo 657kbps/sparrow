@@ -76,12 +76,12 @@ fn slash_menu_is_above_input_filters_by_prefix_and_preserves_cursor() {
             "/copy",
             "/full-access",
             "/help",
-            "/login",
             "/mcp",
             "/new",
             "/reload",
             "/resume",
-            "/rewind"
+            "/rewind",
+            "/tasks"
         ]
     );
     let menu_row = text.lines().position(|line| line.contains("/new")).unwrap();
@@ -173,7 +173,7 @@ fn paging_moves_the_selection_and_spares_the_message_list() {
     press(&mut app, &tx, KeyCode::PageDown);
     assert_eq!(app.scroll_from_bottom, 0);
     press(&mut app, &tx, KeyCode::Tab);
-    assert_eq!(app.editor.lines(), &["/full-access"]);
+    assert_eq!(app.editor.lines(), &["/copy"]);
     assert!(rx.try_recv().is_err());
     // Without a candidate menu the keys scroll the message list again.
     press(&mut app, &tx, KeyCode::PageUp);

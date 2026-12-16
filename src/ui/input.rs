@@ -84,23 +84,13 @@ impl InputLayout {
 
     pub fn draw(&self, frame: &mut Frame, app: &mut App) -> Option<Position> {
         frame.render_widget(Block::default().style(Theme::panel()), self.panel);
-        let cursor = if app.is_shell_view() {
-            frame.render_widget(
-                Paragraph::new("Shell output (read-only) · Esc: main conversation")
-                    .style(Theme::muted()),
-                self.editor.inner(Margin::new(HORIZONTAL_PADDING, 0)),
-            );
-            None
-        } else {
-            let editor = app.editor.area_mut();
-            configure_editor(editor);
-            draw_editor(frame, editor, self.editor, self.content_rows);
-            let cursor = cursor_position(editor, self.editor);
-            if let Some(position) = cursor {
-                draw_caret(frame, position);
-            }
-            cursor
-        };
+        let editor = app.editor.area_mut();
+        configure_editor(editor);
+        draw_editor(frame, editor, self.editor, self.content_rows);
+        let cursor = cursor_position(editor, self.editor);
+        if let Some(position) = cursor {
+            draw_caret(frame, position);
+        }
         draw_edge(frame, self.edge, "▀");
         draw_status(frame, app, self.status);
         self.draw_directory(frame, app);
@@ -429,7 +419,7 @@ pub(super) fn draw_edge(frame: &mut Frame, area: Rect, symbol: &str) {
 }
 
 fn context_label(app: &App) -> Line<'static> {
-    let state = app.conversation_state();
+    let state = &app.state;
     let sent = state.items.iter().any(|item| item.kind == ItemKind::User);
     let usage = if sent { state.context_tokens } else { Some(0) };
     let percentage = usage.map_or_else(
@@ -473,7 +463,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(Paragraph::new(hint).style(Theme::muted()), area);
         return;
     }
-    let state = app.conversation_state();
+    let state = &app.state;
     let thinking_label = if state.thinking_label.is_empty() {
         &state.thinking_level
     } else {
@@ -484,17 +474,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         format!(" · {thinking_label}")
     };
-    let right = if app.viewed_task.is_some() {
-        // A viewer is named by the task it shows, in the place the model and
-        // thinking level take in the main conversation. Returning to the main
-        // conversation is the menu's own Esc, so no hint belongs here.
-        let name = markdown::sanitize(&state.session_title)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let width = usize::from(area.width).saturating_sub(context_label(app).width() + 1);
-        display::list_row(&name, "", width as u16)
-    } else {
+    let right = {
         format!(
             "{}{}",
             markdown::sanitize(&state.model_name),

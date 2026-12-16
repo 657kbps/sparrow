@@ -5,7 +5,7 @@ use super::{
     theme::{Role, Theme},
     thinking, tool,
 };
-use crate::protocol::{ConversationItem, FilePreview, ItemKind};
+use crate::protocol::{ConversationItem, ItemKind};
 use ratatui::text::{Line, Text};
 use std::sync::Arc;
 
@@ -14,8 +14,6 @@ pub(super) struct MessageBlock {
     pub width: u16,
     pub body_inset: u16,
     pub body: MessageLayout,
-    /// Fixed-width file line numbers, aligned with the body's visual rows.
-    pub gutter: Vec<Line<'static>>,
     pub padding: usize,
     pub body_padding: usize,
     pub expanded: bool,
@@ -41,24 +39,17 @@ impl MessageBlock {
         let expanded = expanded
             && (item.kind == ItemKind::Thinking || (tool::is_tool(item) && tool::finished(item)));
         let heading = heading(item, expanded, width, now);
-        // A collapsed block shows its heading alone: do not parse its file preview
-        // just to measure a gutter that is hidden, or offer its body for copying.
+        // A collapsed block shows its heading alone: do not render or offer a
+        // body the reader cannot see yet.
         let retry_details = tool::is_retry(item) && item.output.is_some();
         let hidden = heading.is_some() && !expanded && !retry_details;
         let body_inset = if hidden { 0 } else { body_inset(item) };
         let body_width = width.saturating_sub(body_inset).max(1);
-        let (body, gutter) = if hidden {
-            (MessageLayout::default(), Vec::new())
-        } else if tool::is_tool(item)
-            && let Some(layout) = tool::file_layout(item, body_width)
-        {
-            (layout.body, layout.gutter)
+        let body = if hidden {
+            MessageLayout::default()
         } else {
             let (content, joins) = message_content(item, body_width, expanded, now);
-            (
-                MessageLayout::joined(content, body_width, &joins),
-                Vec::new(),
-            )
+            MessageLayout::joined(content, body_width, &joins)
         };
         let source = (!hidden)
             .then(|| block_source(item))
@@ -69,7 +60,6 @@ impl MessageBlock {
             width,
             body_inset,
             body,
-            gutter,
             padding: usize::from(item.kind == ItemKind::User),
             body_padding: usize::from(heading.is_some() && expanded),
             expanded,
@@ -116,10 +106,8 @@ impl MessageBlock {
 }
 
 pub(super) fn body_inset(item: &ConversationItem) -> u16 {
-    if item.kind == ItemKind::Thinking {
+    if item.kind == ItemKind::Thinking || tool::is_tool(item) {
         thinking::BODY_INSET
-    } else if tool::is_tool(item) {
-        tool::body_inset(item)
     } else {
         0
     }
@@ -174,21 +162,10 @@ fn block_source(item: &ConversationItem) -> Option<Arc<str>> {
             markdown::sanitize(item.output.as_deref().unwrap_or(""))
         }
         ItemKind::Thinking => thinking::body(item),
-        ItemKind::ToolCall | ItemKind::ToolResult => {
-            let text = tool::output(item);
-            if matches!(item.file_preview, Some(FilePreview::Diff { .. })) {
-                tool::diff_source(&text)
-            } else {
-                text
-            }
-        }
+        ItemKind::ToolCall | ItemKind::ToolResult => tool::output(item),
         _ => markdown::sanitize(&item.text),
     };
-    let text = if item.file_preview.is_some() {
-        text.as_str()
-    } else {
-        text.trim_end()
-    };
+    let text = text.trim_end();
     (!text.is_empty()).then(|| Arc::from(text))
 }
 

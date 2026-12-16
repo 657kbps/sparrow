@@ -1,5 +1,5 @@
 //! Exercise the real TUI on a private controlling terminal, with a model that
-//! starts a background bash task just as an agent would start a dev server.
+//! starts a long-running bash command just as an agent would start a server.
 #![cfg(unix)]
 
 use axum::{Json, Router, routing::post};
@@ -46,7 +46,7 @@ impl ModelServer {
                         let delta = if first.swap(false, Ordering::Relaxed) {
                             json!({"tool_calls":[{"index":0,"id":"dev-server","type":"function","function":{
                                 "name":"bash",
-                                "arguments":json!({"command":"sleep 60 & printf '%s\\n%s\\n' \"$$\" \"$!\" > child-pids; wait", "background":true}).to_string()
+                                "arguments":json!({"command":"sleep 60 & printf '%s\\n%s\\n' \"$$\" \"$!\" > child-pids; wait"}).to_string()
                             }}]})
                         } else { json!({"content":"Server started"}) };
                         let reason = if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
@@ -82,7 +82,7 @@ impl Drop for OwnedChild {
     }
 }
 
-// Also clean up the detached task if a test assertion fails. Declare this before
+// Also clean up the detached process group if a test assertion fails. Declare this before
 // Sparrow so the parent is stopped before reading the PID file during unwinding.
 struct BackgroundGroup(Option<PathBuf>);
 impl Drop for BackgroundGroup {
@@ -243,7 +243,7 @@ fn test_shutdown(close_terminal: bool) {
     configure(home.path(), &server.url);
     let mut unrelated = OwnedChild(Command::new("sleep").arg("60").spawn().unwrap());
     let pid_file = home.path().join("child-pids");
-    let mut background = BackgroundGroup(Some(pid_file.clone()));
+    let mut child_group = BackgroundGroup(Some(pid_file.clone()));
     let (mut master, slave) = pty();
     let mut command = Command::new(env!("CARGO_BIN_EXE_sparrow"));
     command
@@ -290,11 +290,11 @@ fn test_shutdown(close_terminal: bool) {
             pids = read_pids(&pid_file);
             pids.is_some()
         },
-        "Agent did not start background bash task",
+        "Agent did not start the bash command",
     );
     let [bash, descendant] = pids.unwrap();
     assert!(alive(bash) && alive(descendant));
-    // Verify the task really is detached, rather than killed by the PTY itself.
+    // Verify the command really runs in its own session, rather than being killed by the PTY itself.
     assert_eq!(unsafe { libc::getsid(bash as i32) }, bash as i32);
     assert_ne!(bash, sparrow.0.id());
 
@@ -349,7 +349,7 @@ fn test_shutdown(close_terminal: bool) {
         || !alive(bash) && !alive(descendant),
         "Background process group survived Sparrow exit",
     );
-    background.0 = None; // Never signal PIDs after they have been released.
+    child_group.0 = None; // Never signal PIDs after they have been released.
     assert!(
         unrelated.0.try_wait().unwrap().is_none(),
         "Unrelated process was killed"
@@ -492,11 +492,11 @@ fn exit_hint_resumes_the_exact_session_and_skips_unused_new_sessions() {
 }
 
 #[test]
-fn closing_terminal_kills_agent_background_process_group() {
+fn closing_terminal_kills_agent_process_group() {
     test_shutdown(true);
 }
 
 #[test]
-fn sigterm_kills_agent_background_process_group() {
+fn sigterm_kills_agent_process_group() {
     test_shutdown(false);
 }

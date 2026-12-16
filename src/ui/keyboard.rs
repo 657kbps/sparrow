@@ -4,9 +4,6 @@ use ratatui_textarea::CursorMove;
 use tokio::sync::mpsc;
 
 pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) -> bool {
-    if app.login.is_some() {
-        return super::login::handle(app, key, commands);
-    }
     if app.worktree_creation().is_some() {
         if key.code == KeyCode::Esc {
             app.escape(std::time::Instant::now());
@@ -29,7 +26,7 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
     // Queue navigation takes precedence over history and submission.
     if matches!(app.screen, Screen::Conversation) {
         if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
-            app.toggle_queue(commands);
+            app.toggle_queue();
             return false;
         }
         if super::tasks::handle(app, key, commands) {
@@ -40,7 +37,7 @@ pub fn handle(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) ->
                 return request_exit(app, key);
             }
             match key.code {
-                KeyCode::Esc => app.close_menu(commands),
+                KeyCode::Esc => app.close_queue(),
                 KeyCode::Up => app.queue.select(-1),
                 KeyCode::Down => app.queue.select(1),
                 KeyCode::Enter if key.modifiers == KeyModifiers::ALT => {
@@ -243,13 +240,13 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
         KeyCode::End if ctrl => app.scroll_from_bottom = 0,
         KeyCode::Enter if key.modifiers == KeyModifiers::ALT => submit(app, commands, true),
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-            if !app.is_shell_view() && !app.input_pending() {
+            if !app.input_pending() {
                 app.input_history.reset();
                 app.editor.insert_newline();
             }
         }
         KeyCode::Char('j') if ctrl => {
-            if !app.is_shell_view() && !app.input_pending() {
+            if !app.input_pending() {
                 app.input_history.reset();
                 app.editor.insert_newline();
             }
@@ -260,11 +257,8 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
         {
             if app.editor.screen_cursor().row == 0 {
                 if app.editor.cursor().1 == 0 || app.input_history.browsing() {
-                    app.input_history.previous(
-                        &app.task_view.as_ref().unwrap_or(&app.state).items,
-                        &mut app.editor,
-                        &mut app.pastes,
-                    );
+                    app.input_history
+                        .previous(&app.state.items, &mut app.editor, &mut app.pastes);
                 } else {
                     app.editor.move_cursor(CursorMove::Head);
                 }
@@ -278,16 +272,11 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
             let before = app.editor.cursor();
             app.editor.input(key);
             if app.editor.cursor() == before && app.input_history.browsing() {
-                app.input_history.next(
-                    &app.task_view.as_ref().unwrap_or(&app.state).items,
-                    &mut app.editor,
-                    &mut app.pastes,
-                );
+                app.input_history
+                    .next(&app.state.items, &mut app.editor, &mut app.pastes);
             }
         }
-        _ if !app.is_shell_view() && !app.input_pending() && app.editor.input(key) => {
-            app.input_history.reset()
-        }
+        _ if !app.input_pending() && app.editor.input(key) => app.input_history.reset(),
         _ => {}
     }
 }
@@ -338,7 +327,6 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
                 | SlashAction::Resume
                 | SlashAction::Help
                 | SlashAction::Rewind
-                | SlashAction::Login
                 | SlashAction::FullAccess
         )
     ) && !app.input_pending()
@@ -349,11 +337,7 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
                 true
             }
             Some(SlashAction::Tasks) => {
-                super::tasks::open_background(app);
-                true
-            }
-            Some(SlashAction::Login) => {
-                super::login::open(app);
+                super::tasks::open(app);
                 true
             }
             Some(SlashAction::Help) => {

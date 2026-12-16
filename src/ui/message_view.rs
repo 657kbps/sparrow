@@ -117,28 +117,6 @@ impl MessageView {
                 // The terminal wrapped this row inside the logical line above it.
                 wraps.push(((self.area.y + (offset - self.viewport_start) as u16), join));
             }
-            if let Some(gutter) = block.gutter.get(index) {
-                let mut area = self.rect(
-                    offset,
-                    offset + 1,
-                    HORIZONTAL_PADDING + 2,
-                    HORIZONTAL_PADDING,
-                );
-                area.width = area.width.min(block.body_inset.saturating_sub(2));
-                if gutter.width() <= usize::from(area.width) {
-                    frame.render_widget(
-                        MessageRow {
-                            line: gutter,
-                            style: Theme::tool_command(),
-                        },
-                        area,
-                    );
-                } else {
-                    // Clip the gutter as well as the body in very narrow terminals.
-                    let gutter = super::tool::ellipsize(gutter.clone(), area.width);
-                    frame.render_widget(Paragraph::new(gutter), area);
-                }
-            }
             frame.render_widget(
                 MessageRow {
                     line: block.line(index),

@@ -5,7 +5,7 @@ fn source() -> super::super::super::compaction::Source {
     super::super::super::compaction::Source {
         provider: "test".into(),
         model: "model".into(),
-        protocol: "openai-codex-responses".into(),
+        protocol: "openai-responses".into(),
         fingerprint: "source".into(),
     }
 }
@@ -18,7 +18,7 @@ fn state(content: Vec<AssistantContent>) -> ProviderState {
         items: vec![
             serde_json::to_value(AssistantMessage::new(content).with_origin(Origin::new(
                 "openai.responses",
-                "chatgpt",
+                "openai",
                 "model",
             )))
             .unwrap(),

@@ -66,7 +66,6 @@ impl Service {
                 .busy,
             "Wait for the active operation to finish"
         );
-        self.stop_background().await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
         ensure!(!active.busy, "Wait for the active operation to finish");
@@ -189,7 +188,6 @@ impl Service {
             &self.shared.client_servers,
         )
         .await?;
-        self.stop_background().await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Initialize the agent first")?;
         ensure!(!active.busy, "Wait for the active operation to finish");
@@ -265,7 +263,7 @@ impl Service {
         let choices = settings::model_choices(active)?;
         ensure!(
             !choices.is_empty(),
-            "No authenticated models; run /login or configure provider credentials"
+            "No available models; configure provider credentials"
         );
         let index = choices
             .iter()

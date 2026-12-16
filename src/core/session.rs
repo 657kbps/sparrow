@@ -58,12 +58,6 @@ pub struct Message {
     pub calls: Vec<ToolCall>,
     pub tool_call_id: String,
     pub tool_name: String,
-    /// Read ranges or edited ranges in the original file, for transcript headings.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tool_line_ranges: Vec<(usize, usize)>,
-    /// Presentation-only snapshots, excluded from provider tool results.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_file_preview: Option<crate::protocol::FilePreview>,
     pub is_error: bool,
     pub images: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -445,23 +439,6 @@ impl Session {
                             .iter()
                             .take_while(|m| m.role == "tool")
                             .find(|m| m.tool_call_id == call.id);
-                        if matches!(call.name.as_str(), "read" | "edit")
-                            && !(call.name == "read"
-                                && super::skills::loaded_skill(&tool.text).is_some())
-                            && let Some(result) = result.filter(|m| !m.is_error)
-                        {
-                            let ranges = result
-                                .tool_line_ranges
-                                .iter()
-                                .map(|(start, end)| format!("L{start}-{end}"))
-                                .collect::<Vec<_>>()
-                                .join(",");
-                            if !ranges.is_empty() {
-                                tool.text.push(':');
-                                tool.text.push_str(&ranges);
-                                tool.command = Some(tool.text.clone());
-                            }
-                        }
                         tool.status = Some(
                             result
                                 .map(|m| {
@@ -479,35 +456,6 @@ impl Session {
                         tool.started_at = result.map(|m| m.started_at);
                         tool.finished_at = result.and_then(|m| m.finished_at);
                         tool.output = result.map(|message| message.result_text());
-                        tool.file_preview = result
-                            .filter(|message| !message.is_error)
-                            .and_then(|message| message.tool_file_preview.clone())
-                            .or_else(|| {
-                                let result = result.filter(|message| {
-                                    !message.is_error && message.finished_at.is_some()
-                                })?;
-                                match call.name.as_str() {
-                                    "write" => Some(crate::protocol::FilePreview::Content {
-                                        text: args["content"].as_str()?.to_owned(),
-                                        start_line: 1,
-                                    }),
-                                    "read" if !result.tool_line_ranges.is_empty() => {
-                                        Some(crate::protocol::FilePreview::Content {
-                                            text: result
-                                                .text
-                                                .split_inclusive('\n')
-                                                .take(
-                                                    result.tool_line_ranges[0].1.saturating_sub(
-                                                        result.tool_line_ranges[0].0,
-                                                    ) + 1,
-                                                )
-                                                .collect(),
-                                            start_line: result.tool_line_ranges[0].0,
-                                        })
-                                    }
-                                    _ => None,
-                                }
-                            });
                         items.push(tool);
                     }
                 }
@@ -577,12 +525,10 @@ pub fn item(kind: ItemKind, text: String) -> ConversationItem {
         status: None,
         started_at: None,
         finished_at: None,
-        file_preview: None,
     }
 }
 pub fn tool_command(name: &str, args: &Value) -> String {
     match name {
-        "read" | "write" | "edit" => args["path"].as_str().unwrap_or("").into(),
         "bash" => args["command"].as_str().unwrap_or("").into(),
         "web_search" => args["query"].as_str().unwrap_or("").into(),
         "web_fetch" => args["url"].as_str().unwrap_or("").into(),
@@ -600,36 +546,6 @@ pub fn tool_command(name: &str, args: &Value) -> String {
             }
             "status::all".into()
         }
-        "wait_background" => {
-            let action = "wait";
-            if let Some(id) = args["id"].as_str() {
-                return format!("{action}::{id}");
-            }
-            let ids = args["ids"]
-                .as_array()
-                .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-                .unwrap_or_default();
-            match ids.as_slice() {
-                [] => format!("{action}::?"),
-                [id] => format!("{action}::{id}"),
-                ids => format!("{action}::[{}]", ids.join(", ")),
-            }
-        }
-        "view_background" => {
-            let selected = args["ids"].as_array().map(|ids| {
-                ids.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            });
-            let target = args["id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .or(selected.as_deref())
-                .unwrap_or("all");
-            format!("view::{target}")
-        }
-        "stop_background" => format!("stop::{}", args["id"].as_str().unwrap_or_default()),
         _ => args.to_string(),
     }
 }
@@ -1443,27 +1359,6 @@ mod tests {
         assert_eq!(
             tool_command("bash", &json!({"command":"echo hello"})),
             "echo hello"
-        );
-    }
-
-    #[test]
-    fn background_tool_titles_lead_with_action_and_target() {
-        assert_eq!(
-            tool_command("wait_background", &json!({"id":"one"})),
-            "wait::one"
-        );
-        assert_eq!(
-            tool_command("wait_background", &json!({"ids":["one","two"]})),
-            "wait::[one, two]"
-        );
-        assert_eq!(tool_command("view_background", &json!({})), "view::all");
-        assert_eq!(
-            tool_command("view_background", &json!({"id":"one"})),
-            "view::one"
-        );
-        assert_eq!(
-            tool_command("stop_background", &json!({"id":"one"})),
-            "stop::one"
         );
     }
 

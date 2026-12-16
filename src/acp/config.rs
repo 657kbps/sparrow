@@ -51,8 +51,6 @@ fn options(settings: SessionSettings) -> Vec<SessionConfigOption> {
             "Permission mode",
             settings.permission_mode.as_str(),
             vec![
-                SessionConfigSelectOption::new("read_only", "Read-only")
-                    .description("Allow read and search tools only"),
                 SessionConfigSelectOption::new("workspace_write", "Workspace write").description(
                     "Confine writes and shell commands to the workspace and private temp",
                 ),
@@ -89,7 +87,7 @@ impl Server {
         session: &Session,
         cx: &ConnectionTo<Client>,
     ) -> AcpResult<Vec<SessionConfigOption>> {
-        // Subscribe before reading the initial snapshot: a catalog/login update
+        // Subscribe before reading the initial snapshot: a catalog update
         // between the response and task startup must not be lost.
         let mut changes = session.service.subscribe_settings();
         let id = session

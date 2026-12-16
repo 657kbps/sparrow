@@ -2,7 +2,7 @@
 //!
 //! Maps catalog provider selections and legacy names to concrete Rig OpenAI
 //! dialect configurations, validating routes and rejecting native protocols
-//! (Anthropic, Gemini) and unsupported combinations.
+//! (Anthropic, Gemini), subscription dialects and unsupported combinations.
 
 use anyhow::{Result, bail, ensure};
 use rig_core::providers::openai::{OpenAIConfig, Route};
@@ -10,11 +10,12 @@ use rig_core::providers::registry::{Format, ProviderConfig, ProviderId};
 
 /// Resolve a provider dialect string to a registered OpenAI [`ProviderId`].
 ///
-/// Accepts legacy bare names (`openai`, `deepseek`, `xiaomimimo`, `chatgpt`),
+/// Accepts legacy bare names (`openai`, `deepseek`, `xiaomimimo`),
 /// aliases `xiaomi` and `azure`, any SDK registered OpenAI dialect name (e.g. `groq`, `xai`, `mistral`),
 /// or canonical `vendor/openai` identifiers.
 ///
-/// Native protocols (Anthropic, Gemini) and unknown providers are rejected.
+/// Native protocols (Anthropic, Gemini), the ChatGPT subscription dialect, and
+/// unknown providers are rejected.
 pub(crate) fn resolve(kind: &str) -> Result<ProviderId> {
     let kind = kind.trim();
     if kind.is_empty() {
@@ -36,6 +37,11 @@ pub(crate) fn resolve(kind: &str) -> Result<ProviderId> {
         "azure" => "azure.openai",
         other => other,
     };
+    if vendor == "chatgpt" {
+        bail!(
+            "Unsupported Rig provider `{kind}`: ChatGPT subscription responses are not supported"
+        );
+    }
 
     match raw_format {
         Some("openai") => ProviderId::new(vendor, Format::OpenAi)
@@ -68,7 +74,7 @@ pub(crate) fn resolve(kind: &str) -> Result<ProviderId> {
 
 /// Construct an [`OpenAIConfig`] for a resolved dialect with the provided API key.
 ///
-/// Resolves legacy bare names (`openai`, `deepseek`, `xiaomimimo`, `chatgpt`),
+/// Resolves legacy bare names (`openai`, `deepseek`, `xiaomimimo`),
 /// canonical `vendor/openai` identifiers, and any registered SDK OpenAI dialect.
 pub(crate) fn config(kind: &str, key: &str) -> Result<OpenAIConfig> {
     let id = resolve(kind)?;
@@ -84,16 +90,13 @@ pub(crate) fn config(kind: &str, key: &str) -> Result<OpenAIConfig> {
 /// Validate a dialect selection and its API route compatibility.
 ///
 /// If `kind` is `None`, legacy behavior is preserved (all supported Sparrow APIs allowed).
-/// If `kind` is `Some`, dialect resolution is verified, native protocols and unknown
-/// dialects are rejected, ChatGPT is restricted to `openai-codex-responses`, and non-OpenAI
-/// dialects require `openai-completions` unless their SDK default or model-specific
-/// routing supports Responses (e.g. xAI and Copilot).
+/// If `kind` is `Some`, dialect resolution is verified, native protocols, subscription
+/// dialects and unknown dialects are rejected, and non-OpenAI dialects require
+/// `openai-completions` unless their SDK default or model-specific routing supports
+/// Responses (e.g. xAI and Copilot).
 pub(crate) fn validate(kind: Option<&str>, api: &str) -> Result<()> {
     ensure!(
-        matches!(
-            api,
-            "openai-completions" | "openai-responses" | "openai-codex-responses"
-        ),
+        matches!(api, "openai-completions" | "openai-responses"),
         "Unsupported provider API"
     );
 
@@ -103,18 +106,6 @@ pub(crate) fn validate(kind: Option<&str>, api: &str) -> Result<()> {
 
     let id = resolve(kind)?;
     let vendor = id.vendor();
-
-    if vendor == "chatgpt" {
-        ensure!(
-            api == "openai-codex-responses",
-            "ChatGPT requires openai-codex-responses"
-        );
-    } else {
-        ensure!(
-            api != "openai-codex-responses",
-            "Subscription API requires Rig ChatGPT"
-        );
-    }
 
     if api == "openai-responses" {
         let is_responses_dialect = vendor == "openai" || {
@@ -145,7 +136,7 @@ mod tests {
     #[test]
     fn test_all_sdk_openai_dialects_construct_correct_config() {
         let all_openai: Vec<ProviderId> = ProviderId::all()
-            .filter(|id| id.format() == Some(Format::OpenAi))
+            .filter(|id| id.format() == Some(Format::OpenAi) && id.vendor() != "chatgpt")
             .collect();
         assert!(
             !all_openai.is_empty(),
@@ -208,6 +199,17 @@ mod tests {
                 "unknown dialect {unknown} should be rejected by validate"
             );
         }
+
+        for subscription in ["chatgpt", "chatgpt/openai"] {
+            assert!(
+                config(subscription, "key").is_err(),
+                "subscription dialect {subscription} should be rejected by config"
+            );
+            assert!(
+                validate(Some(subscription), "openai-responses").is_err(),
+                "subscription dialect {subscription} should be rejected by validate"
+            );
+        }
     }
 
     #[test]
@@ -217,32 +219,23 @@ mod tests {
         assert_eq!(xiaomi_cfg.dialect.name, "xiaomimimo");
         assert!(validate(Some("xiaomi"), "openai-completions").is_ok());
         assert!(validate(Some("xiaomi"), "openai-responses").is_err());
-        assert!(validate(Some("xiaomi"), "openai-codex-responses").is_err());
 
         // Bare xiaomimimo
         assert!(validate(Some("xiaomimimo"), "openai-completions").is_ok());
         assert!(validate(Some("xiaomimimo"), "openai-responses").is_err());
-        assert!(validate(Some("xiaomimimo"), "openai-codex-responses").is_err());
 
         // Bare deepseek
         assert!(validate(Some("deepseek"), "openai-completions").is_ok());
         assert!(validate(Some("deepseek"), "openai-responses").is_err());
-        assert!(validate(Some("deepseek"), "openai-codex-responses").is_err());
-
-        // Bare chatgpt
-        assert!(validate(Some("chatgpt"), "openai-codex-responses").is_ok());
-        assert!(validate(Some("chatgpt"), "openai-completions").is_err());
-        assert!(validate(Some("chatgpt"), "openai-responses").is_err());
 
         // Bare openai
         assert!(validate(Some("openai"), "openai-completions").is_ok());
         assert!(validate(Some("openai"), "openai-responses").is_ok());
-        assert!(validate(Some("openai"), "openai-codex-responses").is_err());
 
         // None dialect preserves old behavior
         assert!(validate(None, "openai-completions").is_ok());
         assert!(validate(None, "openai-responses").is_ok());
-        assert!(validate(None, "openai-codex-responses").is_ok());
+        assert!(validate(None, "openai-codex-responses").is_err());
         assert!(validate(None, "invalid-api").is_err());
     }
 

@@ -128,7 +128,6 @@ pub(super) fn open(app: &mut App) -> bool {
     if !matches!(app.screen, Screen::Conversation)
         || app.input_pending()
         || app.worktree_creation().is_some()
-        || app.viewed_task.is_some()
         || app.queue.expanded
         || app.queue.editing.is_some()
     {

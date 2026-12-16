@@ -1,7 +1,7 @@
 //! Rig owns provider encoding, response folding and stream framing. This module
 //! projects Sparrow's persisted conversation and maps provisional/final UI content.
 use super::*;
-use anyhow::Context;
+use anyhow::{Context, bail};
 use futures_util::StreamExt;
 use rig_core::message::MimeType;
 use rig_core::{
@@ -16,17 +16,9 @@ use rig_core::{
 use std::collections::HashMap;
 
 pub(super) fn source(provider: &Provider, name: &str) -> String {
-    let identity = if provider.api == "openai-codex-responses" && provider.api_key.is_none() {
-        provider
-            .auth_path
-            .as_deref()
-            .and_then(|path| super::super::auth::stored(path).ok())
-            .map(|credential| credential.account_id)
-    } else {
-        super::super::config::credential(provider.api_key.as_deref())
-            .ok()
-            .flatten()
-    };
+    let identity = super::super::config::credential(provider.api_key.as_deref())
+        .ok()
+        .flatten();
     fingerprint(provider, name, identity.as_deref())
 }
 
@@ -216,23 +208,14 @@ fn project_with_source(
         result.options.reasoning = Some(reasoning);
         result.options.on_unsupported = Some(OnUnsupported::Ignore);
     }
-    if let Some(key) = &request.cache_key {
-        result.additional_params = Some(json!({"prompt_cache_key": key}));
-    }
     Ok(result)
 }
 
-async fn client(
-    client: &reqwest::Client,
-    provider: &Provider,
-    name: &str,
-) -> Result<(OpenAIConfig, String)> {
-    let mut identity = super::super::config::credential(provider.api_key.as_deref())?;
+async fn client(provider: &Provider, name: &str) -> Result<(OpenAIConfig, String)> {
+    let identity = super::super::config::credential(provider.api_key.as_deref())?;
     let key = identity.clone().unwrap_or_default();
     let dialect = if let Some(kind) = provider.rig_provider.as_deref() {
         kind
-    } else if provider.api == "openai-codex-responses" {
-        "chatgpt"
     } else {
         match name {
             "deepseek" => "deepseek",
@@ -257,19 +240,6 @@ async fn client(
             rig_core::providers::openai::Route::Responses
         });
     }
-    if provider.api == "openai-codex-responses" && provider.api_key.is_none() {
-        let credential = super::super::auth::resolve(
-            client,
-            provider
-                .auth_path
-                .as_deref()
-                .context("Missing OAuth cache path")?,
-        )
-        .await?;
-        config.api_key = credential.access.into();
-        identity = Some(credential.account_id.clone());
-        config.account_id = Some(credential.account_id);
-    }
     // The cache/environment may change while this request is running. Replay
     // and persisted state must use the identity of the actual resolved credential.
     let request_source = fingerprint(provider, name, identity.as_deref());
@@ -293,22 +263,11 @@ where
         _ = cancel.cancelled() => bail!("Generation cancelled"),
         result = tokio::time::timeout(
             timeouts.response,
-            client(
-                client_http,
-                provider,
-                &request.provider_name,
-            ),
+            client(provider, &request.provider_name),
         ) => result.context("Authentication timed out")??,
     };
     let body = project_with_source(&request, provider, &request_source)?;
-    // Only Codex uses the session header as the conversation's cache scope.
-    let session = if provider.api == "openai-codex-responses" {
-        request.cache_key.as_deref()
-    } else {
-        None
-    };
-    let timed =
-        super::rig_http::TimedClient::new(client_http.clone(), timeouts).with_session(session);
+    let timed = super::rig_http::TimedClient::new(client_http.clone(), timeouts);
     let wire = super::rig_wire::ConfiguredWire::new(
         rig_core::providers::openai::wire::OpenAiWire::new(config, &request.model),
         request.supports_images,
@@ -610,7 +569,6 @@ mod registry_tests {
 
     #[tokio::test]
     async fn registry_client_preserves_model_routing_and_explicit_routes() {
-        let http = reqwest::Client::new();
         for (kind, api, route) in [
             ("copilot", "openai-completions", None),
             ("copilot", "openai-responses", Some(Route::Responses)),
@@ -623,10 +581,9 @@ mod registry_tests {
                 api: api.into(),
                 base_url: "https://example.com/prefix".into(),
                 api_key: Some("test-key".into()),
-                auth_path: None,
                 models: vec![],
             };
-            let (config, _) = client(&http, &provider, "custom-label").await.unwrap();
+            let (config, _) = client(&provider, "custom-label").await.unwrap();
             assert_eq!(config.dialect.name, kind);
             assert_eq!(config.base_url, provider.base_url);
             assert_eq!(config.route, route);

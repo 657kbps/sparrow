@@ -2,8 +2,7 @@
 //!
 //! ACP clients answer through a session-scoped channel. The TUI receives
 //! in-state permission requests and renders its own dialog. Both paths share
-//! one sandbox: ordinary writes and confined shells never prompt, while
-//! outside-workspace writes and explicit shell escalation do.
+//! one sandbox: confined shells never prompt, while explicit escalation does.
 use super::Service;
 use crate::core::{
     PermissionDecision, PermissionKind, PermissionMode, PermissionPrompt, PermissionRequest,
@@ -57,37 +56,19 @@ impl Service {
         kind: PermissionKind,
         decision: PermissionDecision,
         need_sandbox_approval: bool,
-        outside_target: Option<&Path>,
     ) -> Result<bool> {
         let (elevated, settings_updated, state_changed) = {
             let mut data = self.shared.data.lock().await;
             let active = data.as_mut().context("Agent unavailable")?;
             let mut state_changed = active.sync_runtime_context();
-            let current = active.permissions.mode;
-            if current == PermissionMode::ReadOnly && !kind.is_read() {
-                drop(data);
-                if state_changed {
-                    self.changed();
-                }
-                bail!("Permission denied for tool {tool}: permission mode changed to read_only");
-            }
             match decision {
                 PermissionDecision::AllowOnce => (need_sandbox_approval, false, state_changed),
                 PermissionDecision::AllowSession => {
-                    if current == PermissionMode::ReadOnly {
-                        (false, false, state_changed)
-                    } else {
-                        let grant = apply_session_approval(
-                            &mut active.permissions,
-                            kind,
-                            outside_target,
-                            &self.shared.home,
-                        )?;
-                        if grant.full_access {
-                            state_changed |= active.sync_runtime_context();
-                        }
-                        (grant.elevated, grant.full_access, state_changed)
+                    let grant = apply_session_approval(&mut active.permissions, kind);
+                    if grant.full_access {
+                        state_changed |= active.sync_runtime_context();
                     }
+                    (grant.elevated, grant.full_access, state_changed)
                 }
                 PermissionDecision::Deny => {
                     drop(data);
@@ -116,32 +97,21 @@ impl Service {
 /// Apply "allow for this session" to a call the user approved.
 ///
 /// A read grants nothing: reads are only gated when a client opts in, and
-/// approving one must never lift the write fence. An outside target grants that
-/// directory, or the exact file for a protected Git path or a direct child of
-/// `$HOME` or `/`. Anything else is an explicit escalation, which lifts the
-/// sandbox for the rest of the session.
+/// approving one must never lift the write fence. Anything else is an explicit
+/// escalation, which lifts the sandbox for the rest of the session.
 fn apply_session_approval(
     permissions: &mut SessionPermissions,
     kind: PermissionKind,
-    outside_target: Option<&Path>,
-    home: &Path,
-) -> Result<SessionGrant> {
+) -> SessionGrant {
     if kind.is_read() {
-        return Ok(SessionGrant::default());
-    }
-    if let Some(target) = outside_target {
-        permissions.sandbox.allow_session_target(target, home)?;
-        return Ok(SessionGrant {
-            elevated: true,
-            full_access: false,
-        });
+        return SessionGrant::default();
     }
     permissions.mode = PermissionMode::FullAccess;
     permissions.sandbox.set_full_access(true);
-    Ok(SessionGrant {
+    SessionGrant {
         elevated: true,
         full_access: true,
-    })
+    }
 }
 
 #[derive(Default)]
@@ -223,7 +193,6 @@ impl SessionPermissions {
 
 pub(super) struct PendingPermission {
     pub(super) request: UiPermissionRequest,
-    outside_target: Option<PathBuf>,
     reply: oneshot::Sender<UiReply>,
 }
 
@@ -253,7 +222,6 @@ impl Service {
         call_id: &str,
         tool: &str,
         args: &Value,
-        target: Option<&Path>,
         escalation: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
@@ -262,29 +230,16 @@ impl Service {
         if mode == PermissionMode::FullAccess || sandbox.full_access() {
             return Ok(false);
         }
-        if mode == PermissionMode::ReadOnly && !kind.is_read() {
-            bail!("Permission denied for tool {tool} in read_only permission mode");
-        }
         let gate_reads = self.permissions.gate_reads.load(Ordering::Acquire);
         if kind.is_read() && !gate_reads {
             return Ok(false);
         }
-        let outside = if matches!(kind, PermissionKind::Edit) {
-            match target {
-                Some(target) => !sandbox.allows_write(target)?,
-                None => false,
-            }
-        } else {
-            false
-        };
-        let need_sandbox_approval = outside || escalation.is_some();
-        let outside_target = outside.then_some(target).flatten();
-        // One policy for both transports: only a call that leaves the write
-        // fence, asks for escalation, or is a read the client chose to gate
-        // leaves Sparrow. Confined edits and shells run directly, so
-        // `sandbox.writableRoots` keeps its meaning instead of being re-judged
-        // by a client that cannot see it. MCP tools are not fenced at all and
-        // are not gated here on either transport.
+        let need_sandbox_approval = escalation.is_some();
+        // One policy for both transports: only a call that asks for escalation,
+        // or is a read the client chose to gate, leaves Sparrow. Confined shells
+        // run directly, so `sandbox.writableRoots` keeps its meaning instead of
+        // being re-judged by a client that cannot see it. MCP tools are not
+        // fenced at all and are not gated here on either transport.
         let ask_client = kind.is_read() || need_sandbox_approval;
 
         let sender = self
@@ -295,33 +250,23 @@ impl Service {
             .clone();
         if ask_client && let Some(sender) = sender {
             let decision = self
-                .request_acp(
-                    sender, call_id, tool, kind, args, target, escalation, cancel,
-                )
+                .request_acp(sender, call_id, tool, kind, args, escalation, cancel)
                 .await?;
             return self
-                .complete_tool_authorization(
-                    tool,
-                    kind,
-                    decision,
-                    need_sandbox_approval,
-                    outside_target,
-                )
+                .complete_tool_authorization(tool, kind, decision, need_sandbox_approval)
                 .await;
         }
 
         // The TUI only asks when the operation actually needs to leave the
-        // write fence. Normal shell commands and in-workspace edits run directly.
+        // write fence. Normal shell commands run directly.
         if kind.is_read() || !need_sandbox_approval {
             return Ok(false);
         }
-        let approved = self
-            .request_ui(tool, args, outside_target, escalation, cancel)
-            .await?;
+        let approved = self.request_ui(tool, args, escalation, cancel).await?;
         if !approved {
             return Ok(false);
         }
-        self.complete_tool_authorization(tool, kind, PermissionDecision::AllowOnce, true, None)
+        self.complete_tool_authorization(tool, kind, PermissionDecision::AllowOnce, true)
             .await
     }
 
@@ -333,7 +278,6 @@ impl Service {
         tool: &str,
         kind: PermissionKind,
         args: &Value,
-        target: Option<&Path>,
         escalation: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<PermissionDecision> {
@@ -343,7 +287,6 @@ impl Service {
             kind,
             title: format!("{}: {tool}", kind.as_str()),
             input: args.clone(),
-            locations: target.into_iter().map(Path::to_path_buf).collect(),
             justification: escalation.map(str::to_owned),
         };
         sender
@@ -359,7 +302,6 @@ impl Service {
         &self,
         tool: &str,
         args: &Value,
-        outside_target: Option<&Path>,
         escalation: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
@@ -383,7 +325,6 @@ impl Service {
                     input: args.to_string(),
                     justification: escalation.map(str::to_owned),
                 },
-                outside_target: outside_target.map(Path::to_path_buf),
                 reply: send,
             });
             self.changed();
@@ -454,9 +395,7 @@ impl Service {
             let grant = apply_session_approval(
                 &mut active.permissions,
                 permission_kind(&pending.request.tool),
-                pending.outside_target.as_deref(),
-                &self.shared.home,
-            )?;
+            );
             if grant.full_access {
                 active.sync_runtime_context();
                 settings_updated = true;
@@ -522,19 +461,11 @@ impl Service {
             // Full access supersedes an outstanding TUI ask: the operation was
             // waiting for permission to leave the sandbox, which the new mode
             // already grants. Approve it once instead of leaving a stale dialog.
-            // Read-only is the opposite: the pending non-read operation is now
-            // forbidden, so deny it rather than letting an old prompt approve it.
             match mode {
                 PermissionMode::FullAccess => {
                     let _ = pending.reply.send(UiReply {
                         decision: UiDecision::AllowOnce,
                         reason: None,
-                    });
-                }
-                PermissionMode::ReadOnly => {
-                    let _ = pending.reply.send(UiReply {
-                        decision: UiDecision::Deny,
-                        reason: Some("Permission mode changed to read_only".into()),
                     });
                 }
                 PermissionMode::WorkspaceWrite => {
@@ -556,9 +487,7 @@ impl Service {
 
 fn permission_kind(tool: &str) -> PermissionKind {
     match tool {
-        "read" | "wait_background" | "view_background" => PermissionKind::Read,
         "web_search" | "web_fetch" => PermissionKind::Search,
-        "write" | "edit" => PermissionKind::Edit,
         "bash" => PermissionKind::Execute,
         _ => PermissionKind::Other,
     }
@@ -569,7 +498,6 @@ mod tests {
     use super::*;
     use crate::core::{RuntimeContextNotice, session::Message, test_support::configured_home};
     use serde_json::json;
-    use std::{path::PathBuf, time::Duration};
     use tokio_util::sync::CancellationToken;
 
     async fn fixture() -> (tempfile::TempDir, Service) {
@@ -581,56 +509,21 @@ mod tests {
             .unwrap();
         (root, service)
     }
-    /// Reject a test fixture directory that the write fence already allows,
-    /// which would make every fence-crossing test meaningless.
-    fn assert_outside_write_fence(path: &Path) {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        for fence in [std::env::temp_dir(), PathBuf::from("/tmp")] {
-            let fence = std::fs::canonicalize(&fence).unwrap_or(fence);
-            assert!(
-                !canonical.starts_with(&fence),
-                "{} is inside the write fence: check the repository out outside the \
-                 operating-system temp directory",
-                path.display()
-            );
-        }
-    }
-    fn outside_root() -> PathBuf {
-        let directory = std::env::current_dir().unwrap().join("target");
-        std::fs::create_dir_all(&directory).unwrap();
-        assert_outside_write_fence(&directory);
-        directory
-    }
-    fn outside_target() -> PathBuf {
-        outside_root().join("permission-timeout-test")
-    }
-    fn outside_dir(prefix: &str) -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir_in(outside_root())
-            .unwrap()
-    }
 
     #[tokio::test]
     async fn allow_once_and_allow_session_have_distinct_scope() {
-        for (decision, allow_directory) in [
+        for (decision, full_access) in [
             (UiDecision::AllowOnce, false),
             (UiDecision::AllowSession, true),
         ] {
             let (_root, service) = fixture().await;
-            let outside = outside_dir("sparrow-permission-scope-");
-            let other_dir = outside_dir("sparrow-permission-other-");
-            let target = outside.path().join("first.txt");
-            let sibling = outside.path().join("second.txt");
-            let unrelated = other_dir.path().join("unrelated.txt");
-            let args = json!({"path":target});
+            let args = json!({"command":"true"});
             let cancel = CancellationToken::new();
             let mut approval = Box::pin(service.authorize_tool(
                 "call",
-                "write",
+                "bash",
                 &args,
-                Some(&target),
-                None,
+                Some("need an unconfined shell"),
                 &cancel,
             ));
             assert!(futures_util::poll!(approval.as_mut()).is_pending());
@@ -639,57 +532,10 @@ mod tests {
                 .await
                 .unwrap()
                 .permission_request
-                .expect("outside write must request approval");
+                .expect("escalation must request approval");
             service.respond(&request.id, decision, None).await.unwrap();
             assert!(approval.await.unwrap());
-            // Path-scoped session approval keeps the sandbox active for other paths.
-            assert!(!service.state().await.unwrap().full_access);
-
-            let sibling_args = json!({"path":sibling});
-            let mut next = Box::pin(service.authorize_tool(
-                "call-2",
-                "write",
-                &sibling_args,
-                Some(&sibling),
-                None,
-                &cancel,
-            ));
-            if allow_directory {
-                assert!(!next.await.unwrap());
-            } else {
-                assert!(futures_util::poll!(next.as_mut()).is_pending());
-                drop(next);
-                service.clear_generation_permission().await;
-            }
-
-            let unrelated_args = json!({"path":unrelated});
-            let mut other = Box::pin(service.authorize_tool(
-                "call-3",
-                "write",
-                &unrelated_args,
-                Some(&unrelated),
-                None,
-                &cancel,
-            ));
-            assert!(futures_util::poll!(other.as_mut()).is_pending());
-            drop(other);
-            service.clear_generation_permission().await;
-
-            // Explicit shell escalation approved for the session enables Full Access.
-            let bash_args = json!({"command":"true"});
-            let mut escalated = Box::pin(service.authorize_tool(
-                "call-4",
-                "bash",
-                &bash_args,
-                None,
-                Some("need unconfined shell"),
-                &cancel,
-            ));
-            assert!(futures_util::poll!(escalated.as_mut()).is_pending());
-            let request = service.state().await.unwrap().permission_request.unwrap();
-            service.respond(&request.id, decision, None).await.unwrap();
-            assert!(escalated.await.unwrap());
-            assert_eq!(service.state().await.unwrap().full_access, allow_directory);
+            assert_eq!(service.state().await.unwrap().full_access, full_access);
             service.close().await.unwrap();
         }
     }
@@ -701,11 +547,15 @@ mod tests {
             let mut data = service.shared.data.lock().await;
             data.as_mut().unwrap().config.permission_timeout_ms = 10;
         }
-        let target = outside_target();
-        let args = json!({"path":target});
+        let args = json!({"command":"true"});
         let cancel = CancellationToken::new();
-        let mut approval =
-            Box::pin(service.authorize_tool("call", "write", &args, Some(&target), None, &cancel));
+        let mut approval = Box::pin(service.authorize_tool(
+            "call",
+            "bash",
+            &args,
+            Some("need an unconfined shell"),
+            &cancel,
+        ));
         assert!(futures_util::poll!(approval.as_mut()).is_pending());
         assert!(service.state().await.unwrap().permission_request.is_some());
         tokio::time::advance(Duration::from_millis(11)).await;
@@ -716,51 +566,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn permission_mode_controls_read_only_full_access_and_read_gating() {
-        let (root, service) = fixture().await;
+    async fn permission_mode_controls_full_access_and_read_gating() {
+        let (_root, service) = fixture().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        service.set_permission_gate(tx);
         let cancel = CancellationToken::new();
-        let inside = root.path().join("note.txt");
-        let write_args = json!({"path": inside, "content": "hi"});
-        let read_args = json!({"path": inside});
+        let search_args = json!({"query":"rust"});
 
-        service
-            .set_permission_mode(PermissionMode::ReadOnly)
-            .await
-            .unwrap();
-        assert!(
-            service
-                .authorize_tool("c1", "write", &write_args, Some(&inside), None, &cancel)
-                .await
-                .is_err()
-        );
         assert!(
             !service
-                .authorize_tool("c2", "read", &read_args, Some(&inside), None, &cancel)
+                .authorize_tool("c1", "web_search", &search_args, None, &cancel)
                 .await
                 .unwrap()
         );
+        assert!(rx.try_recv().is_err());
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        service.set_permission_gate(tx);
         service.set_gate_reads(true);
-        let gate_read = tokio::spawn({
+        let gate = tokio::spawn({
             let service = service.clone();
             let cancel = cancel.clone();
-            let inside = inside.clone();
+            let args = search_args.clone();
             async move {
                 service
-                    .authorize_tool("c3", "read", &read_args, Some(&inside), None, &cancel)
+                    .authorize_tool("c2", "web_search", &args, None, &cancel)
                     .await
             }
         });
         let prompt = rx.recv().await.unwrap();
-        assert_eq!(prompt.request.kind, PermissionKind::Read);
+        assert_eq!(prompt.request.kind, PermissionKind::Search);
         prompt
             .respond
             .send(PermissionDecision::AllowSession)
             .unwrap();
-        // AllowSession during read_only must never lift the write fence or grant elevation.
-        assert!(!gate_read.await.unwrap().unwrap());
+        // AllowSession on a gated read must never lift the write fence.
+        assert!(!gate.await.unwrap().unwrap());
         assert!(!service.state().await.unwrap().full_access);
 
         service
@@ -770,7 +609,13 @@ mod tests {
         assert!(service.state().await.unwrap().full_access);
         assert!(
             !service
-                .authorize_tool("c4", "write", &write_args, Some(&inside), None, &cancel)
+                .authorize_tool(
+                    "c3",
+                    "bash",
+                    &json!({"command":"true"}),
+                    Some("need an unconfined shell"),
+                    &cancel,
+                )
                 .await
                 .unwrap()
         );
@@ -786,15 +631,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acp_gate_skips_confined_edits_and_shells() {
-        let (root, service) = fixture().await;
+    async fn acp_gate_skips_confined_shells_and_mcp() {
+        let (_root, service) = fixture().await;
         let (tx, mut requests) = mpsc::unbounded_channel();
         service.set_permission_gate(tx);
 
-        async fn runs_directly(service: &Service, tool: &str, args: &Value, target: Option<&Path>) {
+        async fn runs_directly(service: &Service, tool: &str, args: &Value) {
             let cancel = CancellationToken::new();
-            let mut approval =
-                Box::pin(service.authorize_tool("call", tool, args, target, None, &cancel));
+            let mut approval = Box::pin(service.authorize_tool("call", tool, args, None, &cancel));
             assert!(
                 matches!(
                     futures_util::poll!(approval.as_mut()),
@@ -804,20 +648,12 @@ mod tests {
             );
         }
 
-        let inside = root.path().join("note.txt");
-        let workspace_args = json!({"path": inside, "content": "hi"});
-        runs_directly(&service, "write", &workspace_args, Some(&inside)).await;
-        let temp = std::env::temp_dir().join("sparrow-acp-gate.txt");
-        let temp_args = json!({"path": temp, "content": "hi"});
-        runs_directly(&service, "write", &temp_args, Some(&temp)).await;
         let bash_args = json!({"command": "true"});
-        runs_directly(&service, "bash", &bash_args, None).await;
-        let stop_args = json!({"id": "task"});
-        runs_directly(&service, "stop_background", &stop_args, None).await;
+        runs_directly(&service, "bash", &bash_args).await;
         // MCP tools reach the coordinator under their model-facing name and have
         // no sandbox verdict, so they follow the same rule as the terminal UI.
-        let mcp_args = json!({"path":"secret.txt"});
-        runs_directly(&service, "filesystem__read_file", &mcp_args, None).await;
+        let mcp_args = json!({"args": {}});
+        runs_directly(&service, "filesystem__write_file", &mcp_args).await;
 
         assert!(
             requests.try_recv().is_err(),
@@ -827,67 +663,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acp_gate_requests_permission_for_a_fence_crossing_write() {
+    async fn acp_gate_requests_permission_for_an_escalated_shell() {
         let (_root, service) = fixture().await;
         let (tx, mut requests) = mpsc::unbounded_channel();
         service.set_permission_gate(tx);
-        let target = outside_target();
-        let args = json!({"path":target});
+        let args = json!({"command": "true"});
         let cancel = CancellationToken::new();
-        let mut approval =
-            Box::pin(service.authorize_tool("call", "write", &args, Some(&target), None, &cancel));
+        let mut approval = Box::pin(service.authorize_tool(
+            "call",
+            "bash",
+            &args,
+            Some("need an unconfined shell"),
+            &cancel,
+        ));
         assert!(futures_util::poll!(approval.as_mut()).is_pending());
         let prompt = requests.recv().await.unwrap();
-        assert_eq!(prompt.request.kind, PermissionKind::Edit);
+        assert_eq!(prompt.request.kind, PermissionKind::Execute);
         prompt.respond.send(PermissionDecision::AllowOnce).unwrap();
-        assert!(approval.await.unwrap());
-        service.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn acp_allow_session_grants_only_the_approved_directory() {
-        let (_root, service) = fixture().await;
-        let (tx, mut requests) = mpsc::unbounded_channel();
-        service.set_permission_gate(tx);
-        let target_dir = outside_dir("sparrow-acp-scope-");
-        let other_dir = outside_dir("sparrow-acp-other-");
-        let cancel = CancellationToken::new();
-
-        let target = target_dir.path().join("first.txt");
-        let args = json!({"path":target});
-        let mut approval =
-            Box::pin(service.authorize_tool("c1", "write", &args, Some(&target), None, &cancel));
-        assert!(futures_util::poll!(approval.as_mut()).is_pending());
-        let prompt = requests.recv().await.unwrap();
-        assert_eq!(prompt.request.kind, PermissionKind::Edit);
-        prompt
-            .respond
-            .send(PermissionDecision::AllowSession)
-            .unwrap();
         assert!(approval.await.unwrap());
         assert!(!service.state().await.unwrap().full_access);
-
-        let sibling = target_dir.path().join("second.txt");
-        let args = json!({"path": sibling});
-        assert!(
-            !service
-                .authorize_tool("c2", "write", &args, Some(&sibling), None, &cancel)
-                .await
-                .unwrap()
-        );
-        assert!(
-            requests.try_recv().is_err(),
-            "a granted directory must not ask again"
-        );
-
-        let unrelated = other_dir.path().join("third.txt");
-        let args = json!({"path": unrelated});
-        let mut approval =
-            Box::pin(service.authorize_tool("c3", "write", &args, Some(&unrelated), None, &cancel));
-        assert!(futures_util::poll!(approval.as_mut()).is_pending());
-        let prompt = requests.recv().await.unwrap();
-        prompt.respond.send(PermissionDecision::AllowOnce).unwrap();
-        assert!(approval.await.unwrap());
         service.close().await.unwrap();
     }
 
@@ -902,7 +696,6 @@ mod tests {
             "call",
             "bash",
             &args,
-            None,
             Some("need an unconfined shell"),
             &cancel,
         ));
@@ -930,19 +723,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn allow_session_on_a_gated_read_never_lifts_the_write_fence() {
+    async fn gated_read_allow_session_never_lifts_the_write_fence() {
         let (_root, service) = fixture().await;
         let (tx, mut requests) = mpsc::unbounded_channel();
         service.set_permission_gate(tx);
         service.set_gate_reads(true);
         let cancel = CancellationToken::new();
 
-        let read_args = json!({"path":"note.txt"});
+        let search_args = json!({"query":"rust"});
         let mut gate =
-            Box::pin(service.authorize_tool("c1", "read", &read_args, None, None, &cancel));
+            Box::pin(service.authorize_tool("c1", "web_search", &search_args, None, &cancel));
         assert!(futures_util::poll!(gate.as_mut()).is_pending());
         let prompt = requests.recv().await.unwrap();
-        assert_eq!(prompt.request.kind, PermissionKind::Read);
+        assert_eq!(prompt.request.kind, PermissionKind::Search);
         prompt
             .respond
             .send(PermissionDecision::AllowSession)
@@ -950,16 +743,20 @@ mod tests {
         assert!(!gate.await.unwrap());
         assert!(!service.state().await.unwrap().full_access);
 
-        let target = outside_target();
-        let args = json!({"path":target});
-        let mut approval =
-            Box::pin(service.authorize_tool("c2", "write", &args, Some(&target), None, &cancel));
+        let args = json!({"command":"true"});
+        let mut approval = Box::pin(service.authorize_tool(
+            "c2",
+            "bash",
+            &args,
+            Some("need an unconfined shell"),
+            &cancel,
+        ));
         assert!(
             futures_util::poll!(approval.as_mut()).is_pending(),
-            "the outside write must still ask after a read grant"
+            "the escalated shell must still ask after a read grant"
         );
         let prompt = requests.recv().await.unwrap();
-        assert_eq!(prompt.request.kind, PermissionKind::Edit);
+        assert_eq!(prompt.request.kind, PermissionKind::Execute);
         prompt.respond.send(PermissionDecision::AllowOnce).unwrap();
         assert!(approval.await.unwrap());
         assert!(!service.state().await.unwrap().full_access);
@@ -997,7 +794,7 @@ mod tests {
 
         // Before the first user message, a change updates the initial notice.
         service
-            .set_permission_mode(PermissionMode::ReadOnly)
+            .set_permission_mode(PermissionMode::FullAccess)
             .await
             .unwrap();
         let notices = {
@@ -1008,7 +805,7 @@ mod tests {
             )
         };
         assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].value, "read_only");
+        assert_eq!(notices[0].value, "full_access");
 
         {
             let mut data = service.shared.data.lock().await;
@@ -1019,7 +816,7 @@ mod tests {
                 .push(Message::user("hello".into()));
         }
         service
-            .set_permission_mode(PermissionMode::FullAccess)
+            .set_permission_mode(PermissionMode::WorkspaceWrite)
             .await
             .unwrap();
         let notices = {
@@ -1031,11 +828,11 @@ mod tests {
         };
         assert_eq!(notices.len(), 2);
         assert_eq!(notices[1].at, 1);
-        assert_eq!(notices[1].value, "full_access");
+        assert_eq!(notices[1].value, "workspace_write");
         assert!(
             notices[1]
                 .text
-                .contains("changed from `read_only` to `full_access`")
+                .contains("changed from `full_access` to `workspace_write`")
         );
         service.close().await.unwrap();
     }
@@ -1116,7 +913,7 @@ mod tests {
             active.busy = true;
         }
         service
-            .set_permission_mode(PermissionMode::ReadOnly)
+            .set_permission_mode(PermissionMode::FullAccess)
             .await
             .unwrap();
         {
@@ -1138,10 +935,9 @@ mod tests {
             !service
                 .authorize_tool(
                     "c1",
-                    "read",
-                    &json!({"path":"note.txt"}),
-                    None,
-                    None,
+                    "bash",
+                    &json!({"command":"true"}),
+                    Some("need an unconfined shell"),
                     &cancel,
                 )
                 .await
@@ -1154,11 +950,11 @@ mod tests {
             assert_eq!(notices.len(), 2);
             let notice = notices.last().unwrap();
             assert_eq!(notice.at, active.session.messages.len());
-            assert_eq!(notice.value, "read_only");
+            assert_eq!(notice.value, "full_access");
             assert!(
                 notice
                     .text
-                    .contains("changed from `workspace_write` to `read_only`")
+                    .contains("changed from `workspace_write` to `full_access`")
             );
             active.busy = false;
         }
@@ -1166,13 +962,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_access_releases_a_pending_tui_request_and_read_only_denies_it() {
+    async fn full_access_releases_a_pending_tui_request() {
         let (_root, service) = fixture().await;
-        let target = outside_target();
-        let args = json!({"path":target});
+        let args = json!({"command":"true"});
         let cancel = CancellationToken::new();
-        let mut approval =
-            Box::pin(service.authorize_tool("call", "write", &args, Some(&target), None, &cancel));
+        let mut approval = Box::pin(service.authorize_tool(
+            "call",
+            "bash",
+            &args,
+            Some("need an unconfined shell"),
+            &cancel,
+        ));
         assert!(futures_util::poll!(approval.as_mut()).is_pending());
         assert!(service.state().await.unwrap().permission_request.is_some());
         service
@@ -1189,31 +989,6 @@ mod tests {
                     .session
                     .last_runtime_context_value(RuntimeContextSource::PermissionMode),
                 Some("full_access")
-            );
-        }
-
-        service
-            .set_permission_mode(PermissionMode::WorkspaceWrite)
-            .await
-            .unwrap();
-        let mut approval =
-            Box::pin(service.authorize_tool("call", "write", &args, Some(&target), None, &cancel));
-        assert!(futures_util::poll!(approval.as_mut()).is_pending());
-        service
-            .set_permission_mode(PermissionMode::ReadOnly)
-            .await
-            .unwrap();
-        let error = approval.await.unwrap_err();
-        assert!(error.to_string().contains("read_only"), "{error:#}");
-        assert!(!service.state().await.unwrap().full_access);
-        {
-            let data = service.shared.data.lock().await;
-            assert_eq!(
-                data.as_ref()
-                    .unwrap()
-                    .session
-                    .last_runtime_context_value(RuntimeContextSource::PermissionMode),
-                Some("read_only")
             );
         }
         service.close().await.unwrap();

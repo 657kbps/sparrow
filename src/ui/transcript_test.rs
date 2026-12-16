@@ -838,15 +838,15 @@ fn generic_expanded_tool_partial_selection_preserves_source_pipe_and_excludes_bo
 }
 
 #[test]
-fn read_without_file_preview_and_mcp_exclude_border_from_selection() {
-    // Read tool without file preview (e.g. non-file output)
+fn tool_and_mcp_output_exclude_border_from_selection() {
+    // Shell tool result
     let mut app_read = app();
     app_read.state.items = vec![
         serde_json::from_value(json!({
             "kind": "toolCall",
             "text": "",
-            "toolName": "read",
-            "command": "instruction",
+            "toolName": "bash",
+            "command": "cat file",
             "output": "read content 1\nread content 2",
             "status": "success",
         }))

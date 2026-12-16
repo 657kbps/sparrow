@@ -400,25 +400,6 @@ fn skill_commands_expand_with_the_body_and_a_user_request() {
     assert_eq!(discovery.expand("/skill-helper"), None);
 }
 
-#[test]
-fn loaded_skills_are_labelled_by_their_directory() {
-    assert_eq!(
-        loaded_skill("/home/u/.agents/skills/pdf-tools/SKILL.md"),
-        Some("pdf-tools")
-    );
-    assert_eq!(
-        loaded_skill(".sparrow/skills/pdf-tools/SKILL.md"),
-        Some("pdf-tools")
-    );
-    assert_eq!(
-        loaded_skill("/skills/pdf-tools/references/formats.md"),
-        None
-    );
-    assert_eq!(loaded_skill("/skills/pdf-tools/SKILL.markdown"), None);
-    assert_eq!(loaded_skill("SKILL.md"), None);
-    assert_eq!(loaded_skill(""), None);
-}
-
 #[tokio::test]
 async fn frontmatter_accepts_quotes_crlf_and_ignores_unknown_fields() {
     let home = tempfile::tempdir().unwrap();

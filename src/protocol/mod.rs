@@ -61,21 +61,6 @@ pub struct AgentState {
     /// Skills exposed as `/skill:<name>` commands in the candidate menu.
     #[serde(default)]
     pub skills: Vec<PromptCommand>,
-    #[serde(default)]
-    pub background_tasks: Vec<BackgroundTask>,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BackgroundTask {
-    pub id: String,
-    pub kind: String,
-    pub status: String,
-    pub description: String,
-    pub output: String,
-    /// Observable phase/counters; the same bounded progress object returned by view_background.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub progress: Option<serde_json::Value>,
 }
 
 /// A prompt template or skill exposed as a slash command in the candidate menu.
@@ -110,19 +95,6 @@ pub enum McpStatus {
     NotConnected,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum FilePreview {
-    Content {
-        text: String,
-        #[serde(rename = "startLine")]
-        start_line: usize,
-    },
-    Diff {
-        text: String,
-    },
-}
-
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct ConversationItem {
     pub kind: ItemKind,
@@ -139,12 +111,6 @@ pub struct ConversationItem {
     pub started_at: Option<u64>,
     #[serde(default, rename = "finishedAt")]
     pub finished_at: Option<u64>,
-    #[serde(
-        default,
-        rename = "filePreview",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub file_preview: Option<FilePreview>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -49,7 +49,7 @@ fn native_remote_compaction_output_is_rejected() {
             replay: true,
         })],
         Default::default(),
-        rig_core::message::Origin::new("openai.responses", "chatgpt", "test"),
+        rig_core::message::Origin::new("openai.responses", "openai", "test"),
         json!({}),
     )
     .with_finish_reason(RigFinish::Stop);
@@ -90,7 +90,6 @@ async fn summaries_preserve_the_selected_thinking_level() {
         assert_eq!(request.reasoning.as_deref(), Some(thinking));
         assert_eq!(request.max_output_tokens, 8192);
         assert!(request.tools.is_empty());
-        assert!(request.cache_key.is_none());
         assert_eq!(selection.thinking, thinking);
     }
     selection.model.reasoning = false;
@@ -179,7 +178,6 @@ async fn summary_projection_omits_agent_instructions_reasoning_and_native_state(
         assert!(projected.contains(expected), "missing {expected}");
     }
     assert!(projected.len() < 5000);
-    assert!(request.cache_key.is_none());
     assert!(request.tools.is_empty());
     assert!(
         request
@@ -310,18 +308,17 @@ async fn encrypted_reasoning_survives_save_and_is_isolated_by_model_and_provider
     let mut selection = models
         .select(
             &config::Config::default(),
-            "openai-codex",
-            "gpt-5.5",
-            Some("minimal"),
+            "deepseek",
+            "deepseek-flash",
+            Some("off"),
         )
         .unwrap();
     selection.provider = "openai-responses".into();
     selection.model.id = "gpt-5".into();
-    let mut provider = models.providers["openai-codex"].clone();
+    let mut provider = models.providers["deepseek"].clone();
     provider.rig_provider = Some("openai".into());
     provider.api = "openai-responses".into();
     provider.api_key = Some("test-key".into());
-    provider.auth_path = None;
     let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
     let captured = requests.clone();
     let app = axum::Router::new().route("/responses", axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
@@ -454,12 +451,12 @@ async fn thinking_level_changes_keep_the_measured_context_calibration() {
     let (_, models) = config::load(home.path()).await.unwrap();
     let config = config::Config::default();
     let low = models
-        .select(&config, "openai-codex", "gpt-5.5", Some("minimal"))
+        .select(&config, "deepseek", "deepseek-flash", Some("low"))
         .unwrap();
     let high = models
-        .select(&config, "openai-codex", "gpt-5.5", Some("high"))
+        .select(&config, "deepseek", "deepseek-flash", Some("high"))
         .unwrap();
-    let provider = &models.providers["openai-codex"];
+    let provider = &models.providers["deepseek"];
     let mut session = Session::new(home.path(), &low, String::new());
     session.messages.push(Message::user("code".repeat(10_000)));
     let mut usage = ContextEstimate::new(&session, &low, provider).measurement();
@@ -735,7 +732,7 @@ async fn system_prompt_environment_survives_instruction_updates_and_projection()
         assert!(prompt.contains(environment::prompt()));
         assert_eq!(prompt.matches("## Runtime environment").count(), 1);
         assert!(prompt.contains(&format!(
-            "Use read to inspect files, {} to run commands",
+            "Use {} to inspect files and run commands",
             crate::core::tools::SHELL_TOOL
         )));
     }
@@ -753,7 +750,10 @@ async fn system_prompt_and_projection_include_workspace_and_tool_guidance() {
     let session = Session::new(home.path(), &selection, "Custom base instructions".into());
     let prompt = system_prompt(&session, 0);
     assert!(prompt.contains(&session.cwd));
-    assert!(prompt.contains("Use read to inspect files"));
+    assert!(prompt.contains(&format!(
+        "Use {} to inspect files",
+        crate::core::tools::SHELL_TOOL
+    )));
     assert!(prompt.contains("[runtime tools notice]"));
     assert!(prompt.contains(environment::prompt()));
     assert!(prompt.contains("Custom base instructions"));
@@ -772,7 +772,6 @@ async fn permission_modes_are_described_without_the_active_mode() {
     let prompt = system_prompt(&session, 0);
     assert!(prompt.contains("## Permission modes"));
     for mode in [
-        crate::core::PermissionMode::ReadOnly,
         crate::core::PermissionMode::WorkspaceWrite,
         crate::core::PermissionMode::FullAccess,
     ] {
@@ -812,8 +811,8 @@ async fn permission_notices_precede_the_first_user_and_append_later_changes() {
     assert_eq!(
         session.sync_runtime_context(RuntimeContextUpdate::state(
             RuntimeContextSource::PermissionMode,
-            "read_only",
-            PermissionMode::ReadOnly.notice(),
+            "workspace_write",
+            PermissionMode::WorkspaceWrite.notice(),
         )),
         Some(0)
     );
@@ -822,7 +821,7 @@ async fn permission_notices_precede_the_first_user_and_append_later_changes() {
         session.sync_runtime_context(RuntimeContextUpdate::state(
             RuntimeContextSource::PermissionMode,
             "full_access",
-            PermissionMode::FullAccess.change_notice(PermissionMode::ReadOnly),
+            PermissionMode::FullAccess.change_notice(PermissionMode::WorkspaceWrite),
         )),
         Some(1)
     );
@@ -845,9 +844,9 @@ async fn permission_notices_precede_the_first_user_and_append_later_changes() {
         })
         .collect();
     assert_eq!(users.len(), 3);
-    assert!(users[0].contains("Active permission mode: `read_only`"));
+    assert!(users[0].contains("Active permission mode: `workspace_write`"));
     assert_eq!(users[1], "hello");
-    assert!(users[2].contains("changed from `read_only` to `full_access`"));
+    assert!(users[2].contains("changed from `workspace_write` to `full_access`"));
 }
 
 fn instructions_texts(request: &CompletionRequest) -> Vec<String> {
@@ -922,7 +921,6 @@ async fn tool_catalog_changes_append_notices_and_keep_the_prompt_frozen() {
             .iter()
             .any(|tool| tool.name == "web_search")
     );
-    assert_eq!(added.cache_key, before.cache_key);
 
     session
         .messages
@@ -1071,5 +1069,4 @@ async fn ignored_legacy_context_changes_leave_projection_unchanged() {
         serde_json::to_value(&after.inputs).unwrap(),
         serde_json::to_value(&before.inputs).unwrap()
     );
-    assert_eq!(after.cache_key, before.cache_key);
 }

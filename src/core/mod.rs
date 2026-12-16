@@ -1,4 +1,3 @@
-pub(crate) mod auth;
 mod compaction;
 pub(crate) mod config;
 mod context;
@@ -14,7 +13,6 @@ pub(crate) fn digest_hex(bytes: impl AsRef<[u8]>) -> String {
 mod images;
 pub(crate) mod mcp;
 pub(crate) mod model;
-pub(crate) mod model_catalog;
 mod model_scope;
 mod operation;
 mod paths;

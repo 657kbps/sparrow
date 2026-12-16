@@ -28,7 +28,6 @@ impl Request {
             Some(Command::Compact) => (Operation::Compact, Some(Action::Compact)),
             Some(Command::Reload) => (Operation::Reload, Some(Action::Reload)),
             Some(Command::Cancel) => (Operation::Cancel, Some(Action::Cancel)),
-            Some(Command::CancelTask(id)) => (Operation::CancelTask(id), Some(Action::Background)),
             Some(Command::ToggleFullAccess) => {
                 (Operation::ToggleFullAccess, Some(Action::Selection))
             }
@@ -62,12 +61,7 @@ impl Request {
             Some(Command::CycleModel) => (Operation::CycleModel, Some(Action::Selection)),
             Some(Command::CycleThinking) => (Operation::CycleThinking, Some(Action::Selection)),
             Some(Command::ListSessions) => (Operation::ListSessions, Some(Action::Catalog)),
-            Some(
-                Command::Exit
-                | Command::Login { .. }
-                | Command::CancelLogin(_)
-                | Command::ViewTask(_),
-            ) => {
+            Some(Command::Exit) => {
                 unreachable!("local commands are handled by the worker loop")
             }
             None => (Operation::State, None),
@@ -156,27 +150,13 @@ pub(crate) async fn run_worker(
     let mut changes = service.subscribe();
     let mut catalog_changes = service.subscribe_catalog();
     let mut polling = PollState::default();
-    let mut login = super::login::Login::default();
-    let mut viewed_task = None;
     loop {
         let command = tokio::select! {
             biased;
             _ = updates.closed() => break,
             command = commands.recv() => match command {
                 Some(Command::Exit) | None => break,
-                Some(Command::Login { id, method }) => { login.start(service.auth_home(), id, method); continue; }
-                Some(Command::CancelLogin(id)) => { if login.id == id { login.stop(); } continue; }
-                Some(Command::ViewTask(id)) => { viewed_task = id; None }
                 command => command,
-            },
-            event = login.next(), if login.active() => {
-                if let Some((id, event)) = event {
-                    if matches!(event, crate::core::auth::LoginEvent::Complete) {
-                        service.authentication_changed();
-                    }
-                    if updates.send(Update::Login(id, event)).await.is_err() { break; }
-                }
-                continue;
             },
             result = changes.changed() => {
                 if result.is_err() { break; }
@@ -210,21 +190,7 @@ pub(crate) async fn run_worker(
                 result = updates.send(update) => if result.is_err() { break; },
             }
         }
-        if let Some(id) = viewed_task.clone() {
-            let state = tokio::select! {
-                _ = updates.closed() => break,
-                state = service.task_state(&id) => state.ok().map(Box::new),
-            };
-            if state.is_none() {
-                viewed_task = None;
-            }
-            tokio::select! {
-                _ = updates.closed() => break,
-                sent = updates.send(Update::TaskView { id, state }) => { if sent.is_err() { break; } },
-            }
-        }
     }
-    login.stop();
     shutdown(&service).await;
 }
 

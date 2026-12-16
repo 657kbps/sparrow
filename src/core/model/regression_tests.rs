@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::{auth, config, session::Store, test_support::configured_home};
+use crate::core::{config, session::Store, test_support::configured_home};
 use axum::{Router, body::Body, http::HeaderMap, routing::post};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
@@ -16,31 +16,24 @@ struct Fixture {
     provider: Provider,
     _server: Server,
 }
-async fn fixture(home: &Path, app: Router, subscription: bool) -> Fixture {
+async fn fixture(home: &Path, app: Router) -> Fixture {
     let (_, models) = config::load(home).await.unwrap();
     let mut selection = models
         .select(
             &config::Config::default(),
-            auth::PROVIDER,
-            "gpt-5.5",
-            Some("minimal"),
+            "deepseek",
+            "deepseek-flash",
+            Some("off"),
         )
         .unwrap();
-    let mut provider = models.providers[auth::PROVIDER].clone();
-    if !subscription {
-        selection.provider = "openai-responses".into();
-        selection.model.id = "gpt-5".into();
-        provider.rig_provider = Some("openai".into());
-        provider.api = "openai-responses".into();
-        provider.api_key = Some("test-key".into());
-        provider.auth_path = None;
-    }
+    selection.provider = "openai-responses".into();
+    selection.model.id = "gpt-5".into();
+    let mut provider = models.providers["deepseek"].clone();
+    provider.rig_provider = Some("openai".into());
+    provider.api = "openai-responses".into();
+    provider.api_key = Some("test-key".into());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    provider.base_url = format!(
-        "http://{}{}",
-        listener.local_addr().unwrap(),
-        if subscription { "/codex" } else { "" }
-    );
+    provider.base_url = format!("http://{}", listener.local_addr().unwrap());
     let server = Server(tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     }));
@@ -74,22 +67,6 @@ fn sse(events: &[Value]) -> String {
         .map(|event| format!("data: {event}\n\n"))
         .collect()
 }
-fn cache(path: &Path, account: &str) {
-    std::fs::write(
-        path,
-        serde_json::to_vec(&json!({
-            "access_token":format!("access-{account}"),"refresh_token":"private-refresh",
-            "account_id":account,"expires_at":now() / 1000 + 3600
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-}
 
 #[tokio::test]
 async fn http_429_preserves_body_without_retry_even_with_a_compaction_recovery_code() {
@@ -108,7 +85,7 @@ async fn http_429_preserves_body_without_retry_even_with_a_compaction_recovery_c
                 )
             }),
         );
-        let fixture = fixture(home.path(), app, false).await;
+        let fixture = fixture(home.path(), app).await;
         let session = Session::new(home.path(), &fixture.selection, String::new());
         let error = stream_response(
             &reqwest::Client::new(),
@@ -130,29 +107,19 @@ async fn http_429_preserves_body_without_retry_even_with_a_compaction_recovery_c
 }
 
 #[tokio::test]
-async fn cache_switch_during_generation_cannot_relabel_or_replay_another_accounts_state() {
+async fn credential_switch_during_generation_cannot_relabel_or_replay_another_accounts_state() {
     let home = configured_home();
-    config::load(home.path()).await.unwrap();
-    let path = auth::path(home.path());
-    cache(&path, "account-b");
     let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let captured = requests.clone();
-    let cache_path = path.clone();
     let app = Router::new().route(
-        "/codex/responses",
+        "/responses",
         post(
             move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
                 let requests = captured.clone();
-                let path = cache_path.clone();
                 async move {
                     let mut requests = requests.lock().await;
                     let index = requests.len();
                     requests.push((headers["authorization"].to_str().unwrap().into(), body));
-                    if index == 1 {
-                        // The request was sent with account A; another login replaces the
-                        // cache before its response is consumed and persisted.
-                        cache(&path, "account-b");
-                    }
                     let encrypted = if index == 1 {
                         "encrypted-account-a"
                     } else {
@@ -167,10 +134,10 @@ async fn cache_switch_during_generation_cannot_relabel_or_replay_another_account
             },
         ),
     );
-    let fixture = fixture(home.path(), app, true).await;
+    let mut fixture = fixture(home.path(), app).await;
     let mut session = Session::new(home.path(), &fixture.selection, "instructions".into());
     for account in ["account-b", "account-a", "account-b"] {
-        cache(&path, account);
+        fixture.provider.api_key = Some(format!("access-{account}"));
         let expected_source = rig_backend::source(&fixture.provider, &fixture.selection.provider);
         session.messages.push(Message::user("continue".into()));
         let output = Arc::new(Mutex::new(Message::assistant()));
@@ -242,7 +209,7 @@ async fn final_restatements_and_part_order_replace_provisional_text_everywhere()
                 async move { ([("content-type", "text/event-stream")], wire) }
             }),
         );
-        let fixture = fixture(home.path(), app, false).await;
+        let fixture = fixture(home.path(), app).await;
         let mut session = Session::new(home.path(), &fixture.selection, "instructions".into());
         session.messages.push(Message::user("reply".into()));
         let output = Arc::new(Mutex::new(Message::assistant()));
@@ -328,7 +295,7 @@ async fn lifecycle_frames_and_sse_comments_reset_raw_body_idle_timeouts() {
                 )
             }),
         );
-        let fixture = fixture(home.path(), app, false).await;
+        let fixture = fixture(home.path(), app).await;
         let response = tokio::time::timeout(
             Duration::from_secs(5),
             stream_response(
@@ -363,7 +330,7 @@ async fn headers_and_stalled_raw_bodies_time_out_as_retryable_network_failures()
                 ([("content-type", "text/event-stream")], body)
             }),
         );
-        let fixture = fixture(home.path(), app, false).await;
+        let fixture = fixture(home.path(), app).await;
         let result = tokio::time::timeout(
             Duration::from_secs(2),
             stream_response(
@@ -399,7 +366,7 @@ async fn disabled_idle_timeout_still_allows_cancelling_a_stalled_stream() {
             ([("content-type", "text/event-stream")], body)
         }),
     );
-    let fixture = fixture(home.path(), app, false).await;
+    let fixture = fixture(home.path(), app).await;
     let client = reqwest::Client::new();
     let cancel = CancellationToken::new();
     let operation = stream_response(
@@ -425,131 +392,7 @@ async fn disabled_idle_timeout_still_allows_cancelling_a_stalled_stream() {
 }
 
 #[tokio::test]
-async fn authentication_timeout_and_cancellation_leave_locked_cache_unchanged() {
-    let home = configured_home();
-    config::load(home.path()).await.unwrap();
-    let path = auth::path(home.path());
-    cache(&path, "account-a");
-    let before = std::fs::read(&path).unwrap();
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("lock"))
-        .unwrap();
-    lock.lock().unwrap();
-    let fixture = fixture(home.path(), Router::new(), true).await;
-    let client = reqwest::Client::new();
-    for cancelled in [false, true] {
-        let cancel = CancellationToken::new();
-        let operation = stream_response(
-            &client,
-            &fixture.provider,
-            title_request("title", &fixture.selection, &fixture.provider),
-            timeouts(if cancelled { 2000 } else { 50 }, None),
-            &cancel,
-            |_| async { Ok(()) },
-        );
-        let cancel_operation = async {
-            if cancelled {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                cancel.cancel();
-            }
-        };
-        let (result, _) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(1), operation),
-            cancel_operation
-        );
-        let error = result.unwrap().unwrap_err().to_string();
-        assert!(
-            error.contains(if cancelled {
-                "Generation cancelled"
-            } else {
-                "Authentication timed out"
-            }),
-            "{error}"
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-}
-
-/// Codex identity headers must match the body's `prompt_cache_key`, including
-/// `session-id` and `x-client-request-id` as well as Rig's `session_id`.
-#[tokio::test]
-async fn chatgpt_requests_pin_one_prompt_cache_scope_per_conversation() {
-    let home = configured_home();
-    config::load(home.path()).await.unwrap();
-    cache(&auth::path(home.path()), "account-a");
-    let requests = Arc::new(Mutex::new(Vec::<(HeaderMap, Value)>::new()));
-    let captured = requests.clone();
-    let app = Router::new().route(
-        "/codex/responses",
-        post(
-            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
-                let captured = captured.clone();
-                async move {
-                    captured.lock().await.push((headers, body));
-                    let event = completed(vec![answer("answer", "done")]);
-                    ([("content-type", "text/event-stream")], sse(&[event]))
-                }
-            },
-        ),
-    );
-    let fixture = fixture(home.path(), app, true).await;
-    assert_eq!(fixture.provider.api, "openai-codex-responses");
-    let store = Store::new(home.path(), home.path());
-    let mut session = Session::new(home.path(), &fixture.selection, "instructions".into());
-    let first_id = session.id.clone();
-    let mut expected_ids = Vec::new();
-    for text in ["first", "second", "resumed", "new conversation"] {
-        if text == "resumed" {
-            session = store.load(Some(&first_id)).await.unwrap().unwrap();
-            assert_eq!(session.id, first_id);
-        } else if text == "new conversation" {
-            session = Session::new(home.path(), &fixture.selection, "instructions".into());
-            assert_ne!(session.id, first_id);
-        }
-        expected_ids.push(session.id.clone());
-        let mut provider = fixture.provider.clone();
-        if text == "new conversation" {
-            // An explicitly supplied access token must pin the same header too.
-            provider.api_key = Some("explicit-access-token".into());
-        }
-        session.messages.push(Message::user(text.into()));
-        let output = Arc::new(Mutex::new(Message::assistant()));
-        stream_response(
-            &reqwest::Client::new(),
-            &provider,
-            request(&session, &fixture.selection, &provider),
-            timeouts(2000, Some(2000)),
-            &CancellationToken::new(),
-            |event| {
-                let output = output.clone();
-                async move { apply_event(&mut *output.lock().await, &event) }
-            },
-        )
-        .await
-        .unwrap();
-        let mut output = output.lock().await.clone();
-        output.finished_at = Some(now());
-        session.messages.push(output);
-        store.save(&session).await.unwrap();
-    }
-    let requests = requests.lock().await;
-    assert_eq!(requests.len(), 4);
-    for ((headers, body), expected_id) in requests.iter().zip(&expected_ids) {
-        for name in ["session_id", "session-id", "x-client-request-id"] {
-            assert_eq!(headers[name], expected_id.as_str());
-        }
-        assert_eq!(body["prompt_cache_key"], json!(expected_id));
-    }
-}
-
-/// Pinning a conversation's scope must not add a header to dialects that send
-/// none of their own.
-#[tokio::test]
-async fn responses_requests_besides_chatgpt_carry_no_session_header() {
+async fn responses_requests_carry_no_session_header() {
     let home = configured_home();
     let headers = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
     let captured = headers.clone();
@@ -564,7 +407,7 @@ async fn responses_requests_besides_chatgpt_carry_no_session_header() {
             }
         }),
     );
-    let fixture = fixture(home.path(), app, false).await;
+    let fixture = fixture(home.path(), app).await;
     assert_eq!(fixture.provider.api, "openai-responses");
     let mut session = Session::new(home.path(), &fixture.selection, "instructions".into());
     session.messages.push(Message::user("hello".into()));

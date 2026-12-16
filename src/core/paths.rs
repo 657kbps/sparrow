@@ -2,22 +2,6 @@
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 
-pub(crate) fn resolve(input: &str, cwd: &Path, home: &Path) -> PathBuf {
-    let input = input.trim_start_matches('@');
-    let file = if input == "~" {
-        home.to_owned()
-    } else if let Some(relative) = input.strip_prefix("~/") {
-        home.join(relative)
-    } else {
-        PathBuf::from(input)
-    };
-    if file.is_absolute() {
-        file
-    } else {
-        cwd.join(file)
-    }
-}
-
 /// Resolve the deepest existing ancestor, including dangling symlinks. Keep
 /// parent segments intact: OS resolution follows symlinks before processing '..'.
 /// Missing/.. targets fail closed.

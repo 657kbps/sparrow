@@ -673,15 +673,13 @@ async fn context_limited_summary_reserves_output_and_folds_every_entry_in_order(
 }
 
 #[tokio::test]
-async fn spark_maximum_summary_target_does_not_fragment_short_history() {
+async fn maximum_summary_target_does_not_fragment_short_history() {
     let (home, service, mock, server) = fixture("normal", json!({"*":"allow"})).await;
     let (mut config, models) = config::load(home.path()).await.unwrap();
     config.compaction.summary_max_tokens = 128_000;
     let mut selection = models.default_selection(&config).unwrap();
-    selection.model = models
-        .find("openai-codex", "gpt-5.3-codex-spark")
-        .unwrap()
-        .clone();
+    selection.model.context_window = 128_000;
+    selection.model.max_tokens = 128_000;
     assert_eq!(selection.model.context_window, 128_000);
     assert_eq!(selection.model.max_tokens, 128_000);
     let provider = &models.providers[&selection.provider];

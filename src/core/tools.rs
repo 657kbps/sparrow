@@ -1,31 +1,20 @@
-use super::{
-    paths::resolve,
-    process::{ChildProcesses, isolate_command},
-};
+use super::process::{ChildProcesses, isolate_command};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, VecDeque},
-    future::Future,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::{Arc, LazyLock, Mutex, Weak},
-    time::Duration,
-};
+use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
 };
 use tokio_util::sync::CancellationToken;
 
-mod discovery;
 mod feedback;
 
 /// Shared safety budget for structured and explicitly paged tool results.
 pub const OUTPUT_LIMIT: usize = 50 * 1024;
 const LINE_LIMIT: usize = 2000;
-/// File reads and shell output use a smaller budget to avoid flooding context.
+/// Shell output uses a smaller budget to avoid flooding context.
 pub const TEXT_OUTPUT_LIMIT: usize = 16 * 1024;
 const TEXT_LINE_LIMIT: usize = 500;
 /// The native shell is advertised and accepted on Unix.
@@ -33,13 +22,9 @@ pub const SHELL_TOOL: &str = "bash";
 #[derive(Clone, Default)]
 pub struct ToolOutput {
     pub structured: Option<Value>,
-    /// Actual read ranges or replacement ranges in the original file (1-based).
-    pub line_ranges: Vec<(usize, usize)>,
     pub text: String,
     pub images: Vec<Value>,
     pub is_error: bool,
-    /// Presentation-only data; never included in model-facing tool results.
-    pub file_preview: Option<crate::protocol::FilePreview>,
 }
 impl ToolOutput {
     /// Keep small results typed, but never persist or replay an unbounded JSON
@@ -69,36 +54,9 @@ impl ToolOutput {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadArgs {
-    path: String,
-    offset: Option<usize>,
-    limit: Option<usize>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WriteArgs {
-    path: String,
-    content: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EditArgs {
-    path: String,
-    edits: Vec<Replacement>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Replacement {
-    old_text: String,
-    new_text: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct BashArgs {
     command: String,
     timeout: Option<f64>,
-    #[serde(default)]
-    background: bool,
 }
 impl BashArgs {
     fn timeout_duration(&self) -> Duration {
@@ -128,27 +86,10 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
     DEFINITIONS.clone()
 }
 pub fn declarations() -> Value {
-    let shell_description = "Run shell commands in the session workspace. By default, reads are unrestricted and writes are confined to the workspace, a private temporary directory, and configured sandbox writable roots. For necessary outside writes, request one-call escalation with sandbox_permissions and justification; never blindly replay a command after partial failure. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command. Use wait_background, view_background, and stop_background to manage background jobs. Background jobs survive foreground turn completion/cancellation, but not session replacement or exit.";
+    let shell_description = "Run shell commands in the session workspace. By default, reads are unrestricted and writes are confined to the workspace, a private temporary directory, and configured sandbox writable roots. For necessary outside writes, request one-call escalation with sandbox_permissions and justification; never blindly replay a command after partial failure. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command.";
     let mut declarations = json!([
-        {"type":"function","function":{"name":"read","description":"Read text (first 500 lines/16 KiB), an image, or a sorted, nonrecursive directory page (up to 500 entries/16 KiB; at most 10,000 entries scanned). Use directory reads to discover paths rather than guessing. Child symlinks are listed, not followed. Prefer focused ranges for large files.","parameters":{"type":"object","properties":{
-            "path":{"type":"string","description":"Path of the file to read."},
-            "offset":{"type":"integer","minimum":1,"description":"First text line or directory entry to read (1-based)."},
-            "limit":{"type":"integer","minimum":1,"description":"Maximum number of text lines or directory entries to read (up to 500)."}
-        },"required":["path"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"write","description":"Create or atomically replace a UTF-8 file. Creates parent directories, follows symlinks, and preserves existing file permissions. Writes outside the session workspace, OS temp, or configured sandbox writable roots require user approval for this call.","parameters":{"type":"object","properties":{
-            "path":{"type":"string","description":"Path of the file to create or replace."},
-            "content":{"type":"string","description":"Complete file contents to write."}
-        },"required":["path","content"],"additionalProperties":false}}},
-        {"type":"function","function":{"name":"edit","description":"Apply unique, exact, non-overlapping replacements to the original file (LF/CRLF matching supported). Unmatched bytes are preserved; changes are committed atomically. Writes outside the session workspace, OS temp, or configured sandbox writable roots require user approval for this call.","parameters":{"type":"object","properties":{
-            "path":{"type":"string","description":"Path of the file to edit."},
-            "edits":{"type":"array","description":"Non-overlapping text replacements to apply to the original file.","items":{"type":"object","properties":{
-                "oldText":{"type":"string","description":"Text to match exactly once in the original file."},
-                "newText":{"type":"string","description":"Replacement text; an empty string deletes the matched text."}
-            },"required":["oldText","newText"],"additionalProperties":false}}
-        },"required":["path","edits"],"additionalProperties":false}}},
         {"type":"function","function":{"name":SHELL_TOOL,"description":shell_description,"parameters":{"type":"object","properties":{
             "command":{"type":"string","description":"Shell command or script to execute."},
-            "background":{"type":"boolean","default":false,"description":"Run in the background and return a job ID immediately."},
             "timeout":{"type":"number","exclusiveMinimum":0,"default":60,"description":"Maximum execution time in seconds."}
         },"required":["command"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"mcp","description":"Discover and call configured MCP tools; an empty request returns connection status. Choose at most one action: connect, search, describe, or tool. Search (top 32 matches) and describe load selected schemas as directly callable model tools; server listing browses tools without loading them. Do not automatically retry failed calls.","parameters":{"type":"object","properties":{
@@ -164,39 +105,15 @@ pub fn declarations() -> Value {
     ]);
     for declaration in declarations.as_array_mut().unwrap() {
         let function = &mut declaration["function"];
-        if matches!(function["name"].as_str(), Some("write" | "edit" | "bash")) {
+        if matches!(function["name"].as_str(), Some(SHELL_TOOL)) {
             function["parameters"]["properties"]["sandbox_permissions"] = json!({"type":"string", "enum":["danger-full-access"], "description":"Request user approval to run this exact operation once without the write sandbox. Supply justification too. Never automatically repeat a failed command: inspect partial side effects first."});
             function["parameters"]["properties"]["justification"] = json!({"type":"string", "minLength":1, "maxLength":4000, "description":"Why this operation needs writes outside the workspace/private shell temp/configured writable roots. Required with sandbox_permissions."});
         }
     }
     declarations
-        .as_array_mut()
-        .unwrap()
-        .extend(super::service::background::declarations());
-    declarations
 }
 pub fn validate(name: &str, args: &Value) -> Result<()> {
     match name {
-        "read" => {
-            let a: ReadArgs = serde_json::from_value(args.clone())?;
-            ensure!(
-                !a.path.is_empty() && a.offset != Some(0) && a.limit != Some(0),
-                "Invalid read parameters"
-            );
-        }
-        "write" => {
-            let a: WriteArgs = serde_json::from_value(args.clone())?;
-            ensure!(!a.path.is_empty(), "Path is empty");
-        }
-        "edit" => {
-            let a: EditArgs = serde_json::from_value(args.clone())?;
-            ensure!(
-                !a.path.is_empty()
-                    && !a.edits.is_empty()
-                    && a.edits.iter().all(|e| !e.old_text.is_empty()),
-                "Invalid edit parameters"
-            );
-        }
         name if name == SHELL_TOOL => {
             let a: BashArgs = serde_json::from_value(args.clone())?;
             ensure!(
@@ -206,501 +123,28 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
                 "Invalid {name} parameters"
             );
         }
-        name if super::service::background::is_tool(name) => {
-            super::service::background::validate(name, args)?;
-        }
         "mcp" => super::mcp::validate_args(args)?,
         name if super::web::is_tool(name) => super::web::validate(name, args)?,
         _ => bail!("Unknown tool: {name}"),
     }
     Ok(())
 }
+
 pub async fn execute(
     name: &str,
     args: Value,
     cwd: &Path,
-    home: &Path,
     cancel: &CancellationToken,
-    accepts_images: bool,
-) -> Result<ToolOutput> {
-    validate(name, &args)?;
-    if matches!(name, "read" | "write" | "edit") {
-        let path = resolve(args["path"].as_str().context("Missing path")?, cwd, home);
-        with_file_mutation(
-            &path,
-            cancel,
-            execute_unlocked(name, args, cwd, home, cancel, accepts_images),
-        )
-        .await
-    } else {
-        execute_unlocked(name, args, cwd, home, cancel, accepts_images).await
-    }
-}
-/// Execute a write/edit against the canonical target verified by the service
-/// under this call's file lock. Other tools and unscoped callers keep their
-/// normal path resolution.
-pub(super) async fn execute_verified(
-    name: &str,
-    args: Value,
-    cwd: &Path,
-    home: &Path,
-    cancel: &CancellationToken,
-    accepts_images: bool,
-    target: Option<PathBuf>,
-) -> Result<ToolOutput> {
-    if let Some(target) = target {
-        match name {
-            "write" => return write_target(serde_json::from_value(args)?, target, cancel).await,
-            "edit" => return edit_target(serde_json::from_value(args)?, target, cancel).await,
-            _ => {}
-        }
-    }
-    execute_unlocked(name, args, cwd, home, cancel, accepts_images).await
-}
-// The service also uses this entry point after taking a file lock and checking
-// the resolved target under that lock. Do not acquire the same lock a second time.
-pub(super) async fn execute_unlocked(
-    name: &str,
-    args: Value,
-    cwd: &Path,
-    home: &Path,
-    cancel: &CancellationToken,
-    accepts_images: bool,
 ) -> Result<ToolOutput> {
     validate(name, &args)?;
     match name {
-        "read" => tokio::select! {
-            _ = cancel.cancelled() => bail!("Read cancelled"),
-            result = read(serde_json::from_value(args)?, cwd, home, accepts_images, cancel) => result,
-        },
-        "write" => write(serde_json::from_value(args)?, cwd, home, cancel).await,
-        "edit" => edit(serde_json::from_value(args)?, cwd, home, cancel).await,
         name if name == SHELL_TOOL => {
             let args: BashArgs = serde_json::from_value(args)?;
-            ensure!(
-                !args.background,
-                "Background shell requires the agent service"
-            );
             bash(args, cwd, cancel).await
         }
         _ => bail!("Unknown tool"),
     }
 }
-async fn read(
-    args: ReadArgs,
-    cwd: &Path,
-    home: &Path,
-    accepts_images: bool,
-    cancel: &CancellationToken,
-) -> Result<ToolOutput> {
-    let path = resolve(&args.path, cwd, home);
-    let metadata = tokio::fs::metadata(&path).await?;
-    if metadata.is_dir() {
-        return discovery::read_directory(
-            &path,
-            args.offset.unwrap_or(1),
-            args.limit.unwrap_or(TEXT_LINE_LIMIT).min(TEXT_LINE_LIMIT),
-            cancel,
-        )
-        .await;
-    }
-    ensure!(
-        metadata.is_file(),
-        "Read only supports regular files or directories"
-    );
-    let mut file = tokio::fs::File::open(&path)
-        .await
-        .with_context(|| format!("Cannot read {}", path.display()))?;
-    let mut header = [0; 32];
-    let count = file.read(&mut header).await?;
-    if let Some(kind) = infer::get(&header[..count]).filter(|kind| {
-        ["image/png", "image/jpeg", "image/gif", "image/webp"].contains(&kind.mime_type())
-    }) {
-        ensure!(accepts_images, "The selected model does not support images");
-        ensure!(
-            file.metadata().await?.len() <= 10 * 1024 * 1024,
-            "Image exceeds 10 MiB; resize it first"
-        );
-        let mut bytes = header[..count].to_vec();
-        file.take(10 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .await?;
-        ensure!(
-            bytes.len() <= 10 * 1024 * 1024,
-            "Image exceeds 10 MiB; resize it first"
-        );
-        use base64::Engine;
-        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-        return Ok(ToolOutput {
-            line_ranges: vec![],
-            text: format!("Image: {}", path.display()),
-            images: vec![
-                json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{data}",kind.mime_type())}}),
-            ],
-            ..ToolOutput::default()
-        });
-    }
-    drop(file);
-    let mut reader = BufReader::new(tokio::fs::File::open(&path).await?);
-    let offset = args.offset.unwrap_or(1);
-    let limit = args.limit.unwrap_or(TEXT_LINE_LIMIT).min(TEXT_LINE_LIMIT);
-    let mut line_number = 1;
-    let mut lines = 0;
-    let mut output = String::new();
-    let mut buffer = Vec::with_capacity(4096);
-    let mut truncation_reason = None;
-    loop {
-        if lines >= limit {
-            // Completing an explicitly requested page is not truncation. Only
-            // the default/clamped safety cap needs a notice when data remains.
-            // Do not read or validate a line outside the requested range.
-            if args
-                .limit
-                .is_none_or(|requested| requested > TEXT_LINE_LIMIT)
-                && !reader.fill_buf().await?.is_empty()
-            {
-                truncation_reason = Some("500-line safety limit");
-            }
-            break;
-        }
-        // Limit a single line too: read_until alone can allocate gigabytes for a binary/one-line file.
-        buffer.clear();
-        let read = (&mut reader)
-            .take((TEXT_OUTPUT_LIMIT + 1) as u64)
-            .read_until(b'\n', &mut buffer)
-            .await?;
-        if read == 0 {
-            break;
-        }
-        ensure!(!buffer.contains(&0), "Cannot read binary file as text");
-        if line_number >= offset {
-            // Lossy decoding can expand invalid UTF-8; bound the text the model
-            // actually receives, not just the raw bytes read from disk.
-            let text = String::from_utf8_lossy(&buffer);
-            if text.len() > TEXT_OUTPUT_LIMIT && output.is_empty() {
-                return Ok(ToolOutput::text(format!(
-                    "Line {line_number} exceeds 16 KiB. Use {SHELL_TOOL} to inspect this long line in smaller chunks."
-                )));
-            }
-            if output.len() + text.len() > TEXT_OUTPUT_LIMIT {
-                truncation_reason = Some("16 KiB byte limit");
-                break;
-            }
-            output.push_str(&text);
-            lines += 1;
-        } else if buffer.len() > TEXT_OUTPUT_LIMIT && !buffer.ends_with(b"\n") {
-            // Skip long lines in bounded chunks.
-            loop {
-                buffer.clear();
-                if (&mut reader)
-                    .take((TEXT_OUTPUT_LIMIT + 1) as u64)
-                    .read_until(b'\n', &mut buffer)
-                    .await?
-                    == 0
-                    || buffer.ends_with(b"\n")
-                {
-                    break;
-                }
-            }
-        }
-        line_number += 1;
-    }
-    let file_preview = (lines > 0).then(|| crate::protocol::FilePreview::Content {
-        text: output.clone(),
-        start_line: offset,
-    });
-    if let Some(reason) = truncation_reason {
-        output.push_str(&format!(
-            "\n[Output truncated. Reached the {reason}. Continue with offset={}.]",
-            offset + lines
-        ));
-    }
-    if output.is_empty() {
-        output = "[Empty file or offset beyond end of file]".into();
-    }
-    Ok(ToolOutput {
-        text: output,
-        line_ranges: if lines > 0 {
-            vec![(offset, offset + lines - 1)]
-        } else {
-            vec![]
-        },
-        file_preview,
-        ..ToolOutput::default()
-    })
-}
-/// Serialize built-in accesses to one canonical path, including reads, so readers
-/// cannot observe an in-flight write. Missing ancestors and dangling symlinks use
-/// the same resolution as prepared file targets. Hard links and external writers are not
-/// covered; batch call order is enforced separately by the service coordinator.
-static FILE_MUTATIONS: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-pub(super) async fn lock_file(
-    path: &Path,
-    cancel: &CancellationToken,
-) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-    ensure!(!cancel.is_cancelled(), "File access cancelled");
-    let key = super::paths::canonical(path)?;
-    let lock = {
-        // No user operation runs under this registry mutex. Recover its mapping
-        // after poisoning without discarding locks still held by other callers.
-        let mut queues = FILE_MUTATIONS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        queues.retain(|_, queue| queue.strong_count() > 0);
-        // Scan this small live registry so equivalent spellings share a queue.
-        match queues
-            .iter()
-            .find(|(path, _)| super::file_identity::same_queue(path, &key))
-            .and_then(|(_, queue)| Weak::upgrade(queue))
-        {
-            Some(lock) => lock,
-            None => {
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                queues.insert(key.clone(), Arc::downgrade(&lock));
-                lock
-            }
-        }
-    };
-    let guard = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => bail!("File access cancelled"),
-        guard = lock.lock_owned() => guard,
-    };
-    ensure!(
-        super::file_identity::same_destination(&super::paths::canonical(path)?, &key),
-        "File target changed while waiting for its lock"
-    );
-    Ok(guard)
-}
-pub async fn with_file_mutation<T>(
-    path: &Path,
-    cancel: &CancellationToken,
-    operation: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    let _guard = lock_file(path, cancel).await?;
-    ensure!(!cancel.is_cancelled(), "File access cancelled");
-    // Once the operation starts, it owns its cancellation boundaries. In-flight
-    // filesystem writes must be awaited even after cancellation.
-    operation.await
-}
-async fn write(
-    args: WriteArgs,
-    cwd: &Path,
-    home: &Path,
-    cancel: &CancellationToken,
-) -> Result<ToolOutput> {
-    let path = resolve(&args.path, cwd, home);
-    write_target(args, path, cancel).await
-}
-/// Write to the exact canonical target that preparation verified under the
-/// file lock. Re-resolving the model-provided path here would follow a symlink
-/// retargeted between the check and the open.
-async fn write_target(
-    args: WriteArgs,
-    path: PathBuf,
-    cancel: &CancellationToken,
-) -> Result<ToolOutput> {
-    let bytes = args.content.len();
-    let content = args.content;
-    replace_file(path, content.clone(), cancel.clone()).await?;
-    Ok(ToolOutput {
-        text: format!("Wrote {} bytes to {}", bytes, args.path),
-        file_preview: Some(crate::protocol::FilePreview::Content {
-            text: content,
-            start_line: 1,
-        }),
-        ..ToolOutput::default()
-    })
-}
-async fn edit(
-    args: EditArgs,
-    cwd: &Path,
-    home: &Path,
-    cancel: &CancellationToken,
-) -> Result<ToolOutput> {
-    let path = resolve(&args.path, cwd, home);
-    edit_target(args, path, cancel).await
-}
-/// Read and replace the verified canonical target, not a freshly resolved path.
-async fn edit_target(
-    args: EditArgs,
-    path: PathBuf,
-    cancel: &CancellationToken,
-) -> Result<ToolOutput> {
-    ensure!(!cancel.is_cancelled(), "Edit cancelled");
-    ensure!(
-        tokio::fs::metadata(&path).await?.len() <= 16 * 1024 * 1024,
-        "File exceeds 16 MiB edit limit"
-    );
-    let original = tokio::fs::read_to_string(&path).await?;
-    ensure!(!cancel.is_cancelled(), "Edit cancelled");
-    // Match either LF or CRLF spellings, but keep original byte offsets for the
-    // actual replacement. Unmatched text (including BOMs) is never normalized.
-    let normalized = original.replace("\r\n", "\n");
-    let mut replacements = Vec::with_capacity(args.edits.len());
-    for replacement in &args.edits {
-        let old = replacement.old_text.replace("\r\n", "\n");
-        let start = normalized
-            .find(&old)
-            .context("Could not find exact oldText")?;
-        // Search from the next character, not the end of the first match:
-        // overlapping occurrences (such as 'aa' in 'aaa') are ambiguous too.
-        let next = start + old.chars().next().context("oldText is empty")?.len_utf8();
-        ensure!(
-            !normalized[next..].contains(&old),
-            "oldText matches more than once; provide more context"
-        );
-        let end = original_offset(&original, start + old.len());
-        let start = original_offset(&original, start);
-        let new = replacement_text(&original, start, end, &replacement.new_text);
-        replacements.push((start, end, new));
-    }
-    replacements.sort_by_key(|(start, _, _)| *start);
-    ensure!(
-        replacements.windows(2).all(|p| p[0].1 <= p[1].0),
-        "Replacements overlap"
-    );
-    // Ranges refer to the original file, just like the exact replacements.
-    // A trailing newline belongs to the preceding line, not the next one.
-    let line_ranges = replacements
-        .iter()
-        .map(|(start, end, _)| {
-            let first = original[..*start].bytes().filter(|b| *b == b'\n').count() + 1;
-            let matched = &original[*start..*end];
-            let last = first
-                + matched
-                    .strip_suffix('\n')
-                    .unwrap_or(matched)
-                    .bytes()
-                    .filter(|b| *b == b'\n')
-                    .count();
-            (first, last)
-        })
-        .collect();
-    let mut output = String::with_capacity(original.len());
-    let mut cursor = 0;
-    for (start, end, new) in &replacements {
-        output.push_str(&original[cursor..*start]);
-        output.push_str(new);
-        cursor = *end;
-    }
-    output.push_str(&original[cursor..]);
-    replace_file(path, output.clone(), cancel.clone()).await?;
-    let clean_path = args
-        .path
-        .strip_prefix("./")
-        .unwrap_or(&args.path)
-        .trim_start_matches('/');
-    let diff_text = if original == output {
-        String::new()
-    } else {
-        similar::TextDiff::from_lines(&original, &output)
-            .unified_diff()
-            .header(&format!("a/{clean_path}"), &format!("b/{clean_path}"))
-            .to_string()
-    };
-    Ok(ToolOutput {
-        text: format!(
-            "Successfully replaced {} block(s) in {}",
-            replacements.len(),
-            args.path
-        ),
-        line_ranges,
-        file_preview: Some(crate::protocol::FilePreview::Diff { text: diff_text }),
-        ..ToolOutput::default()
-    })
-}
-/// Translate an LF-normalized byte boundary back to the original text. A
-/// boundary at a normalized newline points to the start of the original CRLF.
-fn original_offset(original: &str, normalized: usize) -> usize {
-    let mut offset = normalized;
-    for (position, _) in original.match_indices("\r\n") {
-        if position >= offset {
-            break;
-        }
-        offset += 1;
-    }
-    offset
-}
-
-fn replacement_text(original: &str, start: usize, end: usize, text: &str) -> String {
-    // Follow the matched block's first newline, then the surrounding line, not
-    // an unrelated CRLF elsewhere in a mixed-ending file.
-    let crlf = |text: &str| text.find('\n').map(|at| text[..at].ends_with('\r'));
-    let use_crlf = crlf(&original[start..end])
-        .or_else(|| crlf(&original[end..]))
-        .or_else(|| {
-            original[..start]
-                .rfind('\n')
-                .map(|at| original[..at].ends_with('\r'))
-        })
-        .unwrap_or(false);
-    let text = text.replace("\r\n", "\n");
-    if use_crlf {
-        text.replace('\n', "\r\n")
-    } else {
-        text
-    }
-}
-
-async fn replace_file(path: PathBuf, content: String, cancel: CancellationToken) -> Result<()> {
-    tokio::task::spawn_blocking(move || {
-        use std::io::Write;
-        commit_file(&path, &cancel, |file| {
-            file.write_all(content.as_bytes())?;
-            Ok(())
-        })
-    })
-    .await
-    .context("File writer failed")?
-}
-
-/// Stage a complete file beside its resolved target, then replace it atomically.
-/// Symlinks keep pointing at the target; hard-link aliases keep the old inode.
-/// The caller holds the canonical-path lock until this blocking worker finishes.
-fn commit_file(
-    path: &Path,
-    cancel: &CancellationToken,
-    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
-) -> Result<()> {
-    ensure!(!cancel.is_cancelled(), "File write cancelled");
-    let target = super::paths::canonical(path)?;
-    let parent = target.parent().context("Missing file parent")?;
-    std::fs::create_dir_all(parent)?;
-    let permissions = match std::fs::metadata(&target) {
-        Ok(metadata) => {
-            ensure!(metadata.is_file(), "Write only supports regular files");
-            ensure!(!metadata.permissions().readonly(), "File is read-only");
-            // Renaming only requires directory permission. Check file write
-            // permission too, without truncating or modifying the old inode.
-            std::fs::OpenOptions::new().write(true).open(&target)?;
-            Some(metadata.permissions())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".sparrow-write-");
-    #[cfg(unix)]
-    if permissions.is_none() {
-        use std::os::unix::fs::PermissionsExt;
-        // Match ordinary file creation (0666 & !umask), not tempfile's 0600.
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    let mut stage = builder.tempfile_in(parent)?;
-    write(stage.as_file_mut())?;
-    if let Some(permissions) = permissions {
-        stage.as_file().set_permissions(permissions)?;
-    }
-    stage.as_file().sync_all()?;
-    ensure!(!cancel.is_cancelled(), "File write cancelled before commit");
-    stage.persist(&target).map_err(|error| error.error)?;
-    #[cfg(unix)]
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
-}
-
 struct OutputBuffer {
     tail: VecDeque<u8>,
     bytes: usize,
@@ -879,11 +323,6 @@ pub fn truncate(mut text: String) -> String {
     text
 }
 #[cfg(test)]
-mod file_tests;
-#[cfg(test)]
-mod preview_tests;
-
-#[cfg(test)]
 mod regression_tests;
 
 #[cfg(all(test, unix))]
@@ -892,45 +331,6 @@ mod tty_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[tokio::test]
-    async fn read_discovers_paths_without_shell_or_opening_child_contents() {
-        let root = tempfile::tempdir().unwrap();
-        tokio::fs::write(root.path().join("b.rs"), "PRIVATE_BODY")
-            .await
-            .unwrap();
-        tokio::fs::create_dir(root.path().join("a")).await.unwrap();
-        let result = execute(
-            "read",
-            json!({"path":".","limit":1}),
-            root.path(),
-            root.path(),
-            &CancellationToken::new(),
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(!result.is_error);
-        assert!(result.line_ranges.is_empty());
-        assert!(result.file_preview.is_none());
-        let page: Value = serde_json::from_str(&result.text).unwrap();
-        assert_eq!(page["entries"][0]["name"], "a");
-        assert_eq!(page["entries"][0]["type"], "dir");
-        assert_eq!(page["nextOffset"], 2);
-        let result = execute(
-            "read",
-            json!({"path":".","offset":2}),
-            root.path(),
-            root.path(),
-            &CancellationToken::new(),
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(!result.text.contains("PRIVATE_BODY"));
-        assert!(result.text.contains("b.rs"));
-    }
 
     #[tokio::test]
     async fn empty_nonzero_shell_result_preserves_exit_code_and_recovery_context() {
@@ -938,7 +338,6 @@ mod tests {
         let result = bash(
             BashArgs {
                 command: "exit 1".into(),
-                background: false,
                 timeout: Some(2.0),
             },
             root.path(),
@@ -959,564 +358,22 @@ mod tests {
     fn cached_catalogs_are_deeply_isolated_between_sessions() {
         let original = definitions();
         let mut session = definitions();
-        let read = session.iter_mut().find(|tool| tool.name == "read").unwrap();
-        read.description = "session-only description".into();
-        read.parameters["properties"]["path"]["description"] = json!("changed");
+        let shell = session
+            .iter_mut()
+            .find(|tool| tool.name == SHELL_TOOL)
+            .unwrap();
+        shell.description = "session-only description".into();
+        shell.parameters["properties"]["command"]["description"] = json!("changed");
         assert_ne!(session, original);
         assert_eq!(definitions(), original);
     }
 
-    #[tokio::test]
-    async fn file_mutations_serialize_one_path() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("counter");
-        tokio::fs::write(&path, "0").await.unwrap();
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let mut tasks = vec![];
-        for _ in 0..16 {
-            let path = path.clone();
-            let active = active.clone();
-            let peak = peak.clone();
-            tasks.push(tokio::spawn(async move {
-                let target = path.clone();
-                with_file_mutation(&path, &CancellationToken::new(), async move {
-                    peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                    let counter: u64 = tokio::fs::read_to_string(&target)
-                        .await
-                        .unwrap()
-                        .trim()
-                        .parse()
-                        .unwrap();
-                    tokio::task::yield_now().await;
-                    tokio::fs::write(&target, (counter + 1).to_string())
-                        .await
-                        .unwrap();
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    Ok(())
-                })
-                .await
-                .unwrap();
-            }));
-        }
-        for task in tasks {
-            task.await.unwrap();
-        }
-        assert_eq!(peak.load(Ordering::SeqCst), 1);
-        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "16");
-    }
-
-    #[tokio::test]
-    async fn file_mutations_do_not_serialize_other_paths() {
-        let root = tempfile::tempdir().unwrap();
-        let ping = Arc::new(tokio::sync::Notify::new());
-        let pong = Arc::new(tokio::sync::Notify::new());
-        let first = tokio::spawn({
-            let (ping, pong) = (ping.clone(), pong.clone());
-            let path = root.path().join("left");
-            async move {
-                with_file_mutation(&path, &CancellationToken::new(), async move {
-                    ping.notify_one();
-                    pong.notified().await;
-                    Ok(())
-                })
-                .await
-            }
-        });
-        let second = tokio::spawn({
-            let (ping, pong) = (ping.clone(), pong.clone());
-            let path = root.path().join("right");
-            async move {
-                with_file_mutation(&path, &CancellationToken::new(), async move {
-                    pong.notify_one();
-                    ping.notified().await;
-                    Ok(())
-                })
-                .await
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            first.await.unwrap().unwrap();
-            second.await.unwrap().unwrap();
-        })
-        .await
-        .expect("mutations of different files must not wait for each other");
-    }
-    #[tokio::test]
-    async fn write_waits_for_the_path_queue() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("queued.txt");
-        tokio::fs::write(&path, "start").await.unwrap();
-        let held = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let holder = tokio::spawn({
-            let (held, release) = (held.clone(), release.clone());
-            let path = path.clone();
-            async move {
-                with_file_mutation(&path, &CancellationToken::new(), async move {
-                    held.notify_one();
-                    release.notified().await;
-                    Ok(())
-                })
-                .await
-                .unwrap();
-            }
-        });
-        held.notified().await;
-        let blocked = tokio::time::timeout(
-            Duration::from_millis(200),
-            execute(
-                "write",
-                json!({"path":"queued.txt","content":"written"}),
-                root.path(),
-                root.path(),
-                &CancellationToken::new(),
-                false,
-            ),
-        )
-        .await;
-        assert!(blocked.is_err(), "write must wait for the path queue");
-        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "start");
-        release.notify_one();
-        holder.await.unwrap();
-        execute(
-            "write",
-            json!({"path":"queued.txt","content":"written"}),
-            root.path(),
-            root.path(),
-            &CancellationToken::new(),
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "written");
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn new_file_aliases_share_the_same_lock_before_and_after_creation() {
-        let root = tempfile::tempdir().unwrap();
-        tokio::fs::create_dir(root.path().join("real"))
-            .await
-            .unwrap();
-        std::os::unix::fs::symlink("real", root.path().join("alias")).unwrap();
-        std::os::unix::fs::symlink("real/nested/file", root.path().join("dangling")).unwrap();
-        let path = root.path().join("real/nested/file");
-        let cancel = CancellationToken::new();
-        let guard = lock_file(&path, &cancel).await.unwrap();
-        for exists in [false, true] {
-            if exists {
-                tokio::fs::create_dir_all(path.parent().unwrap())
-                    .await
-                    .unwrap();
-                tokio::fs::write(&path, "created").await.unwrap();
-            }
-            for alias in ["alias/nested/file", "dangling", "real/./nested/file"] {
-                let alias = root.path().join(alias);
-                let mut waiting = Box::pin(lock_file(&alias, &cancel));
-                assert!(futures_util::poll!(waiting.as_mut()).is_pending());
-            }
-        }
-        drop(guard);
-        lock_file(&root.path().join("dangling"), &cancel)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn poisoned_registry_recovers_without_discarding_a_held_file_lock() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("file");
-        let cancel = CancellationToken::new();
-        let guard = lock_file(&path, &cancel).await.unwrap();
-        assert!(
-            std::panic::catch_unwind(|| {
-                let _queues = FILE_MUTATIONS
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                panic!("simulate registry poisoning");
-            })
-            .is_err()
-        );
-        let mut waiting = Box::pin(lock_file(&path, &cancel));
-        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
-        drop(guard);
-        waiting.await.unwrap();
-        FILE_MUTATIONS.clear_poison();
-    }
-
-    #[tokio::test]
-    async fn queued_file_tools_cancel_without_waiting_for_the_holder() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("queued");
-        tokio::fs::write(&path, "original").await.unwrap();
-        let holder_cancel = CancellationToken::new();
-        let guard = lock_file(&path, &holder_cancel).await.unwrap();
-        for (name, args) in [
-            ("read", json!({"path":"queued"})),
-            ("write", json!({"path":"queued","content":"changed"})),
-            (
-                "edit",
-                json!({"path":"queued","edits":[{"oldText":"original","newText":"changed"}]}),
-            ),
-        ] {
-            let cancel = CancellationToken::new();
-            let mut waiting = Box::pin(execute(
-                name,
-                args,
-                root.path(),
-                root.path(),
-                &cancel,
-                false,
-            ));
-            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
-            cancel.cancel();
-            let error = tokio::time::timeout(Duration::from_secs(1), waiting)
-                .await
-                .unwrap()
-                .err()
-                .unwrap();
-            assert!(error.to_string().contains("cancelled"));
-            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "original");
-        }
-        drop(guard);
-    }
-
-    #[tokio::test]
-    async fn already_cancelled_file_tools_do_not_access_or_mutate_the_file() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("file");
-        tokio::fs::write(&path, "original").await.unwrap();
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        for (name, args) in [
-            ("read", json!({"path":"file"})),
-            ("write", json!({"path":"file","content":"changed"})),
-            (
-                "edit",
-                json!({"path":"file","edits":[{"oldText":"original","newText":"changed"}]}),
-            ),
-        ] {
-            assert!(
-                execute(name, args, root.path(), root.path(), &cancel, false)
-                    .await
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("cancelled")
-            );
-            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "original");
-        }
-    }
-
-    #[tokio::test]
-    async fn started_file_operation_finishes_even_after_cancellation() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("file");
-        let cancel = CancellationToken::new();
-        let finish = tokio::sync::Notify::new();
-        let mut operation = Box::pin(with_file_mutation(&path, &cancel, async {
-            finish.notified().await;
-            tokio::fs::write(&path, "complete").await?;
-            Ok(())
-        }));
-        assert!(futures_util::poll!(operation.as_mut()).is_pending());
-        cancel.cancel();
-        assert!(futures_util::poll!(operation.as_mut()).is_pending());
-        finish.notify_one();
-        operation.await.unwrap();
-        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "complete");
-    }
-
-    #[tokio::test]
-    async fn read_waits_for_a_file_mutation_to_finish() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("file");
-        tokio::fs::write(&path, "before").await.unwrap();
-        let cancel = CancellationToken::new();
-        let guard = lock_file(&path, &cancel).await.unwrap();
-        let mut reader = Box::pin(execute(
-            "read",
-            json!({"path":"file"}),
-            root.path(),
-            root.path(),
-            &cancel,
-            false,
-        ));
-        assert!(futures_util::poll!(reader.as_mut()).is_pending());
-        tokio::fs::write(&path, "after").await.unwrap();
-        drop(guard);
-        assert_eq!(reader.await.unwrap().text, "after");
-    }
-
-    #[tokio::test]
-    async fn read_line_ranges_report_only_returned_lines() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("file");
-        tokio::fs::write(&path, "one\ntwo\nthree").await.unwrap();
-        for (args, expected) in [
-            (json!({"path":"file"}), vec![(1, 3)]),
-            (json!({"path":"file", "offset":2, "limit":1}), vec![(2, 2)]),
-            (
-                json!({"path":"file", "offset":2, "limit":100}),
-                vec![(2, 3)],
-            ),
-            (json!({"path":"file", "offset":4}), vec![]),
-        ] {
-            let output = execute(
-                "read",
-                args,
-                root.path(),
-                root.path(),
-                &CancellationToken::new(),
-                false,
-            )
-            .await
-            .unwrap();
-            assert_eq!(output.line_ranges, expected);
-        }
-        for (text, expected) in [
-            (String::new(), vec![]),
-            (
-                "x\n".repeat(TEXT_LINE_LIMIT + 1),
-                vec![(1, TEXT_LINE_LIMIT)],
-            ),
-            (
-                format!("short\n{}", "x".repeat(TEXT_OUTPUT_LIMIT)),
-                vec![(1, 1)],
-            ),
-            ("x".repeat(TEXT_OUTPUT_LIMIT + 1), vec![]),
-        ] {
-            tokio::fs::write(&path, text).await.unwrap();
-            let output = execute(
-                "read",
-                json!({"path":"file"}),
-                root.path(),
-                root.path(),
-                &CancellationToken::new(),
-                false,
-            )
-            .await
-            .unwrap();
-            assert_eq!(output.line_ranges, expected);
-        }
-    }
-
-    #[tokio::test]
-    async fn edit_line_ranges_use_original_lines_with_unicode_bom_and_crlf() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("file");
-        tokio::fs::write(&path, "\u{feff}首行\r\nsecond\r\n\r\nfourth\r\ntail")
-            .await
-            .unwrap();
-        let output = execute(
-            "edit",
-            json!({"path":"file","edits":[
-                {"oldText":"tail","newText":""},
-                {"oldText":"首行","newText":"new\nextra\nlines"},
-                {"oldText":"second\r\n\r\nfourth\r\n","newText":"replacement\n"}
-            ]}),
-            root.path(),
-            root.path(),
-            &CancellationToken::new(),
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(output.line_ranges, vec![(1, 1), (2, 4), (5, 5)]);
-        assert_eq!(
-            tokio::fs::read_to_string(&path).await.unwrap(),
-            "\u{feff}new\r\nextra\r\nlines\r\nreplacement\r\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn edit_line_ranges_count_blank_lines_before_a_trailing_newline() {
-        let root = tempfile::tempdir().unwrap();
-        tokio::fs::write(root.path().join("file"), "one\n\nthree\n")
-            .await
-            .unwrap();
-        let output = execute(
-            "edit",
-            json!({"path":"file","edits":[{"oldText":"one\n\n","newText":""}]}),
-            root.path(),
-            root.path(),
-            &CancellationToken::new(),
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(output.line_ranges, vec![(1, 2)]);
-    }
-
-    #[tokio::test]
-    async fn edit_is_transactional_and_uses_original_offsets() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("file");
-        tokio::fs::write(&path, "one\r\ntwo\r\n").await.unwrap();
-        let args = json!({"path":"file","edits":[{"oldText":"one","newText":"longer"},{"oldText":"two","newText":"last"}]});
-        execute(
-            "edit",
-            args,
-            root.path(),
-            root.path(),
-            &CancellationToken::new(),
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            tokio::fs::read_to_string(&path).await.unwrap(),
-            "longer\r\nlast\r\n"
-        );
-        let args = json!({"path":"file","edits":[{"oldText":"longer","newText":"changed"},{"oldText":"missing","newText":"bad"}]});
-        assert!(
-            execute(
-                "edit",
-                args,
-                root.path(),
-                root.path(),
-                &CancellationToken::new(),
-                false
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(
-            tokio::fs::read_to_string(&path).await.unwrap(),
-            "longer\r\nlast\r\n"
-        );
-    }
-    #[tokio::test]
-    async fn edit_rejects_overlapping_matches_without_changing_the_file() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("file");
-        for (content, old) in [
-            ("aaa", "aa"),
-            ("abababa", "ababa"),
-            ("中中中", "中中"),
-            ("🦀🦀🦀", "🦀🦀"),
-            ("aa middle aa", "aa"),
-        ] {
-            let original = format!("\u{feff}valid\r\n{content}\r\n");
-            tokio::fs::write(&path, original.as_bytes()).await.unwrap();
-            let result = execute(
-                "edit",
-                json!({"path":"file","edits":[{"oldText":"valid","newText":"changed"},{"oldText":old,"newText":"b"}]}),
-                root.path(),
-                root.path(),
-                &CancellationToken::new(),
-                false,
-            )
-            .await;
-            assert!(result.is_err(), "{content}: {old}");
-            assert_eq!(tokio::fs::read(&path).await.unwrap(), original.as_bytes());
-        }
-        tokio::fs::write(&path, "中🦀结尾").await.unwrap();
-        execute(
-            "edit",
-            json!({"path":"file","edits":[{"oldText":"中🦀","newText":"首部"}]}),
-            root.path(),
-            root.path(),
-            &CancellationToken::new(),
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "首部结尾");
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn file_tools_follow_symlinks_before_parent_segments() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        tokio::fs::create_dir(outside.path().join("child"))
-            .await
-            .unwrap();
-        tokio::fs::write(outside.path().join("file"), "outside")
-            .await
-            .unwrap();
-        tokio::fs::write(root.path().join("file"), "inside")
-            .await
-            .unwrap();
-        std::os::unix::fs::symlink(outside.path().join("child"), root.path().join("link")).unwrap();
-        let cancel = CancellationToken::new();
-        let output = execute(
-            "read",
-            json!({"path":"link/../file"}),
-            root.path(),
-            root.path(),
-            &cancel,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(output.text, "outside");
-        execute(
-            "edit",
-            json!({"path":"link/../file","edits":[{"oldText":"outside","newText":"edited"}]}),
-            root.path(),
-            root.path(),
-            &cancel,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            tokio::fs::read_to_string(outside.path().join("file"))
-                .await
-                .unwrap(),
-            "edited"
-        );
-        execute(
-            "write",
-            json!({"path":"link/../new","content":"created"}),
-            root.path(),
-            root.path(),
-            &cancel,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            tokio::fs::read_to_string(outside.path().join("new"))
-                .await
-                .unwrap(),
-            "created"
-        );
-        assert!(!root.path().join("new").exists());
-        assert_eq!(
-            tokio::fs::read_to_string(root.path().join("file"))
-                .await
-                .unwrap(),
-            "inside"
-        );
-    }
-    #[tokio::test]
-    async fn read_bounds_single_long_lines() {
-        let root = tempfile::tempdir().unwrap();
-        tokio::fs::write(root.path().join("file"), vec![b'x'; 100000])
-            .await
-            .unwrap();
-        let result = execute(
-            "read",
-            json!({"path":"file"}),
-            root.path(),
-            root.path(),
-            &CancellationToken::new(),
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(result.text.len() < TEXT_OUTPUT_LIMIT + 200);
-        assert!(result.text.contains("exceeds 16 KiB"));
-    }
     #[tokio::test]
     async fn truncated_shell_output_keeps_private_full_log_path() {
         let root = tempfile::tempdir().unwrap();
         let result = bash(
             BashArgs {
                 command: "printf '%*s' 100000 ''".into(),
-                background: false,
                 timeout: Some(2.0),
             },
             root.path(),
@@ -1567,15 +424,10 @@ mod tests {
         let definitions = definitions();
         assert!(definitions.iter().any(|tool| tool.name == SHELL_TOOL));
         assert!(!definitions.iter().any(|tool| tool.name == other));
-        validate(
-            SHELL_TOOL,
-            &json!({"command":"echo hello","background":true}),
-        )
-        .unwrap();
+        validate(SHELL_TOOL, &json!({"command":"echo hello"})).unwrap();
         assert!(validate(other, &json!({"command":"echo hello"})).is_err());
         for args in [
             json!({"command":""}),
-            json!({"command":"echo hello","background":"yes"}),
             json!({"command":"echo hello","unexpected":true}),
         ] {
             assert!(validate(SHELL_TOOL, &args).is_err());
@@ -1598,7 +450,6 @@ mod tests {
         let result = bash(
             BashArgs {
                 command: "printf hello; exit 2".into(),
-                background: false,
                 timeout: Some(2.0),
             },
             root.path(),
@@ -1611,7 +462,6 @@ mod tests {
         let result = bash(
             BashArgs {
                 command: "sleep 30 & wait".into(),
-                background: false,
                 timeout: Some(0.05),
             },
             root.path(),

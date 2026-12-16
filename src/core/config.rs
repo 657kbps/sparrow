@@ -253,13 +253,6 @@ pub struct Provider {
     pub api: String,
     pub base_url: String,
     pub api_key: Option<String>,
-    /// Explicit Rig OAuth cache path; token authentication uses apiKey instead.
-    #[serde(
-        default,
-        rename = "oauthCachePath",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub auth_path: Option<PathBuf>,
     pub models: Vec<Model>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -383,7 +376,7 @@ impl Models {
                     .or_else(|| {
                         self.providers
                             .iter()
-                            .filter(|(_, p)| super::auth::available(p))
+                            .filter(|(_, p)| available(p))
                             .find_map(|(name, p)| p.models.first().map(|m| (name.as_str(), m)))
                     })
                     .or_else(|| {
@@ -655,6 +648,10 @@ pub fn home() -> Result<PathBuf> {
     crate::paths::home()
 }
 
+pub(crate) fn available(provider: &Provider) -> bool {
+    credential(provider.api_key.as_deref()).is_ok()
+}
+
 pub async fn load(home: &Path) -> Result<(Config, Models)> {
     load_documents(home, false).await
 }
@@ -694,7 +691,7 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
             models_path.display()
         );
     }
-    let models = catalog_models(home, &overrides)?;
+    let models = catalog_models(&overrides)?;
     let config_path = directory.join("config.json");
     let mut config: Config = config_document(&config_path, &Config::default(), false).await?;
     ensure!(
@@ -733,8 +730,7 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
         search.validate()?;
     }
     config.sandbox.validate()?;
-    // A completed manual setup chooses the user's first model, even when its
-    // provider overlays a built-in catalog. Do not pick an inherited model or
+    // A completed manual setup chooses the user's first model. Do not
     // overwrite a user's existing global selection.
     if !tokio::fs::try_exists(&config_path).await?
         && let Some(name) = overrides
@@ -785,20 +781,16 @@ async fn load_documents(home: &Path, reload: bool) -> Result<(Config, Models)> {
     }
     Ok((config, models))
 }
-pub(crate) fn catalog_models(home: &Path, overrides: &Value) -> Result<Models> {
-    let mut models = super::model_catalog::compose(overrides)?;
+pub(crate) fn catalog_models(overrides: &Value) -> Result<Models> {
+    ensure!(
+        overrides.get("providers").is_some_and(Value::is_object),
+        "models.json must contain a providers object"
+    );
+    let mut models: Models = serde_json::from_value(overrides.clone())
+        .map_err(|_| anyhow::anyhow!("Invalid model configuration fields"))?;
+    models.overrides = overrides.clone();
     for provider in models.providers.values_mut() {
-        if provider.api == "openai-codex-responses" && provider.auth_path.is_none() {
-            provider.auth_path = Some(super::auth::path(home));
-        }
         super::provider_registry::validate(provider.rig_provider.as_deref(), &provider.api)?;
-        ensure!(
-            provider
-                .auth_path
-                .as_ref()
-                .is_none_or(|path| path.is_absolute()),
-            "oauthCachePath must be absolute"
-        );
         ensure!(
             super::model::supported_api(&provider.api),
             "Unsupported provider API"
@@ -948,7 +940,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_manual_setup_never_falls_back_to_builtin_codex() {
+    async fn pending_manual_setup_requires_completed_models_and_keeps_files() {
         let home = super::super::test_support::configured_home();
         let path = home.path().join(".config/sparrow/models.json");
         let original: Value =
@@ -977,30 +969,6 @@ mod tests {
         let (config, _) = load(home.path()).await.unwrap();
         assert!(config.default_model.starts_with("z-custom/"));
         assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
-    }
-
-    #[tokio::test]
-    async fn completed_manual_codex_overlay_selects_user_model_not_inherited_catalog() {
-        let home = tempfile::tempdir().unwrap();
-        let directory = home.path().join(".config/sparrow");
-        tokio::fs::create_dir_all(&directory).await.unwrap();
-        let mut provider = super::super::model_catalog::builtin();
-        provider.models.truncate(1);
-        provider.models[0].id = "my-custom-model".into();
-        let name = super::super::auth::PROVIDER;
-        let document = json!({"setupPendingProvider": name, "providers": {name: provider}});
-        tokio::fs::write(
-            directory.join("models.json"),
-            serde_json::to_vec(&document).unwrap(),
-        )
-        .await
-        .unwrap();
-        let (config, _) = load(home.path()).await.unwrap();
-        assert!(
-            config
-                .default_model
-                .starts_with(&format!("{name}/my-custom-model/"))
-        );
     }
 
     #[tokio::test]
@@ -1138,6 +1106,7 @@ mod tests {
         for (kind, api) in [
             ("unknown", "openai-completions"),
             ("chatgpt", "openai-completions"),
+            ("chatgpt", "openai-responses"),
             ("deepseek", "openai-responses"),
             ("openai", "openai-codex-responses"),
             ("anthropic", "openai-completions"),
@@ -1152,7 +1121,6 @@ mod tests {
 
     #[test]
     fn accepts_registered_sdk_openai_dialect() {
-        let home = tempfile::tempdir().unwrap();
         let overrides = json!({
             "providers": {
                 "groq-provider": {
@@ -1170,7 +1138,7 @@ mod tests {
                 }
             }
         });
-        let models = catalog_models(home.path(), &overrides).unwrap();
+        let models = catalog_models(&overrides).unwrap();
         assert!(models.providers.contains_key("groq-provider"));
     }
 
@@ -1192,7 +1160,7 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["deepseek", "openai-codex"]
+            ["deepseek"]
         );
         assert_eq!(
             models.providers["deepseek"].base_url,
@@ -1445,7 +1413,6 @@ mod tests {
 
     #[test]
     fn auxiliary_effort_suffix_resolves_values_not_labels() {
-        let home = tempfile::tempdir().unwrap();
         for (reasoning, mapping, cases) in [
             (
                 true,
@@ -1502,7 +1469,7 @@ mod tests {
             let model = &mut document["providers"]["openai-responses"]["models"][0];
             model["reasoning"] = json!(reasoning);
             model["thinkingLevelMap"] = mapping.clone();
-            let models = catalog_models(home.path(), &document).unwrap();
+            let models = catalog_models(&document).unwrap();
             {
                 let field = "auxiliaryModel";
                 for (requested, expected_label) in &cases {

@@ -795,7 +795,7 @@ async fn discovery_saved_base_url_matches_completion_requests() {
 }
 
 #[tokio::test]
-async fn discover_quirks_azure_and_chatgpt() {
+async fn discover_quirks_azure() {
     let auth_received = Arc::new(Mutex::new(None));
     let path_received = Arc::new(Mutex::new(None));
     let auth_clone = auth_received.clone();
@@ -863,17 +863,6 @@ async fn discover_quirks_azure_and_chatgpt() {
     prov_trailing.rig_provider = Some("azure".into());
     let models_trailing = discover(&prov_trailing).await.unwrap();
     assert_eq!(models_trailing.len(), 1);
-
-    let mut chatgpt_prov = provider(
-        "chatgpt",
-        "https://chatgpt.com/backend-api/codex",
-        "openai-completions",
-        "",
-    )
-    .unwrap();
-    chatgpt_prov.rig_provider = Some("chatgpt".into());
-    let err = discover(&chatgpt_prov).await.unwrap_err();
-    assert!(err.to_string().contains("ChatGPT subscription"));
 
     server.abort();
     let _ = server.await;

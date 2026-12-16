@@ -1,5 +1,6 @@
 //! A file-effect sandbox, not a confidentiality or network boundary.
-//! File tools use canonical containment; shell children use an OS write fence.
+//! Shell children run under an OS write fence; canonical containment backs the
+//! fence's root checks.
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     future::Future,
@@ -27,8 +28,6 @@ struct SandboxState {
     git_roots: Vec<PathBuf>,
     git_protected: Vec<PathBuf>,
     configured_roots: Vec<PathBuf>,
-    session_roots: Vec<PathBuf>,
-    session_files: Vec<PathBuf>,
 }
 
 impl Sandbox {
@@ -52,8 +51,6 @@ impl Sandbox {
                 git_roots,
                 git_protected,
                 configured_roots: Self::resolve_writable_roots(writable_roots)?,
-                session_roots: Vec::new(),
-                session_files: Vec::new(),
             }),
             full_access: AtomicBool::new(false),
         }))
@@ -112,7 +109,7 @@ impl Sandbox {
             .configured_roots = roots;
     }
     /// Switch the sandbox workspace (e.g. after `/worktree`) and recompute
-    /// derived Git metadata roots while keeping session grants and configuration.
+    /// derived Git metadata roots while keeping configured writable roots.
     pub(crate) fn set_workspace(&self, workspace: &Path) -> Result<()> {
         let workspace =
             super::paths::canonical(workspace).context("Cannot resolve sandbox workspace")?;
@@ -121,37 +118,6 @@ impl Sandbox {
         state.workspace = workspace;
         state.git_roots = git_roots;
         state.git_protected = git_protected;
-        Ok(())
-    }
-    /// Grant session-scoped write access to an approved target path or its
-    /// enclosing directory without disabling the sandbox globally.
-    pub(crate) fn allow_session_target(&self, target: &Path, home: &Path) -> Result<()> {
-        let target = super::paths::canonical(target)?;
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if is_protected_git_path(&target, &state.git_protected) {
-            if !state.session_files.contains(&target) {
-                state.session_files.push(target);
-            }
-            return Ok(());
-        }
-        if target.is_dir() {
-            if !state.session_roots.contains(&target) {
-                state.session_roots.push(target);
-            }
-            return Ok(());
-        }
-        let home_canonical = super::paths::canonical(home).ok();
-        if let Some(parent) = target.parent()
-            && parent.parent().is_some()
-            && home_canonical.as_deref() != Some(parent)
-        {
-            let parent = super::paths::canonical(parent)?;
-            if !state.session_roots.contains(&parent) {
-                state.session_roots.push(parent);
-            }
-        } else if !state.session_files.contains(&target) {
-            state.session_files.push(target);
-        }
         Ok(())
     }
     /// The session-private temporary directory, exported to confined shells as
@@ -165,43 +131,6 @@ impl Sandbox {
     pub(crate) fn set_full_access(&self, enabled: bool) {
         self.full_access.store(enabled, Ordering::Release);
     }
-    pub(crate) fn allows_write(&self, target: &Path) -> Result<bool> {
-        let target = super::paths::canonical(target)?;
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        if state
-            .session_files
-            .iter()
-            .any(|allowed| contains(&target, allowed))
-        {
-            return Ok(true);
-        }
-        if is_protected_git_path(&target, &state.git_protected) {
-            return Ok(false);
-        }
-        for root in [&state.workspace, &std::env::temp_dir()] {
-            let root =
-                std::fs::canonicalize(root).context("Cannot resolve sandbox writable root")?;
-            if contains(&target, &root) {
-                return Ok(true);
-            }
-        }
-        #[cfg(unix)]
-        if contains(&target, Path::new("/tmp")) {
-            return Ok(true);
-        }
-        for root in state
-            .git_roots
-            .iter()
-            .chain(state.configured_roots.iter())
-            .chain(state.session_roots.iter())
-        {
-            let root = super::paths::canonical(root).unwrap_or_else(|_| root.clone());
-            if contains(&target, &root) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
     fn configure(&self, command: &mut Command) -> Result<()> {
         // The shell gets a private temporary directory, never the entire OS temp.
         command
@@ -211,12 +140,7 @@ impl Sandbox {
         let (workspace, writable_roots, denied_paths) = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             let mut roots = Vec::new();
-            for root in state
-                .git_roots
-                .iter()
-                .chain(state.configured_roots.iter())
-                .chain(state.session_roots.iter())
-            {
+            for root in state.git_roots.iter().chain(state.configured_roots.iter()) {
                 let resolved = super::paths::canonical(root).unwrap_or_else(|_| root.clone());
                 if let Ok(metadata) = std::fs::metadata(&resolved) {
                     ensure!(
@@ -229,24 +153,7 @@ impl Sandbox {
                     roots.push(resolved);
                 }
             }
-            for file in &state.session_files {
-                let resolved = super::paths::canonical(file).unwrap_or_else(|_| file.clone());
-                if !roots.contains(&resolved) {
-                    roots.push(resolved);
-                }
-            }
-            let denied: Vec<PathBuf> = state
-                .git_protected
-                .iter()
-                .filter(|path| {
-                    !state
-                        .session_files
-                        .iter()
-                        .any(|allowed| contains(path, allowed))
-                })
-                .cloned()
-                .collect();
-            (state.workspace.clone(), roots, denied)
+            (state.workspace.clone(), roots, state.git_protected.clone())
         };
         #[cfg(not(target_os = "macos"))]
         let _ = &denied_paths;
@@ -373,38 +280,6 @@ fn discover_git(workspace: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (git_roots, git_protected)
 }
 
-fn is_protected_git_path(target: &Path, git_protected: &[PathBuf]) -> bool {
-    if git_protected
-        .iter()
-        .any(|protected| contains(target, protected))
-    {
-        return true;
-    }
-    let components: Vec<_> = target
-        .components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(name) => name.to_str(),
-            _ => None,
-        })
-        .collect();
-    for (index, name) in components.iter().enumerate() {
-        if *name != ".git" {
-            continue;
-        }
-        let tail = &components[index + 1..];
-        if tail.is_empty()
-            || matches!(
-                tail.first().copied(),
-                Some("hooks" | "config" | "config.worktree")
-            )
-            || matches!(tail, ["worktrees", _, "config.worktree", ..])
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Canonicalize resolves short names/junctions before this comparison. Never
 /// case-fold a permission boundary: some filesystems support case-sensitive
 /// directories even when the host platform usually does not.
@@ -416,7 +291,7 @@ pub(crate) fn contains(path: &Path, root: &Path) -> bool {
 }
 
 tokio::task_local! { static SHELL_ACCESS: (Arc<Sandbox>, bool); }
-/// Carries confinement into the foreground or a detached background task without
+/// Carries confinement into a foreground shell future without
 /// process-global environment variables or a session mutex in polled tool futures.
 pub(crate) async fn scope<T>(
     sandbox: Arc<Sandbox>,
@@ -448,7 +323,7 @@ pub(crate) fn configure_shell(command: &mut Command, cwd: &Path) -> Result<(Arc<
 /// Elevation is available only on effectful built-ins and is stripped before
 /// their strict argument deserialization. Read and opaque MCP schemas never gain it.
 pub(crate) fn take_escalation(tool: &str, args: &mut serde_json::Value) -> Result<Option<String>> {
-    if !matches!(tool, "write" | "edit" | "bash") {
+    if tool != "bash" {
         return Ok(None);
     }
     let object = args
@@ -487,26 +362,28 @@ mod tests {
             serde_json::json!({"justification":"need it"}),
             serde_json::json!({"sandbox_permissions":"danger-full-access","justification":" "}),
         ] {
-            assert!(take_escalation("write", &mut value.clone()).is_err());
+            assert!(take_escalation("bash", &mut value.clone()).is_err());
         }
-        let mut value = serde_json::json!({"path":"a", "sandbox_permissions":"danger-full-access", "justification":"install dependency"});
+        let mut value = serde_json::json!({"command":"true", "sandbox_permissions":"danger-full-access", "justification":"install dependency"});
         assert_eq!(
-            take_escalation("write", &mut value).unwrap().as_deref(),
+            take_escalation("bash", &mut value).unwrap().as_deref(),
             Some("install dependency")
         );
-        assert_eq!(value, serde_json::json!({"path":"a"}));
+        assert_eq!(value, serde_json::json!({"command":"true"}));
+        let mut other = serde_json::json!({
+            "sandbox_permissions": "danger-full-access",
+            "justification": "not a shell",
+        });
+        assert_eq!(take_escalation("mcp", &mut other).unwrap(), None);
+        assert!(other.get("sandbox_permissions").is_some());
     }
     #[test]
-    fn configured_writable_roots_are_canonical_deduplicated_and_writable() {
+    fn configured_writable_roots_are_canonical_and_deduplicated() {
         let target = std::env::current_dir().unwrap().join("target");
         std::fs::create_dir_all(&target).unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let extra = tempfile::Builder::new()
             .prefix("sparrow-sandbox-extra-")
-            .tempdir_in(&target)
-            .unwrap();
-        let outside = tempfile::Builder::new()
-            .prefix("sparrow-sandbox-outside-")
             .tempdir_in(&target)
             .unwrap();
         let sandbox = Sandbox::with_writable_roots(
@@ -515,16 +392,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sandbox.state.read().unwrap().configured_roots.len(), 1);
-        assert!(
-            sandbox
-                .allows_write(&extra.path().join("new/file"))
-                .unwrap()
-        );
-        assert!(
-            !sandbox
-                .allows_write(&outside.path().join("new/file"))
-                .unwrap()
-        );
     }
 
     #[test]
@@ -533,7 +400,7 @@ mod tests {
         let missing = workspace.path().join("missing/cache");
         let sandbox =
             Sandbox::with_writable_roots(workspace.path(), std::slice::from_ref(&missing)).unwrap();
-        assert!(sandbox.allows_write(&missing.join("entry")).unwrap());
+        assert_eq!(sandbox.state.read().unwrap().configured_roots.len(), 1);
 
         let file = workspace.path().join("file");
         std::fs::write(&file, "not a directory").unwrap();
@@ -550,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn worktree_discovers_git_metadata_and_protects_hooks_and_config() {
+    fn worktree_discovers_shared_git_metadata_and_protects_hooks_and_config() {
         let target = std::env::current_dir().unwrap().join("target");
         std::fs::create_dir_all(&target).unwrap();
         let root = tempfile::Builder::new()
@@ -584,58 +451,47 @@ mod tests {
             );
         }
         let sandbox = Sandbox::new(&wt).unwrap();
-        // Worktree working copy and shared Git metadata are writable, while
-        // the main checkout's working tree and Git hooks/config are not.
-        assert!(sandbox.allows_write(&wt.join("src/lib.rs")).unwrap());
+        let state = sandbox.state.read().unwrap();
+        // The worktree's own tree and the shared Git metadata are writable fence
+        // roots, while the main checkout's working tree is not.
+        assert!(contains(&wt.join("src/lib.rs"), &state.workspace));
         assert!(
-            sandbox
-                .allows_write(&repo.join(".git/worktrees/worktree/index.lock"))
-                .unwrap()
+            state
+                .git_roots
+                .iter()
+                .any(|root| contains(&repo.join(".git/refs"), root))
         );
-        assert!(
-            sandbox
-                .allows_write(&repo.join(".git/refs/heads/feature.lock"))
-                .unwrap()
-        );
-        assert!(!sandbox.allows_write(&repo.join("src/lib.rs")).unwrap());
-        assert!(!sandbox.allows_write(&wt.join(".git")).unwrap());
-        assert!(
-            !sandbox
-                .allows_write(&repo.join(".git/hooks/pre-commit"))
-                .unwrap()
-        );
-        assert!(!sandbox.allows_write(&repo.join(".git/config")).unwrap());
-        assert!(
-            !sandbox
-                .allows_write(&repo.join(".git/worktrees/worktree/config.worktree"))
-                .unwrap()
-        );
+        assert!(!contains(&repo.join("src/lib.rs"), &state.workspace));
+        // Native deny rules keep hooks and config read-only.
+        for path in [
+            repo.join(".git/hooks/pre-commit"),
+            repo.join(".git/config"),
+            repo.join(".git/worktrees/worktree/config.worktree"),
+        ] {
+            assert!(
+                state
+                    .git_protected
+                    .iter()
+                    .any(|protected| contains(&path, protected)),
+                "{}",
+                path.display()
+            );
+        }
     }
 
     #[test]
     fn canonical_containment_follows_links_and_missing_parents() {
         let root = tempfile::tempdir().unwrap();
-        let sandbox = Sandbox::new(root.path()).unwrap();
-        assert!(
-            sandbox
-                .allows_write(&root.path().join("missing/new"))
-                .unwrap()
-        );
+        assert!(contains(&root.path().join("missing/new"), root.path()));
         assert!(!contains(&root.path().with_extension("other"), root.path()));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/etc", root.path().join("escape")).unwrap();
-            assert!(
-                !sandbox
-                    .allows_write(&root.path().join("escape/new"))
-                    .unwrap()
-            );
             std::os::unix::fs::symlink("/etc/missing", root.path().join("dangling")).unwrap();
-            assert!(
-                !sandbox
-                    .allows_write(&root.path().join("dangling/new"))
-                    .unwrap()
-            );
+            for alias in ["escape/new", "dangling/new"] {
+                let target = super::super::paths::canonical(&root.path().join(alias)).unwrap();
+                assert!(!contains(&target, root.path()), "{alias}");
+            }
         }
     }
 }

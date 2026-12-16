@@ -118,11 +118,6 @@ impl Drop for JobCompletionGuard {
                 .unwrap_or_else(|e| e.into_inner())
                 .cancel();
             let error = "Generation task terminated unexpectedly; partial results retained";
-            // Stop owned work before publishing a terminal status.
-            let cleanup = service.stop_background().await;
-            // File commits outlive a dropped tool future. Wait for their leases
-            // before advertising failure.
-            drop(service.shared.file_operations.write().await);
             service.clear_generation_permission().await;
             let mut data = service.shared.data.lock().await;
             let snapshot = if let Some(active) = data.as_mut() {
@@ -136,7 +131,7 @@ impl Drop for JobCompletionGuard {
             drop(data);
             if let Some((store, session)) = snapshot {
                 let saved = store.save(&session).await;
-                for failure in [cleanup, saved].into_iter().filter_map(Result::err) {
+                if let Err(failure) = saved {
                     log(
                         Level::Warn,
                         "Generation recovery cleanup failed",
@@ -174,7 +169,7 @@ impl Service {
         self.cancel().await
     }
 
-    /// Explicit aborts cancel generation while preserving background shell jobs.
+    /// Explicit aborts cancel generation.
     pub(crate) async fn abort_prompt(&self) -> Result<()> {
         self.cancel().await
     }
@@ -307,7 +302,6 @@ impl Service {
                     );
                     let result = std::panic::AssertUnwindSafe(async {
                         if let Some(input) = worktree_input {
-                            service.stop_background().await?;
                             service.create_worktree(&input, &cancel).await?;
                         }
                         service.run_job(selection, manual_compaction, &cancel).await
@@ -567,7 +561,6 @@ impl Service {
             // cancelled first and its repairs are discarded with the rest.
             self.cancel().await?;
         }
-        self.stop_background().await?;
         let mut data = self.shared.data.lock().await;
         let active = data.as_mut().context("Agent unavailable")?;
         let cut = active

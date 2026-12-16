@@ -10,10 +10,6 @@ pub const SHELL_TOOL: &str = "bash";
 
 pub const SHELL_WRITE_EFFECT: &str = "printf x >> effects.txt";
 
-pub const SHELL_BG_READY: &str = "sleep 30 & printf ready > shell-ready; wait";
-
-pub const SHELL_PARENT_READY: &str = "sleep 30 & printf ready > parent-ready; wait";
-
 pub fn isolate_tokio_cmd(cmd: &mut Command, home: &Path) {
     cmd.env("HOME", home)
         .env("SPARROW_LOG_DIR", home.join("logs"));

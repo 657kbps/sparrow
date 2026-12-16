@@ -24,7 +24,6 @@ pub(super) enum Action {
     Tasks,
     Resume,
     Help,
-    Login,
 }
 
 pub(super) struct SlashCommand {
@@ -44,12 +43,6 @@ struct Entry {
 }
 
 pub(super) const COMMANDS: &[SlashCommand] = &[
-    SlashCommand {
-        name: "/login",
-        description: "Sign in to OpenAI Codex",
-        shortcut: None,
-        action: Action::Login,
-    },
     SlashCommand {
         name: "/worktree",
         description: "Create a worktree for a task",
@@ -106,7 +99,7 @@ pub(super) const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/tasks",
-        description: "Inspect background shell commands",
+        description: "Show queued messages",
         shortcut: None,
         action: Action::Tasks,
     },

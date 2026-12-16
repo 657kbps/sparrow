@@ -327,114 +327,48 @@ fn partial_streams_and_non_native_messages_keep_their_exact_view() {
 }
 
 #[test]
-fn file_tool_ranges_round_trip_without_changing_result_text() {
+fn retired_file_tool_metadata_is_not_written_and_old_snapshots_stay_readable() {
     let mut session = fixture();
     session.messages.push(Message {
         calls: vec![ToolCall {
-            id: "edit_1".into(),
-            name: "edit".into(),
-            arguments: json!({"path":"file", "edits":[{"oldText":"old", "newText":"new"}]})
-                .to_string(),
+            id: "file_1".into(),
+            name: "bash".into(),
+            arguments: json!({"command":"file"}).to_string(),
         }],
         ..Message::assistant()
     });
     session.messages.push(Message {
         role: "tool".into(),
-        tool_call_id: "edit_1".into(),
-        tool_name: "edit".into(),
-        text: "Successfully replaced 1 block(s) in file".into(),
-        tool_line_ranges: vec![(10, 20)],
+        tool_call_id: "file_1".into(),
+        tool_name: "bash".into(),
+        text: "model-facing result".into(),
         finished_at: Some(3),
         ..Message::default()
     });
     let (json, restored) = round_trip(&session);
-    assert!(json.contains("\"line_ranges\":[[10,20]]"));
-    assert_eq!(restored.items(), session.items());
-    assert_eq!(restored.items()[0].command.as_deref(), Some("file:L10-20"));
-    assert_eq!(
-        restored.messages[1].result_text(),
-        "Successfully replaced 1 block(s) in file"
-    );
+    assert!(!json.contains("line_ranges"));
+    assert!(!json.contains("file_preview"));
+    assert_eq!(restored.items()[0].command.as_deref(), Some("file"));
+    assert_eq!(restored.messages[1].result_text(), "model-facing result");
 
-    // Old snapshots have no range metadata and remain readable.
-    let old = json.replace(",\"line_ranges\":[[10,20]]", "");
-    let restored = serde_json::from_str::<StoredSession>(&old)
+    // Snapshots written by older builds carrying the retired fields still decode.
+    let mut stored = serde_json::to_value(StoredSession::encode(session.clone()).unwrap()).unwrap();
+    let body = &mut stored["record"]["messages"][1]["body"];
+    assert_eq!(body["role"], "tool");
+    body["line_ranges"] = json!([[10, 20]]);
+    body["file_preview"] = json!({"literal": {"kind":"content","text":"x","startLine":1}});
+    let restored = serde_json::from_value::<StoredSession>(stored)
         .unwrap()
         .decode()
         .unwrap();
-    assert!(restored.messages[1].tool_line_ranges.is_empty());
+    assert_eq!(restored.messages[1].result_text(), "model-facing result");
     assert_eq!(restored.items()[0].command.as_deref(), Some("file"));
-}
-
-#[test]
-fn file_previews_round_trip_separately_from_model_results_and_support_old_snapshots() {
-    use crate::protocol::FilePreview;
-    for (name, args, preview) in [
-        (
-            "read",
-            json!({"path":"file","offset":10}),
-            FilePreview::Content {
-                text: "\n  read  \n".into(),
-                start_line: 10,
-            },
-        ),
-        (
-            "write",
-            json!({"path":"file","content":"\nwritten\n\n"}),
-            FilePreview::Content {
-                text: "\nwritten\n\n".into(),
-                start_line: 1,
-            },
-        ),
-        (
-            "edit",
-            json!({"path":"file","edits":[{"oldText":"old","newText":"new"}]}),
-            FilePreview::Diff {
-                text: "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n".into(),
-            },
-        ),
-    ] {
-        let mut session = fixture();
-        session.messages.push(Message {
-            calls: vec![ToolCall {
-                id: "file_call".into(),
-                name: name.into(),
-                arguments: args.to_string(),
-            }],
-            ..Message::assistant()
-        });
-        session.messages.push(Message {
-            role: "tool".into(),
-            tool_call_id: "file_call".into(),
-            tool_name: name.into(),
-            text: "model-facing result".into(),
-            tool_file_preview: Some(preview.clone()),
-            finished_at: Some(3),
-            ..Message::default()
-        });
-        let (_, restored) = round_trip(&session);
-        assert_eq!(restored.items()[0].file_preview, Some(preview));
-        assert_eq!(restored.messages[1].result_text(), "model-facing result");
-
-        // A pre-preview snapshot remains readable. Writes can use their stored input;
-        // edits must never invent a diff without the original snapshot.
-        session.messages[1].tool_file_preview = None;
-        let (json, restored) = round_trip(&session);
-        assert!(!json.contains("file_preview"));
-        if name == "write" {
-            assert_eq!(
-                restored.items()[0].file_preview,
-                Some(FilePreview::Content {
-                    text: "\nwritten\n\n".into(),
-                    start_line: 1
-                })
-            );
-        } else {
-            assert!(restored.items()[0].file_preview.is_none());
-        }
-        session.messages[1].is_error = true;
-        assert!(session.items()[0].file_preview.is_none());
-    }
+    assert_eq!(
+        serde_json::to_value(&restored.items()[0])
+            .unwrap()
+            .get("filePreview"),
+        None
+    );
 }
 
 #[test]

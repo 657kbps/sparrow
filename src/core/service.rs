@@ -1,7 +1,6 @@
 //! Transport-independent command boundary and foreground job/session lifecycle.
-//! Domain modules share the session lock so durable checkpoints, replacements,
-//! background title commits retain their ordering.
-pub(crate) mod background;
+//! Domain modules share the session lock so durable checkpoints and replacements
+//! retain their ordering.
 mod compaction;
 mod generation;
 mod job;
@@ -96,10 +95,7 @@ struct Shared {
     titles: TitleManager,
     job_cancel: std::sync::Mutex<CancellationToken>,
     client: reqwest::Client,
-    background: background::Tasks,
     permission_gate: Arc<Mutex<()>>,
-    // File tasks retain this lease and their path lock if a generation aborts.
-    file_operations: Arc<tokio::sync::RwLock<()>>,
 }
 
 #[derive(Clone)]
@@ -135,9 +131,7 @@ impl Service {
                 processes: ChildProcesses::default(),
                 titles: TitleManager::default(),
                 job_cancel: std::sync::Mutex::new(CancellationToken::new()),
-                background: background::Tasks::default(),
                 permission_gate: Arc::new(Mutex::new(())),
-                file_operations: Arc::new(tokio::sync::RwLock::new(())),
                 client: reqwest::Client::builder()
                     .no_proxy()
                     .pool_max_idle_per_host(1)
@@ -285,9 +279,6 @@ impl Service {
                 .then(|| active.session.id.clone())
         }))
     }
-    pub(crate) fn auth_home(&self) -> &Path {
-        &self.shared.home
-    }
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.shared.changes.subscribe()
     }
@@ -315,7 +306,6 @@ impl Service {
                 let active = data.as_ref().context("Initialize the agent first")?;
                 active.session.id.clone()
             };
-            let background_tasks = self.background_summaries().await?;
             let data = self.shared.data.lock().await;
             let active = data.as_ref().context("Initialize the agent first")?;
             if active.session.id != session_id {
@@ -327,7 +317,6 @@ impl Service {
             let (items_revision, items_patch_from, items) =
                 active.session.projected(&active.retry_notices, since);
             let state = AgentState {
-                background_tasks,
                 session_id: active.session.id.clone(),
                 session_title: active.session.title(),
                 cwd: active.session.cwd.clone(),
@@ -381,7 +370,7 @@ impl Service {
             log(
                 Level::Debug,
                 "State projected",
-                json!({"durationMs":started.elapsed().as_millis(),"messages":active.session.messages.len(),"items":state.items.len(),"tasks":state.background_tasks.len()}),
+                json!({"durationMs":started.elapsed().as_millis(),"messages":active.session.messages.len(),"items":state.items.len()}),
             );
             return Ok(state);
         }
@@ -435,17 +424,6 @@ impl Service {
             Operation::PromptContent(prompt) => self.start_job(Job::Prompt(prompt)).await?,
             Operation::Compact => self.start_job(Job::Compact).await?,
             Operation::Cancel => self.abort_prompt().await?,
-            Operation::CancelTask(id) => {
-                self.stop_activity(&id).await?;
-            }
-            Operation::StopBackground(id) => {
-                self.background_tool(
-                    "stop_background",
-                    json!({"id": id}),
-                    &CancellationToken::new(),
-                )
-                .await?;
-            }
             Operation::Rewind { index } => self.rewind(index).await?,
             Operation::NewSession => self.replace(None).await?,
             Operation::DeleteSession(id) => {
@@ -550,7 +528,6 @@ impl Service {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .cancel();
-        self.shared.background.cancel_all(true);
     }
 
     pub(crate) fn force_exit(&self) {
@@ -564,7 +541,6 @@ impl Service {
         let _operation = self.shared.operations.lock().await;
         let result = if self.shared.data.lock().await.is_some() {
             let result = self.cancel().await;
-            let background = self.stop_background().await;
             let manager = self
                 .shared
                 .data
@@ -575,7 +551,7 @@ impl Service {
             if let Some(manager) = manager {
                 manager.close().await;
             }
-            result.and(background)
+            result
         } else {
             Ok(())
         };

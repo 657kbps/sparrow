@@ -118,7 +118,6 @@ pub struct CompletionRequest {
     /// Resolved Sparrow catalog/config capability, not Rig's model-name guess.
     pub supports_images: bool,
     pub reasoning: Option<String>,
-    pub cache_key: Option<String>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
@@ -218,7 +217,6 @@ impl CompletionRequest {
                 .model
                 .reasoning_effort(&selection.thinking)
                 .map(String::from),
-            cache_key: None,
         }
     }
     pub fn current_tools(&self) -> Vec<Declaration> {

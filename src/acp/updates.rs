@@ -1,5 +1,5 @@
 //! Translate domain events into ACP updates without exposing ACP to the engine.
-use crate::core::{CompactionState, Event, session::Message, skills::loaded_skill};
+use crate::core::{CompactionState, Event, session::Message};
 use agent_client_protocol::v1::schema::{self as acp, ContentBlock, ContentChunk, SessionUpdate};
 use std::collections::HashMap;
 
@@ -27,22 +27,10 @@ fn chunk(id: String, text: String) -> ContentChunk {
 }
 fn kind(name: &str) -> acp::ToolKind {
     match name {
-        "read" => acp::ToolKind::Read,
-        "write" | "edit" => acp::ToolKind::Edit,
+        "web_search" | "web_fetch" => acp::ToolKind::Search,
         "bash" => acp::ToolKind::Execute,
         _ => acp::ToolKind::Other,
     }
-}
-/// A read that loads a skill's instructions is titled by the skill, matching the
-/// transcript's heading. The tool name and kind keep describing the reader, so
-/// clients still show a read.
-fn title(name: &str, input: &serde_json::Value) -> String {
-    if name == "read"
-        && let Some(skill) = input["path"].as_str().and_then(loaded_skill)
-    {
-        return format!("Skill [{skill}]");
-    }
-    name.to_owned()
 }
 impl Updates {
     pub fn new(compaction: bool) -> Self {
@@ -217,13 +205,10 @@ impl Updates {
                     let input = serde_json::from_str(&call.arguments)
                         .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()));
                     updates.push(SessionUpdate::ToolCall(
-                        acp::ToolCall::new(
-                            acp::ToolCallId::new(id.as_str()),
-                            title(&call.name, &input),
-                        )
-                        .name(call.name.clone())
-                        .kind(kind(&call.name))
-                        .raw_input(input),
+                        acp::ToolCall::new(acp::ToolCallId::new(id.as_str()), call.name.clone())
+                            .name(call.name.clone())
+                            .kind(kind(&call.name))
+                            .raw_input(input),
                     ));
                     entry.insert((acp::ToolCallStatus::Pending, String::new()));
                 }
@@ -296,26 +281,14 @@ mod tests {
         assert!(updates.message(0, &next).is_empty());
     }
     #[test]
-    fn reads_of_skill_files_are_titled_by_the_skill() {
+    fn tool_calls_map_to_search_execute_and_other_kinds() {
         let mut updates = Updates::default();
         let mut message = Message::assistant();
         message.finished_at = Some(1);
         for (id, name, arguments) in [
-            (
-                "skill",
-                "read",
-                r#"{"path":".sparrow/skills/pdf-tools/SKILL.md"}"#,
-            ),
-            (
-                "file",
-                "read",
-                r#"{"path":".sparrow/skills/pdf-tools/references/formats.md"}"#,
-            ),
-            (
-                "shell",
-                "bash",
-                r#"{"command":"cat .sparrow/skills/pdf-tools/SKILL.md"}"#,
-            ),
+            ("search", "web_search", r#"{"query":"rust"}"#),
+            ("shell", "bash", r#"{"command":"cat foo"}"#),
+            ("mcp", "mcp", r#"{"server":"docs"}"#),
         ] {
             message.calls.push(crate::core::session::ToolCall {
                 id: id.into(),
@@ -332,14 +305,13 @@ mod tests {
                 .find(|update| update["toolCallId"].as_str().unwrap().ends_with(id))
                 .unwrap()
         };
-        let skill = call("skill");
-        assert_eq!(skill["title"], "Skill [pdf-tools]");
-        // The reader is still the tool that ran, so clients keep the read kind.
-        assert_eq!(skill["name"], "read");
-        assert_eq!(skill["kind"], "read");
-        assert_eq!(call("file")["title"], "read");
-        assert_eq!(call("shell")["title"], "bash");
+        assert_eq!(call("search")["kind"], "search");
+        assert_eq!(call("search")["title"], "web_search");
         assert_eq!(call("shell")["kind"], "execute");
+        assert_eq!(call("shell")["title"], "bash");
+        // Ordinary tools keep the ACP default (other), omitted on the wire.
+        assert!(call("mcp")["kind"].is_null());
+        assert_eq!(call("mcp")["title"], "mcp");
     }
     #[test]
     fn compaction_updates_require_the_client_capability() {

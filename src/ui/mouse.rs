@@ -1,6 +1,5 @@
-use super::{App, Command, Screen};
+use super::{App, Screen};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use tokio::sync::mpsc;
 
 /// Rows one wheel report moves the message viewport.
 ///
@@ -28,12 +27,7 @@ fn select(app: &mut App, mouse: MouseEvent) {
     }
 }
 
-pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>) {
-    // Login is modal: reuse text selection without activating covered hit targets.
-    if app.login.is_some() {
-        select(app, mouse);
-        return;
-    }
+pub fn handle(app: &mut App, mouse: MouseEvent) {
     if app.worktree_creation().is_some() {
         return;
     }
@@ -46,7 +40,7 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
     let over_menu = super::render::menu_popup(app).contains(position);
     if over_menu && app.queue.expanded {
         app.selection.clear();
-        super::tasks::mouse(app, mouse, commands);
+        super::tasks::mouse(app, mouse);
         return;
     }
     // The popup is a layer above the working band: a click on the covered band row
@@ -63,7 +57,7 @@ pub fn handle(app: &mut App, mouse: MouseEvent, commands: &mpsc::Sender<Command>
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 app.selection.clear();
-                app.toggle_queue(commands);
+                app.toggle_queue();
                 return;
             }
             MouseEventKind::ScrollUp if app.queue.expanded => {

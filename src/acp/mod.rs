@@ -6,7 +6,7 @@ mod updates;
 
 use crate::core::{
     Event, JobState, Operation, PermissionDecision, PermissionPrompt, Service, Transcript,
-    TurnOutcome, auth, mcp, session::Store,
+    TurnOutcome, mcp, session::Store,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error, ErrorCode,
@@ -632,7 +632,7 @@ impl Server {
                     "sparrow/permissions".into(),
                     json!({
                         "version": 1,
-                        "modes": ["read_only", "workspace_write", "full_access"],
+                        "modes": ["workspace_write", "full_access"],
                         "gateReads": true
                     }),
                 );
@@ -640,41 +640,7 @@ impl Server {
                 Ok(AgentResponse::InitializeResponse(
                     InitializeResponse::new(ProtocolVersion::V1)
                         .agent_info(Implementation::new("sparrow", env!("CARGO_PKG_VERSION")))
-                        .agent_capabilities(capabilities.meta(meta))
-                        .auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
-                            "chatgpt",
-                            "ChatGPT device-code login",
-                        ))]),
-                ))
-            }
-            ClientRequest::AuthenticateRequest(request) => {
-                self.ready()?;
-                if request.method_id.to_string() != "chatgpt" {
-                    return Err(invalid("Unknown authentication method"));
-                }
-                let (send, mut events) = mpsc::channel(8);
-                let login = auth::login(
-                    &self.home,
-                    auth::LoginMethod::DeviceCode,
-                    send,
-                    self.closing.child_token(),
-                );
-                tokio::pin!(login);
-                loop {
-                    tokio::select! {
-                        result = &mut login => { result.map_err(domain_error)?; break; }
-                        Some(event) = events.recv() => {
-                            if let auth::LoginEvent::DeviceCode { url, code } = event {
-                                eprintln!("ChatGPT login: open {url} and enter {code}");
-                            }
-                        }
-                    }
-                }
-                for session in self.sessions.lock().await.values() {
-                    session.service.authentication_changed();
-                }
-                Ok(AgentResponse::AuthenticateResponse(
-                    AuthenticateResponse::new(),
+                        .agent_capabilities(capabilities.meta(meta)),
                 ))
             }
             ClientRequest::NewSessionRequest(request) => {
@@ -871,16 +837,10 @@ impl Server {
                 &result,
             )?)));
         }
-        let _turn = if matches!(request.action, ExtensionAction::StopBackground { .. }) {
-            None
-        } else {
-            Some(
-                session
-                    .turn
-                    .try_lock()
-                    .map_err(|_| internal("Session is busy"))?,
-            )
-        };
+        let _turn = session
+            .turn
+            .try_lock()
+            .map_err(|_| internal("Session is busy"))?;
         if session.closed.load(Ordering::Acquire) {
             return Err(invalid("Session is closed"));
         }
@@ -889,7 +849,6 @@ impl Server {
             ExtensionAction::Reload => Operation::Reload,
             ExtensionAction::Compact => Operation::Compact,
             ExtensionAction::Rewind { index } => Operation::Rewind { index },
-            ExtensionAction::StopBackground { id } => Operation::StopBackground(id),
             ExtensionAction::CycleModel => Operation::CycleModel,
             ExtensionAction::CycleThinking => Operation::CycleThinking,
             ExtensionAction::SetMcpEnabled { server, enabled } => {
@@ -940,7 +899,6 @@ enum ExtensionAction {
     Rewind { index: usize },
     CycleModel,
     CycleThinking,
-    StopBackground { id: String },
     Steer { text: String },
     SetMcpEnabled { server: String, enabled: bool },
     DiscoverMcp { server: String },

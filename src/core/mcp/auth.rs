@@ -272,8 +272,38 @@ impl Store {
     }
 
     pub(super) async fn lock(&self) -> Result<std::fs::File> {
-        crate::core::auth::lock(&self.path).await
+        lock(&self.path).await
     }
+}
+async fn lock(path: &Path) -> Result<std::fs::File> {
+    let directory = path.parent().context("Missing OAuth directory")?;
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(directory).await?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path.with_extension("lock"))?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                Err(error) => return Err(anyhow::Error::new(error)),
+            }
+        }
+    })
+    .await
+    .context("Authentication lock timed out")??;
+    Ok(file)
 }
 fn store_error(_: impl std::fmt::Display) -> AuthError {
     // Neither serde errors nor provider bodies should leak token material.

@@ -31,9 +31,6 @@ fn completed_tool_titles_share_colors_padding_and_capitalization_in_every_state(
     for (name, title, marker) in [
         ("bash", "Shell", "$"),
         ("pwsh", "Shell", "$"),
-        ("read", "Read", "%"),
-        ("write", "Write", "!"),
-        ("edit", "Edit", "&"),
         ("mcp", "MCP", "#"),
         ("web_search", "WebSearch", "+"),
         ("web_fetch", "WebFetch", "+"),
@@ -119,7 +116,7 @@ fn completed_tool_titles_share_colors_padding_and_capitalization_in_every_state(
 #[test]
 fn tool_borders_share_thinking_wrapping_and_remain_safe_when_resized() {
     let mut app = app();
-    app.state.items = vec![serde_json::from_value(json!({"kind":"toolCall", "text":"", "toolName":"read", "status":"success", "output":"X".repeat(74)})).unwrap()];
+    app.state.items = vec![serde_json::from_value(json!({"kind":"toolCall", "text":"", "toolName":"bash", "status":"success", "output":"X".repeat(74)})).unwrap()];
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|frame| render::render(frame, &mut app))
@@ -404,7 +401,7 @@ fn tool_borders_use_half_lines_only_on_the_padding_rows_never_on_results() {
 fn clicking_tool_output_collapses_it_but_selecting_text_keeps_it_expanded() {
     let mut app = app();
     app.state.items = vec![
-        serde_json::from_value(json!({"kind":"toolResult", "toolName":"read",
+        serde_json::from_value(json!({"kind":"toolResult", "toolName":"bash",
         "text":"Selectable output", "status":"error"}))
         .unwrap(),
     ];
@@ -420,7 +417,7 @@ fn clicking_tool_output_collapses_it_but_selecting_text_keeps_it_expanded() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("% Read"));
+    assert!(screen(&terminal).contains("$ Shell"));
     assert!(!screen(&terminal).contains("Selectable output"));
     click(&mut app, 4, 0);
     terminal
@@ -449,6 +446,6 @@ fn clicking_tool_output_collapses_it_but_selecting_text_keeps_it_expanded() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("- Read"));
+    assert!(screen(&terminal).contains("- Shell"));
     assert!(screen(&terminal).contains("Selectable output"));
 }

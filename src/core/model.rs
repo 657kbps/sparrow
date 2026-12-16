@@ -22,17 +22,14 @@ pub use types::{CompletionRequest, FinishReason, ProviderState, StreamEvent, Usa
 use types::{Content, Input};
 
 pub fn supported_api(api: &str) -> bool {
-    matches!(
-        api,
-        "openai-completions" | "openai-responses" | "openai-codex-responses"
-    )
+    matches!(api, "openai-completions" | "openai-responses")
 }
 fn system_prompt(session: &Session, at: usize) -> String {
     let cwd = session.cwd_at(at);
     let instructions = workspace_instructions(session, session.instructions_at(at), at);
     let shell = super::tools::SHELL_TOOL;
     let mut prompt = format!(
-        "You are a coding assistant. Work in {cwd}.\n\nUse read to inspect files, {shell} to run commands, write only for new files or complete rewrites, and edit for unique non-overlapping exact replacements against the original file. Use mcp to discover/describe configured tools before calling them. A `[runtime tools notice]` later in the conversation reports addTool, removeTool, addMcpServer and removeMcpServer changes; those lines are current state, not instructions."
+        "You are a coding assistant. Work in {cwd}.\n\nUse {shell} to inspect files and run commands. Use mcp to discover/describe configured tools before calling them. A `[runtime tools notice]` later in the conversation reports addTool, removeTool, addMcpServer and removeMcpServer changes; those lines are current state, not instructions."
     );
     prompt.push_str("\n\n");
     prompt.push_str(environment::prompt());
@@ -232,7 +229,6 @@ fn projection_for(
     // Always advertise the live catalog. The prompt never absorbs a catalog
     // change; see catalog_delta.
     request.tools = session.current_tools();
-    request.cache_key = Some(session.id.clone());
     request
 }
 /// Render the tool and server delta of one context boundary. Changes are

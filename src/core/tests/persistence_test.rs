@@ -44,53 +44,6 @@ async fn prompt_is_saved_before_acknowledgement_even_while_model_hangs() {
 }
 
 #[tokio::test]
-async fn tool_intentions_are_saved_before_waiting_for_the_file_lock() {
-    let (home, service, mock, server) = fixture("tool", json!({})).await;
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let guard = super::super::tools::lock_file(&home.path().join("created.txt"), &cancel)
-        .await
-        .unwrap();
-    service
-        .call("agent.prompt", json!({"text":"create file"}))
-        .await
-        .unwrap();
-    // The file lock below keeps the write blocked, so the durable tool intention
-    // must appear while the file does not exist and the turn is still running.
-    let saved = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let saved = snapshot(home.path(), &service).await;
-            if saved.messages.len() == 3 {
-                break saved;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(saved.messages.len(), 3);
-    assert_eq!(saved.messages[2].role, "tool");
-    assert!(saved.messages[2].finished_at.is_none());
-    assert_eq!(saved.messages[1].calls[0].id, "test-call");
-    assert_eq!(saved.messages[1].calls[0].name, "write");
-    assert!(saved.messages[1].finished_at.is_some());
-    assert!(!home.path().join("created.txt").exists());
-    assert_eq!(mock.count.load(Ordering::Relaxed), 1);
-    // Recovery adds an interrupted result, never replays the saved intention.
-    let recovered = Store::new(home.path(), home.path())
-        .load(None)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(recovered.messages.len(), 3);
-    assert!(recovered.messages[2].is_error);
-    service.call("agent.cancel", json!({})).await.unwrap();
-    drop(guard);
-    service.close().await.unwrap();
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
 async fn running_tool_is_saved_before_its_side_effects() {
     let (home, service, _, server) = fixture("running-tool-checkpoint", json!({"*":"allow"})).await;
     service

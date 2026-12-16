@@ -27,9 +27,7 @@ fn structured_output_limit_preserves_types_and_exact_byte_boundary() {
 fn oversized_structured_output_keeps_useful_text_images_and_error_status() {
     let images = vec![json!({"image_url":{"url":"data:image/png;base64,test"}})];
     let output = ToolOutput {
-        line_ranges: vec![],
         text: "useful text".into(),
-        file_preview: None,
         structured: Some(json!({"large":"中文".repeat(OUTPUT_LIMIT)})),
         images: images.clone(),
         is_error: true,
@@ -47,304 +45,12 @@ fn oversized_structured_output_keeps_useful_text_images_and_error_status() {
 #[test]
 fn tool_validation_rejects_invalid_arguments_before_execution() {
     for (name, args) in [
-        ("read", json!({"path":"file","offset":0})),
-        ("read", json!({"path":"file","limit":0})),
-        ("read", json!({"path":"file","offset":-1})),
-        ("read", json!({"path":"file","limit":1.5})),
-        ("write", json!({"path":"file"})),
-        ("write", json!({"path":"","content":"data"})),
-        ("edit", json!({"path":"file","edits":[]})),
-        (
-            "edit",
-            json!({"path":"file","edits":[{"oldText":"","newText":"data"}]}),
-        ),
         (SHELL_TOOL, json!({"command":"true","timeout":"60"})),
         (SHELL_TOOL, json!({"command":"true","unexpected":true})),
         ("unknown", json!({})),
     ] {
         assert!(validate(name, &args).is_err(), "{name}: {args}");
     }
-}
-
-#[tokio::test]
-async fn read_paginates_unicode_and_skips_long_lines_without_splitting_them() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("file");
-    tokio::fs::write(
-        &path,
-        format!("{}\n中文🦀\nlast\n", "x".repeat(OUTPUT_LIMIT * 3)),
-    )
-    .await
-    .unwrap();
-    let cancel = CancellationToken::new();
-    let result = execute(
-        "read",
-        json!({"path":"file","offset":2,"limit":1}),
-        root.path(),
-        root.path(),
-        &cancel,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.text, "中文🦀\n");
-    let result = execute(
-        "read",
-        json!({"path":"file","offset":3}),
-        root.path(),
-        root.path(),
-        &cancel,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.text, "last\n");
-    let result = execute(
-        "read",
-        json!({"path":"file","offset":4}),
-        root.path(),
-        root.path(),
-        &cancel,
-        false,
-    )
-    .await
-    .unwrap();
-    assert!(result.text.contains("offset beyond end"));
-    tokio::fs::write(&path, b"text\0binary").await.unwrap();
-    assert!(
-        execute(
-            "read",
-            json!({"path":"file"}),
-            root.path(),
-            root.path(),
-            &cancel,
-            false
-        )
-        .await
-        .is_err()
-    );
-}
-
-#[tokio::test]
-async fn read_completed_explicit_pages_do_not_report_truncation() {
-    let root = tempfile::tempdir().unwrap();
-    let content: String = (1..=502).map(|line| format!("line {line}\n")).collect();
-    tokio::fs::write(root.path().join("file"), &content)
-        .await
-        .unwrap();
-    let cancel = CancellationToken::new();
-    for (offset, limit, returned) in [(1, 1, 1), (2, 10, 10), (1, 500, 500), (501, 10, 2)] {
-        let result = execute(
-            "read",
-            json!({"path":"file","offset":offset,"limit":limit}),
-            root.path(),
-            root.path(),
-            &cancel,
-            false,
-        )
-        .await
-        .unwrap();
-        let expected: String = (offset..offset + returned)
-            .map(|line| format!("line {line}\n"))
-            .collect();
-        assert_eq!(result.text, expected, "offset={offset}, limit={limit}");
-        assert_eq!(result.line_ranges, vec![(offset, offset + returned - 1)]);
-    }
-}
-
-#[tokio::test]
-async fn read_safety_limits_at_eof_do_not_report_truncation() {
-    let root = tempfile::tempdir().unwrap();
-    let cancel = CancellationToken::new();
-    for content in [
-        "line\n".repeat(TEXT_LINE_LIMIT),
-        format!("{}last", "line\n".repeat(TEXT_LINE_LIMIT - 1)),
-        "x".repeat(TEXT_OUTPUT_LIMIT),
-    ] {
-        tokio::fs::write(root.path().join("file"), &content)
-            .await
-            .unwrap();
-        for limit in [None, Some(TEXT_LINE_LIMIT), Some(usize::MAX)] {
-            let result = execute(
-                "read",
-                json!({"path":"file","limit":limit}),
-                root.path(),
-                root.path(),
-                &cancel,
-                false,
-            )
-            .await
-            .unwrap();
-            assert_eq!(result.text, content);
-        }
-    }
-}
-
-#[tokio::test]
-async fn read_does_not_validate_binary_data_after_the_returned_line_range() {
-    let root = tempfile::tempdir().unwrap();
-    let cancel = CancellationToken::new();
-    for (count, limit) in [(1, Some(1)), (TEXT_LINE_LIMIT, None)] {
-        let page = "safe text\n".repeat(count);
-        tokio::fs::write(root.path().join("file"), format!("{page}\0binary"))
-            .await
-            .unwrap();
-        let result = execute(
-            "read",
-            json!({"path":"file","limit":limit}),
-            root.path(),
-            root.path(),
-            &cancel,
-            false,
-        )
-        .await
-        .unwrap();
-        if limit.is_some() {
-            assert_eq!(result.text, page);
-        } else {
-            assert_eq!(
-                result.text,
-                format!(
-                    "{page}\n[Output truncated. Reached the 500-line safety limit. Continue with offset=501.]"
-                )
-            );
-        }
-        assert_eq!(result.line_ranges, vec![(1, count)]);
-    }
-}
-
-#[tokio::test]
-async fn read_defaults_and_explicit_large_limits_preserve_line_pagination() {
-    assert_eq!(TEXT_LINE_LIMIT, 500);
-    let root = tempfile::tempdir().unwrap();
-    let first_page = "line\n".repeat(TEXT_LINE_LIMIT);
-    tokio::fs::write(root.path().join("file"), format!("{first_page}last\n"))
-        .await
-        .unwrap();
-    let cancel = CancellationToken::new();
-    for limit in [None, Some(usize::MAX)] {
-        let result = execute(
-            "read",
-            json!({"path":"file","limit":limit}),
-            root.path(),
-            root.path(),
-            &cancel,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.line_ranges, vec![(1, 500)]);
-        assert_eq!(
-            result.text,
-            format!(
-                "{first_page}\n[Output truncated. Reached the 500-line safety limit. Continue with offset=501.]"
-            )
-        );
-        assert_eq!(truncate(result.text.clone()), result.text);
-    }
-    let next = execute(
-        "read",
-        json!({"path":"file","offset":501}),
-        root.path(),
-        root.path(),
-        &cancel,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(next.text, "last\n");
-    assert_eq!(next.line_ranges, vec![(501, 501)]);
-}
-
-#[tokio::test]
-async fn read_small_byte_budget_preserves_unicode_and_the_exact_next_offset() {
-    assert_eq!(TEXT_OUTPUT_LIMIT, 16 * 1024);
-    let root = tempfile::tempdir().unwrap();
-    let first_line = format!("{}\n", "中".repeat((TEXT_OUTPUT_LIMIT - 1) / 3));
-    assert_eq!(first_line.len(), TEXT_OUTPUT_LIMIT);
-    tokio::fs::write(root.path().join("file"), format!("{first_line}🦀\nlast\n"))
-        .await
-        .unwrap();
-    let cancel = CancellationToken::new();
-    for limit in [None, Some(2)] {
-        let result = execute(
-            "read",
-            json!({"path":"file","limit":limit}),
-            root.path(),
-            root.path(),
-            &cancel,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.line_ranges, vec![(1, 1)]);
-        assert_eq!(
-            result.text,
-            format!(
-                "{first_line}\n[Output truncated. Reached the 16 KiB byte limit. Continue with offset=2.]"
-            )
-        );
-        assert_eq!(
-            result.file_preview,
-            Some(crate::protocol::FilePreview::Content {
-                text: first_line.clone(),
-                start_line: 1,
-            })
-        );
-        assert_eq!(truncate(result.text.clone()), result.text);
-    }
-    let next = execute(
-        "read",
-        json!({"path":"file","offset":2}),
-        root.path(),
-        root.path(),
-        &cancel,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(next.text, "🦀\nlast\n");
-    assert_eq!(next.line_ranges, vec![(2, 3)]);
-}
-
-#[tokio::test]
-async fn read_bounds_lossy_utf8_after_decoding_without_losing_the_next_line() {
-    let root = tempfile::tempdir().unwrap();
-    let mut line = vec![0xff; 3000];
-    line.push(b'\n');
-    tokio::fs::write(root.path().join("file"), line.repeat(2))
-        .await
-        .unwrap();
-    let cancel = CancellationToken::new();
-    let first = execute(
-        "read",
-        json!({"path":"file"}),
-        root.path(),
-        root.path(),
-        &cancel,
-        false,
-    )
-    .await
-    .unwrap();
-    assert!(first.text.len() < TEXT_OUTPUT_LIMIT);
-    assert_eq!(first.line_ranges, vec![(1, 1)]);
-    assert!(
-        first.text.ends_with(
-            "[Output truncated. Reached the 16 KiB byte limit. Continue with offset=2.]"
-        )
-    );
-    let next = execute(
-        "read",
-        json!({"path":"file","offset":2}),
-        root.path(),
-        root.path(),
-        &cancel,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(next.text, String::from_utf8_lossy(&line));
-    assert_eq!(next.line_ranges, vec![(2, 2)]);
 }
 
 #[tokio::test]
@@ -451,7 +157,7 @@ fn all_builtin_tool_parameters_have_concise_generic_descriptions() {
 }
 
 #[test]
-fn file_shell_and_mcp_usage_is_described_on_parameters() {
+fn shell_and_mcp_usage_is_described_on_parameters() {
     let declarations = definitions();
     let parameter_description = |tool: &str, parameter: &str| {
         declarations
@@ -462,101 +168,24 @@ fn file_shell_and_mcp_usage_is_described_on_parameters() {
             .as_str()
             .unwrap()
     };
-    assert!(parameter_description("read", "offset").contains("1-based"));
-    assert!(parameter_description("edit", "edits").contains("Non-overlapping"));
     assert!(parameter_description(SHELL_TOOL, "timeout").contains("seconds"));
     assert_eq!(
         parameter_description(SHELL_TOOL, "command"),
         "Shell command or script to execute."
     );
-    assert!(parameter_description(SHELL_TOOL, "background").contains("immediately"));
     assert!(parameter_description("mcp", "describe").contains("server:tool"));
 }
 
 #[test]
-fn read_and_shell_descriptions_advertise_small_output_and_targeted_queries() {
+fn shell_description_advertises_small_output_and_targeted_queries() {
     let definitions = definitions();
-    for name in ["read", SHELL_TOOL] {
-        let description = &definitions
-            .iter()
-            .find(|tool| tool.name == name)
-            .unwrap()
-            .description;
-        assert!(description.contains("500 lines/16 KiB"));
-        assert!(!description.contains("2000 lines/50 KiB"));
-    }
-}
-
-#[tokio::test]
-async fn edit_preserves_bom_crlf_and_rejects_ambiguous_unicode_without_mutation() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("file");
-    let original = "\u{feff}中文中文\r\nlast\r\n";
-    tokio::fs::write(&path, original).await.unwrap();
-    let cancel = CancellationToken::new();
-    let result = execute(
-        "edit",
-        json!({"path":"file","edits":[{"oldText":"中文","newText":"changed"}]}),
-        root.path(),
-        root.path(),
-        &cancel,
-        false,
-    )
-    .await;
-    assert!(result.is_err());
-    assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), original);
-    execute(
-        "edit",
-        json!({"path":"file","edits":[{"oldText":"中文中文\nlast","newText":"🦀\nnew"}]}),
-        root.path(),
-        root.path(),
-        &cancel,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        tokio::fs::read_to_string(&path).await.unwrap(),
-        "\u{feff}🦀\r\nnew\r\n"
-    );
-}
-
-#[tokio::test]
-async fn read_images_respects_model_capabilities_and_preserves_payload() {
-    use base64::Engine;
-    let root = tempfile::tempdir().unwrap();
-    // A one-pixel PNG; detection must use content, not the misleading suffix.
-    let encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX2kAAAAASUVORK5CYII=";
-    tokio::fs::write(
-        root.path().join("image.txt"),
-        base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-    let cancel = CancellationToken::new();
-    let args = json!({"path":"image.txt"});
-    let error = execute(
-        "read",
-        args.clone(),
-        root.path(),
-        root.path(),
-        &cancel,
-        false,
-    )
-    .await
-    .err()
-    .unwrap();
-    assert!(error.to_string().contains("does not support images"));
-    let result = execute("read", args, root.path(), root.path(), &cancel, true)
-        .await
-        .unwrap();
-    assert_eq!(result.images.len(), 1);
-    assert_eq!(
-        result.images[0]["image_url"]["url"],
-        format!("data:image/png;base64,{encoded}")
-    );
+    let description = &definitions
+        .iter()
+        .find(|tool| tool.name == SHELL_TOOL)
+        .unwrap()
+        .description;
+    assert!(description.contains("500 lines/16 KiB"));
+    assert!(!description.contains("2000 lines/50 KiB"));
 }
 
 #[cfg(unix)]
@@ -572,7 +201,6 @@ async fn bash_cancellation_works_with_open_and_closed_output_pipes() {
         let operation = bash(
             BashArgs {
                 command,
-                background: false,
                 timeout: Some(30.0),
             },
             root.path(),
@@ -603,7 +231,6 @@ async fn cancellation_does_not_advertise_sandbox_escalation() {
     let operation = bash(
         BashArgs {
             command: "printf ready > ready; sleep 30 & wait".into(),
-            background: false,
             timeout: Some(30.0),
         },
         root.path(),
@@ -643,7 +270,6 @@ async fn exit_deadline_kills_bash_children_without_polling_the_tool() {
     let mut operation = Box::pin(processes.clone().scope(bash(
         BashArgs {
             command: "(while [ ! -f release ]; do sleep 0.01; done; touch late) & printf ready > started; wait".into(),
-            background: false,
             timeout: Some(60.0),
         },
         root.path(),
@@ -684,7 +310,6 @@ async fn bash_cancellation_terminates_descendants_not_only_the_shell() {
     let operation = bash(
         BashArgs {
             command: "sleep 30 & printf '%s' $! > child; wait".into(),
-            background: false,
             timeout: Some(30.0),
         },
         root.path(),

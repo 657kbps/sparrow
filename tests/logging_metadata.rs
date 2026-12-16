@@ -31,7 +31,7 @@ async fn generation_outcomes_and_tools_are_correlated_without_upstream_or_user_b
                 0 => (axum::http::StatusCode::TOO_MANY_REQUESTS, PROVIDER_BODY).into_response(),
                 at => {
                     let delta = if at == 1 {
-                        json!({"tool_calls":[{"index":0,"id":"metadata-read","type":"function","function":{"name":"read","arguments":"{\"path\":\"source.txt\"}"}}]})
+                        json!({"tool_calls":[{"index":0,"id":"metadata-read","type":"function","function":{"name":"bash","arguments":"{\"command\":\"cat source.txt\"}"}}]})
                     } else { json!({"content":"complete"}) };
                     let reason = if at == 1 { "tool_calls" } else { "stop" };
                     let part = json!({"choices":[{"index":0,"delta":delta}]});

@@ -1,7 +1,7 @@
 //! Agent Skills (https://agentskills.io/specification) discovered on disk.
 //! Only names, descriptions and locations reach the
 //! system prompt, and the full instructions load on demand through
-//! `/skill:<name>` or a plain `read` of the listed `SKILL.md`.
+//! `/skill:<name>` or by reading the listed `SKILL.md` with the shell tool.
 //!
 //! Locations mirror the prompt template and instruction directories plus the
 //! cross-client `.agents/skills` convention:
@@ -33,18 +33,6 @@ pub fn user_root(home: &Path) -> PathBuf {
 
 /// File declaring a directory as one skill.
 pub const SKILL_FILE: &str = "SKILL.md";
-
-/// The skill a reader tool loaded, labelled by its directory. A transcript can
-/// then name the skill instead of the file path. Skills declaring a name other
-/// than their directory already warn at discovery, so the directory is the
-/// label.
-pub fn loaded_skill(path: &str) -> Option<&str> {
-    let path = Path::new(path);
-    if path.file_name()?.to_str()? != SKILL_FILE {
-        return None;
-    }
-    path.parent()?.file_name()?.to_str()
-}
 
 /// Locations scan at most this deep and visit at most this many directories.
 const MAX_DEPTH: usize = 6;
@@ -120,7 +108,7 @@ impl Discovery {
             return String::new();
         }
         let mut catalog = String::from(
-            "## Available skills\n\nThe following skills provide specialized instructions for specific tasks. When a task matches a skill's description, use read to load the SKILL.md at the listed location before proceeding. When a skill references relative paths, resolve them against the skill's directory (the parent of SKILL.md) and use absolute paths in tool calls.\n\n<available_skills>",
+            "## Available skills\n\nThe following skills provide specialized instructions for specific tasks. When a task matches a skill's description, use bash to read the SKILL.md at the listed location before proceeding. When a skill references relative paths, resolve them against the skill's directory (the parent of SKILL.md) and use absolute paths in tool calls.\n\n<available_skills>",
         );
         for skill in entries {
             catalog.push_str(&format!(

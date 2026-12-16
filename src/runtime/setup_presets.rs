@@ -24,16 +24,14 @@ pub(super) fn all() -> Vec<Preset> {
     }];
     presets.extend(
         ProviderId::all()
-            .filter(|id| id.format() == Some(Format::OpenAi))
+            .filter(|id| id.format() == Some(Format::OpenAi) && id.vendor() != "chatgpt")
             .map(|id| {
                 let ProviderConfig::OpenAi(config) =
                     id.config("").expect("Registered Rig provider has a preset")
                 else {
                     unreachable!("Only OpenAI-format providers are listed")
                 };
-                let api = if id.vendor() == "chatgpt" {
-                    "openai-codex-responses"
-                } else if config.dialect.quirks.completion_route == Route::Responses {
+                let api = if config.dialect.quirks.completion_route == Route::Responses {
                     "openai-responses"
                 } else {
                     "openai-completions"
@@ -83,7 +81,7 @@ mod tests {
     fn only_supported_providers_are_listed_with_short_labels_and_sdk_defaults() {
         let presets = all();
         let ids = ProviderId::all()
-            .filter(|id| id.format() == Some(Format::OpenAi))
+            .filter(|id| id.format() == Some(Format::OpenAi) && id.vendor() != "chatgpt")
             .collect::<Vec<_>>();
         assert_eq!(presets[0].label, "custom");
         assert_eq!(presets.len(), ids.len() + 1);
@@ -98,6 +96,7 @@ mod tests {
                 .unwrap();
         }
         assert!(presets.iter().any(|p| p.name == "deepseek"));
+        assert!(!presets.iter().any(|p| p.name == "chatgpt"));
         assert!(
             !presets
                 .iter()

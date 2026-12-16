@@ -142,19 +142,13 @@ impl MessageQueue {
 }
 
 impl App {
-    pub(super) fn toggle_queue(&mut self, commands: &mpsc::Sender<Command>) {
+    pub(super) fn toggle_queue(&mut self) {
         // The queue list and the rewind picker share the popup region.
         self.rewind = None;
         if self.queue.expanded {
-            self.close_menu(commands);
-        } else if self.queue.messages.is_empty() && !self.state.background_tasks.is_empty() {
-            super::tasks::open_background(self);
+            self.close_queue();
         } else {
-            self.tasks.tab = super::tasks::Tab::Queued;
-            self.queue.expanded = true;
-            self.slash = super::slash::Menu::default();
-            self.mention = super::mention::Menu::default();
-            self.selection.clear();
+            super::tasks::open(self);
         }
     }
 
@@ -255,18 +249,14 @@ impl App {
             // follow once that turn completes. The same turn's acknowledgement
             // keeps the hold from draining anything before then.
             self.queue.release();
-            if self.queue.messages.is_empty() && self.tasks.tab == super::tasks::Tab::Queued {
-                // An empty list is all the queue tab can show, so the menu closes
-                // with it. `close_menu` is the one exit that also ends an open task
-                // view, so a viewer never outlives the menu that owns its keys.
-                self.close_menu(commands);
+            if self.queue.messages.is_empty() {
+                // An empty list is all the menu can show, so it closes with it.
+                self.close_queue();
             }
             self.queue.resume();
             self.pending_prompt = true;
             self.begin_working();
-            if self.viewed_task.is_none() {
-                self.scroll_from_bottom = 0;
-            }
+            self.scroll_from_bottom = 0;
         } else {
             self.queue.pause();
         }
@@ -277,7 +267,6 @@ impl App {
             // A turn that failed waits for the user: its error must not hand the
             // queue to the next message automatically.
             && self.state.error.is_none()
-            && self.login.is_none()
             && !self.queue.paused
             && !self.queue.interrupted()
             && self

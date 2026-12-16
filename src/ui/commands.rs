@@ -10,14 +10,7 @@ pub(crate) enum Command {
     },
     Compact,
     Reload,
-    Login {
-        id: uuid::Uuid,
-        method: crate::core::auth::LoginMethod,
-    },
-    CancelLogin(uuid::Uuid),
     Cancel,
-    CancelTask(String),
-    ViewTask(Option<String>),
     RespondPermission {
         id: String,
         decision: PermissionDecision,
@@ -57,16 +50,10 @@ pub(crate) enum Action {
     Catalog,
     Permission,
     Mcp,
-    Background,
 }
 
 pub(crate) enum Update {
-    Login(uuid::Uuid, crate::core::auth::LoginEvent),
     State(AgentState),
-    TaskView {
-        id: String,
-        state: Option<Box<AgentState>>,
-    },
     Applied(Action, AgentState),
     Sessions(Vec<SessionSummary>),
     Error(Option<Action>, String),

@@ -117,9 +117,7 @@ impl Form {
             KeyCode::Tab | KeyCode::Down => self.field = (self.field + 1) % 4,
             KeyCode::BackTab | KeyCode::Up => self.field = (self.field + 3) % 4,
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.field == 2 => {
-                if self.rig_provider != "chatgpt"
-                    && provider_registry::validate(Some(&self.rig_provider), "openai-responses")
-                        .is_ok()
+                if provider_registry::validate(Some(&self.rig_provider), "openai-responses").is_ok()
                 {
                     self.api = if self.api == "openai-completions" {
                         "openai-responses"

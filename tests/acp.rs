@@ -33,30 +33,41 @@ impl Fixture {
         });
         Self::with_first_call(call, false).await
     }
-    /// A session whose first model response writes a file.
-    async fn write_file(path: &std::path::Path, content: &str) -> Self {
+    /// A session whose first model response runs a shell command.
+    async fn shell(command: &str) -> Self {
         let call = (
-            "write".to_owned(),
-            json!({"path": path, "content": content}).to_string(),
+            SHELL_TOOL.to_owned(),
+            json!({"command": command}).to_string(),
         );
         Self::with_first_call(Some(call), false).await
     }
-    /// A session whose first model response writes a file below a configured
-    /// `sandbox.writableRoots` entry.
-    async fn write_file_with_roots(
-        path: &std::path::Path,
-        content: &str,
-        writable_roots: &[&std::path::Path],
-    ) -> Self {
+    /// A session whose first model response writes through the shell below a
+    /// configured `sandbox.writableRoots` entry.
+    async fn shell_with_roots(command: &str, writable_roots: &[&std::path::Path]) -> Self {
         let call = (
-            "write".to_owned(),
-            json!({"path": path, "content": content}).to_string(),
+            SHELL_TOOL.to_owned(),
+            json!({"command": command}).to_string(),
         );
         let roots: Vec<String> = writable_roots
             .iter()
             .map(|root| root.to_string_lossy().into_owned())
             .collect();
         Self::with_first_call_and_roots(Some(call), false, &roots).await
+    }
+    /// A session whose first model response escalates a shell write outside
+    /// the sandbox.
+    async fn escalated_write(path: &std::path::Path, content: &str) -> Self {
+        let command = write_command(path, content);
+        let call = (
+            SHELL_TOOL.to_owned(),
+            json!({
+                "command": command,
+                "sandbox_permissions": "danger-full-access",
+                "justification": "write outside the sandbox",
+            })
+            .to_string(),
+        );
+        Self::with_first_call(Some(call), false).await
     }
     /// A session whose first model response escalates the shell out of the sandbox.
     async fn escalated_shell(justification: &str) -> Self {
@@ -69,11 +80,6 @@ impl Fixture {
             })
             .to_string(),
         );
-        Self::with_first_call(Some(call), false).await
-    }
-    /// A session whose first model response reads a skill file.
-    async fn skill(path: &str) -> Self {
-        let call = ("read".to_owned(), json!({"path": path}).to_string());
         Self::with_first_call(Some(call), false).await
     }
     /// A session whose provider rejects every request.
@@ -170,6 +176,9 @@ impl Drop for Fixture {
 }
 fn prompt(id: &str, text: &str) -> Value {
     json!({"sessionId":id,"prompt":[{"type":"text","text":text}]})
+}
+fn write_command(path: &std::path::Path, content: &str) -> String {
+    format!("printf '%s' '{content}' > '{}'", path.display())
 }
 /// A directory outside both the session workspace and the operating-system
 /// temp directory, so writes there cross the write fence.
@@ -417,53 +426,9 @@ async fn prompt_waits_for_completion_and_replays_tools_without_reexecution() {
     loaded.stop().await;
 }
 #[tokio::test]
-async fn reads_of_skill_files_reach_clients_titled_by_the_skill() {
-    let relative = ".config/sparrow/skills/pdf-tools/SKILL.md";
-    let fixture = Fixture::skill(relative).await;
-    let skill = fixture.home.path().join(relative);
-    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
-    std::fs::write(
-        &skill,
-        "---\nname: pdf-tools\ndescription: Extract PDF text. Use when handling PDFs.\n---\n# PDF tools\n\nRun scripts/extract.sh.\n",
-    )
-    .unwrap();
-    let mut core = Core::start(fixture.home.path()).await;
-    let id = core.new_session(fixture.home.path()).await;
-    let turn = core
-        .request("session/prompt", prompt(&id, "extract the report"))
-        .await;
-    fixture.wait_requests(2).await;
-    fixture.release.notify_one();
-    let response = core.response(turn).await;
-    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
-    let call = core
-        .events
-        .iter()
-        .find(|event| event["params"]["update"]["sessionUpdate"] == "tool_call")
-        .expect("the skill read must reach the client");
-    assert_eq!(
-        call["params"]["update"]["title"], "Skill [pdf-tools]",
-        "{call}"
-    );
-    // The tool that ran is still the reader, so clients keep showing a read.
-    assert_eq!(call["params"]["update"]["name"], "read", "{call}");
-    assert_eq!(call["params"]["update"]["kind"], "read", "{call}");
-    assert!(
-        core.events.iter().any(|event| {
-            event["params"]["update"]["sessionUpdate"] == "tool_call_update"
-                && event["params"]["update"]["rawOutput"]
-                    .as_str()
-                    .is_some_and(|output| output.contains("# PDF tools"))
-        }),
-        "the loaded instructions must reach the client: {:?}",
-        core.events
-    );
-    core.stop().await;
-}
-#[tokio::test]
 async fn reads_outside_the_session_workspace_run_without_prompting() {
     let relative = ".config/sparrow/skills/pdf-tools/SKILL.md";
-    let fixture = Fixture::skill("~/.config/sparrow/skills/pdf-tools/SKILL.md").await;
+    let fixture = Fixture::shell("cat ~/.config/sparrow/skills/pdf-tools/SKILL.md").await;
     let skill = fixture.home.path().join(relative);
     std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
     std::fs::write(
@@ -471,7 +436,7 @@ async fn reads_outside_the_session_workspace_run_without_prompting() {
         "---\nname: pdf-tools\ndescription: Extract PDF text. Use when handling PDFs.\n---\n# PDF tools\n\nRun scripts/extract.sh.\n",
     )
     .unwrap();
-    // A project working directory, so the skill read crosses the boundary.
+    // A project working directory, so the read crosses the boundary.
     let project = fixture.home.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     let mut core = Core::start(fixture.home.path()).await;
@@ -487,7 +452,7 @@ async fn reads_outside_the_session_workspace_run_without_prompting() {
         core.events
             .iter()
             .all(|event| event["method"] != "session/request_permission"),
-        "tool calls must not emit permission requests: {:?}",
+        "a confined read must not emit permission requests: {:?}",
         core.events
     );
     assert!(
@@ -497,16 +462,17 @@ async fn reads_outside_the_session_workspace_run_without_prompting() {
                     .as_str()
                     .is_some_and(|output| output.contains("# PDF tools"))
         }),
-        "the loaded instructions must reach the client: {:?}",
+        "the shell output must reach the client: {:?}",
         core.events
     );
     core.stop().await;
 }
 #[tokio::test]
-async fn writes_outside_the_session_workspace_request_permission() {
+async fn confined_writes_outside_the_session_workspace_are_denied_without_prompting() {
     let outside = outside_dir("sparrow-acp-outside-");
     let target = outside.path().join("outside-acp.txt");
-    let fixture = Fixture::write_file(&target, "written outside").await;
+    let command = write_command(&target, "written outside");
+    let fixture = Fixture::shell(&command).await;
     assert!(!outside.path().starts_with(fixture.home.path()));
     let project = fixture.home.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
@@ -515,49 +481,29 @@ async fn writes_outside_the_session_workspace_request_permission() {
     let turn = core
         .request("session/prompt", prompt(&id, "write outside workspace"))
         .await;
-    core.approve_next_permission().await;
     fixture.wait_requests(2).await;
     fixture.release.notify_one();
     let response = core.response(turn).await;
     assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "written outside");
-    let permission = core
-        .events
-        .iter()
-        .find(|event| event["method"] == "session/request_permission")
-        .expect("writes must request permission");
-    assert_eq!(permission["params"]["toolCall"]["kind"], "edit");
-    let call_id = core
-        .events
-        .iter()
-        .find(|event| event["params"]["update"]["sessionUpdate"] == "tool_call")
-        .and_then(|event| event["params"]["update"]["toolCallId"].as_str())
-        .expect("the tool call must reach the client");
-    assert_eq!(
-        permission["params"]["toolCall"]["toolCallId"], call_id,
-        "the permission request must reference the preceding tool_call update"
+    assert!(
+        !target.exists(),
+        "a confined write must not escape the sandbox"
     );
     assert!(
-        permission["params"]["toolCall"]["locations"]
-            .as_array()
-            .unwrap()
+        core.events
             .iter()
-            .any(|location| location["path"] == target.to_string_lossy().as_ref())
+            .all(|event| event["method"] != "session/request_permission"),
+        "a confined write must not ask the client: {:?}",
+        core.events
     );
-    let options: Vec<&str> = permission["params"]["options"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|option| option["optionId"].as_str())
-        .collect();
-    assert_eq!(options, ["allow_once", "allow_session", "deny"]);
     core.stop().await;
 }
 #[tokio::test]
 async fn configured_writable_roots_write_without_requesting_permission() {
     let extra = outside_dir("sparrow-acp-roots-");
     let target = extra.path().join("configured.txt");
-    let fixture = Fixture::write_file_with_roots(&target, "configured", &[extra.path()]).await;
+    let fixture =
+        Fixture::shell_with_roots(&write_command(&target, "configured"), &[extra.path()]).await;
     let mut core = Core::start(fixture.home.path()).await;
     let id = core.new_session(fixture.home.path()).await;
     let turn = core
@@ -600,6 +546,23 @@ async fn escalated_shell_requests_permission_over_acp() {
             .contains(justification),
         "the approval request must carry the justification: {permission}"
     );
+    let call_id = core
+        .events
+        .iter()
+        .find(|event| event["params"]["update"]["sessionUpdate"] == "tool_call")
+        .and_then(|event| event["params"]["update"]["toolCallId"].as_str())
+        .expect("the tool call must reach the client");
+    assert_eq!(
+        permission["params"]["toolCall"]["toolCallId"], call_id,
+        "the permission request must reference the preceding tool_call update"
+    );
+    let options: Vec<&str> = permission["params"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|option| option["optionId"].as_str())
+        .collect();
+    assert_eq!(options, ["allow_once", "allow_session", "deny"]);
     let request_id = permission["id"].clone();
     core.send(json!({
         "jsonrpc": "2.0",
@@ -623,7 +586,7 @@ async fn escalated_shell_requests_permission_over_acp() {
 async fn denied_permission_prevents_tool_side_effect() {
     let outside = outside_dir("sparrow-acp-denied-");
     let target = outside.path().join("denied.txt");
-    let fixture = Fixture::write_file(&target, "must not be written").await;
+    let fixture = Fixture::escalated_write(&target, "must not be written").await;
     fixture.release.notify_one();
     let mut core = Core::start(fixture.home.path()).await;
     let id = core.new_session(fixture.home.path()).await;
@@ -774,10 +737,10 @@ async fn closing_active_session_completes_cancelled_turn_and_rejects_future_prom
 }
 
 #[tokio::test]
-async fn permission_mode_controls_read_only_and_full_access_sandbox() {
+async fn permission_mode_controls_workspace_write_and_full_access_sandbox() {
     let outside = outside_dir("sparrow-acp-mode-");
     let target = outside.path().join("outside-mode.txt");
-    let fixture = Fixture::write_file(&target, "written outside").await;
+    let fixture = Fixture::escalated_write(&target, "written outside").await;
     let project = fixture.home.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
 
@@ -790,7 +753,7 @@ async fn permission_mode_controls_read_only_and_full_access_sandbox() {
         .await;
     assert_eq!(
         initialized["agentCapabilities"]["_meta"]["sparrow/permissions"]["modes"],
-        json!(["read_only", "workspace_write", "full_access"])
+        json!(["workspace_write", "full_access"])
     );
 
     let session = core
@@ -805,40 +768,28 @@ async fn permission_mode_controls_read_only_and_full_access_sandbox() {
         .expect("permission_mode selector must be advertised");
     assert_eq!(mode_option["currentValue"], "workspace_write");
 
-    let ro = core
-        .call(
-            "session/set_config_option",
-            json!({"sessionId": id, "configId": "permission_mode", "value": "read_only"}),
-        )
-        .await;
-    assert_eq!(
-        ro["configOptions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|option| option["id"] == "permission_mode")
-            .unwrap()["currentValue"],
-        "read_only"
-    );
-
+    // In workspace_write, an escalated shell asks the client; denying keeps
+    // the sandbox sealed.
     let denied_turn = core
         .request("session/prompt", prompt(&id, "blocked write"))
         .await;
+    let request = core.wait_for_permission().await;
+    assert_eq!(request["params"]["toolCall"]["kind"], "execute");
+    assert_eq!(request["params"]["_meta"]["sparrow/escalated"], true);
+    let request_id = request["id"].clone();
+    core.send(json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {"outcome": {"outcome": "selected", "optionId": "deny"}}
+    }))
+    .await;
     fixture.wait_requests(2).await;
     fixture.release.notify_one();
     assert_eq!(
         core.response(denied_turn).await["result"]["stopReason"],
         "end_turn"
     );
-    assert!(
-        !target.exists(),
-        "read_only must block writes without prompting"
-    );
-    assert!(
-        core.events
-            .iter()
-            .all(|event| event["method"] != "session/request_permission")
-    );
+    assert!(!target.exists(), "denied escalation must not run");
 
     core.call(
         "session/set_config_option",
@@ -846,6 +797,7 @@ async fn permission_mode_controls_read_only_and_full_access_sandbox() {
     )
     .await;
     fixture.count.store(0, Ordering::SeqCst);
+    let baseline = core.events.len();
     let full_turn = core
         .request("session/prompt", prompt(&id, "full access outside write"))
         .await;
@@ -857,7 +809,7 @@ async fn permission_mode_controls_read_only_and_full_access_sandbox() {
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "written outside");
     assert!(
-        core.events
+        core.events[baseline..]
             .iter()
             .all(|event| event["method"] != "session/request_permission"),
         "full_access must execute without requesting permission"
@@ -875,6 +827,7 @@ async fn permission_mode_controls_read_only_and_full_access_sandbox() {
         .request("session/prompt", prompt(&id, "ask again"))
         .await;
     let request = core.wait_for_permission().await;
+    assert_eq!(request["params"]["toolCall"]["kind"], "execute");
     let request_id = request["id"].clone();
     core.send(json!({
         "jsonrpc": "2.0",
@@ -894,9 +847,19 @@ async fn permission_mode_controls_read_only_and_full_access_sandbox() {
 
 #[tokio::test]
 async fn gate_reads_client_capability_routes_reads_through_acp_permissions() {
-    let fixture = Fixture::skill("secret.txt").await;
-    let secret = fixture.home.path().join("secret.txt");
-    std::fs::write(&secret, "top-secret-content").unwrap();
+    let fixture = Fixture::with_first_call(
+        Some((
+            "web_search".to_owned(),
+            json!({"query": "top secret"}).to_string(),
+        )),
+        false,
+    )
+    .await;
+    let config_path = fixture.home.path().join(".config/sparrow/config.json");
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    config["search"] = json!({"baseUrl": "http://127.0.0.1:1"});
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
 
     let mut core = Core::spawn(fixture.home.path());
     core.call(
@@ -918,17 +881,10 @@ async fn gate_reads_client_capability_routes_reads_through_acp_permissions() {
     .await;
     let id = core.new_session(fixture.home.path()).await;
     let turn = core
-        .request("session/prompt", prompt(&id, "try reading secret"))
+        .request("session/prompt", prompt(&id, "try searching"))
         .await;
     let permission = core.wait_for_permission().await;
-    assert_eq!(permission["params"]["toolCall"]["kind"], "read");
-    assert!(
-        permission["params"]["toolCall"]["locations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|location| location["path"] == secret.to_string_lossy().as_ref())
-    );
+    assert_eq!(permission["params"]["toolCall"]["kind"], "search");
     let request_id = permission["id"].clone();
     core.send(json!({
         "jsonrpc": "2.0",
@@ -943,12 +899,12 @@ async fn gate_reads_client_capability_routes_reads_through_acp_permissions() {
         "end_turn"
     );
     assert!(
-        core.events.iter().all(|event| {
-            !event["params"]["update"]["rawOutput"]
+        core.events.iter().any(|event| {
+            event["params"]["update"]["rawOutput"]
                 .as_str()
-                .is_some_and(|output| output.contains("top-secret-content"))
+                .is_some_and(|output| output.contains("Permission denied"))
         }),
-        "denied gated read must not leak file contents: {:?}",
+        "the denied search must reach the client as an error: {:?}",
         core.events
     );
     core.stop().await;
@@ -971,7 +927,7 @@ async fn permission_mode_can_change_during_generation_and_reaches_the_next_reque
     let changed = core
         .call(
             "session/set_config_option",
-            json!({"sessionId": id, "configId": "permission_mode", "value": "read_only"}),
+            json!({"sessionId": id, "configId": "permission_mode", "value": "full_access"}),
         )
         .await;
     assert_eq!(
@@ -981,7 +937,7 @@ async fn permission_mode_can_change_during_generation_and_reaches_the_next_reque
             .iter()
             .find(|option| option["id"] == "permission_mode")
             .unwrap()["currentValue"],
-        "read_only"
+        "full_access"
     );
     fixture.release.notify_one();
     assert_eq!(
@@ -1021,7 +977,7 @@ async fn permission_mode_can_change_during_generation_and_reaches_the_next_reque
         )
     };
     assert!(
-        text.contains("Permission mode changed from `workspace_write` to `read_only`"),
+        text.contains("Permission mode changed from `workspace_write` to `full_access`"),
         "mode change must be injected into the next request: {text}"
     );
     assert_eq!(
@@ -1035,7 +991,7 @@ async fn permission_mode_can_change_during_generation_and_reaches_the_next_reque
     assert!(
         next_user
             .to_string()
-            .contains("Permission mode changed from `workspace_write` to `read_only`")
+            .contains("Permission mode changed from `workspace_write` to `full_access`")
             && next_user.to_string().contains("next turn"),
         "the change notice must be appended before the next user content part: {next_user}"
     );

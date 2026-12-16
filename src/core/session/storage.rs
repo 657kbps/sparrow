@@ -237,10 +237,12 @@ enum Body {
         call_id: String,
         name: String,
         text: Payload,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        line_ranges: Vec<(usize, usize)>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_preview: Option<EncodedValue>,
+        /// Retired file-tool presentation metadata, still accepted from older
+        /// snapshots and never written again.
+        #[serde(default, skip_serializing)]
+        line_ranges: Option<Box<Value>>,
+        #[serde(default, skip_serializing)]
+        file_preview: Option<Box<Value>>,
         structured: Option<EncodedValue>,
         images: EncodedValue,
         is_error: bool,
@@ -349,12 +351,8 @@ impl StoredMessage {
                 call_id: message.tool_call_id.clone(),
                 name: message.tool_name.clone(),
                 text: encoder.text(&message.text),
-                line_ranges: message.tool_line_ranges.clone(),
-                file_preview: message
-                    .tool_file_preview
-                    .as_ref()
-                    .map(|preview| serde_json::to_value(preview).map(|value| encoder.value(&value)))
-                    .transpose()?,
+                line_ranges: None,
+                file_preview: None,
                 structured: message
                     .structured
                     .as_ref()
@@ -438,23 +436,14 @@ impl StoredMessage {
                 call_id,
                 name,
                 text,
-                line_ranges,
-                file_preview,
                 structured,
                 images,
                 is_error,
+                ..
             } => {
                 message.role = "tool".into();
                 message.tool_call_id = call_id;
                 message.tool_name = name;
-                message.tool_line_ranges = line_ranges;
-                message.tool_file_preview = file_preview
-                    .map(|value| {
-                        value
-                            .decode(payloads)
-                            .and_then(|value| Ok(serde_json::from_value(value)?))
-                    })
-                    .transpose()?;
                 message.text = text.decode(payloads)?;
                 message.structured = structured.map(|value| value.decode(payloads)).transpose()?;
                 message.images = decode_images(images, payloads)?;

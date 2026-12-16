@@ -83,11 +83,7 @@ async fn initialization_requires_explicit_models_without_installing_examples() {
 async fn lazy_credentials_and_session_lifecycle() {
     let home = super::test_support::configured_home();
     let (_, mut models) = super::config::load(home.path()).await.unwrap();
-    for provider in models
-        .providers
-        .values_mut()
-        .filter(|provider| provider.api != "openai-codex-responses")
-    {
+    for provider in models.providers.values_mut() {
         provider.api_key = Some("$SPARROW_DEFINITELY_MISSING_KEY_TEST".into());
     }
     tokio::fs::write(
@@ -135,11 +131,7 @@ async fn lazy_credentials_and_session_lifecycle() {
 async fn deleting_sessions_removes_snapshots_and_replaces_the_active_one() {
     let home = super::test_support::configured_home();
     let (_, mut models) = super::config::load(home.path()).await.unwrap();
-    for provider in models
-        .providers
-        .values_mut()
-        .filter(|provider| provider.api != "openai-codex-responses")
-    {
+    for provider in models.providers.values_mut() {
         provider.api_key = Some("$SPARROW_DEFINITELY_MISSING_KEY_TEST".into());
     }
     tokio::fs::write(
@@ -229,14 +221,6 @@ fn slow_wait_command(started_file: &str, release_file: &str, output: &str) -> St
 
 fn fast_output_command(output: &str) -> String {
     format!("printf {output}")
-}
-
-fn host_barrier_first_command() -> String {
-    "touch host.started; while test ! -f release-host; do sleep 0.01; done; printf created > from-bash.txt".to_string()
-}
-
-fn host_barrier_last_command() -> String {
-    "test -f from-bash.txt && printf last".to_string()
 }
 
 fn running_tool_checkpoint_command() -> String {
@@ -426,7 +410,7 @@ async fn mock(
             let payload = if summary {
                 json!({"choices":[{"delta":{"content":"discarded summary"}}]})
             } else {
-                json!({"choices":[{"delta":{"content":"partial answer","reasoning_content":"discarded reasoning","tool_calls":[{"index":0,"id":"discarded-call","function":{"name":"write","arguments":"{\"path\":\"should-not-run.txt\",\"content\":\"bad\"}"}}]}}],"usage":{"prompt_tokens":500,"completion_tokens":499,"total_tokens":999}})
+                json!({"choices":[{"delta":{"content":"partial answer","reasoning_content":"discarded reasoning","tool_calls":[{"index":0,"id":"discarded-call","function":{"name":shell_tool(),"arguments":"{\"command\":\"touch should-not-run.txt\"}"}}]}}],"usage":{"prompt_tokens":500,"completion_tokens":499,"total_tokens":999}})
             };
             Ok::<_, std::io::Error>(if json_body {
                 "{\"choices\":[".into()
@@ -474,7 +458,7 @@ async fn mock(
         || state.mode == "endless-tools"
         || (state.mode == "worktree-tool" && !summary && count == 1)
     {
-        json!({"choices":[{"delta":{"reasoning_content":"checking","tool_calls":[{"index":0,"id":"test-call","function":{"name":"write","arguments":"{\"path\":\"created.txt\",\"content\":\"hello\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}})
+        json!({"choices":[{"delta":{"reasoning_content":"checking","tool_calls":[{"index":0,"id":"test-call","function":{"name":shell_tool(),"arguments":"{\"command\":\"printf hello > created.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}})
     } else if summary && state.mode == "summary-error" && count >= 4 {
         // A split compaction issues a history summary and then a turn-prefix
         // summary; fail the second compaction's first summary call.
@@ -555,31 +539,20 @@ async fn mock(
                     "duplicate"
                 };
                 json!([
-                    call(0, id, "write", json!({"path":"first.txt","content":"a"})),
-                    call(1, id, "write", json!({"path":"second.txt","content":"b"}))
+                    call(
+                        0,
+                        id,
+                        shell_tool(),
+                        json!({"command":"printf a > first.txt"})
+                    ),
+                    call(
+                        1,
+                        id,
+                        shell_tool(),
+                        json!({"command":"printf b > second.txt"})
+                    )
                 ])
             }
-            "batch-file-order" => json!([
-                call(
-                    0,
-                    "write-first",
-                    "write",
-                    json!({"path":"shared.txt","content":"one"})
-                ),
-                call(
-                    1,
-                    "edit-second",
-                    "edit",
-                    json!({"path":"alias/shared.txt","edits":[{"oldText":"one","newText":"two"}]})
-                ),
-                call(2, "read-third", "read", json!({"path":"./shared.txt"})),
-                call(
-                    3,
-                    "write-last",
-                    "write",
-                    json!({"path":"shared.txt","content":"last"})
-                )
-            ]),
             "batch-out-of-order" => json!([
                 call(
                     0,
@@ -610,54 +583,18 @@ async fn mock(
                     })
                     .collect(),
             ),
-            "batch-file-queue" => json!([call(
-                0,
-                "file",
-                "write",
-                json!({"path":"link/new.txt","content":"must not escape"})
-            )]),
-            "batch-independent-files" => json!([
-                call(0, "blocked-read", "read", json!({"path":"left.txt"})),
-                call(
-                    1,
-                    "independent-write",
-                    "write",
-                    json!({"path":"right.txt","content":"right"})
-                ),
-                call(
-                    2,
-                    "ordered-edit",
-                    "edit",
-                    json!({"path":"right.txt","edits":[{"oldText":"right","newText":"done"}]})
-                )
-            ]),
-            "batch-host-barrier" => json!([
-                call(
-                    0,
-                    "host-first",
-                    shell_tool(),
-                    json!({"command":host_barrier_first_command()})
-                ),
-                call(1, "file-second", "read", json!({"path":"from-bash.txt"})),
-                call(
-                    2,
-                    "host-last",
-                    shell_tool(),
-                    json!({"command":host_barrier_last_command()})
-                )
-            ]),
             "batch-mixed-errors" => json!([
                 call(
                     0,
                     "invalid",
-                    "write",
-                    json!({"path":"","content":"invalid"})
+                    shell_tool(),
+                    json!({"command":"true","timeout":0})
                 ),
                 call(
                     1,
                     "valid",
-                    "write",
-                    json!({"path":"valid.txt","content":"valid"})
+                    shell_tool(),
+                    json!({"command":"printf valid > valid.txt"})
                 )
             ]),
             _ => panic!("Unknown batch test mode"),
@@ -669,9 +606,15 @@ async fn mock(
             "arguments":json!({"command":running_tool_checkpoint_command()}).to_string()
         });
     }
+    if mode == "tool-checkpoint" && count == 0 {
+        data["choices"][0]["delta"]["tool_calls"][0]["function"] = json!({
+            "name":shell_tool(),
+            "arguments":json!({"command":"printf hello | tee created.txt"}).to_string()
+        });
+    }
     if mode == "tool-error-checkpoint" && count == 0 {
         data["choices"][0]["delta"]["tool_calls"][0]["function"] = json!({
-            "name":"read","arguments":"{\"path\":\"missing.txt\"}"
+            "name":shell_tool(),"arguments":"{\"command\":\"cat missing.txt\"}"
         });
     }
     if !summary {
@@ -726,12 +669,12 @@ async fn mock(
             "summary-length" => data["choices"][0]["finish_reason"] = json!("length"),
             "summary-filtered" => data["choices"][0]["finish_reason"] = json!("content_filter"),
             "summary-tool" => {
-                data["choices"][0]["delta"]["tool_calls"] = json!([{"index":0,"id":"summary-call","function":{"name":"write","arguments":"{\"path\":\"should-not-exist\",\"content\":\"bad\"}"}}]);
+                data["choices"][0]["delta"]["tool_calls"] = json!([{"index":0,"id":"summary-call","function":{"name":shell_tool(),"arguments":"{\"command\":\"touch should-not-exist\"}"}}]);
                 data["choices"][0]["finish_reason"] = json!("tool_calls");
             }
             "summary-legacy-tool" => {
                 data["choices"][0]["delta"]["function_call"] =
-                    json!({"name":"write","arguments":"{}"});
+                    json!({"name":shell_tool(),"arguments":"{}"});
             }
             "summary-missing-finish" => data["choices"][0]["finish_reason"] = Value::Null,
             _ => {}
@@ -843,7 +786,7 @@ async fn streamed_tool_loop_usage_and_saved_recovery() {
         state
             .items
             .iter()
-            .any(|i| i.tool_name.as_deref() == Some("write")
+            .any(|i| i.tool_name.as_deref() == Some(shell_tool())
                 && i.status.as_deref() == Some("success"))
     );
     let requests = mock.requests.lock().await;

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::protocol::PermissionDecision;
+use std::path::Path;
 
 async fn fixture() -> (tempfile::TempDir, Service, Config, Arc<Manager>) {
     let root = crate::core::test_support::configured_home();
@@ -33,23 +34,45 @@ fn ready(prepared: PreparedToolCall) -> PreparedTool {
     }
 }
 
-#[tokio::test]
-async fn workspace_writes_run_without_a_prompt_and_outside_writes_require_approval() {
-    let (root, service, config, manager) = fixture().await;
-    let cancel = CancellationToken::new();
-    let tool = call("write", json!({"path":"nested/file", "content":"inside"}));
+fn quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn write_command(path: &Path, content: &str) -> String {
+    format!("printf '{content}' > {}", quote(path))
+}
+
+async fn run(
+    service: &Service,
+    config: &Config,
+    manager: &Arc<Manager>,
+    command: String,
+) -> ToolOutput {
+    let tool = call(tools::SHELL_TOOL, json!({"command": command}));
     let prepared = ready(
         service
-            .prepare_tool(&tool, &config, &manager, &cancel)
+            .prepare_tool(&tool, config, manager, &CancellationToken::new())
             .await,
     );
-    assert!(service.state().await.unwrap().permission_request.is_none());
-    let output = service
-        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
-        .await;
+    service
+        .run_tool(&tool, prepared, config, manager, &CancellationToken::new())
+        .await
+}
+
+#[tokio::test]
+async fn workspace_shell_writes_run_without_a_prompt_and_outside_writes_are_denied() {
+    let (root, service, config, manager) = fixture().await;
+    let output = run(
+        &service,
+        &config,
+        &manager,
+        write_command(&root.path().join("inside.txt"), "inside"),
+    )
+    .await;
     assert!(!output.is_error, "{}", output.text);
+    assert!(service.state().await.unwrap().permission_request.is_none());
     assert_eq!(
-        std::fs::read_to_string(root.path().join("nested/file")).unwrap(),
+        std::fs::read_to_string(root.path().join("inside.txt")).unwrap(),
         "inside"
     );
 
@@ -58,24 +81,22 @@ async fn workspace_writes_run_without_a_prompt_and_outside_writes_require_approv
         .tempdir_in(std::env::current_dir().unwrap().join("target"))
         .unwrap();
     let outside_file = outside.path().join("file");
-    let tool = call("write", json!({"path":outside_file, "content":"outside"}));
-    let prepared = ready(
-        service
-            .prepare_tool(&tool, &config, &manager, &cancel)
-            .await,
+    let output = run(
+        &service,
+        &config,
+        &manager,
+        write_command(&outside_file, "outside"),
+    )
+    .await;
+    assert!(output.is_error, "{}", output.text);
+    assert!(
+        output.text.contains("sandbox: workspace-write"),
+        "the denied shell should explain the write fence: {}",
+        output.text
     );
-    let mut run = Box::pin(service.run_tool(&tool, prepared, &config, &manager, &cancel, false));
-    assert!(futures_util::poll!(run.as_mut()).is_pending());
-    let request = service.state().await.unwrap().permission_request.unwrap();
-    assert_eq!(request.tool, "write");
-    assert!(request.justification.is_none());
-    service
-        .respond(&request.id, PermissionDecision::AllowOnce, None)
-        .await
-        .unwrap();
-    let output = run.await;
-    assert!(!output.is_error, "{}", output.text);
-    assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside");
+    assert!(!outside_file.exists());
+    // A confined outside write is denied by the fence, not turned into a prompt.
+    assert!(service.state().await.unwrap().permission_request.is_none());
     drop(outside);
     service.close().await.unwrap();
 }
@@ -105,19 +126,16 @@ async fn configured_writable_roots_run_without_approval() {
         let active = data.as_ref().unwrap();
         (active.config.clone(), active.mcp.clone())
     };
-    let cancel = CancellationToken::new();
     let file = extra.path().join("file");
-    let tool = call("write", json!({"path":file, "content":"configured"}));
-    let prepared = ready(
-        service
-            .prepare_tool(&tool, &config, &manager, &cancel)
-            .await,
-    );
-    assert!(service.state().await.unwrap().permission_request.is_none());
-    let output = service
-        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
-        .await;
+    let output = run(
+        &service,
+        &config,
+        &manager,
+        write_command(&file, "configured"),
+    )
+    .await;
     assert!(!output.is_error, "{}", output.text);
+    assert!(service.state().await.unwrap().permission_request.is_none());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "configured");
     service.close().await.unwrap();
 }
@@ -138,19 +156,16 @@ async fn reload_applies_changed_writable_roots() {
     )
     .unwrap();
     service.call("agent.reload", json!({})).await.unwrap();
-    let cancel = CancellationToken::new();
     let file = extra.path().join("file");
-    let tool = call("write", json!({"path":file, "content":"reloaded"}));
-    let prepared = ready(
-        service
-            .prepare_tool(&tool, &config, &manager, &cancel)
-            .await,
-    );
-    assert!(service.state().await.unwrap().permission_request.is_none());
-    let output = service
-        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
-        .await;
+    let output = run(
+        &service,
+        &config,
+        &manager,
+        write_command(&file, "reloaded"),
+    )
+    .await;
     assert!(!output.is_error, "{}", output.text);
+    assert!(service.state().await.unwrap().permission_request.is_none());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "reloaded");
 
     let not_a_dir = extra.path().join("file");
@@ -168,16 +183,13 @@ async fn reload_applies_changed_writable_roots() {
         "{error}"
     );
     let still = extra.path().join("still");
-    let tool = call("write", json!({"path":still, "content":"previous"}));
-    let prepared = ready(
-        service
-            .prepare_tool(&tool, &config, &manager, &cancel)
-            .await,
-    );
-    assert!(service.state().await.unwrap().permission_request.is_none());
-    let output = service
-        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
-        .await;
+    let output = run(
+        &service,
+        &config,
+        &manager,
+        write_command(&still, "previous"),
+    )
+    .await;
     assert!(!output.is_error, "{}", output.text);
     assert_eq!(std::fs::read_to_string(&still).unwrap(), "previous");
     service.close().await.unwrap();
@@ -209,22 +221,26 @@ async fn missing_configured_writable_root_allows_session_start_while_file_root_f
         let active = data.as_ref().unwrap();
         (active.config.clone(), active.mcp.clone())
     };
-    let cancel = CancellationToken::new();
     let file = missing.join("artifact");
-    let tool = call("write", json!({"path":file, "content":"cached"}));
-    let prepared = ready(
-        service
-            .prepare_tool(&tool, &config, &manager, &cancel)
-            .await,
-    );
-    assert!(service.state().await.unwrap().permission_request.is_none());
-    let output = service
-        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
-        .await;
-    assert!(!output.is_error, "{}", output.text);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "cached");
+    // The fence grants only existing roots; a missing one neither breaks
+    // session start nor silently widens the shell.
+    let output = run(
+        &service,
+        &config,
+        &manager,
+        format!(
+            "mkdir -p {} && {}",
+            quote(&missing),
+            write_command(&file, "cached")
+        ),
+    )
+    .await;
+    assert!(output.is_error, "{}", output.text);
+    assert!(!file.exists());
     service.close().await.unwrap();
 
+    std::fs::create_dir_all(&missing).unwrap();
+    std::fs::write(&file, "not a directory").unwrap();
     std::fs::write(
         &config_path,
         serde_json::to_vec(&json!({"sandbox":{"writableRoots":[file]}})).unwrap(),
@@ -246,7 +262,7 @@ async fn missing_configured_writable_root_allows_session_start_while_file_root_f
 }
 
 #[tokio::test]
-async fn denied_outside_write_is_not_executed() {
+async fn denied_escalation_is_not_executed() {
     let (_root, service, config, manager) = fixture().await;
     let cancel = CancellationToken::new();
     let outside = tempfile::Builder::new()
@@ -254,13 +270,20 @@ async fn denied_outside_write_is_not_executed() {
         .tempdir_in(std::env::current_dir().unwrap().join("target"))
         .unwrap();
     let target = outside.path().join("file");
-    let tool = call("write", json!({"path":target, "content":"never"}));
+    let tool = call(
+        tools::SHELL_TOOL,
+        json!({
+            "command": write_command(&target, "never"),
+            "sandbox_permissions": "danger-full-access",
+            "justification": "test explicit request",
+        }),
+    );
     let prepared = ready(
         service
             .prepare_tool(&tool, &config, &manager, &cancel)
             .await,
     );
-    let mut run = Box::pin(service.run_tool(&tool, prepared, &config, &manager, &cancel, false));
+    let mut run = Box::pin(service.run_tool(&tool, prepared, &config, &manager, &cancel));
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     let request = service.state().await.unwrap().permission_request.unwrap();
     service
@@ -281,11 +304,11 @@ async fn denied_outside_write_is_not_executed() {
 async fn explicit_escalation_is_stripped_and_approved_for_one_call() {
     let (root, service, config, manager) = fixture().await;
     let cancel = CancellationToken::new();
+    let target = root.path().join("escalated");
     let tool = call(
-        "write",
+        tools::SHELL_TOOL,
         json!({
-            "path": root.path().join("escalated"),
-            "content": "approved",
+            "command": write_command(&target, "approved"),
             "sandbox_permissions": "danger-full-access",
             "justification": "test explicit request"
         }),
@@ -297,7 +320,7 @@ async fn explicit_escalation_is_stripped_and_approved_for_one_call() {
     );
     assert!(prepared.args.get("sandbox_permissions").is_none());
     assert!(prepared.args.get("justification").is_none());
-    let mut run = Box::pin(service.run_tool(&tool, prepared, &config, &manager, &cancel, false));
+    let mut run = Box::pin(service.run_tool(&tool, prepared, &config, &manager, &cancel));
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     let request = service.state().await.unwrap().permission_request.unwrap();
     assert_eq!(
@@ -310,10 +333,7 @@ async fn explicit_escalation_is_stripped_and_approved_for_one_call() {
         .unwrap();
     let output = run.await;
     assert!(!output.is_error, "{}", output.text);
-    assert_eq!(
-        std::fs::read_to_string(root.path().join("escalated")).unwrap(),
-        "approved"
-    );
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "approved");
     assert!(!service.state().await.unwrap().full_access);
     service.close().await.unwrap();
 }
@@ -324,18 +344,17 @@ async fn full_access_is_session_scoped_and_confines_outside_shell_writes_by_defa
     let cancel = CancellationToken::new();
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("shell");
-    let command = format!(
-        "printf x > '{}'",
-        target.to_string_lossy().replace('\'', "'\\''")
+    let tool = call(
+        tools::SHELL_TOOL,
+        json!({"command": write_command(&target, "x")}),
     );
-    let tool = call(tools::SHELL_TOOL, json!({"command":command}));
     let prepared = ready(
         service
             .prepare_tool(&tool, &config, &manager, &cancel)
             .await,
     );
     let output = service
-        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
+        .run_tool(&tool, prepared, &config, &manager, &cancel)
         .await;
     assert!(output.is_error, "{}", output.text);
     assert!(
@@ -349,7 +368,7 @@ async fn full_access_is_session_scoped_and_confines_outside_shell_writes_by_defa
     assert!(service.state().await.unwrap().full_access);
     let tool = call(
         tools::SHELL_TOOL,
-        json!({"command":format!("printf y > '{}'", target.to_string_lossy().replace('\'', "'\\''"))}),
+        json!({"command": write_command(&target, "y")}),
     );
     let prepared = ready(
         service
@@ -357,7 +376,7 @@ async fn full_access_is_session_scoped_and_confines_outside_shell_writes_by_defa
             .await,
     );
     let output = service
-        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
+        .run_tool(&tool, prepared, &config, &manager, &cancel)
         .await;
     assert!(!output.is_error, "{}", output.text);
     assert_eq!(std::fs::read_to_string(target).unwrap(), "y");
@@ -367,50 +386,6 @@ async fn full_access_is_session_scoped_and_confines_outside_shell_writes_by_defa
         .await
         .unwrap();
     assert!(!service.state().await.unwrap().full_access);
-    service.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn background_shells_keep_the_write_fence() {
-    let (_root, service, config, manager) = fixture().await;
-    let outside = tempfile::Builder::new()
-        .prefix("sparrow-sandbox-background-")
-        .tempdir_in(std::env::current_dir().unwrap().join("target"))
-        .unwrap();
-    let target = outside.path().join("forbidden");
-    let command = format!(
-        "printf forbidden > '{}'",
-        target.to_string_lossy().replace('\'', "'\\''")
-    );
-    let tool = call(
-        tools::SHELL_TOOL,
-        json!({"command":command,"background":true}),
-    );
-    let prepared = ready(
-        service
-            .prepare_tool(&tool, &config, &manager, &CancellationToken::new())
-            .await,
-    );
-    let cancel = CancellationToken::new();
-    let launch = service
-        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
-        .await;
-    assert!(!launch.is_error, "{}", launch.text);
-    let id = serde_json::from_str::<Value>(&launch.text).unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let result = service
-        .background_tool(
-            "wait_background",
-            json!({"id":id,"timeout_ms":5000}),
-            &cancel,
-        )
-        .await
-        .unwrap();
-    let snapshot: Value = serde_json::from_str(&result.text).unwrap();
-    assert_eq!(snapshot["backgrounds"][0]["status"], "failed", "{snapshot}");
-    assert!(!target.exists());
     service.close().await.unwrap();
 }
 
@@ -462,7 +437,6 @@ async fn git_worktrees_run_git_commands_without_widening_to_main_checkout_or_hoo
         let active = data.as_ref().unwrap();
         (active.config.clone(), active.mcp.clone())
     };
-    let cancel = CancellationToken::new();
 
     // Confined git commands in the external worktree succeed without escalation,
     // while writing to the main checkout's working tree stays blocked.
@@ -473,39 +447,28 @@ async fn git_worktrees_run_git_commands_without_widening_to_main_checkout_or_hoo
          printf 'worktree change\\n' >> tracked.txt\n\
          git add tracked.txt\n\
          git commit -q -m 'worktree commit'\n\
-         ! sh -c \"printf 'escaped\\n' > '{}'\"\n",
-        main_file.to_string_lossy().replace('\'', "'\\''")
+         ! sh -c {}",
+        quote(Path::new(&format!(
+            "printf 'escaped\\n' > '{}'",
+            main_file.to_string_lossy().replace('\'', "'\\''")
+        )))
     );
     let tool = call(tools::SHELL_TOOL, json!({"command":command}));
     let prepared = ready(
         service
-            .prepare_tool(&tool, &config, &manager, &cancel)
+            .prepare_tool(&tool, &config, &manager, &CancellationToken::new())
             .await,
     );
     let output = service
-        .run_tool(&tool, prepared, &config, &manager, &cancel, false)
+        .run_tool(
+            &tool,
+            prepared,
+            &config,
+            &manager,
+            &CancellationToken::new(),
+        )
         .await;
     assert!(!output.is_error, "{}", output.text);
     assert_eq!(std::fs::read_to_string(&main_file).unwrap(), "initial\n");
-
-    // In-process writes to .git/hooks or .git/config require approval even when
-    // the repository metadata root is otherwise writable.
-    let hook = repo.join(".git/hooks/pre-commit");
-    let tool = call("write", json!({"path":hook, "content":"#!/bin/sh\n"}));
-    let prepared = ready(
-        service
-            .prepare_tool(&tool, &config, &manager, &cancel)
-            .await,
-    );
-    let mut run = Box::pin(service.run_tool(&tool, prepared, &config, &manager, &cancel, false));
-    assert!(futures_util::poll!(run.as_mut()).is_pending());
-    let request = service.state().await.unwrap().permission_request.unwrap();
-    service
-        .respond(&request.id, PermissionDecision::Deny, None)
-        .await
-        .unwrap();
-    let denied = run.await;
-    assert!(denied.is_error, "{}", denied.text);
-    assert!(!hook.exists());
     service.close().await.unwrap();
 }

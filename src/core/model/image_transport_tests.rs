@@ -7,11 +7,9 @@ use serde_json::Value;
 async fn tool_images_survive_reload_and_follow_each_protocols_tool_group_rules() {
     for (api, dialect, model) in [
         ("openai-responses", "openai", "gpt-5"),
-        ("openai-codex-responses", "openai", "gpt-5"),
         ("openai-completions", "openai", "gpt-5"),
         // Sparrow's configured input must win over Rig's model-name/catalog rules.
         ("openai-responses", "openai", "gpt-4"),
-        ("openai-codex-responses", "openai", "gpt-4"),
         ("openai-completions", "openai", "gpt-4"),
         ("openai-completions", "deepseek", "deepseek-flash"),
         ("openai-completions", "xiaomimimo", "mimo-v2.5-pro"),
@@ -23,17 +21,16 @@ async fn tool_images_survive_reload_and_follow_each_protocols_tool_group_rules()
         let mut selection = models
             .select(
                 &config::Config::default(),
-                "openai-codex",
-                "gpt-5.5",
-                Some("minimal"),
+                "deepseek",
+                "deepseek-flash",
+                Some("off"),
             )
             .unwrap();
         selection.provider = "openai-responses".into();
-        let mut provider = models.providers["openai-codex"].clone();
+        let mut provider = models.providers["deepseek"].clone();
         provider.api = api.into();
         provider.rig_provider = Some(dialect.into());
         provider.api_key = Some("test-key".into());
-        provider.auth_path = None;
         selection.model.id = model.into();
         let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
         let requests = captured.clone();
@@ -178,12 +175,12 @@ async fn tool_image_estimates_do_not_count_base64_twice() {
     let selection = models
         .select(
             &config::Config::default(),
-            "openai-codex",
-            "gpt-5.5",
-            Some("minimal"),
+            "deepseek",
+            "deepseek-flash",
+            Some("off"),
         )
         .unwrap();
-    let provider = &models.providers["openai-codex"];
+    let provider = &models.providers["deepseek"];
     let mut session = Session::new(home.path(), &selection, String::new());
     session.messages.push(Message {
         role: "tool".into(),

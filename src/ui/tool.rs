@@ -1,18 +1,10 @@
-use super::{
-    markdown,
-    message_layout::MessageLayout,
-    theme::{Role, Theme},
-    thinking,
-};
-use crate::core::skills::loaded_skill;
-use crate::protocol::{ConversationItem, FilePreview, ItemKind};
+use super::{markdown, theme::Theme, thinking};
+use crate::protocol::{ConversationItem, ItemKind};
 use ratatui::{
     style::Style,
-    text::{Line, Span, Text},
+    text::{Line, Span},
 };
 use unicode_width::UnicodeWidthStr;
-
-pub(super) const BODY_INSET: u16 = thinking::BODY_INSET;
 
 pub fn is_tool(item: &ConversationItem) -> bool {
     matches!(item.kind, ItemKind::ToolCall | ItemKind::ToolResult)
@@ -50,17 +42,8 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
         .replace('\n', " ")
         .trim()
         .to_owned();
-    // A read that loads a skill's instructions is titled by the skill, so it
-    // stands out from a file the task itself asked for.
-    let skill = if tool_name.eq_ignore_ascii_case("read") {
-        loaded_skill(&command).map(str::to_owned)
-    } else {
-        None
-    };
     let mut chars = tool_name.chars();
-    let name = if skill.is_some() {
-        "Skill".into()
-    } else if tool_name.eq_ignore_ascii_case("bash") || tool_name.eq_ignore_ascii_case("pwsh") {
+    let name = if tool_name.eq_ignore_ascii_case("bash") || tool_name.eq_ignore_ascii_case("pwsh") {
         "Shell".into()
     } else if tool_name.eq_ignore_ascii_case("mcp") {
         "MCP".into()
@@ -68,8 +51,6 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
         "WebSearch".into()
     } else if tool_name.eq_ignore_ascii_case("web_fetch") {
         "WebFetch".into()
-    } else if let Some(family) = control_family(&tool_name) {
-        family.into()
     } else {
         chars.next().map_or_else(
             || "Tool".into(),
@@ -81,8 +62,6 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
             "{} ",
             if expanded {
                 "-"
-            } else if skill.is_some() {
-                SKILL_MARKER
             } else {
                 collapsed_marker(&tool_name)
             }
@@ -94,37 +73,15 @@ pub fn heading(item: &ConversationItem, expanded: bool, width: u16, _now: u64) -
         Span::styled(prefix, Theme::tool_name()),
         Span::styled(name, Theme::tool_name()),
     ];
-    let detail = skill.map(|skill| format!("[{skill}]")).unwrap_or(command);
-    if !detail.is_empty() {
-        spans.push(Span::styled(format!(" {detail}"), Theme::tool_command()));
+    if !command.is_empty() {
+        spans.push(Span::styled(format!(" {command}"), Theme::tool_command()));
     }
     ellipsize(Line::from(spans), width)
-}
-
-/// Marker of a collapsed read that loaded a skill's instructions.
-const SKILL_MARKER: &str = "^";
-
-/// Family shown instead of a control tool's own name, which would otherwise put
-/// an underscore in the heading. The action and target follow in the title.
-fn control_family(tool_name: &str) -> Option<&'static str> {
-    let any = |names: &[&str]| {
-        names
-            .iter()
-            .any(|name| tool_name.eq_ignore_ascii_case(name))
-    };
-    if any(&["wait_background", "view_background", "stop_background"]) {
-        Some("Background")
-    } else {
-        None
-    }
 }
 
 fn collapsed_marker(name: &str) -> &'static str {
     match name.to_ascii_lowercase().as_str() {
         "bash" | "pwsh" => "$",
-        "write" => "!",
-        "read" => "%",
-        "edit" => "&",
         "mcp" => "#",
         _ => "+",
     }
@@ -155,29 +112,6 @@ pub(super) fn ellipsize(line: Line<'static>, width: u16) -> Line<'static> {
 }
 
 pub fn output(item: &ConversationItem) -> String {
-    if let Some(preview) = &item.file_preview {
-        return match preview {
-            FilePreview::Content { text, .. } => {
-                let mut visible = markdown::sanitize(text);
-                // Read pagination is a tool notice, not another line of the file.
-                if item.tool_name.as_deref() == Some("read")
-                    && let Some(output) = item.output.as_deref()
-                {
-                    if let Some(notice) = output.strip_prefix(text)
-                        && notice.trim_start().starts_with("[Output truncated.")
-                    {
-                        visible.push_str(&markdown::sanitize(notice));
-                    } else if output != text && output.ends_with("\n[Output truncated]") {
-                        // The generic result bound may replace read's pagination footer.
-                        visible.push_str("\n[Output truncated]");
-                    }
-                }
-                visible
-            }
-            FilePreview::Diff { text } if text.is_empty() => "(no changes)".into(),
-            FilePreview::Diff { text } => markdown::sanitize(text),
-        };
-    }
     let trimmed = trim_blank_edges(&markdown::sanitize(item.output.as_deref().unwrap_or_else(
         || {
             if item.kind == ItemKind::ToolResult || item.tool_name.is_none() {
@@ -192,181 +126,6 @@ pub fn output(item: &ConversationItem) -> String {
     } else {
         trimmed
     }
-}
-
-/// Number columns are separate from the body: wrapping and copying only see file text.
-pub(super) struct FileLayout {
-    pub body: MessageLayout,
-    pub gutter: Vec<Line<'static>>,
-}
-
-pub(super) fn body_inset(item: &ConversationItem) -> u16 {
-    match gutter_width(item) {
-        Some(width) => 2 + width,
-        None => BODY_INSET,
-    }
-}
-
-fn gutter_width(item: &ConversationItem) -> Option<u16> {
-    let preview = item.file_preview.as_ref()?;
-    let width = match preview {
-        FilePreview::Content { text, start_line } => {
-            let last = start_line.saturating_add(text.lines().count().max(1) - 1);
-            last.to_string().len() + 2
-        }
-        FilePreview::Diff { text } => {
-            let rows = diff_rows(text);
-            let last = rows
-                .iter()
-                .flat_map(|row| [row.old, row.new])
-                .flatten()
-                .max()
-                .unwrap_or(1);
-            last.to_string().len() * 2 + 3
-        }
-    };
-    Some(width as u16)
-}
-
-pub(super) fn file_layout(item: &ConversationItem, width: u16) -> Option<FileLayout> {
-    let preview = item.file_preview.as_ref()?;
-    let text = output(item);
-    let gutter_width = usize::from(gutter_width(item)?);
-    let mut body = MessageLayout::default();
-    let mut gutter = Vec::new();
-    let rows = match preview {
-        FilePreview::Content {
-            text: source,
-            start_line,
-        } => {
-            let source_lines = source.lines().count().max(1);
-            let mut rows = text
-                .lines()
-                .enumerate()
-                .map(|(index, text)| PreviewRow {
-                    text,
-                    old: None,
-                    new: (index < source_lines).then(|| start_line.saturating_add(index)),
-                    style: Theme::tool(),
-                })
-                .collect::<Vec<_>>();
-            // An empty file is still one (empty) logical line, not a status message.
-            if rows.is_empty() {
-                rows.push(PreviewRow {
-                    text: "",
-                    old: None,
-                    new: Some(*start_line),
-                    style: Theme::tool(),
-                });
-            }
-            rows
-        }
-        FilePreview::Diff { .. } => diff_rows(&text),
-    };
-    for row in rows {
-        let label = match preview {
-            FilePreview::Content { .. } => {
-                let digits = gutter_width - 2;
-                let number = row.new.map(|n| n.to_string()).unwrap_or_default();
-                format!("{number:>digits$}  ")
-            }
-            FilePreview::Diff { .. } => {
-                let digits = (gutter_width - 3) / 2;
-                let old = row.old.map(|n| n.to_string()).unwrap_or_default();
-                let new = row.new.map(|n| n.to_string()).unwrap_or_default();
-                format!("{old:>digits$} {new:>digits$}  ")
-            }
-        };
-        let wrapped = MessageLayout::new(
-            Text::from(Line::styled(row.text.to_owned(), row.style)),
-            width,
-        );
-        for (index, (line, join)) in wrapped.lines.into_iter().zip(wrapped.joins).enumerate() {
-            body.lines.push(line);
-            body.joins.push(join);
-            gutter.push(Line::styled(
-                if index == 0 {
-                    label.clone()
-                } else {
-                    " ".repeat(gutter_width)
-                },
-                Theme::tool_command(),
-            ));
-        }
-    }
-    Some(FileLayout { body, gutter })
-}
-
-/// Copy the file text shown by a diff, not its hidden change markers.
-pub(super) fn diff_source(text: &str) -> String {
-    diff_rows(text)
-        .into_iter()
-        .map(|row| row.text)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-struct PreviewRow<'a> {
-    text: &'a str,
-    old: Option<usize>,
-    new: Option<usize>,
-    style: Style,
-}
-
-/// Unified diff headers establish real file positions. Metadata and the
-/// no-final-newline marker never consume a line number.
-fn diff_rows(text: &str) -> Vec<PreviewRow<'_>> {
-    let mut old = 0usize;
-    let mut new = 0usize;
-    let mut in_hunk = false;
-    text.lines()
-        .map(|text| {
-            let mut row = PreviewRow {
-                text,
-                old: None,
-                new: None,
-                style: Theme::tool_command(),
-            };
-            if let Some(header) = text.strip_prefix("@@ ") {
-                let mut ranges = header.split_whitespace();
-                let position =
-                    |range: &str| range.get(1..)?.split(',').next()?.parse::<usize>().ok();
-                if let (Some(from), Some(to)) = (
-                    ranges.next().and_then(position),
-                    ranges.next().and_then(position),
-                ) {
-                    old = from;
-                    new = to;
-                    in_hunk = true;
-                }
-            } else if in_hunk {
-                match text.as_bytes().first() {
-                    Some(b'-') => {
-                        row.old = Some(old);
-                        old = old.saturating_add(1);
-                        row.text = &text[1..];
-                        row.style = Theme::overlay(Role::DiffRemoved);
-                    }
-                    Some(b'+') => {
-                        row.new = Some(new);
-                        new = new.saturating_add(1);
-                        row.text = &text[1..];
-                        row.style = Theme::overlay(Role::DiffAdded);
-                    }
-                    Some(b' ') => {
-                        row.old = Some(old);
-                        row.new = Some(new);
-                        old = old.saturating_add(1);
-                        new = new.saturating_add(1);
-                        row.text = &text[1..];
-                        row.style = Theme::tool();
-                    }
-                    _ => {}
-                }
-            }
-            row
-        })
-        .collect()
 }
 
 /// The border already keeps a padding row above and below the body, so blank edge lines in
@@ -446,7 +205,7 @@ mod tests {
                 "- Shell git log"
             );
         }
-        for name in ["bash", "pwsh", "write", "read", "edit", "mcp"] {
+        for name in ["bash", "pwsh", "mcp"] {
             for status in ["pending", "running"] {
                 let mut tool = item(status);
                 tool.tool_name = Some(name.into());
@@ -521,34 +280,11 @@ mod tests {
     }
 
     #[test]
-    fn control_tools_are_titled_by_family_action_and_target_without_underscores() {
-        for (name, args, label) in [
-            ("wait_background", json!({"id":"a"}), "Background"),
-            ("view_background", json!({}), "Background"),
-            ("stop_background", json!({"id":"a"}), "Background"),
-        ] {
-            let mut item = item("success");
-            item.tool_name = Some(name.into());
-            item.command = Some(crate::core::session::tool_command(name, &args));
-            let collapsed = heading(&item, false, 80, 100).to_string();
-            assert!(collapsed.starts_with(&format!("+ {label} ")), "{collapsed}");
-            assert!(!collapsed.contains('_'), "{collapsed}");
-            assert_eq!(
-                heading(&item, true, 80, 100).to_string(),
-                format!("- {}", &collapsed[2..])
-            );
-        }
-    }
-
-    #[test]
     fn collapsed_markers_distinguish_tools_and_expansion_always_uses_minus() {
         for (name, label, marker) in [
             ("bash", "Shell", "$"),
             ("pwsh", "Shell", "$"),
-            ("write", "Write", "!"),
-            ("read", "Read", "%"),
             ("mcp", "MCP", "#"),
-            ("edit", "Edit", "&"),
             ("custom", "Custom", "+"),
             ("web_search", "WebSearch", "+"),
             ("web_fetch", "WebFetch", "+"),
@@ -574,46 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn skill_reads_are_titled_by_the_skill_they_load() {
-        let mut item = item("success");
-        item.tool_name = Some("read".into());
-        item.command = Some("/home/u/.agents/skills/pdf-tools/SKILL.md".into());
-        let title = heading(&item, false, 80, 100);
-        assert_eq!(title.to_string(), "^ Skill [pdf-tools]");
-        assert_eq!(title.spans[1].style, Theme::tool_name());
-        assert_eq!(title.spans[2].style, Theme::tool_command());
-        assert_eq!(
-            heading(&item, true, 80, 100).to_string(),
-            "- Skill [pdf-tools]"
-        );
-        item.status = Some("pending".into());
-        assert_eq!(
-            heading(&item, false, 80, 100).to_string(),
-            "~ Skill [pdf-tools]"
-        );
-
-        // An ordinary read keeps its marker and shows the file it read.
-        item.status = Some("success".into());
-        item.command = Some(".sparrow/skills/pdf-tools/references/formats.md".into());
-        assert_eq!(
-            heading(&item, false, 80, 100).to_string(),
-            "% Read .sparrow/skills/pdf-tools/references/formats.md"
-        );
-        // Only the read tool loads skill instructions.
-        item.tool_name = Some("bash".into());
-        item.command = Some(".sparrow/skills/pdf-tools/SKILL.md".into());
-        assert_eq!(
-            heading(&item, false, 80, 100).to_string(),
-            "$ Shell .sparrow/skills/pdf-tools/SKILL.md"
-        );
-        item.tool_name = Some("pwsh".into());
-        assert_eq!(
-            heading(&item, false, 80, 100).to_string(),
-            "$ Shell .sparrow/skills/pdf-tools/SKILL.md"
-        );
-    }
-
-    #[test]
     fn titles_separate_the_marker_name_and_command_colors() {
         use ratatui::style::Color;
         for (name, command, expected) in [
@@ -625,17 +321,6 @@ mod tests {
             ),
             ("bash", "cargo test", "$ Shell cargo test"),
             ("pwsh", "cargo test", "$ Shell cargo test"),
-            (
-                "read",
-                "~/.config/sparrow/config.json",
-                "% Read ~/.config/sparrow/config.json",
-            ),
-            ("read", "~/.zshrc", "% Read ~/.zshrc"),
-            (
-                "edit",
-                "config/settings.json",
-                "& Edit config/settings.json",
-            ),
         ] {
             let mut item = item("success");
             item.tool_name = Some(name.into());
@@ -658,37 +343,6 @@ mod tests {
             assert_eq!(Theme::tool_command().fg, Some(Color::Reset));
             item.command = None;
             assert!(!heading(&item, false, 80, 100).to_string().contains('>'));
-        }
-    }
-
-    #[test]
-    fn file_tool_details_keep_ranges_and_write_paths_on_one_line() {
-        for (name, command, expected) in [
-            (
-                "read",
-                "src/core/session.rs:L10-20",
-                "% Read src/core/session.rs:L10-20",
-            ),
-            (
-                "edit",
-                "src/core/session.rs:L10-20,L30-30",
-                "& Edit src/core/session.rs:L10-20,L30-30",
-            ),
-            ("write", "docs/test.md", "! Write docs/test.md"),
-        ] {
-            let mut item = item("success");
-            item.tool_name = Some(name.into());
-            item.command = Some(command.into());
-            assert_eq!(heading(&item, false, 100, 0).to_string(), expected);
-            assert_eq!(
-                heading(&item, true, 100, 0).to_string(),
-                format!("-{}", &expected[1..])
-            );
-            for width in 0..60 {
-                let title = heading(&item, false, width, 0);
-                assert!(title.width() <= usize::from(width));
-                assert!(!title.to_string().contains('\n'));
-            }
         }
     }
 

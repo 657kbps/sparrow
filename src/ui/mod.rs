@@ -15,8 +15,6 @@ mod diagnostic_test;
 mod display;
 #[cfg(test)]
 mod editor_scroll_test;
-#[cfg(test)]
-mod file_tool_test;
 mod git;
 #[cfg(test)]
 mod half_padding_test;
@@ -30,7 +28,6 @@ mod interaction_test;
 mod keyboard;
 #[cfg(test)]
 mod keyboard_test;
-mod login;
 mod logo;
 mod markdown;
 mod markdown_emphasis;

@@ -344,15 +344,15 @@ async fn scoped_startup_and_reload_do_not_rewrite_user_files_and_reject_invalid_
     let home = crate::core::test_support::configured_home();
     super::super::config::load(home.path()).await.unwrap();
     let path = home.path().join(".config/sparrow/config.json");
-    let bytes = br#"{"enabledModels":["openai-codex/gpt-5.3-codex-spark"],"defaultThinkingLevels":{"openai-codex/gpt-5.3-codex-spark":"high"}}"#;
+    let bytes = br#"{"enabledModels":["deepseek/deepseek-flash"],"defaultThinkingLevels":{"deepseek/deepseek-flash":"high"}}"#;
     tokio::fs::write(&path, bytes).await.unwrap();
     for (config, models) in [
         super::super::config::load(home.path()).await.unwrap(),
         super::super::config::reload(home.path()).await.unwrap(),
     ] {
         let selection = models.default_selection(&config).unwrap();
-        assert_eq!(selection.provider, "openai-codex");
-        assert_eq!(selection.model.id, "gpt-5.3-codex-spark");
+        assert_eq!(selection.provider, "deepseek");
+        assert_eq!(selection.model.id, "deepseek-flash");
         assert_eq!(selection.thinking, "high");
     }
     assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);

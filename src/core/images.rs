@@ -308,8 +308,6 @@ mod tests {
     async fn failed_encoding_is_omitted_without_changing_tool_error_state() {
         let output = ToolOutput {
             structured: None,
-            line_ranges: vec![],
-            file_preview: None,
             text: "read result".into(),
             is_error: false,
             images: vec![json!({})],

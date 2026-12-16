@@ -15,7 +15,7 @@ async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit()
         let capture = requests.clone();
         let mcp_calls = calls.clone();
         let marker = home.path().join("must-not-exist");
-        let write_args = json!({"path":marker,"content":"must not execute"}).to_string();
+        let write_args = json!({"command":format!("touch {}", marker.display())}).to_string();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
@@ -63,7 +63,7 @@ async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit()
                             assert!(feedback.contains("Unknown or unadvertised tool"));
                             assert!(feedback.contains(allowed));
                             let sibling = body["input"].as_array().unwrap().iter()
-                                .find(|item| item["type"] == "function_call_output" && item["call_id"] == format!("write_{}", count - 1))
+                                .find(|item| item["type"] == "function_call_output" && item["call_id"] == format!("bash_{}", count - 1))
                                 .unwrap()["output"].as_str().unwrap();
                             assert!(sibling.contains("not executed"));
                             let unknown = body["input"].as_array().unwrap().iter()
@@ -74,8 +74,8 @@ async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit()
                         }
                         if count < correction_turn {
                             json!([
-                                {"type":"function_call","id":format!("write_fc_{count}"),"call_id":format!("write_{count}"),
-                                    "name":"write","arguments":write_args},
+                                {"type":"function_call","id":format!("bash_fc_{count}"),"call_id":format!("bash_{count}"),
+                                    "name":"bash","arguments":write_args},
                                 {"type":"function_call","id":format!("wrong_fc_{count}"),"call_id":format!("wrong_{count}"),
                                     "name":wrong,"arguments":"{}"},
                                 {"type":"function_call","id":format!("unknown_fc_{count}"),"call_id":format!("unknown_{count}"),
@@ -153,12 +153,12 @@ async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit()
             saved
                 .messages
                 .iter()
-                .find(|message| message.tool_call_id == "write_1")
+                .find(|message| message.tool_call_id == "bash_1")
                 .unwrap()
                 .is_error
         );
         for turn in 1..correction_turn {
-            for prefix in ["wrong", "unknown", "write"] {
+            for prefix in ["wrong", "unknown", "bash"] {
                 let result = saved
                     .messages
                     .iter()
@@ -192,7 +192,7 @@ async fn invalid_tool_names_return_feedback_and_continue_without_a_retry_limit()
             let captured = requests.lock().await;
             assert_eq!(captured.len(), 5);
             let input = captured.last().unwrap()["input"].as_array().unwrap();
-            for id in ["wrong_1", "unknown_1", "write_1", "correct"] {
+            for id in ["wrong_1", "unknown_1", "bash_1", "correct"] {
                 assert!(input.iter().any(|item| {
                     item["type"] == "function_call_output" && item["call_id"] == id
                 }));
