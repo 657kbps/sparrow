@@ -88,7 +88,7 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
     DEFINITIONS.clone()
 }
 pub fn declarations() -> Value {
-    let shell_description = "Run shell commands in the session workspace. By default, reads are unrestricted and writes are confined to the workspace, a private temporary directory, and configured sandbox writable roots. For necessary outside writes, request one-call escalation with sandbox_permissions and justification; never blindly replay a command after partial failure. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command.";
+    let shell_description = "Run shell commands in the session workspace. By default, reads are unrestricted and writes are confined to the workspace, `/tmp`, and configured sandbox writable roots. For necessary outside writes, request one-call escalation with sandbox_permissions and justification; never blindly replay a command after partial failure. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command.";
     let mut declarations = json!([
         {"type":"function","function":{"name":SHELL_TOOL,"description":shell_description,"parameters":{"type":"object","properties":{
             "command":{"type":"string","description":"Shell command or script to execute."},
@@ -335,7 +335,7 @@ async fn run_command(
     // the write fence denied something. Escalation advice would only invite
     // repeating a command the user already stopped.
     if failed && !interrupted && confined {
-        text.push_str("\n[sandbox: workspace-write; writes outside the workspace/private temp/configured writable roots are denied. If escalation is necessary, inspect partial side effects, then request this exact operation once with sandbox_permissions: danger-full-access and justification.]");
+        text.push_str("\n[sandbox: workspace-write; writes outside the workspace, /tmp, and configured writable roots are denied. If escalation is necessary, inspect partial side effects, then request this exact operation once with sandbox_permissions: danger-full-access and justification.]");
     }
     Ok(ToolOutput {
         text,

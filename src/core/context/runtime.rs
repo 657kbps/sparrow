@@ -25,7 +25,6 @@ pub(crate) fn runtime_notice(source: &str, body: impl std::fmt::Display) -> Stri
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RuntimeContextSource {
     PermissionMode,
-    Sandbox,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

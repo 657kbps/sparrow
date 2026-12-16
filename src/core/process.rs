@@ -32,6 +32,9 @@ tokio::task_local! {
 struct State {
     stopped: bool,
     groups: HashSet<u32>,
+    /// Shell groups released when their command completed; their background
+    /// descendants are terminated at session boundaries and exit.
+    background: HashSet<u32>,
 }
 
 #[derive(Clone)]
@@ -120,12 +123,23 @@ impl ChildProcesses {
         })
     }
 
+    /// Terminate released background groups when switching or closing a session.
+    pub fn terminate_background(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for pid in state.background.drain() {
+            kill_group(pid);
+        }
+    }
+
     // No async/session locks or grace period here. Call at the exit deadline even
     // if an operation is stalled in disk I/O and cannot poll its cancellation.
     pub fn terminate(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.stopped = true;
         for pid in state.groups.drain() {
+            kill_group(pid);
+        }
+        for pid in state.background.drain() {
             kill_group(pid);
         }
     }
@@ -137,15 +151,17 @@ pub(super) struct ProcessGroup {
     started: std::time::Instant,
 }
 impl ProcessGroup {
-    /// Forget the registration without signaling the group so background
-    /// descendants keep running after a normally completed command.
+    /// Keep background descendants running after a normally completed command
+    /// while transferring the group to session-boundary cleanup.
     pub fn release(&self) {
         let mut state = self
             .processes
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        state.groups.remove(&self.pid);
+        if state.groups.remove(&self.pid) && !state.stopped {
+            state.background.insert(self.pid);
+        }
     }
 }
 impl Drop for ProcessGroup {
@@ -248,6 +264,25 @@ mod tests {
         }
         child.kill().await.unwrap();
         child.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn released_background_groups_survive_until_exit_cleanup() {
+        let processes = ChildProcesses::default();
+        let mut child = child();
+        let pid = child.id().unwrap();
+        let group = processes.register(pid).unwrap();
+        group.release();
+        drop(group);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "release killed the group"
+        );
+        processes.terminate();
+        tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

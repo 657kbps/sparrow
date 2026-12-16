@@ -124,6 +124,8 @@ impl Service {
         if id.is_some() {
             self.schedule_title(active).await;
         }
+        // The previous session's released shell groups belong to that session.
+        self.shared.processes.terminate_background();
         self.settings_changed();
         Ok(())
     }

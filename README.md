@@ -9,7 +9,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 - **Terminal-native TUI** — Built on Ratatui + Crossterm with adaptive terminal-relative theming, Markdown rendering, syntax highlighting, and mouse selection.
 - **Multi-model, multi-protocol** — Supports OpenAI Chat Completions and OpenAI Responses via Rig Core 0.44.0.
 - **Built-in tools** — Shell execution (`bash`), optional SearXNG search/fetch (`web_search`, `web_fetch`), and MCP discovery/calls (`mcp`).
-- **Write sandbox** — Shell commands are confined to the workspace, its Git metadata, a private temp directory, and `sandbox.writableRoots`; outside writes fail unless the model requests one-call escalation and you approve it (`Ctrl+Y` / `/full-access` toggles session full access). Hard confinement on Linux (Landlock) and macOS (Seatbelt).
+- **Write sandbox** — Shell commands are confined to the workspace, its Git metadata, `/tmp`, and `sandbox.writableRoots`; outside writes fail unless the model requests one-call escalation and you approve it (`Ctrl+Y` / `/full-access` toggles session full access). Hard confinement on Linux (Landlock) and macOS (Seatbelt).
 - **Sessions & compaction** — Durable JSONL/WAL session storage (`--resume`) and local context compaction with bounded recent tails.
 - **Skills, prompts & worktrees** — Progressive-disclosure [Agent Skills](https://agentskills.io/specification), Markdown slash prompts, and `/worktree` Git isolation.
 - **ACP v1 integration** — Headless `--acp` stdio server with multimodal prompts, permission requests, and live model/thinking/mode configuration.

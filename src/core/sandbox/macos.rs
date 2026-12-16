@@ -26,23 +26,19 @@ fn quote(path: &Path) -> String {
         .replace('"', "\\\"")
 }
 
-fn profile(
-    workspace: &Path,
-    temp: &Path,
-    writable_roots: &[PathBuf],
-    denied_paths: &[PathBuf],
-) -> String {
+fn profile(workspace: &Path, writable_roots: &[PathBuf], denied_paths: &[PathBuf]) -> String {
     // `allow default` keeps reads, exec and networking unrestricted. The global
     // write deny is narrowed only by the explicit writable roots below. The
     // explicit allows are emitted after the deny so they override it for the
     // listed subpaths, and any protected paths (such as `.git/hooks` and
     // `.git/config`) are denied after the allows so they stay read-only.
-    let mut roots = vec![workspace.to_path_buf(), temp.to_path_buf()];
+    let mut roots = vec![workspace.to_path_buf()];
     roots.extend(writable_roots.iter().cloned());
-    if let Ok(canonical) = std::fs::canonicalize(temp)
-        && canonical != temp
-    {
-        roots.push(canonical);
+    for temp in ["/tmp", "/private/tmp"] {
+        let path = PathBuf::from(temp);
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
     }
     let mut rules = String::new();
     for root in roots {
@@ -69,11 +65,10 @@ fn profile(
 pub(super) fn configure(
     command: &mut Command,
     workspace: &Path,
-    temp: &Path,
     writable_roots: &[PathBuf],
     denied_paths: &[PathBuf],
 ) -> Result<()> {
-    let profile = CString::new(profile(workspace, temp, writable_roots, denied_paths))
+    let profile = CString::new(profile(workspace, writable_roots, denied_paths))
         .context("Sandbox profile contains an interior NUL byte")?;
     // `sandbox_init` is a public libSystem entry point even though the
     // sandbox-exec(1) command is deprecated. It applies to this child only:
@@ -106,12 +101,12 @@ mod tests {
     fn profile_allows_configured_writable_roots_and_denies_protected_paths() {
         let profile = profile(
             Path::new("/work"),
-            Path::new("/private/tmp/session"),
             &[PathBuf::from("/run/extra")],
             &[PathBuf::from("/work/.git/hooks")],
         );
         assert!(profile.contains("(subpath \"/work\")"));
-        assert!(profile.contains("(subpath \"/private/tmp/session\")"));
+        assert!(profile.contains("(subpath \"/tmp\")"));
+        assert!(profile.contains("(subpath \"/private/tmp\")"));
         assert!(profile.contains("(subpath \"/run/extra\")"));
         assert!(profile.contains("(literal \"/dev/null\")"));
         assert!(profile.contains("(deny file-write* (subpath \"/work/.git/hooks\"))"));

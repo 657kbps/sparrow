@@ -18,7 +18,6 @@ mod linux;
 mod macos;
 
 pub(crate) struct Sandbox {
-    temp: tempfile::TempDir,
     state: RwLock<SandboxState>,
     full_access: AtomicBool,
 }
@@ -42,10 +41,6 @@ impl Sandbox {
             super::paths::canonical(workspace).context("Cannot resolve sandbox workspace")?;
         let (git_roots, git_protected) = discover_git(&workspace);
         Ok(Arc::new(Self {
-            temp: tempfile::Builder::new()
-                .prefix("sparrow-sandbox-")
-                .tempdir()
-                .context("Cannot create sandbox temporary directory")?,
             state: RwLock::new(SandboxState {
                 workspace,
                 git_roots,
@@ -120,11 +115,6 @@ impl Sandbox {
         state.git_protected = git_protected;
         Ok(())
     }
-    /// The session-private temporary directory, exported to confined shells as
-    /// `TMPDIR` and the one temp location the OS fence grants them.
-    pub(crate) fn temp_path(&self) -> &Path {
-        self.temp.path()
-    }
     pub(crate) fn full_access(&self) -> bool {
         self.full_access.load(Ordering::Acquire)
     }
@@ -132,11 +122,6 @@ impl Sandbox {
         self.full_access.store(enabled, Ordering::Release);
     }
     fn configure(&self, command: &mut Command) -> Result<()> {
-        // The shell gets a private temporary directory, never the entire OS temp.
-        command
-            .env("TMPDIR", self.temp.path())
-            .env("TMP", self.temp.path())
-            .env("TEMP", self.temp.path());
         let (workspace, writable_roots, denied_paths) = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             let mut roots = Vec::new();
@@ -158,15 +143,9 @@ impl Sandbox {
         #[cfg(not(target_os = "macos"))]
         let _ = &denied_paths;
         #[cfg(target_os = "linux")]
-        return linux::configure(command, &workspace, self.temp.path(), &writable_roots);
+        return linux::configure(command, &workspace, &writable_roots);
         #[cfg(target_os = "macos")]
-        return macos::configure(
-            command,
-            &workspace,
-            self.temp.path(),
-            &writable_roots,
-            &denied_paths,
-        );
+        return macos::configure(command, &workspace, &writable_roots, &denied_paths);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (&workspace, &writable_roots);
@@ -305,8 +284,7 @@ pub(crate) fn shell_context() -> Option<(Arc<Sandbox>, bool)> {
 }
 pub(crate) fn configure_shell(command: &mut Command, cwd: &Path) -> Result<(Arc<Sandbox>, bool)> {
     // On Linux and macOS a missing task-local scope is never permission to run
-    // unconfined: direct host entry points get the same default fence, with a
-    // live temp guard.
+    // unconfined: direct host entry points get the same default fence.
     let (sandbox, elevated) = match shell_context() {
         Some(context) => context,
         None => (Sandbox::new(cwd)?, false),

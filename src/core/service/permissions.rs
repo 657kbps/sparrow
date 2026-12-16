@@ -6,7 +6,7 @@
 use super::Service;
 use crate::core::{
     PermissionDecision, PermissionKind, PermissionMode, PermissionPrompt, PermissionRequest,
-    RuntimeContextSource, RuntimeContextUpdate, runtime_notice, sandbox::Sandbox, session::Session,
+    RuntimeContextSource, RuntimeContextUpdate, sandbox::Sandbox, session::Session,
 };
 use crate::protocol::{PermissionDecision as UiDecision, PermissionRequest as UiPermissionRequest};
 use anyhow::{Context, Result, bail, ensure};
@@ -136,7 +136,7 @@ impl SessionPermissions {
         })
     }
     pub(super) fn runtime_context_updates(&self, session: &Session) -> Vec<RuntimeContextUpdate> {
-        vec![self.mode_update(session), self.sandbox_update(session)]
+        vec![self.mode_update(session)]
     }
     fn mode_update(&self, session: &Session) -> RuntimeContextUpdate {
         let source = RuntimeContextSource::PermissionMode;
@@ -155,38 +155,6 @@ impl SessionPermissions {
             } else {
                 self.mode.notice()
             },
-        )
-    }
-    /// Announce the session's private temporary directory. Its path is the only
-    /// scratch location a confined command may write, so the model never has to
-    /// guess one or fall back to the shared OS temp. Replacing the sandbox creates
-    /// a different directory, and the changed value appends a notice at the next
-    /// boundary.
-    fn sandbox_update(&self, session: &Session) -> RuntimeContextUpdate {
-        let path = self.sandbox.temp_path();
-        let value = path.to_string_lossy().into_owned();
-        let previous = session
-            .last_committed_runtime_context_value(
-                RuntimeContextSource::Sandbox,
-                session.messages.len(),
-            )
-            .filter(|previous| *previous != value.as_str());
-        let directory = match previous {
-            Some(previous) => format!(
-                "Session temporary directory changed from {previous} to {}. Files under the old directory are gone.",
-                path.display()
-            ),
-            None => format!("Session temporary directory: {}.", path.display()),
-        };
-        RuntimeContextUpdate::state(
-            RuntimeContextSource::Sandbox,
-            value,
-            runtime_notice(
-                "sandbox",
-                format!(
-                    "{directory} It is exported as TMPDIR, TMP and TEMP for the bash tool; put scratch files there instead of /tmp. It is removed when the session ends."
-                ),
-            ),
         )
     }
 }
@@ -834,72 +802,6 @@ mod tests {
                 .text
                 .contains("changed from `full_access` to `workspace_write`")
         );
-        service.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn the_temporary_directory_is_announced_once_and_a_replacement_is_appended() {
-        let (_root, service) = fixture().await;
-        let (notices, previous) = {
-            let data = service.shared.data.lock().await;
-            let active = data.as_ref().unwrap();
-            let notices = notices_of(&active.session, RuntimeContextSource::Sandbox);
-            (
-                notices,
-                active.permissions.sandbox.temp_path().to_path_buf(),
-            )
-        };
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].at, 0);
-        assert_eq!(notices[0].value, previous.to_string_lossy());
-        assert!(notices[0].text.contains(&format!(
-            "Session temporary directory: {}",
-            previous.display()
-        )));
-        assert!(notices[0].text.contains("TMPDIR, TMP and TEMP"));
-
-        // An unchanged directory creates no new notice on later boundaries.
-        service.sync_runtime_context().await.unwrap();
-        {
-            let data = service.shared.data.lock().await;
-            assert_eq!(
-                notices_of(
-                    &data.as_ref().unwrap().session,
-                    RuntimeContextSource::Sandbox
-                )
-                .len(),
-                1
-            );
-        }
-
-        // A replacement sandbox owns a different directory; the change is
-        // appended at the next message boundary instead of rewriting history.
-        let replacement = {
-            let mut data = service.shared.data.lock().await;
-            let active = data.as_mut().unwrap();
-            active.permissions.sandbox =
-                Sandbox::with_writable_roots(Path::new(&active.session.cwd), &[]).unwrap();
-            let replacement = active.permissions.sandbox.temp_path().to_path_buf();
-            active.session.messages.push(Message::user("hello".into()));
-            active.sync_runtime_context();
-            replacement
-        };
-        assert_ne!(previous, replacement);
-        {
-            let data = service.shared.data.lock().await;
-            let notices = notices_of(
-                &data.as_ref().unwrap().session,
-                RuntimeContextSource::Sandbox,
-            );
-            assert_eq!(notices.len(), 2);
-            assert_eq!(notices[1].at, 1);
-            assert_eq!(notices[1].value, replacement.to_string_lossy());
-            assert!(notices[1].text.contains(&format!(
-                "changed from {} to {}",
-                previous.display(),
-                replacement.display()
-            )));
-        }
         service.close().await.unwrap();
     }
 

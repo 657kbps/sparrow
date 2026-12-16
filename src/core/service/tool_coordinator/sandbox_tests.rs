@@ -48,15 +48,98 @@ async fn run(
     manager: &Arc<Manager>,
     command: String,
 ) -> ToolOutput {
-    let tool = call(tools::SHELL_TOOL, json!({"command": command}));
-    let prepared = ready(
-        service
-            .prepare_tool(&tool, config, manager, &CancellationToken::new())
-            .await,
-    );
     service
-        .run_tool(&tool, prepared, config, manager, &CancellationToken::new())
+        .shared
+        .processes
+        .clone()
+        .scope(async {
+            let tool = call(tools::SHELL_TOOL, json!({"command": command}));
+            let prepared = ready(
+                service
+                    .prepare_tool(&tool, config, manager, &CancellationToken::new())
+                    .await,
+            );
+            service
+                .run_tool(&tool, prepared, config, manager, &CancellationToken::new())
+                .await
+        })
         .await
+}
+
+async fn start_background(
+    service: &Service,
+    config: &Config,
+    manager: &Arc<Manager>,
+    root: &Path,
+) -> u32 {
+    let pidfile = root.join("background.pid");
+    let output = run(
+        service,
+        config,
+        manager,
+        format!(
+            "nohup sleep 30 </dev/null >/dev/null 2>&1 & printf '%s' $! > {}",
+            quote(&pidfile)
+        ),
+    )
+    .await;
+    assert!(!output.is_error, "{}", output.text);
+    loop {
+        if let Ok(text) = tokio::fs::read_to_string(&pidfile).await
+            && let Ok(pid) = text.parse::<u32>()
+        {
+            return pid;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+async fn wait_terminated(pid: u32) {
+    for _ in 0..200 {
+        #[cfg(target_os = "linux")]
+        {
+            match tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await {
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                    return;
+                }
+                Ok(stat)
+                    if stat
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, rest)| rest.starts_with('Z')) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::kill(pid as i32, 0) } != 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    panic!("background process {pid} survived cleanup");
+}
+
+#[tokio::test]
+async fn new_session_terminates_released_background_groups() {
+    let (root, service, config, manager) = fixture().await;
+    let pid = start_background(&service, &config, &manager, root.path()).await;
+    service
+        .execute(crate::core::Operation::NewSession)
+        .await
+        .unwrap();
+    wait_terminated(pid).await;
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_service_terminates_released_background_groups() {
+    let (root, service, config, manager) = fixture().await;
+    let pid = start_background(&service, &config, &manager, root.path()).await;
+    service.close().await.unwrap();
+    wait_terminated(pid).await;
 }
 
 #[tokio::test]
@@ -342,7 +425,10 @@ async fn explicit_escalation_is_stripped_and_approved_for_one_call() {
 async fn full_access_is_session_scoped_and_confines_outside_shell_writes_by_default() {
     let (_root, service, config, manager) = fixture().await;
     let cancel = CancellationToken::new();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = tempfile::Builder::new()
+        .prefix("sparrow-sandbox-outside-")
+        .tempdir_in(std::env::current_dir().unwrap().join("target"))
+        .unwrap();
     let target = outside.path().join("shell");
     let tool = call(
         tools::SHELL_TOOL,

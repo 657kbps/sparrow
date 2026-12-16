@@ -10,7 +10,7 @@ Sparrow has two session permission modes:
 
 | Mode | Policy |
 | --- | --- |
-| `workspace_write` | The default. Shell commands are confined to the workspace, its Git metadata directories, a private temporary directory, and configured `sandbox.writableRoots`. Writes outside those roots fail, and explicit escalation may require approval. |
+| `workspace_write` | The default. Shell commands are confined to the workspace, its Git metadata directories, `/tmp`, and configured `sandbox.writableRoots`. Writes outside those roots fail, and explicit escalation may require approval. |
 | `full_access` | The write sandbox is disabled and shell commands execute without permission prompts. |
 
 The system prompt lists every mode and its restrictions but never states which
@@ -23,14 +23,6 @@ from its results. Later notices are appended after the existing conversation,
 so mode changes do not rewrite earlier context or the system prompt. The latest
 notice is authoritative.
 
-The session's private temporary directory is announced the same way: one
-`[runtime sandbox notice]` before the first user message carries its absolute
-path, and a replacement sandbox (for example after switching sessions) appends
-`changed from ... to ...` at the next message boundary, so the model neither
-guesses a scratch path nor keeps using a removed one. The path never enters the
-system prompt, whose sandbox section only describes the policy and points at
-`$TMPDIR`.
-
 ## Writable locations
 
 A confined `bash` command may write to:
@@ -38,11 +30,13 @@ A confined `bash` command may write to:
 - the session working-directory subtree;
 - the enclosing repository's Git metadata directories (`--git-dir` and
   `--git-common-dir` when inside a linked worktree or repository subdirectory);
-- a session-private temporary directory (`$TMPDIR`, `$TMP`, `$TEMP`);
+- `/tmp` (on macOS canonicalized to `/private/tmp`);
 - configured `sandbox.writableRoots`; and
 - the platform null device.
 
-General OS temp is not writable to a confined command.
+`/tmp` is shared with other processes on the host and is not cleaned up with
+the session. Other shared temporary locations are not writable to a confined
+command unless configured.
 
 There is no implicit working-tree parent grant: a session started in a
 subdirectory or an external Git worktree (such as `~/.t3/worktrees/...` or
@@ -168,7 +162,7 @@ either of which resolves the request as denied.
 - **macOS:** confined shell commands use the Seatbelt sandbox through the
   system `sandbox_init` entry point. The profile allows reads, process creation,
   and networking, but restricts file writes to the workspace, derived Git
-  metadata directories, the private temporary directory, configured writable
+  metadata directories, `/tmp` (`/private/tmp`), configured writable
   roots, and the null device, while explicitly denying writes to protected Git
   paths (`.git/hooks`, `.git/config`, `config.worktree`, and worktree `.git`
   pointer files). Initialization happens in the child before `exec`, so the

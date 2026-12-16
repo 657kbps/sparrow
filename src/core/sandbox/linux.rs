@@ -88,7 +88,6 @@ fn add_path_if_present(ruleset: &OwnedFd, path: &Path, rights: u64) -> Result<()
 pub(super) fn configure(
     command: &mut Command,
     workspace: &Path,
-    temp: &Path,
     writable_roots: &[PathBuf],
 ) -> Result<()> {
     let abi = syscall_result(unsafe {
@@ -119,7 +118,8 @@ pub(super) fn configure(
     .context("Cannot create Landlock write ruleset")?;
     let ruleset = Arc::new(unsafe { OwnedFd::from_raw_fd(fd as i32) });
     add_path(&ruleset, workspace, rights)?;
-    add_path(&ruleset, temp, rights)?;
+    // Shared OS temp is writable by default for ordinary tool and service scratch files.
+    add_path_if_present(&ruleset, Path::new("/tmp"), rights)?;
     for root in writable_roots {
         add_path_if_present(&ruleset, root, rights)?;
     }
@@ -160,13 +160,25 @@ pub(super) fn configure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn non_tmp_dir(prefix: &str) -> tempfile::TempDir {
+        let target = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(target)
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn shell_writes_are_kernel_confined_including_descendants_and_links() {
-        let workspace = tempfile::tempdir().unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let workspace = non_tmp_dir("sparrow-sandbox-workspace-");
+        let outside = non_tmp_dir("sparrow-sandbox-outside-");
         std::fs::write(outside.path().join("existing"), "unchanged").unwrap();
         std::os::unix::fs::symlink(outside.path(), workspace.path().join("escape")).unwrap();
+        let temp_root = tempfile::tempdir().unwrap();
+        let tmp_available = temp_root.path().starts_with("/tmp");
+        let tmp_file = temp_root.path().join("tmp-write");
         let mut command = Command::new("bash");
         command
             .args([
@@ -175,7 +187,7 @@ mod tests {
 set -eu
 cat "$OUT/existing"
 printf ok > inside
-printf ok > "$TMPDIR/private"
+if [ -n "${TMP_TEST:-}" ]; then printf ok > "$TMP_TEST"; fi
 ! bash -c 'printf bad > "$OUT/new"'
 ! sh -c 'printf bad > escape/new'
 ! truncate -s 0 "$OUT/existing"
@@ -187,8 +199,15 @@ printf ok > "$TMPDIR/private"
             ])
             .current_dir(workspace.path())
             .env("OUT", outside.path())
-            .env("TMPDIR", temp.path());
-        if let Err(error) = configure(&mut command, workspace.path(), temp.path(), &[]) {
+            .env(
+                "TMP_TEST",
+                if tmp_available {
+                    tmp_file.to_str().unwrap()
+                } else {
+                    ""
+                },
+            );
+        if let Err(error) = configure(&mut command, workspace.path(), &[]) {
             eprintln!("Landlock unavailable, fail-closed configuration verified: {error:#}");
             assert!(error.to_string().contains("Landlock"));
             return;
@@ -203,7 +222,9 @@ printf ok > "$TMPDIR/private"
             std::fs::read_to_string(workspace.path().join("inside")).unwrap(),
             "ok"
         );
-        assert!(temp.path().join("private").exists());
+        if tmp_available {
+            assert_eq!(std::fs::read_to_string(&tmp_file).unwrap(), "ok");
+        }
         assert!(!outside.path().join("new").exists());
         assert_eq!(
             std::fs::read_to_string(outside.path().join("existing")).unwrap(),
@@ -213,10 +234,9 @@ printf ok > "$TMPDIR/private"
 
     #[tokio::test]
     async fn configured_writable_roots_are_writable_without_widening_other_paths() {
-        let workspace = tempfile::tempdir().unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let extra = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let workspace = non_tmp_dir("sparrow-sandbox-workspace-");
+        let extra = non_tmp_dir("sparrow-sandbox-extra-");
+        let outside = non_tmp_dir("sparrow-sandbox-outside-");
         let mut command = Command::new("bash");
         command
             .args([
@@ -229,12 +249,10 @@ printf ok > "$EXTRA/allowed"
             ])
             .current_dir(workspace.path())
             .env("EXTRA", extra.path())
-            .env("OUTSIDE", outside.path())
-            .env("TMPDIR", temp.path());
+            .env("OUTSIDE", outside.path());
         if let Err(error) = configure(
             &mut command,
             workspace.path(),
-            temp.path(),
             &[extra.path().to_path_buf()],
         ) {
             eprintln!("Landlock unavailable, fail-closed configuration verified: {error:#}");
@@ -287,9 +305,8 @@ if (rows, columns) != (24, 101):
 
     #[tokio::test]
     async fn shell_allocates_pseudo_terminals_without_widening_the_write_fence() {
-        let workspace = tempfile::tempdir().unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let workspace = non_tmp_dir("sparrow-sandbox-workspace-");
+        let outside = non_tmp_dir("sparrow-sandbox-outside-");
         let mut command = Command::new("bash");
         command
             .args([
@@ -303,9 +320,8 @@ exec 3<>/dev/ptmx
 "#,
             ])
             .current_dir(workspace.path())
-            .env("OUT", outside.path())
-            .env("TMPDIR", temp.path());
-        if let Err(error) = configure(&mut command, workspace.path(), temp.path(), &[]) {
+            .env("OUT", outside.path());
+        if let Err(error) = configure(&mut command, workspace.path(), &[]) {
             eprintln!("Landlock unavailable, fail-closed configuration verified: {error:#}");
             assert!(error.to_string().contains("Landlock"));
             return;
@@ -337,10 +353,8 @@ exec 3<>/dev/ptmx
         }
 
         let mut confined = pty_probe();
-        confined
-            .current_dir(workspace.path())
-            .env("TMPDIR", temp.path());
-        configure(&mut confined, workspace.path(), temp.path(), &[]).unwrap();
+        confined.current_dir(workspace.path());
+        configure(&mut confined, workspace.path(), &[]).unwrap();
         let output = confined.output().await.unwrap();
         assert!(
             output.status.success(),

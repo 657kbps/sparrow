@@ -60,7 +60,7 @@ impl PermissionMode {
     pub(crate) fn description(self) -> &'static str {
         match self {
             Self::WorkspaceWrite => {
-                "Shell commands are confined to the workspace, a private temporary directory, and configured sandbox writable roots. Writes outside those roots fail, and explicit escalation may require approval."
+                "Shell commands can write to the workspace, `/tmp`, and configured sandbox writable roots. Writes outside those roots fail, and explicit escalation may require approval."
             }
             Self::FullAccess => {
                 "The write sandbox is disabled and tools execute without permission prompts."
@@ -119,13 +119,12 @@ pub(crate) fn modes_prompt() -> &'static str {
     &PROMPT
 }
 
-/// Where writes may land, and how scratch files reach the session-private
-/// temporary directory instead of the shared OS temp. Static on purpose: the
-/// directory's actual path is announced once as a runtime notice.
+/// Where writes may land. Static so mode and path changes never rewrite the
+/// prompt cache prefix.
 pub(crate) fn sandbox_prompt() -> &'static str {
     "## Write sandbox\n\n\
-     Shell writes run inside a write sandbox. A confined `bash` command may write the working directory and its Git metadata directories, the session temporary directory, and configured writable roots.\n\n\
-     - In a confined `bash` command, `$TMPDIR` points at this session's private temporary directory, which is always writable; prefer it for scratch files. The general OS temp (`/tmp`, `$HOME`, and other shared locations) is not writable to a confined command unless it is configured as a writable root, so a denial there is expected, not a transient failure. The runtime sandbox notice gives the absolute path of that directory.\n\
+     Shell writes run inside a write sandbox. A confined `bash` command may write the working directory and its Git metadata directories, `/tmp`, and configured writable roots.\n\n\
+     - `/tmp` is shared with other processes and is not cleaned up with the session; use workspace paths for files that must stay private or be removed with the session.\n\
      - A denied write is final for that path. Do not retry it, try sibling paths, `..` variants, symlinks, or another shared directory. Report the denial, and escalate only when the task cannot proceed without that path."
 }
 

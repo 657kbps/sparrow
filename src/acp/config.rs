@@ -52,7 +52,7 @@ fn options(settings: SessionSettings) -> Vec<SessionConfigOption> {
             settings.permission_mode.as_str(),
             vec![
                 SessionConfigSelectOption::new("workspace_write", "Workspace write").description(
-                    "Confine writes and shell commands to the workspace and private temp",
+                    "Confine writes and shell commands to the workspace, /tmp, and writable roots",
                 ),
                 SessionConfigSelectOption::new("full_access", "Full access")
                     .description("Disable the write sandbox and skip permission prompts"),

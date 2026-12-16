@@ -556,6 +556,7 @@ impl Service {
             Ok(())
         };
         self.shared.titles.join().await?;
+        self.shared.processes.terminate_background();
         result
     }
 }
