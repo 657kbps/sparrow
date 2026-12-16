@@ -136,6 +136,18 @@ pub(super) struct ProcessGroup {
     processes: ChildProcesses,
     started: std::time::Instant,
 }
+impl ProcessGroup {
+    /// Forget the registration without signaling the group so background
+    /// descendants keep running after a normally completed command.
+    pub fn release(&self) {
+        let mut state = self
+            .processes
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.groups.remove(&self.pid);
+    }
+}
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         let mut state = self

@@ -17,6 +17,8 @@ const LINE_LIMIT: usize = 2000;
 /// Shell output uses a smaller budget to avoid flooding context.
 pub const TEXT_OUTPUT_LIMIT: usize = 16 * 1024;
 const TEXT_LINE_LIMIT: usize = 500;
+/// Idle grace after the shell exits before inherited pipes from background descendants are dropped.
+const EXIT_STDIO_GRACE: Duration = Duration::from_millis(100);
 /// The native shell is advertised and accepted on Unix.
 pub const SHELL_TOOL: &str = "bash";
 #[derive(Clone, Default)]
@@ -255,28 +257,68 @@ async fn run_command(
     let mut err_done = false;
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
+    let idle = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(idle);
     let mut stopped = None;
-    while !out_done || !err_done {
-        tokio::select! {
-            _ = cancel.cancelled() => { stopped = Some("Command cancelled"); break; }
-            _ = &mut deadline => { stopped = Some("Command timed out"); break; }
-            result = stdout.read(&mut out_buffer), if !out_done => { let n = result?; out_done = n == 0; output.append(&out_buffer[..n]).await?; }
-            result = stderr.read(&mut err_buffer), if !err_done => { let n = result?; err_done = n == 0; output.append(&err_buffer[..n]).await?; }
+    let mut status = None;
+    let mut post_exit = false;
+    {
+        let wait = child.wait();
+        tokio::pin!(wait);
+        loop {
+            if status.is_some() && out_done && err_done {
+                break;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => { stopped = Some("Command cancelled"); break; }
+                _ = &mut deadline => { stopped = Some("Command timed out"); break; }
+                result = &mut wait, if status.is_none() => {
+                    status = Some(result?);
+                    post_exit = true;
+                    idle.as_mut().reset(tokio::time::Instant::now() + EXIT_STDIO_GRACE);
+                }
+                result = stdout.read(&mut out_buffer), if !out_done => {
+                    let n = result?;
+                    out_done = n == 0;
+                    if n > 0 {
+                        output.append(&out_buffer[..n]).await?;
+                        if post_exit {
+                            idle.as_mut().reset(tokio::time::Instant::now() + EXIT_STDIO_GRACE);
+                        }
+                    }
+                }
+                result = stderr.read(&mut err_buffer), if !err_done => {
+                    let n = result?;
+                    err_done = n == 0;
+                    if n > 0 {
+                        output.append(&err_buffer[..n]).await?;
+                        if post_exit {
+                            idle.as_mut().reset(tokio::time::Instant::now() + EXIT_STDIO_GRACE);
+                        }
+                    }
+                }
+                // A quiet inherited pipe from a background descendant must not keep the tool open.
+                _ = &mut idle, if post_exit => { break; }
+            }
         }
     }
     let status = if stopped.is_some() {
         drop(group.take());
-        let _ = child.kill().await;
-        child.wait().await?
-    } else {
-        tokio::select! {
-            status = child.wait() => status?,
-            _ = cancel.cancelled() => { drop(group.take()); let _ = child.kill().await; stopped = Some("Command cancelled"); child.wait().await? },
-            _ = &mut deadline => { drop(group.take()); let _ = child.kill().await; stopped = Some("Command timed out"); child.wait().await? },
+        match status {
+            Some(status) => status,
+            None => {
+                let _ = child.kill().await;
+                child.wait().await?
+            }
         }
+    } else {
+        let status = status.context("Shell exited without an exit status")?;
+        // A normally finished shell owns nothing beyond itself: leave background descendants running.
+        if let Some(group) = group.take() {
+            group.release();
+        }
+        status
     };
-    // Do not retain a reaped PID across subsequent asynchronous disk operations.
-    drop(group.take());
     let no_output = output.bytes == 0;
     let mut text = output.finish().await?;
     let interrupted = stopped.is_some();

@@ -352,3 +352,76 @@ async fn bash_cancellation_terminates_descendants_not_only_the_shell() {
     .await
     .expect("descendant survived cancellation");
 }
+
+#[cfg(unix)]
+async fn pid_from_file(path: &std::path::Path) -> u32 {
+    loop {
+        if let Ok(text) = tokio::fs::read_to_string(path).await
+            && let Ok(pid) = text.parse::<u32>()
+        {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completed_command_leaves_nohup_background_process_running() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        bash(
+            BashArgs {
+                command: "nohup sleep 30 </dev/null >/dev/null 2>&1 & printf '%s' $! > child"
+                    .into(),
+                timeout: Some(30.0),
+            },
+            root.path(),
+            &cancel,
+        ),
+    )
+    .await
+    .expect("completed command waited for its background process")
+    .unwrap();
+    assert!(!result.is_error, "{}", result.text);
+    let pid = pid_from_file(&root.path().join("child")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        unsafe { libc::kill(pid as i32, 0) },
+        0,
+        "background process was killed after command completion"
+    );
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_process_holding_pipes_does_not_block_after_shell_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        bash(
+            BashArgs {
+                command: "sleep 30 & printf '%s' $! > child".into(),
+                timeout: Some(30.0),
+            },
+            root.path(),
+            &cancel,
+        ),
+    )
+    .await
+    .expect("inherited pipes kept the tool waiting after the shell exited")
+    .unwrap();
+    assert!(!result.is_error, "{}", result.text);
+    let pid = pid_from_file(&root.path().join("child")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        unsafe { libc::kill(pid as i32, 0) },
+        0,
+        "background process holding pipes was killed"
+    );
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+}
