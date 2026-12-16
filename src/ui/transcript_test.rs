@@ -902,11 +902,13 @@ fn workspace_cwd_change_rerenders_a_shell_heading_in_place() {
         serde_json::from_value(json!({"kind":"toolCall", "text":"", "toolName":"bash",
             "command":"cd /core/project && cargo test", "output":"ok", "status":"success"}))
         .unwrap(),
+        item("assistant", "unchanged reply"),
     ];
     let mut cache = TranscriptCache::default();
     let mut scroll = 0;
     let area = Rect::new(0, 0, 80, 8);
     cache.update_at(&state, area, &mut scroll, 0);
+    let reply_ptr = cache.blocks[1].body.lines.as_ptr();
     let heading = cache.blocks[0].heading.clone().unwrap().to_string();
     assert_eq!(heading, "$ Shell cargo test");
     assert_eq!(
@@ -920,12 +922,14 @@ fn workspace_cwd_change_rerenders_a_shell_heading_in_place() {
         cache.blocks[0].heading.clone().unwrap().to_string(),
         "$ Shell cd /core/project && cargo test"
     );
+    assert_eq!(cache.blocks[1].body.lines.as_ptr(), reply_ptr);
     state.cwd = "/core/project".into();
     cache.update_at(&state, area, &mut scroll, 0);
     assert_eq!(
         cache.blocks[0].heading.clone().unwrap().to_string(),
         "$ Shell cargo test"
     );
+    assert_eq!(cache.blocks[1].body.lines.as_ptr(), reply_ptr);
 }
 
 #[test]

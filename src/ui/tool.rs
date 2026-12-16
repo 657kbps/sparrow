@@ -96,7 +96,9 @@ pub fn heading(
 /// out of the title; execution still receives the command as written.
 fn strip_workspace_cd<'a>(command: &'a str, cwd: &str) -> Option<&'a str> {
     let rest = command.trim_start().strip_prefix("cd")?;
-    let rest = rest.strip_prefix(char::is_whitespace)?.trim_start();
+    let rest = rest
+        .strip_prefix([' ', '\t'])?
+        .trim_start_matches([' ', '\t']);
     let (target, rest) = if let Some(quoted) = rest.strip_prefix('"') {
         let (target, rest) = quoted.split_once('"')?;
         (target, rest)
@@ -434,6 +436,16 @@ mod tests {
                 "cd /core/project;",
                 "/core/project",
                 "$ Shell cd /core/project;",
+            ),
+            (
+                "cd\n/core/project; cargo test",
+                "/core/project",
+                "$ Shell cd /core/project; cargo test",
+            ),
+            (
+                "cd\n/core/project && cargo test",
+                "/core/project",
+                "$ Shell cd /core/project && cargo test",
             ),
             (
                 "cd /core/project/ && ls",

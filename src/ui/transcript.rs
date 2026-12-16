@@ -200,10 +200,10 @@ impl TranscriptCache {
             }
             let expanded = self.expanded.contains(&index);
             let changed = self.blocks.get(index).is_none_or(|block| {
-                cwd_changed
-                    || block.item != *item
+                block.item != *item
                     || block.width != width
                     || block.expanded != expanded
+                    || (cwd_changed && tool::is_tool(item))
                     || (day_changed
                         && item.kind == ItemKind::Notice
                         && item.status.as_deref() == Some("worked"))

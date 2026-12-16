@@ -104,8 +104,25 @@ impl ChildProcesses {
         CURRENT.scope(self, future).await
     }
 
+    pub fn group_alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(pgid) = i32::try_from(pid).ok().filter(|&pgid| pgid > 0) else {
+                return false;
+            };
+            let rc = unsafe { libc::kill(-pgid, 0) };
+            rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
     pub fn register(&self, pid: u32) -> Result<ProcessGroup> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.background.retain(|&pgid| Self::group_alive(pgid));
         if state.stopped {
             kill_group(pid);
             bail!("Child processes stopped for exit");
@@ -151,15 +168,30 @@ pub(super) struct ProcessGroup {
     started: std::time::Instant,
 }
 impl ProcessGroup {
+    /// Forget an exited group with no surviving descendants so Drop neither
+    /// signals a reaped PID nor retains it in background tracking.
+    pub fn disarm(&self) {
+        let mut state = self
+            .processes
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.groups.remove(&self.pid);
+    }
+
     /// Keep background descendants running after a normally completed command
-    /// while transferring the group to session-boundary cleanup.
+    /// while transferring live groups to session-boundary cleanup.
     pub fn release(&self) {
         let mut state = self
             .processes
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if state.groups.remove(&self.pid) && !state.stopped {
+        state
+            .background
+            .retain(|&pgid| ChildProcesses::group_alive(pgid));
+        if state.groups.remove(&self.pid) && !state.stopped && ChildProcesses::group_alive(self.pid)
+        {
             state.background.insert(self.pid);
         }
     }
@@ -187,8 +219,11 @@ impl Drop for ProcessGroup {
 
 fn kill_group(pid: u32) {
     // Registrations own exclusively-created process groups, never the parent's.
+    let Some(pgid) = i32::try_from(pid).ok().filter(|&pgid| pgid > 0) else {
+        return;
+    };
     unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
+        libc::kill(-pgid, libc::SIGKILL);
     }
 }
 
@@ -283,6 +318,38 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn exited_group_is_not_retained_for_pid_reuse_cleanup() {
+        let processes = ChildProcesses::default();
+        let mut child = child();
+        let pid = child.id().unwrap();
+        let group = processes.register(pid).unwrap();
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+        group.release();
+        drop(group);
+        let state = processes.state.lock().unwrap();
+        assert!(state.groups.is_empty());
+        assert!(state.background.is_empty());
+    }
+
+    #[tokio::test]
+    async fn disarm_clears_registration_without_signaling_live_child() {
+        let processes = ChildProcesses::default();
+        let mut child = child();
+        let pid = child.id().unwrap();
+        let group = processes.register(pid).unwrap();
+        group.disarm();
+        drop(group);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "disarm must not signal the group"
+        );
+        assert!(processes.state.lock().unwrap().background.is_empty());
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
     }
 
     #[tokio::test]

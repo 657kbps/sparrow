@@ -143,15 +143,61 @@ impl Sandbox {
         #[cfg(not(target_os = "macos"))]
         let _ = &denied_paths;
         #[cfg(target_os = "linux")]
-        return linux::configure(command, &workspace, &writable_roots);
+        linux::configure(command, &workspace, &writable_roots)?;
         #[cfg(target_os = "macos")]
-        return macos::configure(command, &workspace, &writable_roots, &denied_paths);
+        macos::configure(command, &workspace, &writable_roots, &denied_paths)?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (&workspace, &writable_roots);
             bail!(
                 "SANDBOX_UNAVAILABLE: no write sandbox for this platform; request explicit escalation"
             )
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            configure_temp_env(command, &workspace, &writable_roots, |key| {
+                std::env::var_os(key)
+            });
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn configure_temp_env<F>(
+    command: &mut Command,
+    workspace: &Path,
+    writable_roots: &[PathBuf],
+    lookup: F,
+) where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    let Ok(tmp) = super::paths::canonical(Path::new("/tmp")) else {
+        return;
+    };
+    if !tmp.is_dir() {
+        return;
+    }
+    let is_allowed = |value: &std::ffi::OsStr| {
+        let path = Path::new(value);
+        path.is_absolute()
+            && super::paths::canonical(path).is_ok_and(|resolved| {
+                contains(&resolved, workspace)
+                    || contains(&resolved, &tmp)
+                    || writable_roots.iter().any(|root| contains(&resolved, root))
+            })
+    };
+    if lookup("TMPDIR")
+        .as_deref()
+        .is_none_or(|val| !is_allowed(val))
+    {
+        command.env("TMPDIR", "/tmp");
+    }
+    for key in ["TMP", "TEMP"] {
+        if let Some(val) = lookup(key)
+            && !is_allowed(&val)
+        {
+            command.env(key, "/tmp");
         }
     }
 }
@@ -470,6 +516,85 @@ mod tests {
                 let target = super::super::paths::canonical(&root.path().join(alias)).unwrap();
                 assert!(!contains(&target, root.path()), "{alias}");
             }
+        }
+    }
+
+    #[test]
+    fn temp_env_overrides_outside_os_temp_and_preserves_allowed_locations() {
+        let target = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let workspace = tempfile::Builder::new()
+            .prefix("sparrow-sandbox-ws-")
+            .tempdir_in(&target)
+            .unwrap();
+        let writable = tempfile::Builder::new()
+            .prefix("sparrow-sandbox-wr-")
+            .tempdir_in(&target)
+            .unwrap();
+        let outside = tempfile::Builder::new()
+            .prefix("sparrow-sandbox-outside-")
+            .tempdir_in(&target)
+            .unwrap();
+        let ws = super::super::paths::canonical(workspace.path()).unwrap();
+        let wr = super::super::paths::canonical(writable.path()).unwrap();
+
+        let envs = |cmd: &Command| -> std::collections::HashMap<String, Option<String>> {
+            cmd.as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        // Outside TMPDIR/TMP/TEMP (such as macOS /var/folders/...) must be redirected to /tmp.
+        let mut outside_cmd = Command::new("bash");
+        configure_temp_env(
+            &mut outside_cmd,
+            &ws,
+            std::slice::from_ref(&wr),
+            |key| match key {
+                "TMPDIR" | "TMP" | "TEMP" => Some(outside.path().as_os_str().to_owned()),
+                _ => None,
+            },
+        );
+        let got = envs(&outside_cmd);
+        assert_eq!(got.get("TMPDIR").and_then(|v| v.as_deref()), Some("/tmp"));
+        assert_eq!(got.get("TMP").and_then(|v| v.as_deref()), Some("/tmp"));
+        assert_eq!(got.get("TEMP").and_then(|v| v.as_deref()), Some("/tmp"));
+
+        // Missing TMPDIR also defaults to /tmp without inventing TMP/TEMP.
+        let mut missing_cmd = Command::new("bash");
+        configure_temp_env(&mut missing_cmd, &ws, std::slice::from_ref(&wr), |_| None);
+        let got = envs(&missing_cmd);
+        assert_eq!(got.get("TMPDIR").and_then(|v| v.as_deref()), Some("/tmp"));
+        assert!(!got.contains_key("TMP"));
+        assert!(!got.contains_key("TEMP"));
+
+        // Allowed temp dirs (/tmp, workspace, writable_roots) stay untouched.
+        for allowed in [
+            PathBuf::from("/tmp/sparrow-sub"),
+            ws.join("tmp"),
+            wr.join("cache"),
+        ] {
+            let mut allowed_cmd = Command::new("bash");
+            configure_temp_env(
+                &mut allowed_cmd,
+                &ws,
+                std::slice::from_ref(&wr),
+                |key| match key {
+                    "TMPDIR" => Some(allowed.as_os_str().to_owned()),
+                    _ => None,
+                },
+            );
+            assert!(
+                !envs(&allowed_cmd).contains_key("TMPDIR"),
+                "allowed TMPDIR {} should be preserved",
+                allowed.display()
+            );
         }
     }
 }

@@ -425,3 +425,69 @@ async fn background_process_holding_pipes_does_not_block_after_shell_exit() {
     );
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn noisy_background_process_does_not_block_until_timeout_and_survives() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        bash(
+            BashArgs {
+                command:
+                    "sh -c 'while true; do echo tick; sleep 0.02; done' & printf '%s' $! > child"
+                        .into(),
+                // Longer than EXIT_STDIO_MAX (500ms); without the bound this hits timeout and kills the child.
+                timeout: Some(2.0),
+            },
+            root.path(),
+            &cancel,
+        ),
+    )
+    .await
+    .expect("noisy background process blocked past test deadline")
+    .unwrap();
+    assert!(!result.is_error, "{}", result.text);
+    let pid = pid_from_file(&root.path().join("child")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        unsafe { libc::kill(pid as i32, 0) },
+        0,
+        "noisy background process was killed"
+    );
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn quiet_background_process_survives_subsequent_writes_on_inherited_pipes() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        bash(
+            BashArgs {
+                command:
+                    "sh -c 'sleep 0.25 && printf after && touch wrote' & printf '%s' $! > child"
+                        .into(),
+                timeout: Some(30.0),
+            },
+            root.path(),
+            &cancel,
+        ),
+    )
+    .await
+    .expect("quiet background process blocked after shell exit")
+    .unwrap();
+    assert!(!result.is_error, "{}", result.text);
+    let pid = pid_from_file(&root.path().join("child")).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !root.path().join("wrote").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("background process died from SIGPIPE on its subsequent write");
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+}

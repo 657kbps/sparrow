@@ -19,6 +19,8 @@ pub const TEXT_OUTPUT_LIMIT: usize = 16 * 1024;
 const TEXT_LINE_LIMIT: usize = 500;
 /// Idle grace after the shell exits before inherited pipes from background descendants are dropped.
 const EXIT_STDIO_GRACE: Duration = Duration::from_millis(100);
+/// Hard upper bound on post-exit stdio draining when a background descendant keeps writing.
+const EXIT_STDIO_MAX: Duration = Duration::from_millis(500);
 /// The native shell is advertised and accepted on Unix.
 pub const SHELL_TOOL: &str = "bash";
 #[derive(Clone, Default)]
@@ -109,7 +111,7 @@ pub fn declarations() -> Value {
         let function = &mut declaration["function"];
         if matches!(function["name"].as_str(), Some(SHELL_TOOL)) {
             function["parameters"]["properties"]["sandbox_permissions"] = json!({"type":"string", "enum":["danger-full-access"], "description":"Request user approval to run this exact operation once without the write sandbox. Supply justification too. Never automatically repeat a failed command: inspect partial side effects first."});
-            function["parameters"]["properties"]["justification"] = json!({"type":"string", "minLength":1, "maxLength":4000, "description":"Why this operation needs writes outside the workspace/private shell temp/configured writable roots. Required with sandbox_permissions."});
+            function["parameters"]["properties"]["justification"] = json!({"type":"string", "minLength":1, "maxLength":4000, "description":"Why this operation needs writes outside the workspace, /tmp, and configured writable roots. Required with sandbox_permissions."});
         }
     }
     declarations
@@ -226,6 +228,12 @@ async fn bash(args: BashArgs, cwd: &Path, cancel: &CancellationToken) -> Result<
     .await
 }
 
+fn drain_pipe(mut reader: impl tokio::io::AsyncRead + Unpin + Send + 'static) {
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+    });
+}
+
 /// Process ownership, output and exit-code handling for shell scripts.
 async fn run_command(
     mut command: Command,
@@ -246,8 +254,8 @@ async fn run_command(
     let mut child = command
         .spawn()
         .with_context(|| format!("Cannot start {label}"))?;
-    let mut group =
-        Some(ChildProcesses::current().register(child.id().context("Missing shell process ID")?)?);
+    let pid = child.id().context("Missing shell process ID")?;
+    let mut group = Some(ChildProcesses::current().register(pid)?);
     let mut stdout = child.stdout.take().context("Missing stdout")?;
     let mut stderr = child.stderr.take().context("Missing stderr")?;
     let mut output = OutputBuffer::new()?;
@@ -259,6 +267,8 @@ async fn run_command(
     tokio::pin!(deadline);
     let idle = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(idle);
+    let post_exit_deadline = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(post_exit_deadline);
     let mut stopped = None;
     let mut status = None;
     let mut post_exit = false;
@@ -270,12 +280,22 @@ async fn run_command(
                 break;
             }
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => { stopped = Some("Command cancelled"); break; }
                 _ = &mut deadline => { stopped = Some("Command timed out"); break; }
+                // Bound post-exit draining even when a background descendant writes continuously.
+                _ = &mut post_exit_deadline, if post_exit => { break; }
                 result = &mut wait, if status.is_none() => {
                     status = Some(result?);
+                    if !ChildProcesses::group_alive(pid)
+                        && let Some(group) = group.take()
+                    {
+                        group.disarm();
+                    }
                     post_exit = true;
-                    idle.as_mut().reset(tokio::time::Instant::now() + EXIT_STDIO_GRACE);
+                    let now = tokio::time::Instant::now();
+                    idle.as_mut().reset(now + EXIT_STDIO_GRACE);
+                    post_exit_deadline.as_mut().reset(now + EXIT_STDIO_MAX);
                 }
                 result = stdout.read(&mut out_buffer), if !out_done => {
                     let n = result?;
@@ -297,7 +317,8 @@ async fn run_command(
                         }
                     }
                 }
-                // A quiet inherited pipe from a background descendant must not keep the tool open.
+                // A quiet inherited pipe must not keep the tool open, while
+                // already-buffered pipe bytes above are drained first.
                 _ = &mut idle, if post_exit => { break; }
             }
         }
@@ -313,6 +334,14 @@ async fn run_command(
         }
     } else {
         let status = status.context("Shell exited without an exit status")?;
+        // Keep unclosed inherited pipes draining so background descendants do
+        // not receive SIGPIPE on subsequent writes after the tool returns.
+        if !out_done {
+            drain_pipe(stdout);
+        }
+        if !err_done {
+            drain_pipe(stderr);
+        }
         // A normally finished shell owns nothing beyond itself: leave background descendants running.
         if let Some(group) = group.take() {
             group.release();
