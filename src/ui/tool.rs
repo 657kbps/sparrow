@@ -112,7 +112,11 @@ fn strip_workspace_cd<'a>(command: &'a str, cwd: &str) -> Option<&'a str> {
     if cwd.is_empty() || directory(target) != directory(cwd) {
         return None;
     }
-    let rest = rest.trim_start().strip_prefix("&&")?.trim_start();
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let rest = rest
+        .strip_prefix("&&")
+        .or_else(|| rest.strip_prefix(';'))?
+        .trim_start();
     (!rest.is_empty()).then_some(rest)
 }
 
@@ -400,6 +404,36 @@ mod tests {
                 "cd /core/project && cd sub && ls",
                 "/core/project",
                 "$ Shell cd sub && ls",
+            ),
+            (
+                "cd /core/project; cargo test",
+                "/core/project",
+                "$ Shell cargo test",
+            ),
+            (
+                "cd \"/core/project\"; cargo test",
+                "/core/project",
+                "$ Shell cargo test",
+            ),
+            (
+                "cd /core/project/ ;\n cargo test",
+                "/core/project",
+                "$ Shell cargo test",
+            ),
+            (
+                "cd /core/project; cd sub; ls",
+                "/core/project",
+                "$ Shell cd sub; ls",
+            ),
+            (
+                "cd /other; cargo test",
+                "/core/project",
+                "$ Shell cd /other; cargo test",
+            ),
+            (
+                "cd /core/project;",
+                "/core/project",
+                "$ Shell cd /core/project;",
             ),
             (
                 "cd /core/project/ && ls",
