@@ -12,8 +12,6 @@ pub enum Role {
     Tool,
     ToolName,
     ToolCommand,
-    DiffAdded,
-    DiffRemoved,
     Input,
     Context,
     ContextDetail,
@@ -27,14 +25,6 @@ pub enum Role {
     TaskSummary,
     Worked,
     InputSelection,
-    TaskRunning,
-    TaskCompleted,
-    TaskFailed,
-    TaskCancelled,
-    TaskRunningSelected,
-    TaskCompletedSelected,
-    TaskFailedSelected,
-    TaskCancelledSelected,
     MarkdownHeading,
     MarkdownStrong,
     MarkdownEmphasis,
@@ -273,19 +263,8 @@ impl Recipes {
 impl Role {
     pub fn parent(self) -> Self {
         match self {
-            Self::ToolName | Self::ToolCommand | Self::DiffAdded | Self::DiffRemoved => Self::Tool,
-            Self::Context
-            | Self::ContextDetail
-            | Self::Model
-            | Self::InputSelection
-            | Self::TaskRunning
-            | Self::TaskCompleted
-            | Self::TaskFailed
-            | Self::TaskCancelled => Self::Input,
-            Self::TaskRunningSelected
-            | Self::TaskCompletedSelected
-            | Self::TaskFailedSelected
-            | Self::TaskCancelledSelected => Self::Selected,
+            Self::ToolName | Self::ToolCommand => Self::Tool,
+            Self::Context | Self::ContextDetail | Self::Model | Self::InputSelection => Self::Input,
             Self::Code
             | Self::MarkdownHeading
             | Self::MarkdownStrong

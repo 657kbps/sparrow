@@ -30,14 +30,6 @@
       "foreground": { "base": "terminal.foreground", "mix": 0.6, "contrast": 2.0 },
       "background": { "base": "inherit" }
     },
-    "diffAdded": {
-      "foreground": { "base": "ansi.2", "mix": 0.3, "contrast": 3.0 },
-      "background": { "base": "inherit" }
-    },
-    "diffRemoved": {
-      "foreground": { "base": "ansi.1", "mix": 0.3, "contrast": 3.0 },
-      "background": { "base": "inherit" }
-    },
     "input": {
       "foreground": { "base": "inherit" },
       "background": { "base": "terminal.background", "mix": 0.1 }
@@ -89,38 +81,6 @@
     "inputSelection": {
       "foreground": { "base": "terminal.foreground", "contrast": 4.5 },
       "background": { "base": "terminal.background", "mix": 0.3 }
-    },
-    "taskRunning": {
-      "foreground": { "base": "ansi.6", "contrast": 4.5 },
-      "background": { "base": "inherit" }
-    },
-    "taskCompleted": {
-      "foreground": { "base": "ansi.2", "contrast": 4.5 },
-      "background": { "base": "inherit" }
-    },
-    "taskFailed": {
-      "foreground": { "base": "ansi.1", "contrast": 4.5 },
-      "background": { "base": "inherit" }
-    },
-    "taskCancelled": {
-      "foreground": { "base": "ansi.3", "contrast": 4.5 },
-      "background": { "base": "inherit" }
-    },
-    "taskRunningSelected": {
-      "foreground": { "base": "ansi.6", "contrast": 4.5 },
-      "background": { "base": "inherit" }
-    },
-    "taskCompletedSelected": {
-      "foreground": { "base": "ansi.2", "contrast": 4.5 },
-      "background": { "base": "inherit" }
-    },
-    "taskFailedSelected": {
-      "foreground": { "base": "ansi.1", "contrast": 4.5 },
-      "background": { "base": "inherit" }
-    },
-    "taskCancelledSelected": {
-      "foreground": { "base": "ansi.3", "contrast": 4.5 },
-      "background": { "base": "inherit" }
     },
     "markdownHeading": {
       "foreground": { "base": "ansi.12", "contrast": 4.5 },
