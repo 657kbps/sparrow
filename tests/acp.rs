@@ -858,7 +858,7 @@ async fn gate_reads_client_capability_routes_reads_through_acp_permissions() {
     let config_path = fixture.home.path().join(".config/sparrow/config.json");
     let mut config: Value =
         serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-    config["search"] = json!({"baseUrl": "http://127.0.0.1:1"});
+    config["search"] = json!([{"type":"searxng","baseUrl":"http://127.0.0.1:1"}]);
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
 
     let mut core = Core::spawn(fixture.home.path());

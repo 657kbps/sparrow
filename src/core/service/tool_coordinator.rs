@@ -267,7 +267,7 @@ impl Service {
             if crate::core::web::is_tool(&name) {
                 ensure!(
                     config.search.is_some(),
-                    "Web tools are disabled; configure search.baseUrl in config.json"
+                    "Web tools are disabled; configure search in config.json"
                 );
             }
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");

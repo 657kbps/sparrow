@@ -90,29 +90,79 @@ impl Config {
 pub(crate) const THINKING_LEVELS: [&str; 7] =
     ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// Configuring a SearXNG endpoint enables both native web tools.
+/// Configuring search enables both native web tools. Services are tried in
+/// order: the first is primary, later entries are fallbacks.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(transparent)]
 pub struct SearchConfig {
-    pub base_url: String,
-    pub api_key: Option<String>,
+    pub providers: Vec<SearchService>,
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum SearchService {
+    Searxng {
+        #[serde(rename = "baseUrl")]
+        base_url: String,
+        #[serde(rename = "apiKey", default, skip_serializing_if = "Option::is_none")]
+        api_key: Option<String>,
+    },
+    Tavily {
+        #[serde(rename = "apiKeys")]
+        api_keys: Vec<String>,
+        #[serde(rename = "baseUrl", default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+    },
+}
+
 impl SearchConfig {
     pub(crate) fn validate(&self) -> Result<()> {
-        let url = reqwest::Url::parse(&self.base_url).context("Invalid search.baseUrl")?;
         ensure!(
-            matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none()
-                && self.base_url.len() <= 4096
-                && url.as_str().len() <= 4096,
-            "search.baseUrl must be an HTTP(S) URL without credentials or fragment"
+            !self.providers.is_empty(),
+            "search must contain at least one search provider"
         );
-        // Credentials are resolved lazily, just like model-provider API keys.
+        for service in &self.providers {
+            service.validate()?;
+        }
         Ok(())
     }
+}
+
+impl SearchService {
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self {
+            Self::Searxng { base_url, .. } => validate_search_url(base_url, "search[].baseUrl"),
+            Self::Tavily { api_keys, base_url } => {
+                ensure!(
+                    !api_keys.is_empty(),
+                    "search[].apiKeys must contain at least one Tavily API key"
+                );
+                ensure!(
+                    api_keys.iter().all(|key| !key.trim().is_empty()),
+                    "Tavily API keys must not be empty"
+                );
+                if let Some(base_url) = base_url {
+                    validate_search_url(base_url, "search[].baseUrl")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(crate) fn validate_search_url(base_url: &str, field: &str) -> Result<()> {
+    let url = reqwest::Url::parse(base_url).with_context(|| format!("Invalid {field}"))?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && base_url.len() <= 4096
+            && url.as_str().len() <= 4096,
+        "{field} must be an HTTP(S) URL without credentials or fragment"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1283,7 +1333,7 @@ mod tests {
             "agent": {"requestTimeoutMs": 1000, "unknown": []},
             "images": {"autoResize": false, "unknown": true},
             "compaction": {"summaryMaxTokens": 1024, "unknown": null},
-            "search": {"baseUrl": "https://example.com", "unknown": {}}
+            "search": [{"type": "searxng", "baseUrl": "https://example.com"}]
         }))
         .unwrap();
         tokio::fs::write(&path, &bytes).await.unwrap();
@@ -1296,7 +1346,10 @@ mod tests {
             assert!(!config.images.auto_resize);
             assert_eq!(config.compaction.summary_max_tokens, 1024);
             assert!(config.compaction.enabled);
-            assert_eq!(config.search.unwrap().base_url, "https://example.com");
+            assert!(matches!(
+                config.search.unwrap().providers[0],
+                SearchService::Searxng { .. }
+            ));
         }
         assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
     }
@@ -1790,9 +1843,11 @@ mod tests {
         let path = home.path().join(".config/sparrow/config.json");
         for search in [
             json!(null),
-            json!({"baseUrl":"http://127.0.0.1:8080"}),
-            json!({"baseUrl":"https://search.example.com/prefix/search", "apiKey":"$SPARROW_MISSING_SEARCH_TEST_KEY"}),
-            json!({"baseUrl":"https://example.com", "unknown":true}),
+            json!([{"type":"searxng", "baseUrl":"http://127.0.0.1:8080"}]),
+            json!([
+                {"type":"tavily", "apiKeys":["$SPARROW_MISSING_TAVILY_KEY_A", "$SPARROW_MISSING_TAVILY_KEY_B"], "unknown":true},
+                {"type":"searxng", "baseUrl":"http://127.0.0.1:8080", "apiKey":"$SPARROW_MISSING_SEARCH_TEST_KEY"}
+            ]),
         ] {
             let bytes = serde_json::to_vec(&json!({"search":search})).unwrap();
             tokio::fs::write(&path, &bytes).await.unwrap();
@@ -1804,6 +1859,17 @@ mod tests {
             }
             assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
         }
+        let bytes = serde_json::to_vec(&json!({"search":[
+            {"type":"tavily", "apiKeys":["$A", "$B"]},
+            {"type":"searxng", "baseUrl":"http://127.0.0.1:8080"}
+        ]}))
+        .unwrap();
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let (config, _) = load(home.path()).await.unwrap();
+        let providers = config.search.unwrap().providers;
+        assert_eq!(providers.len(), 2);
+        assert!(matches!(providers[0], SearchService::Tavily { .. }));
+        assert!(matches!(providers[1], SearchService::Searxng { .. }));
         for search in [
             json!({}),
             json!(true),
@@ -1812,6 +1878,17 @@ mod tests {
             json!({"baseUrl":"https://user:secret@example.com"}),
             json!({"baseUrl":"https://example.com/#fragment"}),
             json!({"baseUrl":"https://example.com", "apiKey":42}),
+            json!({"baseUrl":"http://127.0.0.1:8080"}),
+            json!({"type":"tavily", "apiKeys":["key"]}),
+            json!([]),
+            json!("https://example.com"),
+            json!({"providers":[{"type":"searxng", "baseUrl":"http://127.0.0.1:8080"}]}),
+            json!([{"type":"tavily"}]),
+            json!([{"type":"tavily", "apiKeys":[]}]),
+            json!([{"type":"tavily", "apiKeys":[" "]}]),
+            json!([{"type":"tavily", "apiKeys":["key"], "baseUrl":"file:///tmp/tavily"}]),
+            json!([{"type":"searxng"}]),
+            json!([{"type":"unknown", "apiKeys":["key"]}]),
         ] {
             let bytes = serde_json::to_vec(&json!({"search":search})).unwrap();
             tokio::fs::write(&path, &bytes).await.unwrap();

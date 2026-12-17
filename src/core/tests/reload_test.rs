@@ -371,7 +371,7 @@ async fn reload_enabling_web_tools_changes_only_the_request_catalog() {
             .all(|tool| tool["function"]["name"] != "web_search")
     );
     let mut config = read(home.path(), "config.json").await;
-    config["search"] = json!({"baseUrl":"http://127.0.0.1:1"});
+    config["search"] = json!([{"type":"searxng","baseUrl":"http://127.0.0.1:1"}]);
     write(home.path(), "config.json", &config).await;
     reload(&service).await;
     prompt_and_wait(&service, "after the reload").await;

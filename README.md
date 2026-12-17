@@ -8,7 +8,7 @@ Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs t
 
 - **Terminal-native TUI** — Built on Ratatui + Crossterm with adaptive terminal-relative theming, Markdown rendering, syntax highlighting, and mouse selection.
 - **Multi-model, multi-protocol** — Supports OpenAI Chat Completions and OpenAI Responses via Rig Core 0.44.0.
-- **Built-in tools** — Shell execution (`bash`), optional SearXNG search/fetch (`web_search`, `web_fetch`), and MCP discovery/calls (`mcp`).
+- **Built-in tools** — Shell execution (`bash`), optional web search/fetch (`web_search`, `web_fetch`, SearXNG or Tavily), and MCP discovery/calls (`mcp`).
 - **Write sandbox** — Shell commands are confined to the workspace, its Git metadata, `/tmp`, and `sandbox.writableRoots`; outside writes fail unless the model requests one-call escalation and you approve it (`Ctrl+Y` / `/full-access` toggles session full access). Hard confinement on Linux (Landlock) and macOS (Seatbelt).
 - **Sessions & compaction** — Durable JSONL/WAL session storage (`--resume`) and local context compaction with bounded recent tails.
 - **Skills, prompts & worktrees** — Progressive-disclosure [Agent Skills](https://agentskills.io/specification), Markdown slash prompts, and `/worktree` Git isolation.
@@ -107,7 +107,7 @@ On exit, Sparrow prints `Resume this session with: sparrow --resume <session-id>
 
 - [Configuration & Theming](docs/configuration.md) — setup wizard, `config.json`, `models.json`, `enabledModels`, `theme.json`, compaction & retry controls
 - [Terminal UI & CLI](docs/tui.md) — title/OSC 777 notifications, queued input, selection copy, exit semantics
-- [Built-in Tools & Skills](docs/tools.md) — `bash`, SearXNG `web_search`/`web_fetch`, MCP `mcp`, Agent Skills, `sparrow inspect`
+- [Built-in Tools & Skills](docs/tools.md) — `bash`, SearXNG/Tavily `web_search`/`web_fetch`, MCP `mcp`, Agent Skills, `sparrow inspect`
 - [MCP Servers](docs/mcp.md) — `mcp.json`, ranked tool search, OAuth PKCE/DCR login, `.sparrow/mcp.json` project overrides
 - [Write Sandbox & Approvals](docs/sandbox.md) — permission modes, Linux Landlock & macOS Seatbelt enforcement, writable roots
 - [Context Compaction](docs/compaction.md) — token budgeting, summary requests, checkpoints

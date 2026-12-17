@@ -12,8 +12,15 @@ async fn server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 }
 fn config(base_url: String) -> SearchConfig {
     SearchConfig {
-        base_url,
-        api_key: None,
+        providers: vec![SearchService::Searxng {
+            base_url,
+            api_key: None,
+        }],
+    }
+}
+fn searxng_key(config: &mut SearchConfig, key: Option<String>) {
+    if let SearchService::Searxng { api_key, .. } = &mut config.providers[0] {
+        *api_key = key;
     }
 }
 fn search_args(query: &str) -> SearchArgs {
@@ -25,7 +32,7 @@ fn validates_arguments_and_schemas() {
     for (name, args) in [
         (
             "web_search",
-            json!({"query":"Rust", "numResults":20, "timeRange":"month", "language":"zh-CN", "pageno":2}),
+            json!({"query":"Rust", "maxResults":20, "timeRange":"month", "language":"zh-CN"}),
         ),
         (
             "web_fetch",
@@ -37,9 +44,9 @@ fn validates_arguments_and_schemas() {
     }
     for (name, args) in [
         ("web_search", json!({"query":"  "})),
-        ("web_search", json!({"query":"Rust", "numResults":0})),
-        ("web_search", json!({"query":"Rust", "numResults":21})),
-        ("web_search", json!({"query":"Rust", "pageno":0})),
+        ("web_search", json!({"query":"Rust", "maxResults":0})),
+        ("web_search", json!({"query":"Rust", "maxResults":21})),
+        ("web_search", json!({"query":"Rust", "pageno":2})),
         ("web_search", json!({"query":"Rust", "timeRange":"invalid"})),
         ("web_search", json!({"query":"Rust", "provider":"other"})),
         ("web_fetch", json!({"url":"file:///tmp/secret"})),
@@ -77,30 +84,29 @@ fn endpoint_handles_prefix_full_search_and_query_parameters() {
         ("https://example.com/prefix/", "/prefix/search"),
         ("https://example.com/prefix/search/", "/prefix/search"),
     ] {
-        assert_eq!(
-            search_url(&config(base.into()), &search_args("Rust"))
-                .unwrap()
-                .path(),
-            path
-        );
+        assert_eq!(search_url(base, &search_args("Rust")).unwrap().path(), path);
     }
     let args: SearchArgs = serde_json::from_value(
-        json!({"query":"中文 & Rust", "language":"zh-CN", "timeRange":"year", "pageno":3}),
+        json!({"query":"中文 & Rust", "language":"zh-CN", "timeRange":"year"}),
     )
     .unwrap();
-    let url = search_url(&config("https://example.com/search?tenant=a&q=old&format=html&language=en&time_range=day&pageno=9".into()), &args).unwrap();
+    let url = search_url(
+        "https://example.com/search?tenant=a&q=old&format=html&language=en&time_range=day&pageno=9",
+        &args,
+    )
+    .unwrap();
     let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
-    assert_eq!(pairs.len(), 6);
+    assert_eq!(pairs.len(), 5);
     for (key, value) in [
         ("tenant", "a"),
         ("q", "中文 & Rust"),
         ("format", "json"),
         ("language", "zh-CN"),
         ("time_range", "year"),
-        ("pageno", "3"),
     ] {
         assert_eq!(pairs[key], value);
     }
+    assert!(!pairs.contains_key("pageno"));
 }
 
 #[tokio::test]
@@ -119,7 +125,7 @@ async fn fetches_local_pages_without_search_credentials() {
     ))
     .await;
     let mut cfg = config("http://127.0.0.1:1".into());
-    cfg.api_key = Some("test-search-secret".into());
+    searxng_key(&mut cfg, Some("test-search-secret".into()));
     for url in [
         format!("{base}/page"),
         format!("{}/page", base.replace("127.0.0.1", "localhost")),
@@ -166,7 +172,7 @@ async fn follows_redirects_to_local_services_without_search_credentials() {
     ))
     .await;
     let mut cfg = config("http://127.0.0.1:1".into());
-    cfg.api_key = Some("test-search-secret".into());
+    searxng_key(&mut cfg, Some("test-search-secret".into()));
     let output = execute(
         "web_fetch",
         json!({"url":base}),
@@ -401,8 +407,15 @@ async fn searches_searxng_with_encoded_query_and_optional_bearer_key() {
     let (base, task) = server(app).await;
     let mut cfg = config(format!("{base}/prefix"));
     for key in [None, Some("test-search-secret".to_owned())] {
-        cfg.api_key = key.clone();
-        let output = execute("web_search",json!({"query":"中文 & Rust", "numResults":2, "language":"zh-CN", "timeRange":"month", "pageno":2}),&cfg,&CancellationToken::new()).await.unwrap();
+        searxng_key(&mut cfg, key.clone());
+        let output = execute(
+            "web_search",
+            json!({"query":"中文 & Rust", "maxResults":2, "language":"zh-CN", "timeRange":"month"}),
+            &cfg,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let value: Value = serde_json::from_str(&output.text).unwrap();
         assert_eq!(value["results"].as_array().unwrap().len(), 2);
         assert_eq!(value["results"][0]["snippet"], "snippet");
@@ -413,7 +426,7 @@ async fn searches_searxng_with_encoded_query_and_optional_bearer_key() {
         let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(query["q"], "中文 & Rust");
         assert_eq!(query["format"], "json");
-        assert_eq!(query["pageno"], "2");
+        assert!(!query.contains_key("pageno"));
         assert_eq!(query["language"], "zh-CN");
         assert_eq!(query["time_range"], "month");
         assert_eq!(
@@ -513,7 +526,7 @@ async fn follows_same_origin_search_redirects_but_refuses_cross_origin() {
     ))
     .await;
     let mut cfg = config(base);
-    cfg.api_key = Some("test-search-secret".into());
+    searxng_key(&mut cfg, Some("test-search-secret".into()));
     let error = execute(
         "web_search",
         json!({"query":"Rust"}),
@@ -591,7 +604,7 @@ async fn search_output_remains_valid_json_under_large_results() {
     let (base, task) = server(app).await;
     let output = execute(
         "web_search",
-        json!({"query":"Rust", "numResults":20}),
+        json!({"query":"Rust", "maxResults":20}),
         &config(base),
         &CancellationToken::new(),
     )
@@ -602,4 +615,254 @@ async fn search_output_remains_valid_json_under_large_results() {
     assert_eq!(value["truncated"], true);
     assert!(!value["results"].as_array().unwrap().is_empty());
     task.abort();
+}
+
+fn tavily_config(base_url: String, keys: &[&str]) -> SearchConfig {
+    SearchConfig {
+        providers: vec![SearchService::Tavily {
+            api_keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            base_url: Some(base_url),
+        }],
+    }
+}
+
+#[tokio::test]
+async fn tavily_search_maps_query_and_results() {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let capture = received.clone();
+    let app = Router::new().route(
+        "/search",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let capture = capture.clone();
+                async move {
+                    let key = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    capture.lock().unwrap().push((key, body));
+                    axum::Json(json!({
+                        "answer": "Tavily answer",
+                        "results": [
+                            {"title": "First", "url": "https://example.com/a", "content": "snippet"},
+                            {"title": "Duplicate", "url": "https://example.com/a", "content": "dup"},
+                            {"url": "file:///secret", "content": "bad"},
+                            {"url": "https://example.com/b"}
+                        ]
+                    }))
+                }
+            },
+        ),
+    );
+    let (base, task) = server(app).await;
+    let cfg = tavily_config(base, &["test-tavily-key"]);
+    let output = execute(
+        "web_search",
+        json!({"query":"中文 & Rust", "maxResults":2, "language":"zh-CN", "timeRange":"month"}),
+        &cfg,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let value: Value = serde_json::from_str(&output.text).unwrap();
+    assert!(value.get("provider").is_none());
+    assert_eq!(value["answers"], json!(["Tavily answer"]));
+    assert_eq!(value["results"].as_array().unwrap().len(), 2);
+    assert_eq!(value["results"][0]["title"], "First");
+    assert_eq!(value["results"][0]["snippet"], "snippet");
+    assert_eq!(value["results"][1]["title"], "https://example.com/b");
+    let received = received.lock().unwrap();
+    let (auth, body) = received.last().unwrap();
+    assert_eq!(auth.as_deref(), Some("Bearer test-tavily-key"));
+    assert_eq!(
+        body,
+        &json!({
+            "query": "中文 & Rust",
+            "max_results": 2,
+            "search_depth": "basic",
+            "include_answer": true,
+            "language": "zh-CN",
+            "time_range": "month"
+        })
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn tavily_rotates_keys_across_calls_and_retries_the_next_key() {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let capture = received.clone();
+    let app = Router::new().route(
+        "/search",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let capture = capture.clone();
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    capture.lock().unwrap().push((auth.clone(), body));
+                    if auth == "Bearer test-key-b" {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(json!({"detail":{"error":"rate limited"}})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(
+                            json!({"results":[{"title":"ok", "url":"https://example.com"}]}),
+                        ),
+                    )
+                }
+            },
+        ),
+    );
+    let (base, task) = server(app).await;
+    let cfg = tavily_config(base, &["test-key-a", "test-key-b"]);
+    for index in 0..3 {
+        let output = execute(
+            "web_search",
+            json!({"query":format!("query-{index}")}),
+            &cfg,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(output.text.contains("https://example.com"));
+    }
+    let received = received.lock().unwrap();
+    let mut starts = Vec::new();
+    let mut saw_rejected_key = false;
+    for index in 0..3 {
+        let query = format!("query-{index}");
+        let attempts: Vec<_> = received
+            .iter()
+            .filter(|(_, body)| body["query"] == query.as_str())
+            .map(|(auth, _)| auth.as_str())
+            .collect();
+        starts.push(attempts[0]);
+        assert_eq!(attempts.last().copied(), Some("Bearer test-key-a"));
+        saw_rejected_key |= attempts.contains(&"Bearer test-key-b");
+    }
+    assert!(saw_rejected_key);
+    assert_ne!(starts[0], starts[1]);
+    assert_eq!(starts[0], starts[2]);
+    assert!(starts.contains(&"Bearer test-key-b"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn search_falls_back_to_the_next_configured_service() {
+    let primary_hits = Arc::new(Mutex::new(0));
+    let capture = primary_hits.clone();
+    let (primary, primary_task) = server(Router::new().route(
+        "/search",
+        axum::routing::post(move |headers: axum::http::HeaderMap| {
+            let capture = capture.clone();
+            async move {
+                assert_eq!(
+                    headers.get(header::AUTHORIZATION).unwrap(),
+                    "Bearer primary-tavily-key"
+                );
+                *capture.lock().unwrap() += 1;
+                (StatusCode::UNAUTHORIZED, "secret-from-tavily")
+            }
+        }),
+    ))
+    .await;
+    let fallback_hits = Arc::new(Mutex::new(0));
+    let capture = fallback_hits.clone();
+    let (fallback, fallback_task) = server(Router::new().route(
+        "/search",
+        get(move || {
+            let capture = capture.clone();
+            async move {
+                *capture.lock().unwrap() += 1;
+                axum::Json(json!({"results":[{"title":"Fallback", "url":"https://example.com/f"}]}))
+            }
+        }),
+    ))
+    .await;
+    let cfg = SearchConfig {
+        providers: vec![
+            SearchService::Tavily {
+                api_keys: vec!["primary-tavily-key".into()],
+                base_url: Some(primary),
+            },
+            SearchService::Searxng {
+                base_url: fallback,
+                api_key: None,
+            },
+        ],
+    };
+    let output = execute(
+        "web_search",
+        json!({"query":"Rust"}),
+        &cfg,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let value: Value = serde_json::from_str(&output.text).unwrap();
+    assert!(value.get("provider").is_none());
+    assert_eq!(value["results"][0]["title"], "Fallback");
+    assert_eq!(*primary_hits.lock().unwrap(), 1);
+    assert_eq!(*fallback_hits.lock().unwrap(), 1);
+    primary_task.abort();
+    fallback_task.abort();
+}
+
+#[tokio::test]
+async fn every_failing_search_service_reports_providers_without_leaking_secrets() {
+    let (primary, primary_task) = server(Router::new().route(
+        "/search",
+        axum::routing::post(|| async { (StatusCode::TOO_MANY_REQUESTS, "secret-from-tavily") }),
+    ))
+    .await;
+    let (fallback, fallback_task) = server(Router::new().route(
+        "/search",
+        get(|| async { (StatusCode::FORBIDDEN, "secret-from-searxng") }),
+    ))
+    .await;
+    let cfg = SearchConfig {
+        providers: vec![
+            SearchService::Tavily {
+                api_keys: vec!["test-tavily-secret".into()],
+                base_url: Some(primary),
+            },
+            SearchService::Searxng {
+                base_url: fallback,
+                api_key: Some("test-searxng-secret".into()),
+            },
+        ],
+    };
+    let error = execute(
+        "web_search",
+        json!({"query":"Rust"}),
+        &cfg,
+        &CancellationToken::new(),
+    )
+    .await
+    .err()
+    .unwrap()
+    .to_string();
+    for expected in ["Web search failed", "HTTP 429", "HTTP 403"] {
+        assert!(error.contains(expected), "{error}");
+    }
+    for provider in ["tavily", "searxng"] {
+        assert!(!error.to_lowercase().contains(provider), "{error}");
+    }
+    for secret in [
+        "secret-from-tavily",
+        "secret-from-searxng",
+        "test-tavily-secret",
+        "test-searxng-secret",
+    ] {
+        assert!(!error.contains(secret), "{error}");
+    }
+    primary_task.abort();
+    fallback_task.abort();
 }

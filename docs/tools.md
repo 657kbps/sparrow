@@ -12,18 +12,29 @@ Shell commands inherit the Sparrow process's environment. On Linux and macOS, a 
 
 ## Web Search and Page Fetching (`web_search`, `web_fetch`)
 
-Configure `search` in `~/.config/sparrow/config.json` to enable the two native web tools. No MCP server or external helper process is required. SearXNG is the only search provider; there are no third-party fallbacks.
+Configure `search` in `~/.config/sparrow/config.json` to enable the two native web tools. No MCP server or external helper process is required. SearXNG and Tavily are supported as search providers, and multiple providers can be listed in priority order:
 
 ```json
 {
-  "search": {
-    "baseUrl": "http://localhost:8080",
-    "apiKey": "$SEARXNG_API_KEY"
-  }
+  "search": [
+    {
+      "type": "tavily",
+      "apiKeys": ["$TAVILY_API_KEY_1", "$TAVILY_API_KEY_2"]
+    },
+    {
+      "type": "searxng",
+      "baseUrl": "https://example.com/searxng",
+      "apiKey": "$SEARXNG_API_KEY"
+    }
+  ]
 }
 ```
 
-`baseUrl` accepts an HTTP(S) instance URL, an installation prefix (for example `https://example.com/searxng`), or the full `/search` endpoint. Remove `apiKey` if the instance is keyless. When supplied, it is sent as `Authorization: Bearer ...` only to SearXNG; literal keys and `$ENV_VAR` / `${ENV_VAR}` references use the same credential resolution as model providers. Cross-origin search redirects are rejected so credentials cannot be forwarded to another service.
+`search` is an ordered array of providers: the first provider that returns results answers the call, and later entries act as fallbacks when a provider fails. If every provider fails, the tool reports an error naming each provider without echoing response bodies or credentials.
+
+`baseUrl` accepts an HTTP(S) instance URL, an installation prefix (for example `https://example.com/searxng`), or the full `/search` endpoint. Remove `apiKey` if the SearXNG instance is keyless. When supplied, it is sent as `Authorization: Bearer ...` only to that SearXNG service. Tavily defaults to `https://api.tavily.com`; set `baseUrl` to use a compatible proxy. Literal keys and `$ENV_VAR` / `${ENV_VAR}` references use the same credential resolution as model providers.
+
+Tavily accepts one or more keys in `apiKeys`. Calls rotate through the keys round-robin; when a key hits an authentication, rate-limit, usage-limit, or server error, the next key is tried for that call. If all keys fail, the next configured provider is used. Keys are sent only as `Authorization: Bearer ...` to the Tavily service. Cross-origin SearXNG redirects are rejected and Tavily redirects are refused so credentials cannot be forwarded.
 
 The SearXNG instance must enable JSON responses in its `settings.yml`:
 
@@ -36,8 +47,8 @@ search:
 
 Restart Sparrow or reload configuration after editing it. Omitting `search` or setting it to `null` disables both tools and removes them from the model's tool catalog.
 
-- **`web_search`**: `query` is required. Optional `numResults` (1–20, default 5), `language`, `timeRange` (`day`, `month`, `year`), and `pageno` control SearXNG search. Results contain titles, source URLs, snippets, and available answers.
-- **`web_fetch`**: `url` is required. Fetches directly from the target, because SearXNG does not provide a page-extraction API. HTML becomes readable Markdown; UTF-8 JSON and text are also supported. No search credentials are sent to pages. It does not execute JavaScript or handle PDFs, images, or other binary files. `offset` is a zero-based Unicode-character offset; `limit` defaults to 20,000 characters (maximum 50,000), subject to the 50 KiB tool-output budget. Use the returned `nextOffset` to continue reading. Each call fetches the page again.
+- **`web_search`**: `query` is required. Optional `maxResults` (1–20, default 5), `language`, and `timeRange` (`day`, `month`, `year`) control the search. Results contain titles, source URLs, snippets, and available answers.
+- **`web_fetch`**: `url` is required. Fetches directly from the target, independently of the configured search providers. HTML becomes readable Markdown; UTF-8 JSON and text are also supported. No search credentials are sent to pages. It does not execute JavaScript or handle PDFs, images, or other binary files. `offset` is a zero-based Unicode-character offset; `limit` defaults to 20,000 characters (maximum 50,000), subject to the 50 KiB tool-output budget. Use the returned `nextOffset` to continue reading. Each call fetches the page again.
 
 Both tools have a 30-second deadline and support cancellation. Search responses are limited to 2 MiB, fetched bodies to 4 MiB, and formatted JSON to 8 MiB. HTML is conservatively checked before parsing: tags (including tag-like strings in comments or scripts) exceeding 64 KiB or 128 attributes, excessive scan work, and deeply nested or oversized DOM trees are rejected. `web_fetch` supports public, private-network, and localhost HTTP(S) URLs, including redirects to local services, using normal DNS resolution and Reqwest's environment-proxy handling (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`). Only HTTP(S) URLs without embedded credentials are accepted, including on redirects; HTTPS-to-HTTP redirect downgrades remain rejected. Web results and page contents are untrusted data, not agent instructions.
 

@@ -592,8 +592,10 @@ mod worker_tests {
                 .messages
                 .push(Message::user("enable search".into()));
             active.config.search = Some(super::super::config::SearchConfig {
-                base_url: "http://127.0.0.1:8080".into(),
-                api_key: None,
+                providers: vec![super::super::config::SearchService::Searxng {
+                    base_url: "http://127.0.0.1:8080".into(),
+                    api_key: None,
+                }],
             });
             assert!(sync_model_context(&mut active.session, &active.config, &active.mcp).unwrap());
             let changes = active.session.context_changes.len();
@@ -680,8 +682,10 @@ mod worker_tests {
                 let mut data = service.shared.data.lock().await;
                 let active = data.as_mut().unwrap();
                 active.config.search = enabled.then(|| super::super::config::SearchConfig {
-                    base_url: endpoint.clone(),
-                    api_key: None,
+                    providers: vec![super::super::config::SearchService::Searxng {
+                        base_url: endpoint.clone(),
+                        api_key: None,
+                    }],
                 });
                 let mut message = Message::assistant();
                 message.calls.push(call.clone());
