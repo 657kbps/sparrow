@@ -14,6 +14,9 @@ use ratatui_textarea::{TextArea, WrapMode};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+/// Column kept between the directory row's content and the screen edge.
+const DIRECTORY_MARGIN: u16 = 1;
+
 pub(super) struct InputLayout {
     pub transcript: Rect,
     /// Band above the transcript reserved for the wordmark, empty when it stays hidden.
@@ -56,9 +59,9 @@ impl InputLayout {
             status: parts[3].inner(Margin::new(HORIZONTAL_PADDING, 0)),
             edge: parts[4],
             directory: Rect::new(
-                area.x.saturating_add(area.width.min(1)),
+                area.x.saturating_add(area.width.min(DIRECTORY_MARGIN)),
                 area.bottom().saturating_sub(1),
-                area.width.saturating_sub(1),
+                area.width.saturating_sub(DIRECTORY_MARGIN),
                 area.height.min(1),
             ),
             content_rows: rows,
@@ -112,12 +115,16 @@ impl InputLayout {
             .as_deref()
             .map(|branch| format!(" ({})", markdown::sanitize(branch)))
             .unwrap_or_default();
-        // Full Access is pinned to the right edge. Reserve it before sizing the path
+        // Full Access is pinned to the right margin. Reserve it before sizing the path
         // window so the path and the warning stay separated by at least two columns.
         let warning = app.state.full_access.then_some("Full Access");
         let total = usize::from(self.directory.width);
-        let warning_width = warning.map(display::text_width).unwrap_or(0).min(total);
-        let warning_start = total.saturating_sub(warning_width);
+        let margin = usize::from(DIRECTORY_MARGIN);
+        let warning_width = warning
+            .map(display::text_width)
+            .unwrap_or(0)
+            .min(total.saturating_sub(margin));
+        let warning_start = total.saturating_sub(warning_width + margin);
         let left_width = match warning {
             Some(_) => warning_start.saturating_sub(2),
             None => total,

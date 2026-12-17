@@ -182,6 +182,21 @@ fn path_keeps_the_leaf_visible_and_reserves_the_branch_width() {
 }
 
 #[test]
+fn full_access_warning_keeps_the_directory_row_margin() {
+    let mut app = app();
+    app.state.full_access = true;
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let row = directory_row(&terminal, 23);
+    let label = "/core/project";
+    let warning = "Full Access";
+    let gap = 40 - 1 - label.len() - warning.len() - 1;
+    assert_eq!(row, format!(" {label}{}{warning} ", " ".repeat(gap)));
+}
+
+#[test]
 fn path_with_ligatures_keeps_the_leaf_and_scrolls_to_the_root() {
     let mut app = app();
     app.state.cwd = "/لا/leaf".into();
