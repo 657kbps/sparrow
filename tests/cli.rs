@@ -18,6 +18,30 @@ fn help_advertises_acp_and_removes_http_rpc() {
     assert!(!text.contains("--rpc") && !text.contains("--port") && !text.contains("--core-dir"));
 }
 #[test]
+fn help_wraps_long_descriptions_aligned_to_description_column() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sparrow"));
+    common::isolate_std_cmd(&mut cmd, home.path());
+    let output = cmd.arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let acp_index = lines
+        .iter()
+        .position(|line| line.contains("--acp"))
+        .expect("missing --acp in help");
+    let first = lines[acp_index];
+    let second = lines
+        .get(acp_index + 1)
+        .expect("expected --acp description to wrap at 100 columns");
+    let description_column = first
+        .find("Serve Agent")
+        .expect("missing --acp description");
+    let continuation_column = second.len() - second.trim_start().len();
+    assert_eq!(continuation_column, description_column, "{text}");
+    assert!(second.trim_start().starts_with("terminal UI"), "{text}");
+}
+#[test]
 fn mcp_logout_needs_no_model_setup_and_does_not_start_stdio_servers() {
     let home = tempfile::tempdir().unwrap();
     let directory = home.path().join(".config/sparrow");
