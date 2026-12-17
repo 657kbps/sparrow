@@ -763,7 +763,7 @@ fn generic_expanded_tools_exclude_border_from_selection_and_highlight() {
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 4, 0);
     terminal.draw(|f| render::render(f, &mut app)).unwrap();
     let text = screen(&terminal);
-    assert!(text.contains("- Shell echo test"));
+    assert!(text.contains("- Bash echo test"));
     assert!(text.contains("first line"));
 
     // Multi-line selection starting at the decorative border (col 2).
@@ -910,7 +910,7 @@ fn workspace_cwd_change_rerenders_a_shell_heading_in_place() {
     cache.update_at(&state, area, &mut scroll, 0);
     let reply_ptr = cache.blocks[1].body.lines.as_ptr();
     let heading = cache.blocks[0].heading.clone().unwrap().to_string();
-    assert_eq!(heading, "$ Shell cargo test");
+    assert_eq!(heading, "$ Bash cargo test");
     assert_eq!(
         cache.blocks[0].item.command.as_deref(),
         Some("cd /core/project && cargo test")
@@ -920,14 +920,14 @@ fn workspace_cwd_change_rerenders_a_shell_heading_in_place() {
     cache.update_at(&state, area, &mut scroll, 0);
     assert_eq!(
         cache.blocks[0].heading.clone().unwrap().to_string(),
-        "$ Shell cd /core/project && cargo test"
+        "$ Bash cd /core/project && cargo test"
     );
     assert_eq!(cache.blocks[1].body.lines.as_ptr(), reply_ptr);
     state.cwd = "/core/project".into();
     cache.update_at(&state, area, &mut scroll, 0);
     assert_eq!(
         cache.blocks[0].heading.clone().unwrap().to_string(),
-        "$ Shell cargo test"
+        "$ Bash cargo test"
     );
     assert_eq!(cache.blocks[1].body.lines.as_ptr(), reply_ptr);
 }

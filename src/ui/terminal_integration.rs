@@ -60,7 +60,7 @@ impl Notification {
     pub fn permission(request: &PermissionRequest) -> Self {
         // Shell requests carry their command as JSON input. Other tools show the
         // operation input directly; the approval dialog holds the full detail.
-        if request.tool == "bash" || request.tool == "pwsh" {
+        if request.tool == "bash" {
             let parsed = serde_json::from_str::<serde_json::Value>(&request.input).ok();
             if let Some(command) = parsed
                 .as_ref()

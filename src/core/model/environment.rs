@@ -52,7 +52,6 @@ mod tests {
             assert!(text.contains("Architecture: aarch64"));
             assert!(text.contains("Shell tool: `bash`"));
             assert!(text.contains("Shell language: Bash"));
-            assert!(!text.contains("Use the `pwsh` tool"));
             assert!(!text.contains("Execution environment: WSL"));
             assert!(!text.ends_with('\n'));
         }
@@ -65,7 +64,6 @@ mod tests {
         assert!(text.contains("Execution environment: WSL (Linux on a Windows host)"));
         assert!(text.contains("Use the `bash` tool with Bash syntax and Linux paths"));
         assert!(text.contains("do not change the selected shell"));
-        assert!(!text.contains("Use the `pwsh` tool"));
     }
 
     #[test]

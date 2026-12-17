@@ -44,7 +44,7 @@ pub fn heading(
     cwd: &str,
 ) -> Line<'static> {
     let tool_name = markdown::sanitize(item.tool_name.as_deref().unwrap_or("Tool"));
-    let shell = tool_name.eq_ignore_ascii_case("bash") || tool_name.eq_ignore_ascii_case("pwsh");
+    let shell = tool_name.eq_ignore_ascii_case("bash");
     let raw_command = item.command.as_deref().unwrap_or("");
     let raw_command = if shell {
         strip_workspace_cd(raw_command, cwd).unwrap_or(raw_command)
@@ -57,7 +57,7 @@ pub fn heading(
         .to_owned();
     let mut chars = tool_name.chars();
     let name = if shell {
-        "Shell".into()
+        "Bash".into()
     } else if tool_name.eq_ignore_ascii_case("mcp") {
         "MCP".into()
     } else if tool_name.eq_ignore_ascii_case("web_search") {
@@ -132,7 +132,7 @@ fn directory(path: &str) -> &str {
 
 fn collapsed_marker(name: &str) -> &'static str {
     match name.to_ascii_lowercase().as_str() {
-        "bash" | "pwsh" => "$",
+        "bash" => "$",
         "mcp" => "#",
         _ => "+",
     }
@@ -248,19 +248,19 @@ mod tests {
     fn titles_cover_waiting_running_success_and_failure_without_status_decoration() {
         assert_eq!(
             heading(&item("pending"), false, 80, 100).to_string(),
-            "~ Shell git log"
+            "~ Bash git log"
         );
         for status in ["success", "error"] {
             assert_eq!(
                 heading(&item(status), false, 80, 100).to_string(),
-                "$ Shell git log"
+                "$ Bash git log"
             );
             assert_eq!(
                 heading(&item(status), true, 80, 100).to_string(),
-                "- Shell git log"
+                "- Bash git log"
             );
         }
-        for name in ["bash", "pwsh", "mcp"] {
+        for name in ["bash", "mcp"] {
             for status in ["pending", "running"] {
                 let mut tool = item(status);
                 tool.tool_name = Some(name.into());
@@ -337,8 +337,7 @@ mod tests {
     #[test]
     fn collapsed_markers_distinguish_tools_and_expansion_always_uses_minus() {
         for (name, label, marker) in [
-            ("bash", "Shell", "$"),
-            ("pwsh", "Shell", "$"),
+            ("bash", "Bash", "$"),
             ("mcp", "MCP", "#"),
             ("custom", "Custom", "+"),
             ("web_search", "WebSearch", "+"),
@@ -370,7 +369,7 @@ mod tests {
         tool.command = Some("cd /core/project && cargo test".into());
         assert_eq!(
             super::heading(&tool, false, 100, 100, "/core/project").to_string(),
-            "$ Shell cargo test"
+            "$ Bash cargo test"
         );
         assert_eq!(
             tool.command.as_deref(),
@@ -380,27 +379,27 @@ mod tests {
             (
                 "  cd /core/project && cargo test",
                 "/core/project",
-                "$ Shell cargo test",
+                "$ Bash cargo test",
             ),
             (
                 "cd \"/core/project\" && cargo test",
                 "/core/project",
-                "$ Shell cargo test",
+                "$ Bash cargo test",
             ),
             (
                 "cd '/core/project' && cargo test",
                 "/core/project",
-                "$ Shell cargo test",
+                "$ Bash cargo test",
             ),
             (
                 "cd /core/project/ && cargo test",
                 "/core/project",
-                "$ Shell cargo test",
+                "$ Bash cargo test",
             ),
             (
                 "cd /core/project &&\n cargo test",
                 "/core/project",
-                "$ Shell cargo test",
+                "$ Bash cargo test",
             ),
             (
                 "cd /core/project && cd sub && ls",
@@ -410,17 +409,17 @@ mod tests {
             (
                 "cd /core/project; cargo test",
                 "/core/project",
-                "$ Shell cargo test",
+                "$ Bash cargo test",
             ),
             (
                 "cd \"/core/project\"; cargo test",
                 "/core/project",
-                "$ Shell cargo test",
+                "$ Bash cargo test",
             ),
             (
                 "cd /core/project/ ;\n cargo test",
                 "/core/project",
-                "$ Shell cargo test",
+                "$ Bash cargo test",
             ),
             (
                 "cd /core/project; cd sub; ls",
@@ -435,38 +434,38 @@ mod tests {
             (
                 "cd /core/project;",
                 "/core/project",
-                "$ Shell cd /core/project;",
+                "$ Bash cd /core/project;",
             ),
             (
                 "cd\n/core/project; cargo test",
                 "/core/project",
-                "$ Shell cd /core/project; cargo test",
+                "$ Bash cd /core/project; cargo test",
             ),
             (
                 "cd\n/core/project && cargo test",
                 "/core/project",
-                "$ Shell cd /core/project && cargo test",
+                "$ Bash cd /core/project && cargo test",
             ),
             (
                 "cd /core/project/ && ls",
                 "/",
-                "$ Shell cd /core/project/ && ls",
+                "$ Bash cd /core/project/ && ls",
             ),
-            ("cd / && ls", "/", "$ Shell ls"),
+            ("cd / && ls", "/", "$ Bash ls"),
             (
                 "cd /other && cargo test",
                 "/core/project",
-                "$ Shell cd /other && cargo test",
+                "$ Bash cd /other && cargo test",
             ),
             (
                 "cd /core/project && cargo test",
                 "/other",
-                "$ Shell cd /core/project && cargo test",
+                "$ Bash cd /core/project && cargo test",
             ),
             (
                 "cd /core/project &&",
                 "/core/project",
-                "$ Shell cd /core/project &&",
+                "$ Bash cd /core/project &&",
             ),
         ] {
             tool.command = Some(command.into());
@@ -481,11 +480,6 @@ mod tests {
             super::heading(&tool, false, 100, 100, "/core/project").to_string(),
             "# MCP cd /core/project && cargo test"
         );
-        tool.tool_name = Some("pwsh".into());
-        assert_eq!(
-            super::heading(&tool, true, 100, 100, "/core/project").to_string(),
-            "- Shell cargo test"
-        );
     }
 
     #[test]
@@ -498,8 +492,8 @@ mod tests {
                 "searxng:searxng_web_search",
                 "# MCP searxng:searxng_web_search",
             ),
-            ("bash", "cargo test", "$ Shell cargo test"),
-            ("pwsh", "cargo test", "$ Shell cargo test"),
+            ("bash", "cargo test", "$ Bash cargo test"),
+            ("pwsh", "cargo test", "$ Bash cargo test"),
         ] {
             let mut item = item("success");
             item.tool_name = Some(name.into());
@@ -580,28 +574,19 @@ mod tests {
 
     #[test]
     fn shell_headings_handle_case_insensitivity_and_sanitization() {
-        for name in [
-            "bash",
-            "BASH",
-            "Bash",
-            "\x07bash",
-            "pwsh",
-            "PWSH",
-            "PwSh",
-            "\x1b[31mpwsh\x1b[0m\x07",
-        ] {
+        for name in ["bash", "BASH", "Bash", "\x07bash"] {
             let mut tool = item("success");
             tool.tool_name = Some(name.into());
             tool.command = Some("echo hi".into());
             assert_eq!(
                 heading(&tool, false, 80, 100).to_string(),
-                "$ Shell echo hi"
+                "$ Bash echo hi"
             );
-            assert_eq!(heading(&tool, true, 80, 100).to_string(), "- Shell echo hi");
+            assert_eq!(heading(&tool, true, 80, 100).to_string(), "- Bash echo hi");
             tool.status = Some("running".into());
             assert_eq!(
                 heading(&tool, false, 80, 100).to_string(),
-                "~ Shell echo hi"
+                "~ Bash echo hi"
             );
         }
     }

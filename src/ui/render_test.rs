@@ -1014,7 +1014,7 @@ fn tool_headers_show_static_tilde_and_hide_unfinished_output() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("$ Shell date"));
+    assert!(screen(&terminal).contains("$ Bash date"));
     assert!(!screen(&terminal).contains("line"));
     assert!(!screen(&terminal).contains('×'));
     app.state.items[0].status = Some("running".into());
@@ -1029,18 +1029,10 @@ fn tool_headers_show_static_tilde_and_hide_unfinished_output() {
     terminal
         .draw(|frame| render::render(frame, &mut app))
         .unwrap();
-    assert!(screen(&terminal).contains("Shell date"));
-    assert!(!screen(&terminal).contains("$ Shell"));
+    assert!(screen(&terminal).contains("Bash date"));
+    assert!(!screen(&terminal).contains("$ Bash"));
     assert!(!screen(&terminal).contains("Running for"));
     assert_eq!(terminal.backend().buffer()[(2, 0)].symbol(), "~");
-
-    // Legacy tool identifiers also render the Shell heading
-    app.state.items[0].tool_name = Some("pwsh".into());
-    app.state.items[0].status = Some("success".into());
-    terminal
-        .draw(|frame| render::render(frame, &mut app))
-        .unwrap();
-    assert!(screen(&terminal).contains("$ Shell date"));
 }
 
 #[test]
