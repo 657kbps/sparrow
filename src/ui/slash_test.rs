@@ -721,15 +721,15 @@ fn lookalike_names_and_template_arguments_still_submit_the_full_text() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();
     app.state.prompts = vec![PromptCommand {
-        name: "/review".into(),
+        name: "/prompt:review".into(),
         description: "Review staged changes".into(),
         argument_hint: Some("[focus]".into()),
     }];
-    app.editor.insert_str("/review focus");
+    app.editor.insert_str("/prompt:review focus");
     press(&mut app, &tx, KeyCode::Enter);
     assert!(matches!(
         rx.try_recv().unwrap(),
-        Command::Prompt(sent) if sent == "/review focus"
+        Command::Prompt(sent) if sent == "/prompt:review focus"
     ));
 }
 
@@ -839,35 +839,32 @@ fn prompt_templates_join_the_menu_and_complete_like_builtins() {
     let mut app = app();
     app.state.prompts = vec![
         PromptCommand {
-            name: "/review".into(),
+            name: "/prompt:review".into(),
             description: "Review staged changes".into(),
             argument_hint: Some("[focus]".into()),
         },
         PromptCommand {
-            name: "/release".into(),
+            name: "/prompt:release".into(),
             description: "Draft release notes".into(),
             argument_hint: None,
         },
     ];
     press(&mut app, &tx, KeyCode::Char('/'));
-    // The built-in list fills the ten-row popup, so filter to the templates before
-    // checking their rows and relative order.
-    press(&mut app, &tx, KeyCode::Char('r'));
-    press(&mut app, &tx, KeyCode::Char('e'));
+    for key in "prompt:re".chars() {
+        press(&mut app, &tx, KeyCode::Char(key));
+    }
     let text = screen(&draw(&mut app));
-    assert!(text.contains("/review"));
+    assert!(text.contains("/prompt:review"));
     assert!(text.contains("Review staged changes"));
     assert!(text.contains("[focus]"));
     assert!(text.contains("Draft release notes"));
-    // Templates sort together with the built-in commands.
-    assert!(text.find("/release").unwrap() < text.find("/reload").unwrap());
-    assert!(text.find("/resume").unwrap() < text.find("/review").unwrap());
+    assert!(text.find("/prompt:release").unwrap() < text.find("/prompt:review").unwrap());
     press(&mut app, &tx, KeyCode::Char('v'));
     press(&mut app, &tx, KeyCode::Tab);
-    assert_eq!(app.editor.lines(), &["/review"]);
+    assert_eq!(app.editor.lines(), &["/prompt:review"]);
     assert!(rx.try_recv().is_err());
     press(&mut app, &tx, KeyCode::Enter);
-    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(text) if text == "/review"));
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(text) if text == "/prompt:review"));
 }
 
 #[test]
@@ -1055,7 +1052,7 @@ fn only_selected_overflow_scrolls_and_selection_query_reload_and_resize_reset_it
 
     let (tx, _rx) = mpsc::channel(8);
     let mut app = app();
-    app.state.prompts = ["/aaa", "/aab"]
+    app.state.prompts = ["/prompt:aaa", "/prompt:aab"]
         .into_iter()
         .map(|name| PromptCommand {
             name: name.into(),
@@ -1063,7 +1060,7 @@ fn only_selected_overflow_scrolls_and_selection_query_reload_and_resize_reset_it
             argument_hint: Some("[focus]".into()),
         })
         .collect();
-    app.editor.insert_str("/");
+    app.editor.insert_str("/prompt:");
     let now = Instant::now();
     let initial = draw_slash_at(&mut app, 40, now);
     let moving = draw_slash_at(&mut app, 40, now + Duration::from_millis(1360));
@@ -1073,26 +1070,26 @@ fn only_selected_overflow_scrolls_and_selection_query_reload_and_resize_reset_it
             .unwrap()
             .to_owned()
     };
-    assert_ne!(row(&initial, "/aaa"), row(&moving, "/aaa"));
-    assert_eq!(row(&initial, "/aab"), row(&moving, "/aab"));
+    assert_ne!(row(&initial, "/prompt:aaa"), row(&moving, "/prompt:aaa"));
+    assert_eq!(row(&initial, "/prompt:aab"), row(&moving, "/prompt:aab"));
 
     press(&mut app, &tx, KeyCode::Down);
     let selected = draw_slash_at(&mut app, 40, now + Duration::from_secs(2));
-    assert_eq!(row(&initial, "/aaa"), row(&selected, "/aaa"));
-    assert_eq!(row(&initial, "/aab"), row(&selected, "/aab"));
+    assert_eq!(row(&initial, "/prompt:aaa"), row(&selected, "/prompt:aaa"));
+    assert_eq!(row(&initial, "/prompt:aab"), row(&selected, "/prompt:aab"));
     let moving = draw_slash_at(&mut app, 40, now + Duration::from_millis(3360));
-    assert_ne!(row(&selected, "/aab"), row(&moving, "/aab"));
+    assert_ne!(row(&selected, "/prompt:aab"), row(&moving, "/prompt:aab"));
 
     let resized = draw_slash_at(&mut app, 42, now + Duration::from_secs(4));
-    assert!(row(&resized, "/aab").contains("[focus]"));
+    assert!(row(&resized, "/prompt:aab").contains("[focus]"));
     app.state.prompts[1].description = "updated description with lots of content".into();
     let reloaded = draw_slash_at(&mut app, 42, now + Duration::from_secs(5));
-    assert!(row(&reloaded, "/aaa").contains("[focus]"));
+    assert!(row(&reloaded, "/prompt:aaa").contains("[focus]"));
 
     app.editor = super::input::draft();
-    app.editor.insert_str("/aab");
+    app.editor.insert_str("/prompt:aab");
     let filtered = draw_slash_at(&mut app, 42, now + Duration::from_secs(6));
-    assert!(row(&filtered, "/aab").contains("[focus] updated"));
+    assert!(row(&filtered, "/prompt:aab").contains("[focus] updated"));
     press(&mut app, &tx, KeyCode::Esc);
-    assert!(!draw_slash_at(&mut app, 42, now + Duration::from_secs(7)).contains("/aab"));
+    assert!(!draw_slash_at(&mut app, 42, now + Duration::from_secs(7)).contains("/prompt:aab"));
 }

@@ -352,7 +352,7 @@ async fn successful_switch_refreshes_project_prompts_and_preserves_user_prompts(
         before
             .prompts
             .iter()
-            .find(|p| p.name == "/review")
+            .find(|p| p.name == "/prompt:review")
             .unwrap()
             .description,
         "uncommitted review"
@@ -363,12 +363,12 @@ async fn successful_switch_refreshes_project_prompts_and_preserves_user_prompts(
     assert_eq!(switched.error, None);
     assert_ne!(switched.cwd, repo.to_string_lossy());
     assert_eq!(switched.prompts.len(), 2);
-    assert!(!switched.prompts.iter().any(|p| p.name == "/local"));
+    assert!(!switched.prompts.iter().any(|p| p.name == "/prompt:local"));
     assert_eq!(
         switched
             .prompts
             .iter()
-            .find(|p| p.name == "/review")
+            .find(|p| p.name == "/prompt:review")
             .unwrap()
             .description,
         "baseline review"
@@ -377,12 +377,12 @@ async fn successful_switch_refreshes_project_prompts_and_preserves_user_prompts(
         switched
             .prompts
             .iter()
-            .find(|p| p.name == "/global")
+            .find(|p| p.name == "/prompt:global")
             .unwrap()
             .description,
         "user template"
     );
-    prompt(&service, "/review").await;
+    prompt(&service, "/prompt:review").await;
     let snapshot = saved(home.path(), &repo).await;
     assert_eq!(
         snapshot

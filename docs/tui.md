@@ -80,7 +80,7 @@ Type `/` in the input box to open the command menu:
 | `/reload` | Reload configuration, prompts, and model catalog |
 | `/mcp` | Open the MCP servers panel |
 | `/worktree` | Run changes in an isolated worktree |
-| `/custom` | User-defined prompt template command |
+| `/prompt:name` | Expand a user-defined prompt template with optional arguments |
 | `/skill:name` | Load a skill's instructions, with arguments appended as a request |
 
 `/copy` copies the final reply from the most recent successfully completed task in the current conversation, preserving its original Markdown. Thinking, tool output, and unfinished replies are excluded. While a new task is running, it copies the previous completed reply. Clipboard access uses the terminal's OSC 52 support, like selection copying.

@@ -58,6 +58,7 @@ pub struct AgentState {
     pub full_access: bool,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerState>,
+    /// Prompt templates exposed as `/prompt:<name>` commands in the candidate menu.
     #[serde(default)]
     pub prompts: Vec<PromptCommand>,
     /// Skills exposed as `/skill:<name>` commands in the candidate menu.

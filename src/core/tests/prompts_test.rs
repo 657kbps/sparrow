@@ -109,7 +109,12 @@ fn duplicate_names_get_numeric_suffixes() {
     ]);
     assert_eq!(
         commands(&templates),
-        ["/prompt-1", "/prompt-2", "/prompt-3", "/review"]
+        [
+            "/prompt:prompt-1",
+            "/prompt:prompt-2",
+            "/prompt:prompt-3",
+            "/prompt:review"
+        ]
     );
 }
 
@@ -123,7 +128,12 @@ fn generated_names_never_shadow_commands_or_each_other() {
     ]);
     assert_eq!(
         commands(&templates),
-        ["/new-1", "/review-1", "/review-2", "/review-1-1"]
+        [
+            "/prompt:new",
+            "/prompt:review-1",
+            "/prompt:review-2",
+            "/prompt:review-1-1"
+        ]
     );
 }
 
@@ -134,20 +144,21 @@ fn invocation_expands_only_at_the_start_of_the_input() {
         "---\nargument-hint: [focus]\n---\nReview the staged changes. Focus on ${1:-correctness}.",
     )]);
     assert_eq!(
-        expand(&templates, "/review"),
+        expand(&templates, "/prompt:review"),
         Some("Review the staged changes. Focus on correctness.".into())
     );
     assert_eq!(
-        expand(&templates, "/review concurrency"),
+        expand(&templates, "/prompt:review concurrency"),
         Some("Review the staged changes. Focus on concurrency.".into())
     );
     assert_eq!(
-        expand(&templates, "  /review \"API compatibility\"  "),
+        expand(&templates, "  /prompt:review \"API compatibility\"  "),
         Some("Review the staged changes. Focus on API compatibility.".into())
     );
-    assert_eq!(expand(&templates, "please /review"), None);
-    assert_eq!(expand(&templates, "/reviews"), None);
-    assert_eq!(expand(&[], "/review"), None);
+    assert_eq!(expand(&templates, "/review"), None);
+    assert_eq!(expand(&templates, "please /prompt:review"), None);
+    assert_eq!(expand(&templates, "/prompt:reviews"), None);
+    assert_eq!(expand(&[], "/prompt:review"), None);
 }
 
 #[tokio::test]
@@ -180,7 +191,10 @@ async fn templates_load_from_user_and_project_directories_in_order() {
     .await;
     write(project.path(), ".sparrow/prompts/nested/deep.md", "ignored").await;
     let templates = load(home.path(), project.path()).await.unwrap();
-    assert_eq!(commands(&templates), ["/notes", "/review-1", "/review-2"]);
+    assert_eq!(
+        commands(&templates),
+        ["/prompt:notes", "/prompt:review-1", "/prompt:review-2"]
+    );
     assert_eq!(templates[0].description, "first non-empty line");
     assert_eq!(templates[1].description, "User review");
     assert_eq!(templates[1].body, "user body");
@@ -209,18 +223,18 @@ async fn template_invocations_expand_and_reload_refreshes_commands() {
     service.call("agent.reload", json!({})).await.unwrap();
     let state = super::state(&service).await;
     assert_eq!(state.prompts.len(), 1);
-    assert_eq!(state.prompts[0].name, "/review");
+    assert_eq!(state.prompts[0].name, "/prompt:review");
     assert_eq!(state.prompts[0].description, "Review staged git changes");
     assert_eq!(state.prompts[0].argument_hint.as_deref(), Some("[focus]"));
     service
-        .call("agent.prompt", json!({"text":"/review concurrency"}))
+        .call("agent.prompt", json!({"text":"/prompt:review concurrency"}))
         .await
         .unwrap();
     super::wait_idle(&service).await;
     let state = super::state(&service).await;
     assert_eq!(state.error, None);
     // The transcript keeps the typed command while the model sees the template.
-    assert_eq!(state.items[0].text, "/review concurrency");
+    assert_eq!(state.items[0].text, "/prompt:review concurrency");
     let saved = super::super::session::Store::new(home.path(), home.path())
         .load(None)
         .await
@@ -232,7 +246,7 @@ async fn template_invocations_expand_and_reload_refreshes_commands() {
     );
     assert_eq!(
         saved.messages[0].display_text.as_deref(),
-        Some("/review concurrency")
+        Some("/prompt:review concurrency")
     );
     service.close().await.unwrap();
     server.abort();

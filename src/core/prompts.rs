@@ -4,10 +4,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Prefix of prompt template slash commands.
+pub const COMMAND: &str = "/prompt:";
+
 /// A Markdown prompt template surfaced as a slash command.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PromptTemplate {
-    /// Command name including the leading `/`.
+    /// Command name including the leading [`COMMAND`] prefix.
     pub command: String,
     pub description: String,
     pub argument_hint: Option<String>,
@@ -101,9 +104,9 @@ pub(super) fn normalized_stem(path: &Path) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Names every candidate so templates never shadow each other or a built-in
-/// command. Duplicate stems all carry a numeric suffix (`prompt-1`, `prompt-2`),
-/// while a lone stem keeps its plain name.
+/// Names every candidate under [`COMMAND`] so templates never shadow each other
+/// or a built-in command. Duplicate stems all carry a numeric suffix
+/// (`/prompt:name-1`, `/prompt:name-2`), while a lone stem keeps `/prompt:name`.
 pub(super) fn assign_commands(candidates: Vec<(String, PromptTemplate)>) -> Vec<PromptTemplate> {
     let mut totals: HashMap<String, usize> = HashMap::new();
     for (stem, _) in &candidates {
@@ -124,9 +127,9 @@ pub(super) fn assign_commands(candidates: Vec<(String, PromptTemplate)>) -> Vec<
         let mut suffix = if totals[&stem] > 1 { occurrence } else { 0 };
         template.command = loop {
             let candidate = if suffix == 0 {
-                format!("/{stem}")
+                format!("{COMMAND}{stem}")
             } else {
-                format!("/{stem}-{suffix}")
+                format!("{COMMAND}{stem}-{suffix}")
             };
             if used.insert(candidate.clone()) {
                 break candidate;
