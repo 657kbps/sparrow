@@ -542,6 +542,7 @@ pub fn item(kind: ItemKind, text: String) -> ConversationItem {
 pub fn tool_command(name: &str, args: &Value) -> String {
     match name {
         "bash" => args["command"].as_str().unwrap_or("").into(),
+        "read" | "write" | "edit" => args["path"].as_str().unwrap_or("").into(),
         "web_search" => args["query"].as_str().unwrap_or("").into(),
         "web_fetch" => args["url"].as_str().unwrap_or("").into(),
         "mcp" => {

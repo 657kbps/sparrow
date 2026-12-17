@@ -47,6 +47,15 @@ fn tool_validation_rejects_invalid_arguments_before_execution() {
     for (name, args) in [
         (SHELL_TOOL, json!({"command":"true","timeout":"60"})),
         (SHELL_TOOL, json!({"command":"true","unexpected":true})),
+        ("read", json!({"path":""})),
+        ("read", json!({"path":"a.txt","offset":0})),
+        ("read", json!({"path":"a.txt","limit":0})),
+        ("write", json!({"path":"","content":"x"})),
+        ("edit", json!({"path":"a.txt","edits":[]})),
+        (
+            "edit",
+            json!({"path":"a.txt","edits":[{"oldText":"","newText":"b"}]}),
+        ),
         ("unknown", json!({})),
     ] {
         assert!(validate(name, &args).is_err(), "{name}: {args}");
@@ -97,15 +106,7 @@ fn all_builtin_tool_parameters_have_concise_generic_descriptions() {
                 "Parameter description is too long: {path}"
             );
             let normalized = description.to_lowercase();
-            for term in [
-                "sparrow",
-                "thinkinglevelmap",
-                "linux",
-                "windows",
-                "powershell",
-                "pwsh",
-                "bash",
-            ] {
+            for term in ["sparrow", "thinkinglevelmap", "linux", "windows", "bash"] {
                 assert!(
                     !normalized.contains(term),
                     "Parameter description contains {term}: {path}"
@@ -174,6 +175,10 @@ fn shell_and_mcp_usage_is_described_on_parameters() {
         "Shell command or script to execute."
     );
     assert!(parameter_description("mcp", "describe").contains("server:tool"));
+    for tool in ["write", "edit", SHELL_TOOL] {
+        assert!(parameter_description(tool, "sandbox_permissions").contains("write sandbox"));
+        assert!(parameter_description(tool, "justification").contains("sandbox_permissions"));
+    }
 }
 
 #[test]

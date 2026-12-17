@@ -7,16 +7,20 @@ use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PermissionKind {
+    Read,
+    Edit,
     Search,
     Execute,
     Other,
 }
 impl PermissionKind {
     pub(crate) fn is_read(self) -> bool {
-        matches!(self, Self::Search)
+        matches!(self, Self::Read | Self::Search)
     }
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::Read => "read",
+            Self::Edit => "edit",
             Self::Search => "search",
             Self::Execute => "execute",
             Self::Other => "other",
@@ -60,7 +64,7 @@ impl PermissionMode {
     pub(crate) fn description(self) -> &'static str {
         match self {
             Self::WorkspaceWrite => {
-                "Shell commands can write to the workspace, `/tmp`, and configured sandbox writable roots. Writes outside those roots fail, and explicit escalation may require approval."
+                "Read access is unrestricted; file tools (`write`, `edit`) and shell commands (`bash`) can write to the workspace, `/tmp`, and configured sandbox writable roots. Writes outside those roots fail or require approval."
             }
             Self::FullAccess => {
                 "The write sandbox is disabled and tools execute without permission prompts."
@@ -123,7 +127,7 @@ pub(crate) fn modes_prompt() -> &'static str {
 /// prompt cache prefix.
 pub(crate) fn sandbox_prompt() -> &'static str {
     "## Write sandbox\n\n\
-     Shell writes run inside a write sandbox. A confined `bash` command may write the working directory and its Git metadata directories, `/tmp`, and configured writable roots.\n\n\
+     File edits (`write`, `edit`) and shell writes (`bash`) are confined to the working directory and its Git metadata directories, `/tmp`, and configured writable roots.\n\n\
      - `/tmp` is shared with other processes and is not cleaned up with the session; use workspace paths for files that must stay private or be removed with the session.\n\
      - A denied write is final for that path. Do not retry it, try sibling paths, `..` variants, symlinks, or another shared directory. Report the denial, and escalate only when the task cannot proceed without that path."
 }

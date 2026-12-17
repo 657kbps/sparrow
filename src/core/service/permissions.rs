@@ -190,6 +190,7 @@ impl Service {
         call_id: &str,
         tool: &str,
         args: &Value,
+        target: Option<&Path>,
         escalation: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
@@ -202,12 +203,21 @@ impl Service {
         if kind.is_read() && !gate_reads {
             return Ok(false);
         }
-        let need_sandbox_approval = escalation.is_some();
-        // One policy for both transports: only a call that asks for escalation,
-        // or is a read the client chose to gate, leaves Sparrow. Confined shells
-        // run directly, so `sandbox.writableRoots` keeps its meaning instead of
-        // being re-judged by a client that cannot see it. MCP tools are not
-        // fenced at all and are not gated here on either transport.
+        let outside = if matches!(kind, PermissionKind::Edit) {
+            match target {
+                Some(target) => !sandbox.allows_write(target)?,
+                None => false,
+            }
+        } else {
+            false
+        };
+        let need_sandbox_approval = outside || escalation.is_some();
+        // One policy for both transports: only a call that leaves the write
+        // fence, asks for escalation, or is a read the client chose to gate
+        // leaves Sparrow. Confined edits and shells run directly, so
+        // `sandbox.writableRoots` keeps its meaning instead of being re-judged
+        // by a client that cannot see it. MCP tools are not fenced at all and
+        // are not gated here on either transport.
         let ask_client = kind.is_read() || need_sandbox_approval;
 
         let sender = self
@@ -455,6 +465,8 @@ impl Service {
 
 fn permission_kind(tool: &str) -> PermissionKind {
     match tool {
+        "read" => PermissionKind::Read,
+        "write" | "edit" => PermissionKind::Edit,
         "web_search" | "web_fetch" => PermissionKind::Search,
         "bash" => PermissionKind::Execute,
         _ => PermissionKind::Other,
@@ -491,6 +503,7 @@ mod tests {
                 "call",
                 "bash",
                 &args,
+                None,
                 Some("need an unconfined shell"),
                 &cancel,
             ));
@@ -521,6 +534,7 @@ mod tests {
             "call",
             "bash",
             &args,
+            None,
             Some("need an unconfined shell"),
             &cancel,
         ));
@@ -543,7 +557,7 @@ mod tests {
 
         assert!(
             !service
-                .authorize_tool("c1", "web_search", &search_args, None, &cancel)
+                .authorize_tool("c1", "web_search", &search_args, None, None, &cancel)
                 .await
                 .unwrap()
         );
@@ -556,7 +570,7 @@ mod tests {
             let args = search_args.clone();
             async move {
                 service
-                    .authorize_tool("c2", "web_search", &args, None, &cancel)
+                    .authorize_tool("c2", "web_search", &args, None, None, &cancel)
                     .await
             }
         });
@@ -581,6 +595,7 @@ mod tests {
                     "c3",
                     "bash",
                     &json!({"command":"true"}),
+                    None,
                     Some("need an unconfined shell"),
                     &cancel,
                 )
@@ -604,9 +619,10 @@ mod tests {
         let (tx, mut requests) = mpsc::unbounded_channel();
         service.set_permission_gate(tx);
 
-        async fn runs_directly(service: &Service, tool: &str, args: &Value) {
+        async fn runs_directly(service: &Service, tool: &str, args: &Value, target: Option<&Path>) {
             let cancel = CancellationToken::new();
-            let mut approval = Box::pin(service.authorize_tool("call", tool, args, None, &cancel));
+            let mut approval =
+                Box::pin(service.authorize_tool("call", tool, args, target, None, &cancel));
             assert!(
                 matches!(
                     futures_util::poll!(approval.as_mut()),
@@ -617,11 +633,14 @@ mod tests {
         }
 
         let bash_args = json!({"command": "true"});
-        runs_directly(&service, "bash", &bash_args).await;
+        runs_directly(&service, "bash", &bash_args, None).await;
+        let inside = _root.path().join("inside.txt");
+        let write_args = json!({"path": inside, "content": "ok"});
+        runs_directly(&service, "write", &write_args, Some(&inside)).await;
         // MCP tools reach the coordinator under their model-facing name and have
         // no sandbox verdict, so they follow the same rule as the terminal UI.
         let mcp_args = json!({"args": {}});
-        runs_directly(&service, "filesystem__write_file", &mcp_args).await;
+        runs_directly(&service, "filesystem__write_file", &mcp_args, None).await;
 
         assert!(
             requests.try_recv().is_err(),
@@ -641,6 +660,7 @@ mod tests {
             "call",
             "bash",
             &args,
+            None,
             Some("need an unconfined shell"),
             &cancel,
         ));
@@ -664,6 +684,7 @@ mod tests {
             "call",
             "bash",
             &args,
+            None,
             Some("need an unconfined shell"),
             &cancel,
         ));
@@ -700,7 +721,7 @@ mod tests {
 
         let search_args = json!({"query":"rust"});
         let mut gate =
-            Box::pin(service.authorize_tool("c1", "web_search", &search_args, None, &cancel));
+            Box::pin(service.authorize_tool("c1", "web_search", &search_args, None, None, &cancel));
         assert!(futures_util::poll!(gate.as_mut()).is_pending());
         let prompt = requests.recv().await.unwrap();
         assert_eq!(prompt.request.kind, PermissionKind::Search);
@@ -716,6 +737,7 @@ mod tests {
             "c2",
             "bash",
             &args,
+            None,
             Some("need an unconfined shell"),
             &cancel,
         ));
@@ -839,6 +861,7 @@ mod tests {
                     "c1",
                     "bash",
                     &json!({"command":"true"}),
+                    None,
                     Some("need an unconfined shell"),
                     &cancel,
                 )
@@ -872,6 +895,7 @@ mod tests {
             "call",
             "bash",
             &args,
+            None,
             Some("need an unconfined shell"),
             &cancel,
         ));

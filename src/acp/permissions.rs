@@ -64,6 +64,8 @@ pub(super) async fn request(
 
 fn tool_kind(kind: PermissionKind) -> ToolKind {
     match kind {
+        PermissionKind::Read => ToolKind::Read,
+        PermissionKind::Edit => ToolKind::Edit,
         PermissionKind::Search => ToolKind::Search,
         PermissionKind::Execute => ToolKind::Execute,
         PermissionKind::Other => ToolKind::Other,

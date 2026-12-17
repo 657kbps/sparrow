@@ -2,7 +2,12 @@ use super::process::{ChildProcesses, isolate_command};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -10,6 +15,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod feedback;
+mod file;
 
 /// Shared safety budget for structured and explicitly paged tool results.
 pub const OUTPUT_LIMIT: usize = 50 * 1024;
@@ -23,7 +29,7 @@ const EXIT_STDIO_GRACE: Duration = Duration::from_millis(100);
 const EXIT_STDIO_MAX: Duration = Duration::from_millis(500);
 /// The native shell is advertised and accepted on Unix.
 pub const SHELL_TOOL: &str = "bash";
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ToolOutput {
     pub structured: Option<Value>,
     pub text: String,
@@ -92,6 +98,22 @@ pub fn definitions() -> Vec<super::registry::Declaration> {
 pub fn declarations() -> Value {
     let shell_description = "Run shell commands in the session workspace. By default, reads are unrestricted and writes are confined to the workspace, `/tmp`, and configured sandbox writable roots. For necessary outside writes, request one-call escalation with sandbox_permissions and justification; never blindly replay a command after partial failure. Output retains last 500 lines/16 KiB; full truncated output saved on disk. Prefer targeted queries and bounded output. Cancellation stops the command.";
     let mut declarations = json!([
+        {"type":"function","function":{"name":"read","description":"Read text (first 500 lines/16 KiB by default; use offset and limit for later lines) or an image file (PNG, JPEG, GIF, WebP). Directories are not supported; list files with bash.","parameters":{"type":"object","properties":{
+            "path":{"type":"string","description":"Path of the file to read."},
+            "offset":{"type":"integer","minimum":1,"description":"1-based starting line number for text files."},
+            "limit":{"type":"integer","minimum":1,"description":"Maximum number of lines to return (capped at 500)."}
+        },"required":["path"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"write","description":"Create or overwrite a regular file atomically. Prefer edit for modifying existing files. Writes outside the workspace, `/tmp`, and configured writable roots require user approval.","parameters":{"type":"object","properties":{
+            "path":{"type":"string","description":"Path of the file to create or replace."},
+            "content":{"type":"string","description":"Complete file contents to write."}
+        },"required":["path","content"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"edit","description":"Apply exact, non-overlapping text replacements to an existing file (LF/CRLF matching supported; committed atomically). Writes outside the workspace, `/tmp`, and configured writable roots require user approval.","parameters":{"type":"object","properties":{
+            "path":{"type":"string","description":"Path of the file to edit."},
+            "edits":{"type":"array","minItems":1,"description":"Non-overlapping exact replacements to apply.","items":{"type":"object","properties":{
+                "oldText":{"type":"string","minLength":1,"description":"Exact text occurring once in the file."},
+                "newText":{"type":"string","description":"Replacement text; an empty string deletes the matched text."}
+            },"required":["oldText","newText"],"additionalProperties":false}}
+        },"required":["path","edits"],"additionalProperties":false}}},
         {"type":"function","function":{"name":SHELL_TOOL,"description":shell_description,"parameters":{"type":"object","properties":{
             "command":{"type":"string","description":"Shell command or script to execute."},
             "timeout":{"type":"number","exclusiveMinimum":0,"default":60,"description":"Maximum execution time in seconds."}
@@ -109,7 +131,10 @@ pub fn declarations() -> Value {
     ]);
     for declaration in declarations.as_array_mut().unwrap() {
         let function = &mut declaration["function"];
-        if matches!(function["name"].as_str(), Some(SHELL_TOOL)) {
+        if matches!(
+            function["name"].as_str(),
+            Some("write" | "edit" | SHELL_TOOL)
+        ) {
             function["parameters"]["properties"]["sandbox_permissions"] = json!({"type":"string", "enum":["danger-full-access"], "description":"Request user approval to run this exact operation once without the write sandbox. Supply justification too. Never automatically repeat a failed command: inspect partial side effects first."});
             function["parameters"]["properties"]["justification"] = json!({"type":"string", "minLength":1, "maxLength":4000, "description":"Why this operation needs writes outside the workspace, /tmp, and configured writable roots. Required with sandbox_permissions."});
         }
@@ -118,6 +143,26 @@ pub fn declarations() -> Value {
 }
 pub fn validate(name: &str, args: &Value) -> Result<()> {
     match name {
+        "read" => {
+            let a: file::ReadArgs = serde_json::from_value(args.clone())?;
+            ensure!(
+                !a.path.is_empty() && a.offset != Some(0) && a.limit != Some(0),
+                "Invalid read parameters"
+            );
+        }
+        "write" => {
+            let a: file::WriteArgs = serde_json::from_value(args.clone())?;
+            ensure!(!a.path.is_empty(), "Path is empty");
+        }
+        "edit" => {
+            let a: file::EditArgs = serde_json::from_value(args.clone())?;
+            ensure!(
+                !a.path.is_empty()
+                    && !a.edits.is_empty()
+                    && a.edits.iter().all(|e| !e.old_text.is_empty()),
+                "Invalid edit parameters"
+            );
+        }
         name if name == SHELL_TOOL => {
             let a: BashArgs = serde_json::from_value(args.clone())?;
             ensure!(
@@ -134,14 +179,44 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
     Ok(())
 }
 
-pub async fn execute(
+/// Execute a write/edit against the canonical target verified by the service.
+pub(super) async fn execute_verified(
     name: &str,
     args: Value,
     cwd: &Path,
+    home: &Path,
     cancel: &CancellationToken,
+    accepts_images: bool,
+    target: Option<PathBuf>,
 ) -> Result<ToolOutput> {
     validate(name, &args)?;
     match name {
+        "read" => {
+            file::read(
+                serde_json::from_value(args)?,
+                cwd,
+                home,
+                accepts_images,
+                cancel,
+            )
+            .await
+        }
+        "write" => {
+            let args: file::WriteArgs = serde_json::from_value(args)?;
+            let target = match target {
+                Some(target) => target,
+                None => super::paths::resolve(&args.path, cwd, home),
+            };
+            file::write_target(args, target, cancel).await
+        }
+        "edit" => {
+            let args: file::EditArgs = serde_json::from_value(args)?;
+            let target = match target {
+                Some(target) => target,
+                None => super::paths::resolve(&args.path, cwd, home),
+            };
+            file::edit_target(args, target, cancel).await
+        }
         name if name == SHELL_TOOL => {
             let args: BashArgs = serde_json::from_value(args)?;
             bash(args, cwd, cancel).await

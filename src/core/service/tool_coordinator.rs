@@ -37,9 +37,40 @@ struct PreparedTool {
     cwd: PathBuf,
     name: String,
     args: Value,
+    resolved_path: Option<PathBuf>,
+    file_target: Option<PathBuf>,
     declaration: Option<Box<registry::Declaration>>,
     sandbox: Arc<crate::core::sandbox::Sandbox>,
     escalation: Option<String>,
+}
+
+fn is_file_tool(name: &str) -> bool {
+    matches!(name, "read" | "write" | "edit")
+}
+
+fn is_file_write(name: &str) -> bool {
+    matches!(name, "write" | "edit")
+}
+
+fn tool_calls_conflict(
+    left: &(ToolCall, PreparedToolCall),
+    right: &(ToolCall, PreparedToolCall),
+) -> bool {
+    let (PreparedToolCall::Ready(left), PreparedToolCall::Ready(right)) = (&left.1, &right.1)
+    else {
+        return false;
+    };
+    if is_file_tool(&left.name) && is_file_tool(&right.name) {
+        if !is_file_write(&left.name) && !is_file_write(&right.name) {
+            return false;
+        }
+        return matches!(
+            (&left.file_target, &right.file_target),
+            (Some(a), Some(b)) if crate::core::file_identity::same_destination(a, b)
+        );
+    }
+    (is_file_tool(&left.name) && right.name == tools::SHELL_TOOL)
+        || (left.name == tools::SHELL_TOOL && is_file_tool(&right.name))
 }
 
 impl Service {
@@ -102,40 +133,57 @@ impl Service {
             self.changed();
             first_message
         };
-        let mut pending: VecDeque<_> = prepared.into_iter().enumerate().collect();
+        let dependencies: Vec<Vec<usize>> = prepared
+            .iter()
+            .enumerate()
+            .map(|(index, current)| {
+                (0..index)
+                    .filter(|&previous| tool_calls_conflict(current, &prepared[previous]))
+                    .collect()
+            })
+            .collect();
+        let mut queued: VecDeque<_> = prepared.into_iter().enumerate().collect();
+        let mut completed = vec![false; dependencies.len()];
         let batch_cancel = cancel.child_token();
         let run_cancel = &batch_cancel;
         let mut running = FuturesUnordered::new();
         let mut failure = None;
         loop {
             if failure.is_none() && !cancel.is_cancelled() {
-                while running.len() < MAX_PARALLEL_TOOLS {
-                    let Some((index, (call, outcome))) = pending.pop_front() else {
-                        break;
-                    };
-                    // Never acquire the coordinator lock inside concurrently polled
-                    // futures: a queued mutex waiter there can block result commits.
-                    if matches!(outcome, PreparedToolCall::Ready(_))
-                        && self.shared.events.receiver_count() > 0
+                let mut waiting = VecDeque::with_capacity(queued.len());
+                while let Some((index, (call, outcome))) = queued.pop_front() {
+                    if running.len() < MAX_PARALLEL_TOOLS
+                        && dependencies[index].iter().all(|&dep| completed[dep])
                     {
-                        let data = self.shared.data.lock().await;
-                        let active = data.as_ref().context("Agent unavailable")?;
-                        self.emit_message(
-                            first_message + index,
-                            &active.session.messages[first_message + index],
-                        );
-                    }
-                    running.push(async move {
-                        let output = match outcome {
-                            PreparedToolCall::Ready(prepared) => {
-                                self.run_tool(&call, prepared, config, manager, run_cancel)
+                        // Never acquire the coordinator lock inside concurrently polled
+                        // futures: a queued mutex waiter there can block result commits.
+                        if matches!(outcome, PreparedToolCall::Ready(_))
+                            && self.shared.events.receiver_count() > 0
+                        {
+                            let data = self.shared.data.lock().await;
+                            let active = data.as_ref().context("Agent unavailable")?;
+                            self.emit_message(
+                                first_message + index,
+                                &active.session.messages[first_message + index],
+                            );
+                        }
+                        running.push(async move {
+                            let output = match outcome {
+                                PreparedToolCall::Ready(prepared) => {
+                                    self.run_tool(
+                                        &call, prepared, config, manager, images, run_cancel,
+                                    )
                                     .await
-                            }
-                            PreparedToolCall::Rejected(output) => output,
-                        };
-                        (index, call, output)
-                    });
+                                }
+                                PreparedToolCall::Rejected(output) => output,
+                            };
+                            (index, call, output)
+                        });
+                    } else {
+                        waiting.push_back((index, (call, outcome)));
+                    }
                 }
+                queued = waiting;
             }
             let Some((index, call, output)) = running.next().await else {
                 break;
@@ -151,6 +199,7 @@ impl Service {
             } else {
                 output
             };
+            completed[index] = true;
             if let Err(error) = self
                 .record_tool_result(first_message + index, &call, output, images)
                 .await
@@ -195,8 +244,10 @@ impl Service {
             };
             let original: Value =
                 serde_json::from_str(&call.arguments).context("Invalid tool arguments JSON")?;
-            let (name, mut args, declaration) = if matches!(call.name.as_str(), "bash" | "mcp")
-                || crate::core::web::is_tool(&call.name)
+            let (name, mut args, declaration) = if matches!(
+                call.name.as_str(),
+                "read" | "write" | "edit" | "bash" | "mcp"
+            ) || crate::core::web::is_tool(&call.name)
             {
                 (call.name.clone(), original, None)
             } else {
@@ -205,6 +256,14 @@ impl Service {
             };
             let escalation = crate::core::sandbox::take_escalation(&name, &mut args)?;
             tools::validate(&name, &args)?;
+            let (resolved_path, file_target) = if is_file_tool(&name) {
+                let raw = args["path"].as_str().context("Missing path")?;
+                let resolved = crate::core::paths::resolve(raw, &cwd, &self.shared.home);
+                let target = crate::core::paths::canonical(&resolved)?;
+                (Some(resolved), Some(target))
+            } else {
+                (None, None)
+            };
             if crate::core::web::is_tool(&name) {
                 ensure!(
                     config.search.is_some(),
@@ -216,8 +275,10 @@ impl Service {
                 cwd,
                 name,
                 args,
+                resolved_path,
+                file_target,
                 declaration,
-                sandbox,
+                sandbox: sandbox.clone(),
                 escalation,
             })
         }
@@ -246,6 +307,7 @@ impl Service {
         prepared: PreparedTool,
         config: &Config,
         manager: &Arc<Manager>,
+        accepts_images: bool,
         cancel: &CancellationToken,
     ) -> ToolOutput {
         let started = Instant::now();
@@ -259,15 +321,36 @@ impl Service {
             // the coordinator's data lock inside concurrently polled tool futures.
             let cwd = &prepared.cwd;
             ensure!(!cancel.is_cancelled(), "Tool execution cancelled");
+            let write_target = if is_file_write(&prepared.name) {
+                let resolved = prepared
+                    .resolved_path
+                    .as_deref()
+                    .context("Missing file path")?;
+                Some(crate::core::paths::canonical(resolved)?)
+            } else {
+                None
+            };
             let elevated = self
                 .authorize_tool(
                     &call.id,
                     &call.name,
                     &prepared.args,
+                    write_target.as_deref(),
                     prepared.escalation.as_deref(),
                     cancel,
                 )
                 .await?;
+            if let Some(expected) = &write_target {
+                let resolved = prepared
+                    .resolved_path
+                    .as_deref()
+                    .context("Missing file path")?;
+                let current = crate::core::paths::canonical(resolved)?;
+                ensure!(
+                    crate::core::file_identity::same_destination(&current, expected),
+                    "File target changed before write"
+                );
+            }
             if let Some(declaration) = &prepared.declaration {
                 let (current, _) = manager.resolve_call(&call.name, &prepared.args["args"])?;
                 ensure!(
@@ -304,7 +387,15 @@ impl Service {
                 crate::core::sandbox::scope(
                     prepared.sandbox.clone(),
                     elevated,
-                    tools::execute(&prepared.name, prepared.args, cwd, cancel),
+                    tools::execute_verified(
+                        &prepared.name,
+                        prepared.args,
+                        cwd,
+                        &self.shared.home,
+                        cancel,
+                        accepts_images,
+                        write_target,
+                    ),
                 )
                 .await
             }
@@ -361,11 +452,12 @@ impl Service {
         // received. Oversized errors still need the generic output safety net.
         let bounded_web_output = crate::core::web::is_tool(&message.tool_name)
             && output.text.len() <= tools::OUTPUT_LIMIT;
-        message.text = if matches!(message.tool_name.as_str(), "bash") || bounded_web_output {
-            output.text
-        } else {
-            tools::truncate(output.text)
-        };
+        message.text =
+            if matches!(message.tool_name.as_str(), "bash" | "read") || bounded_web_output {
+                output.text
+            } else {
+                tools::truncate(output.text)
+            };
         message.images = if images { output.images } else { vec![] };
         message.structured = output.structured;
         message.is_error = output.is_error;
@@ -518,5 +610,58 @@ mod tests {
         assert_eq!(messages[2].text, "mcp-result");
         drop(data);
         service.close().await.unwrap();
+    }
+
+    #[test]
+    fn file_tool_conflict_rules_allow_parallel_reads_and_serialize_writes_and_bash() {
+        let sandbox = crate::core::sandbox::Sandbox::new(std::path::Path::new("/tmp")).unwrap();
+        let ready_file = |name: &str, target: &str| {
+            (
+                ToolCall {
+                    id: name.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+                PreparedToolCall::Ready(PreparedTool {
+                    cwd: PathBuf::from("/tmp"),
+                    name: name.into(),
+                    args: Value::Null,
+                    resolved_path: Some(PathBuf::from(target)),
+                    file_target: Some(PathBuf::from(target)),
+                    declaration: None,
+                    sandbox: sandbox.clone(),
+                    escalation: None,
+                }),
+            )
+        };
+        let ready_bash = (
+            ToolCall {
+                id: "bash".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            },
+            PreparedToolCall::Ready(PreparedTool {
+                cwd: PathBuf::from("/tmp"),
+                name: "bash".into(),
+                args: Value::Null,
+                resolved_path: None,
+                file_target: None,
+                declaration: None,
+                sandbox: sandbox.clone(),
+                escalation: None,
+            }),
+        );
+
+        let r1 = ready_file("read", "/tmp/a.txt");
+        let r2 = ready_file("read", "/tmp/a.txt");
+        let w1 = ready_file("write", "/tmp/a.txt");
+        let w2 = ready_file("edit", "/tmp/b.txt");
+        assert!(!tool_calls_conflict(&r1, &r2));
+        assert!(tool_calls_conflict(&r1, &w1));
+        assert!(tool_calls_conflict(&w1, &r1));
+        assert!(!tool_calls_conflict(&w1, &w2));
+        assert!(tool_calls_conflict(&r1, &ready_bash));
+        assert!(tool_calls_conflict(&ready_bash, &w1));
+        assert!(!tool_calls_conflict(&ready_bash, &ready_bash));
     }
 }

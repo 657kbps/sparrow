@@ -27,6 +27,8 @@ fn chunk(id: String, text: String) -> ContentChunk {
 }
 fn kind(name: &str) -> acp::ToolKind {
     match name {
+        "read" => acp::ToolKind::Read,
+        "write" | "edit" => acp::ToolKind::Edit,
         "web_search" | "web_fetch" => acp::ToolKind::Search,
         "bash" => acp::ToolKind::Execute,
         _ => acp::ToolKind::Other,

@@ -58,16 +58,24 @@ impl Notification {
     }
 
     pub fn permission(request: &PermissionRequest) -> Self {
-        // Shell requests carry their command as JSON input. Other tools show the
-        // operation input directly; the approval dialog holds the full detail.
-        if request.tool == "bash" {
+        // Shell requests carry their command and file tools carry their path as JSON input.
+        if matches!(request.tool.as_str(), "bash" | "read" | "write" | "edit") {
             let parsed = serde_json::from_str::<serde_json::Value>(&request.input).ok();
-            if let Some(command) = parsed
+            let field = if request.tool == "bash" {
+                "command"
+            } else {
+                "path"
+            };
+            if let Some(detail) = parsed
                 .as_ref()
-                .and_then(|input| input.get("command"))
+                .and_then(|input| input.get(field))
                 .and_then(|value| value.as_str())
             {
-                return Self::new("Permission required", [command]);
+                return if request.tool == "bash" {
+                    Self::new("Permission required", [detail])
+                } else {
+                    Self::new("Permission required", [request.tool.as_str(), detail])
+                };
             }
             return Self::new("Permission required", [request.input.as_str()]);
         }

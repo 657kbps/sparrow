@@ -121,6 +121,41 @@ impl Sandbox {
     pub(crate) fn set_full_access(&self, enabled: bool) {
         self.full_access.store(enabled, Ordering::Release);
     }
+    pub(crate) fn allows_write(&self, target: &Path) -> Result<bool> {
+        let target = super::paths::canonical(target)?;
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if state
+            .git_protected
+            .iter()
+            .any(|protected| contains(&target, protected))
+        {
+            return Ok(false);
+        }
+        let workspace = std::fs::canonicalize(&state.workspace)
+            .context("Cannot resolve sandbox writable root")?;
+        if contains(&target, &workspace) {
+            return Ok(true);
+        }
+        #[cfg(unix)]
+        if let Ok(tmp) = super::paths::canonical(Path::new("/tmp"))
+            && contains(&target, &tmp)
+        {
+            return Ok(true);
+        }
+        #[cfg(not(unix))]
+        if let Ok(tmp) = std::fs::canonicalize(std::env::temp_dir())
+            && contains(&target, &tmp)
+        {
+            return Ok(true);
+        }
+        for root in state.git_roots.iter().chain(state.configured_roots.iter()) {
+            let root = super::paths::canonical(root).unwrap_or_else(|_| root.clone());
+            if contains(&target, &root) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn configure(&self, command: &mut Command) -> Result<()> {
         let (workspace, writable_roots, denied_paths) = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
@@ -347,7 +382,7 @@ pub(crate) fn configure_shell(command: &mut Command, cwd: &Path) -> Result<(Arc<
 /// Elevation is available only on effectful built-ins and is stripped before
 /// their strict argument deserialization. Read and opaque MCP schemas never gain it.
 pub(crate) fn take_escalation(tool: &str, args: &mut serde_json::Value) -> Result<Option<String>> {
-    if tool != "bash" {
+    if !matches!(tool, "bash" | "write" | "edit") {
         return Ok(None);
     }
     let object = args
@@ -501,6 +536,15 @@ mod tests {
                 path.display()
             );
         }
+        drop(state);
+        assert!(sandbox.allows_write(&wt.join("src/lib.rs")).unwrap());
+        assert!(!sandbox.allows_write(&repo.join("tracked.txt")).unwrap());
+        assert!(
+            !sandbox
+                .allows_write(&repo.join(".git/hooks/pre-commit"))
+                .unwrap()
+        );
+        assert!(!sandbox.allows_write(&repo.join(".git/config")).unwrap());
     }
 
     #[test]

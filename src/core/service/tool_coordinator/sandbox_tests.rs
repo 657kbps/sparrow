@@ -60,7 +60,14 @@ async fn run(
                     .await,
             );
             service
-                .run_tool(&tool, prepared, config, manager, &CancellationToken::new())
+                .run_tool(
+                    &tool,
+                    prepared,
+                    config,
+                    manager,
+                    false,
+                    &CancellationToken::new(),
+                )
                 .await
         })
         .await
@@ -366,7 +373,7 @@ async fn denied_escalation_is_not_executed() {
             .prepare_tool(&tool, &config, &manager, &cancel)
             .await,
     );
-    let mut run = Box::pin(service.run_tool(&tool, prepared, &config, &manager, &cancel));
+    let mut run = Box::pin(service.run_tool(&tool, prepared, &config, &manager, false, &cancel));
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     let request = service.state().await.unwrap().permission_request.unwrap();
     service
@@ -403,7 +410,7 @@ async fn explicit_escalation_is_stripped_and_approved_for_one_call() {
     );
     assert!(prepared.args.get("sandbox_permissions").is_none());
     assert!(prepared.args.get("justification").is_none());
-    let mut run = Box::pin(service.run_tool(&tool, prepared, &config, &manager, &cancel));
+    let mut run = Box::pin(service.run_tool(&tool, prepared, &config, &manager, false, &cancel));
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     let request = service.state().await.unwrap().permission_request.unwrap();
     assert_eq!(
@@ -440,7 +447,7 @@ async fn full_access_is_session_scoped_and_confines_outside_shell_writes_by_defa
             .await,
     );
     let output = service
-        .run_tool(&tool, prepared, &config, &manager, &cancel)
+        .run_tool(&tool, prepared, &config, &manager, false, &cancel)
         .await;
     assert!(output.is_error, "{}", output.text);
     assert!(
@@ -462,7 +469,7 @@ async fn full_access_is_session_scoped_and_confines_outside_shell_writes_by_defa
             .await,
     );
     let output = service
-        .run_tool(&tool, prepared, &config, &manager, &cancel)
+        .run_tool(&tool, prepared, &config, &manager, false, &cancel)
         .await;
     assert!(!output.is_error, "{}", output.text);
     assert_eq!(std::fs::read_to_string(target).unwrap(), "y");
@@ -551,10 +558,116 @@ async fn git_worktrees_run_git_commands_without_widening_to_main_checkout_or_hoo
             prepared,
             &config,
             &manager,
+            false,
             &CancellationToken::new(),
         )
         .await;
     assert!(!output.is_error, "{}", output.text);
     assert_eq!(std::fs::read_to_string(&main_file).unwrap(), "initial\n");
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_writes_inside_workspace_run_directly_while_outside_and_git_paths_require_approval() {
+    let (root, service, config, manager) = fixture().await;
+    let cancel = CancellationToken::new();
+
+    // Inside workspace: runs without prompting.
+    let inside = root.path().join("hello.txt");
+    let write_call = call("write", json!({"path": "hello.txt", "content": "hello\n"}));
+    let prepared = ready(
+        service
+            .prepare_tool(&write_call, &config, &manager, &cancel)
+            .await,
+    );
+    let output = service
+        .run_tool(&write_call, prepared, &config, &manager, false, &cancel)
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(std::fs::read_to_string(&inside).unwrap(), "hello\n");
+
+    // Inside workspace edit: runs without prompting.
+    let edit_call = call(
+        "edit",
+        json!({
+            "path": "hello.txt",
+            "edits": [{"oldText": "hello", "newText": "world"}],
+        }),
+    );
+    let prepared = ready(
+        service
+            .prepare_tool(&edit_call, &config, &manager, &cancel)
+            .await,
+    );
+    let output = service
+        .run_tool(&edit_call, prepared, &config, &manager, false, &cancel)
+        .await;
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(std::fs::read_to_string(&inside).unwrap(), "world\n");
+
+    // Outside workspace with explicit escalation: prompts and respects Deny / AllowOnce.
+    let outside = tempfile::Builder::new()
+        .prefix("sparrow-file-outside-")
+        .tempdir_in(std::env::current_dir().unwrap().join("target"))
+        .unwrap();
+    let outside_file = outside.path().join("note.txt");
+    let outside_call = call(
+        "write",
+        json!({
+            "path": outside_file,
+            "content": "outside",
+            "sandbox_permissions": "danger-full-access",
+            "justification": "update shared config",
+        }),
+    );
+    let prepared = ready(
+        service
+            .prepare_tool(&outside_call, &config, &manager, &cancel)
+            .await,
+    );
+    assert!(prepared.args.get("sandbox_permissions").is_none());
+    assert!(prepared.args.get("justification").is_none());
+    let mut run =
+        Box::pin(service.run_tool(&outside_call, prepared, &config, &manager, false, &cancel));
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    let request = service.state().await.unwrap().permission_request.unwrap();
+    assert_eq!(request.tool, "write");
+    assert_eq!(
+        request.justification.as_deref(),
+        Some("update shared config")
+    );
+    service
+        .respond(&request.id, PermissionDecision::Deny, None)
+        .await
+        .unwrap();
+    let output = run.await;
+    assert!(output.is_error);
+    assert!(!outside_file.exists());
+
+    // Symlink inside workspace pointing outside is treated as outside-workspace write.
+    let link = root.path().join("escape-link");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    let escaped_target = link.join("note.txt");
+    let escaped_call = call(
+        "write",
+        json!({"path": "escape-link/note.txt", "content": "approved"}),
+    );
+    let prepared = ready(
+        service
+            .prepare_tool(&escaped_call, &config, &manager, &cancel)
+            .await,
+    );
+    let mut run =
+        Box::pin(service.run_tool(&escaped_call, prepared, &config, &manager, false, &cancel));
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    let request = service.state().await.unwrap().permission_request.unwrap();
+    service
+        .respond(&request.id, PermissionDecision::AllowOnce, None)
+        .await
+        .unwrap();
+    let output = run.await;
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "approved");
+    assert!(escaped_target.exists());
     service.close().await.unwrap();
 }

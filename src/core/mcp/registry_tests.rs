@@ -90,8 +90,7 @@ async fn only_selected_tools_are_exposed_and_refresh_tracks_changes() {
             Some(&initial[0]),
         )
         .await
-        .err()
-        .expect("Reconnecting must reject a changed declaration");
+        .expect_err("Reconnecting must reject a changed declaration");
     assert!(
         error
             .to_string()

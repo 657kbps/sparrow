@@ -732,7 +732,7 @@ async fn system_prompt_environment_survives_instruction_updates_and_projection()
         assert!(prompt.contains(environment::prompt()));
         assert_eq!(prompt.matches("## Runtime environment").count(), 1);
         assert!(prompt.contains(&format!(
-            "Use {} to inspect files and run commands",
+            "Use read, write, edit, and {} to inspect files, make changes, and run commands",
             crate::core::tools::SHELL_TOOL
         )));
     }
@@ -751,7 +751,7 @@ async fn system_prompt_and_projection_include_workspace_and_tool_guidance() {
     let prompt = system_prompt(&session, 0);
     assert!(prompt.contains(&session.cwd));
     assert!(prompt.contains(&format!(
-        "Use {} to inspect files",
+        "Use read, write, edit, and {} to inspect files",
         crate::core::tools::SHELL_TOOL
     )));
     assert!(prompt.contains("[runtime tools notice]"));

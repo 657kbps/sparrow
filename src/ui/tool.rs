@@ -44,10 +44,16 @@ pub fn heading(
     cwd: &str,
 ) -> Line<'static> {
     let tool_name = markdown::sanitize(item.tool_name.as_deref().unwrap_or("Tool"));
-    let shell = tool_name.eq_ignore_ascii_case("bash");
+    let bash = tool_name.eq_ignore_ascii_case("bash");
+    let file_tool = matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "read" | "write" | "edit"
+    );
     let raw_command = item.command.as_deref().unwrap_or("");
-    let raw_command = if shell {
+    let raw_command = if bash {
         strip_workspace_cd(raw_command, cwd).unwrap_or(raw_command)
+    } else if file_tool {
+        strip_workspace_path(raw_command, cwd).unwrap_or(raw_command)
     } else {
         raw_command
     };
@@ -56,7 +62,7 @@ pub fn heading(
         .trim()
         .to_owned();
     let mut chars = tool_name.chars();
-    let name = if shell {
+    let name = if bash {
         "Bash".into()
     } else if tool_name.eq_ignore_ascii_case("mcp") {
         "MCP".into()
@@ -120,6 +126,16 @@ fn strip_workspace_cd<'a>(command: &'a str, cwd: &str) -> Option<&'a str> {
         .or_else(|| rest.strip_prefix(';'))?
         .trim_start();
     (!rest.is_empty()).then_some(rest)
+}
+
+fn strip_workspace_path<'a>(path: &'a str, cwd: &str) -> Option<&'a str> {
+    let cwd = directory(cwd);
+    if cwd.is_empty() {
+        return None;
+    }
+    let rest = path.trim().strip_prefix(cwd)?;
+    let relative = rest.strip_prefix('/')?;
+    (!relative.is_empty()).then_some(relative)
 }
 
 fn directory(path: &str) -> &str {
@@ -281,14 +297,8 @@ mod tests {
         let complete = heading(&item, false, 100, 100).to_string();
         assert_eq!(
             complete,
-            "$ Shell git log   中文 e\u{301} 👩‍💻 👍🏽 🇨🇳    --format='a  b'"
+            "$ Bash git log   中文 e\u{301} 👩‍💻 👍🏽 🇨🇳    --format='a  b'"
         );
-        item.tool_name = Some("\x07pwsh".into());
-        assert_eq!(
-            heading(&item, false, 100, 100).to_string(),
-            "$ Shell git log   中文 e\u{301} 👩‍💻 👍🏽 🇨🇳    --format='a  b'"
-        );
-        item.tool_name = Some("\x07bash".into());
         for width in 0..50 {
             let line = heading(&item, false, width, 100);
             assert!(line.width() <= usize::from(width));
@@ -404,7 +414,7 @@ mod tests {
             (
                 "cd /core/project && cd sub && ls",
                 "/core/project",
-                "$ Shell cd sub && ls",
+                "$ Bash cd sub && ls",
             ),
             (
                 "cd /core/project; cargo test",
@@ -424,12 +434,12 @@ mod tests {
             (
                 "cd /core/project; cd sub; ls",
                 "/core/project",
-                "$ Shell cd sub; ls",
+                "$ Bash cd sub; ls",
             ),
             (
                 "cd /other; cargo test",
                 "/core/project",
-                "$ Shell cd /other; cargo test",
+                "$ Bash cd /other; cargo test",
             ),
             (
                 "cd /core/project;",
@@ -493,7 +503,6 @@ mod tests {
                 "# MCP searxng:searxng_web_search",
             ),
             ("bash", "cargo test", "$ Bash cargo test"),
-            ("pwsh", "cargo test", "$ Bash cargo test"),
         ] {
             let mut item = item("success");
             item.tool_name = Some(name.into());
@@ -578,16 +587,10 @@ mod tests {
             let mut tool = item("success");
             tool.tool_name = Some(name.into());
             tool.command = Some("echo hi".into());
-            assert_eq!(
-                heading(&tool, false, 80, 100).to_string(),
-                "$ Bash echo hi"
-            );
+            assert_eq!(heading(&tool, false, 80, 100).to_string(), "$ Bash echo hi");
             assert_eq!(heading(&tool, true, 80, 100).to_string(), "- Bash echo hi");
             tool.status = Some("running".into());
-            assert_eq!(
-                heading(&tool, false, 80, 100).to_string(),
-                "~ Bash echo hi"
-            );
+            assert_eq!(heading(&tool, false, 80, 100).to_string(), "~ Bash echo hi");
         }
     }
 
@@ -628,5 +631,27 @@ mod tests {
         let orphan: ConversationItem =
             serde_json::from_value(json!({"kind":"toolResult", "text":"\nTAIL\n"})).unwrap();
         assert_eq!(output(&orphan), "TAIL");
+    }
+
+    #[test]
+    fn file_tool_headings_strip_workspace_prefix_and_keep_outside_paths() {
+        for (name, label) in [("read", "Read"), ("write", "Write"), ("edit", "Edit")] {
+            let mut tool = item("success");
+            tool.tool_name = Some(name.into());
+            tool.command = Some("/core/project/src/main.rs".into());
+            assert_eq!(
+                super::heading(&tool, false, 100, 100, "/core/project").to_string(),
+                format!("+ {label} src/main.rs")
+            );
+            assert_eq!(
+                super::heading(&tool, true, 100, 100, "/core/project").to_string(),
+                format!("- {label} src/main.rs")
+            );
+            tool.command = Some("/other/file.rs".into());
+            assert_eq!(
+                super::heading(&tool, false, 100, 100, "/core/project").to_string(),
+                format!("+ {label} /other/file.rs")
+            );
+        }
     }
 }
