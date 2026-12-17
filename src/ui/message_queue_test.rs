@@ -145,6 +145,56 @@ fn alt_enter_steers_selected_message_without_consuming_the_head_or_input() {
 }
 
 #[test]
+fn editing_keeps_the_queued_list_above_the_draft_with_a_top_half_block() {
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.busy = true;
+    queue(&mut app, &tx, "first");
+    queue(&mut app, &tx, "second");
+    open(&mut app, &tx);
+    press(&mut app, &tx, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.queue.editing, Some(0));
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| render::render(frame, &mut app))
+        .unwrap();
+    let popup = super::tasks::popup(&app);
+    let layout = super::input::InputLayout::new(terminal.backend().buffer().area, 1, false);
+    let buffer = terminal.backend().buffer();
+    // The list ends where the input panel starts and opens through a half-block
+    // row against the transcript, like the non-editing queue menu.
+    assert_eq!(popup.bottom(), layout.panel.y);
+    assert_eq!(app.tasks.opening, Some(popup.y - 1));
+    for x in 0..80 {
+        assert_eq!(buffer[(x, popup.y - 1)].symbol(), edge_symbol("▄"));
+        assert_eq!(buffer[(x, popup.y - 1)].fg, Theme::panel().bg.unwrap());
+        assert_eq!(buffer[(x, popup.y - 1)].bg, Theme::text().bg.unwrap());
+    }
+    // The transcript yields the menu rows instead of being covered by them.
+    assert!(app.message_area.bottom() < popup.y - 1);
+    // No closing edge separates the list from the input panel, and the editing
+    // status row below owns the keys instead of the stale menu hint.
+    assert!(row(buffer, popup.bottom() - 1).trim().is_empty());
+    assert_eq!(
+        buffer[(0, popup.bottom() - 1)].bg,
+        Theme::panel().bg.unwrap()
+    );
+    let screen = buffer
+        .content
+        .chunks(80)
+        .map(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!screen.contains("Enter edit"), "{screen}");
+    assert!(!screen.contains("Alt+Enter"), "{screen}");
+    assert!(screen.contains("Enter: save"), "{screen}");
+    // The picker keeps both entries while the input edits a copy of the first.
+    assert_eq!(row(buffer, popup.y).trim(), "1. first");
+    assert_eq!(row(buffer, popup.y + 1).trim(), "2. second");
+    assert_eq!(app.editor.expanded_text(), "first");
+}
+
+#[test]
 fn editing_locks_the_head_until_save_and_then_waits_one_second() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut app = app();
@@ -584,8 +634,8 @@ fn queued_candidates_match_slash_menu_chrome_and_move_the_full_row_highlight() {
             slash_buffer[(x, slash_area.y)].bg
         );
     }
-    // The container keeps the picker's own surface: the tab row and the blank
-    // row above the list are plain panel rows, without a selected band.
+    // The container starts directly with the selected entry on the picker's own
+    // surface, with no full-height row between its half-block edge and the list.
     for x in 0..80 {
         assert_eq!(
             buffer[(x, popup.y)].bg,

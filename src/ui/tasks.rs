@@ -15,9 +15,15 @@ const CLOSE_LABEL: &str = "Esc";
 
 /// Most entry rows the list shows at once; longer lists scroll.
 const MAX_ROWS: usize = 8;
-/// Rows the container spends on chrome: one blank row above and below the
-/// list, the hint row, and the half-block row that blends it downward.
-const CHROME_ROWS: usize = 4;
+/// Rows the container spends on chrome: one blank row below the list, the hint
+/// row, and the half-block row that blends it downward. The list starts directly
+/// below its opening half-block row.
+const CHROME_ROWS: usize = 3;
+/// Rows the container spends on chrome while editing: one blank row below the
+/// list. The editing list opens directly below its half-block edge and joins the
+/// input panel directly, so it has neither a top gap, closing edge, nor a hint
+/// row that duplicates the status row.
+const EDIT_CHROME_ROWS: usize = 1;
 
 #[derive(Default)]
 pub(super) struct Menu {
@@ -83,32 +89,33 @@ fn visible_rows(app: &App) -> usize {
 /// Height the expanded menu wants: one row per entry plus its chrome. `None`
 /// while it is closed or another screen owns the terminal.
 pub(super) fn requested_height(app: &App) -> Option<u16> {
+    let chrome = if app.queue.editing.is_some() {
+        EDIT_CHROME_ROWS
+    } else {
+        CHROME_ROWS
+    };
     (app.queue.expanded && matches!(app.screen, Screen::Conversation))
-        .then(|| (visible_rows(app) + CHROME_ROWS) as u16)
+        .then(|| (visible_rows(app) + chrome) as u16)
 }
 
 /// Transcript rows the expanded menu takes above the input panel, so exactly
 /// one blank row is left between the working band and its container. `available`
 /// bounds the reservation to the rows the transcript can spare.
 pub(super) fn reserved_rows(app: &App, panel_height: u16, available: u16) -> u16 {
+    let wanted = requested_height(app).unwrap_or(0);
     if app.queue.editing.is_some() {
-        // While editing, the list moves above the input panel instead of covering it.
-        return 0;
+        // While editing, the list stays above the input panel so the edited draft
+        // keeps every row visible; the transcript shrinks to make room for it.
+        return wanted.min(available);
     }
-    requested_height(app)
-        .map(|height| height.saturating_sub(panel_height).min(available))
-        .unwrap_or(0)
+    wanted.saturating_sub(panel_height).min(available)
 }
 
 pub(super) fn popup(app: &App) -> Rect {
     let Some(wanted) = requested_height(app) else {
         return Rect::default();
     };
-    let region = if app.queue.editing.is_some() {
-        app.menu_region
-    } else {
-        app.tasks.region
-    };
+    let region = app.tasks.region;
     let height = wanted.min(region.height);
     Rect::new(
         region.x,
@@ -118,14 +125,13 @@ pub(super) fn popup(app: &App) -> Rect {
     )
 }
 
-/// Two blank rows around the list and the hint row, from the outside in. A
-/// container too short for all of them drops the blank rows first and keeps the
-/// hint row as long as it can.
-fn section_rows(height: u16) -> (u16, u16, u16) {
-    let hints = height.min(1);
-    let gap_above = height.saturating_sub(hints).min(1);
-    let gap_below = height.saturating_sub(hints + gap_above).min(1);
-    (gap_above, gap_below, hints)
+/// The blank row below the list and the hint row, from the outside in. A
+/// container too short for both drops the blank row first and keeps the hint
+/// row as long as it can.
+fn section_rows(height: u16, hints: bool) -> (u16, u16) {
+    let hints = height.min(u16::from(hints));
+    let gap_below = height.saturating_sub(hints).min(1);
+    (gap_below, hints)
 }
 
 pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -136,12 +142,13 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     frame.render_widget(Clear, area);
     frame.render_widget(Block::default().style(Theme::panel()), area);
-    // The container brackets itself with half-block rows: it closes on the input
-    // panel's own edge row and opens in the blank row the layout keeps free right
-    // above it, so the menu blends into the surface instead of ending on a hard
-    // edge. That row is the band's gap row or a transcript row reserved beside the
-    // container, never a message row or a line of the draft.
-    let blend = u16::from(area.height > 1);
+    // The container opens in the blank row the layout keeps free right above it:
+    // the band's gap row or a transcript row reserved beside the container, never a
+    // message row or a line of the draft. When it overlays the input panel it also
+    // closes on the panel's own edge row; while editing it stays above the panel
+    // and joins the panel surface directly.
+    let editing = app.queue.editing.is_some();
+    let blend = u16::from(!editing && area.height > 1);
     let content = Rect::new(area.x, area.y, area.width, area.height - blend);
     if blend > 0 {
         super::input::draw_edge(
@@ -153,14 +160,12 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     if let Some(row) = app.tasks.opening {
         super::input::draw_edge(frame, Rect::new(area.x, row, area.width, 1), "▄");
     }
-    let (gap_above, gap_below, hints_rows) = section_rows(content.height);
+    let (gap_below, hints_rows) = section_rows(content.height, !editing);
     let list = Rect::new(
         content.x,
-        content.y + gap_above,
+        content.y,
         content.width,
-        content
-            .height
-            .saturating_sub(gap_above + gap_below + hints_rows),
+        content.height.saturating_sub(gap_below + hints_rows),
     );
     let hints_area = Rect::new(
         content.x,
@@ -348,15 +353,14 @@ mod tests {
         let row: String = (0..80)
             .map(|x| terminal.backend().buffer()[(x, popup.y - 1)].symbol())
             .collect();
-        assert!(row.contains("draft line 10"), "{row}");
+        assert!(row.contains("draft line 11"), "{row}");
     }
 
     #[test]
     fn a_container_covering_every_draft_row_opens_with_the_half_block_row() {
-        // Two draft rows make the container start on the panel's top row and three
-        // leave the panel's top padding row above it. Neither keeps a draft row
-        // visible, so both open through the blend row instead of a hard edge.
-        for (lines, covers) in [(2, true), (3, false), (4, false)] {
+        // One draft row is fully covered; longer drafts keep their first line
+        // visible above the container, so only the covered case needs the edge.
+        for (lines, covers) in [(1, true), (2, false), (3, false), (4, false)] {
             let mut app = render_test::app();
             app.editor.insert_str(
                 (1..=lines)
@@ -389,7 +393,7 @@ mod tests {
             } else {
                 assert!(app.tasks.opening.is_none(), "{lines} draft lines");
                 assert!(
-                    above.contains(&format!("draft line {}", lines - 2)),
+                    above.contains(&format!("draft line {}", lines - 1)),
                     "{lines}: {above}"
                 );
             }
@@ -410,21 +414,22 @@ mod tests {
         let band = app.queue.heading_area;
         let area = popup(&app);
         assert!(row(buffer, band.y).ends_with("[-] 1 queued message  "));
-        // Exactly one row between the working band and the container, and it is
-        // the half-block row that opens the container, not a blank row.
-        assert_eq!(area.y, band.y + 2);
+        // The band gap stays blank and the container opens through one half-block
+        // row directly above the list, without a full-height gap row of its own.
+        assert_eq!(app.tasks.opening, Some(band.y + 2));
+        assert_eq!(area.y, band.y + 3);
         for x in 0..80 {
             assert_eq!(
-                buffer[(x, band.y + 1)].symbol(),
+                buffer[(x, band.y + 2)].symbol(),
                 render_test::edge_symbol("▄")
             );
-            assert_eq!(buffer[(x, band.y + 1)].fg, Theme::panel().bg.unwrap());
-            assert_eq!(buffer[(x, band.y + 1)].bg, Theme::text().bg.unwrap());
+            assert_eq!(buffer[(x, band.y + 2)].fg, Theme::panel().bg.unwrap());
+            assert_eq!(buffer[(x, band.y + 2)].bg, Theme::text().bg.unwrap());
         }
-        // One blank row on each side of the list, hints and a clickable close
-        // label on the last row.
+        // The list starts immediately below the edge; one blank row, hints and a
+        // clickable close label follow it.
         let list = app.tasks.list;
-        assert_eq!(list.y, area.y + 1);
+        assert_eq!(list.y, area.y);
         assert!(row(buffer, list.bottom()).trim().is_empty());
         let hint = row(buffer, list.bottom() + 1);
         assert!(hint.starts_with("  Enter edit"), "{hint}");

@@ -135,12 +135,16 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     // band. Reserve the rows it needs above the input panel so the band and the
     // container never overlap; a terminal without room shrinks the list instead.
     let limit = available.saturating_sub(band.reserved() + 1);
+    let editing = app.queue.editing.is_some();
     let extra = super::tasks::reserved_rows(app, layout.panel.height, limit);
     let wanted = super::tasks::requested_height(app).unwrap_or(0);
     // The picker is bottom-anchored to the input panel: when the panel is shorter
     // than the container it takes rows above the panel, otherwise it starts inside
-    // the panel on the row `panel.bottom() - wanted`.
-    let top = if extra > 0 {
+    // the panel on the row `panel.bottom() - wanted`. While editing, the picker
+    // stays entirely above the panel and joins its top edge instead.
+    let top = if editing {
+        layout.panel.y.saturating_sub(extra)
+    } else if extra > 0 {
         layout.panel.y - extra
     } else {
         layout
@@ -152,8 +156,12 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
     // directly above the one it starts on: the band's own gap row, a transcript row
     // kept free here, or the panel's top padding row. Only a container that leaves a
     // draft row visible above it shares the panel's surface and blends nothing.
-    let covers_draft = app.queue.editing.is_none() && top <= layout.editor_top();
-    let opening = if !covers_draft || (band.gap_below == 0 && extra >= limit) {
+    let needs_opening = if editing {
+        top < layout.panel.y
+    } else {
+        top <= layout.editor_top()
+    };
+    let opening = if !needs_opening || (band.gap_below == 0 && extra >= limit) {
         None
     } else {
         Some(top.saturating_sub(1))
@@ -189,15 +197,19 @@ fn render_content(frame: &mut Frame, app: &mut App) -> (Option<Position>, Vec<Re
         layout.transcript.width,
         layout.panel.y.saturating_sub(layout.transcript.y),
     );
-    app.tasks.region = Rect::new(
-        area.x,
-        layout.panel.y.saturating_sub(extra),
-        area.width,
-        layout
-            .panel
-            .bottom()
-            .saturating_sub(layout.panel.y.saturating_sub(extra)),
-    );
+    app.tasks.region = if editing {
+        Rect::new(area.x, top, area.width, layout.panel.y.saturating_sub(top))
+    } else {
+        Rect::new(
+            area.x,
+            layout.panel.y.saturating_sub(extra),
+            area.width,
+            layout
+                .panel
+                .bottom()
+                .saturating_sub(layout.panel.y.saturating_sub(extra)),
+        )
+    };
     app.tasks.opening = opening;
     app.message_area = layout.transcript;
     app.cache.update_with_local_messages(
