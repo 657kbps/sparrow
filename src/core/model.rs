@@ -22,7 +22,7 @@ pub use types::{CompletionRequest, FinishReason, ProviderState, StreamEvent, Usa
 use types::{Content, Input};
 
 pub fn supported_api(api: &str) -> bool {
-    matches!(api, "openai-completions" | "openai-responses")
+    super::provider_registry::Protocol::parse(api).is_ok()
 }
 fn system_prompt(session: &Session, at: usize) -> String {
     let cwd = session.cwd_at(at);

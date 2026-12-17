@@ -22,28 +22,39 @@ pub(super) fn all() -> Vec<Preset> {
         api: "openai-completions".into(),
         key_env: "SPARROW_API_KEY".into(),
     }];
+    let mut seen = std::collections::HashSet::new();
     presets.extend(
         ProviderId::all()
-            .filter(|id| id.format() == Some(Format::OpenAi) && id.vendor() != "chatgpt")
-            .map(|id| {
-                let ProviderConfig::OpenAi(config) =
-                    id.config("").expect("Registered Rig provider has a preset")
-                else {
-                    unreachable!("Only OpenAI-format providers are listed")
-                };
-                let api = if config.dialect.quirks.completion_route == Route::Responses {
-                    "openai-responses"
-                } else {
-                    "openai-completions"
-                };
-                Preset {
+            .filter(|id| {
+                matches!(id.format(), Some(Format::OpenAi | Format::Anthropic))
+                    && id.vendor() != "chatgpt"
+                    && seen.insert(id.vendor())
+            })
+            .filter_map(|id| match id.config("")? {
+                ProviderConfig::OpenAi(config) => {
+                    let api = if config.dialect.quirks.completion_route == Route::Responses {
+                        "openai-responses"
+                    } else {
+                        "openai-completions"
+                    };
+                    Some(Preset {
+                        label: id.vendor().into(),
+                        name: id.vendor().into(),
+                        rig_provider: id.vendor().into(),
+                        base_url: config.base_url,
+                        api: api.into(),
+                        key_env: id.api_key_env().unwrap_or("SPARROW_API_KEY").into(),
+                    })
+                }
+                ProviderConfig::Anthropic(config) => Some(Preset {
                     label: id.vendor().into(),
                     name: id.vendor().into(),
                     rig_provider: id.vendor().into(),
                     base_url: config.base_url,
-                    api: api.into(),
+                    api: "anthropic-messages".into(),
                     key_env: id.api_key_env().unwrap_or("SPARROW_API_KEY").into(),
-                }
+                }),
+                _ => None,
             }),
     );
     presets
@@ -80,8 +91,13 @@ mod tests {
     #[test]
     fn only_supported_providers_are_listed_with_short_labels_and_sdk_defaults() {
         let presets = all();
+        let mut seen = std::collections::HashSet::new();
         let ids = ProviderId::all()
-            .filter(|id| id.format() == Some(Format::OpenAi) && id.vendor() != "chatgpt")
+            .filter(|id| {
+                matches!(id.format(), Some(Format::OpenAi | Format::Anthropic))
+                    && id.vendor() != "chatgpt"
+                    && seen.insert(id.vendor())
+            })
             .collect::<Vec<_>>();
         assert_eq!(presets[0].label, "custom");
         assert_eq!(presets.len(), ids.len() + 1);
@@ -96,12 +112,13 @@ mod tests {
                 .unwrap();
         }
         assert!(presets.iter().any(|p| p.name == "deepseek"));
-        assert!(!presets.iter().any(|p| p.name == "chatgpt"));
         assert!(
-            !presets
+            presets
                 .iter()
-                .any(|p| p.name == "anthropic" || p.name == "gemini")
+                .any(|p| p.name == "anthropic" && p.api == "anthropic-messages")
         );
+        assert!(!presets.iter().any(|p| p.name == "chatgpt"));
+        assert!(!presets.iter().any(|p| p.name == "gemini"));
     }
 
     #[test]

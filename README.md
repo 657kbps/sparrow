@@ -1,13 +1,13 @@
 # Sparrow
 
-Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs the core engine, Ratatui terminal interface, and optional ACP v1 stdio adapter in a single Tokio process, streaming OpenAI-compatible model calls to inspect code, run shell commands, and manage projects.
+Sparrow is a terminal-native AI coding assistant written in pure Rust. It runs the core engine, Ratatui terminal interface, and optional ACP v1 stdio adapter in a single Tokio process, streaming OpenAI-compatible and Anthropic Messages model calls to inspect code, run shell commands, and manage projects.
 
 ![Sparrow Terminal UI](docs/assets/tui-preview.png)
 
 ## Features
 
 - **Terminal-native TUI** — Built on Ratatui + Crossterm with adaptive terminal-relative theming, Markdown rendering, syntax highlighting, and mouse selection.
-- **Multi-model, multi-protocol** — Supports OpenAI Chat Completions and OpenAI Responses via Rig Core 0.44.0.
+- **Multi-model, multi-protocol** — Supports OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages via Rig Core 0.44.0.
 - **Built-in tools** — Shell execution (`bash`), optional web search/fetch (`web_search`, `web_fetch`, SearXNG or Tavily), and MCP discovery/calls (`mcp`).
 - **Write sandbox** — Shell commands are confined to the workspace, its Git metadata, `/tmp`, and `sandbox.writableRoots`; outside writes fail unless the model requests one-call escalation and you approve it (`Ctrl+Y` / `/full-access` toggles session full access). Hard confinement on Linux (Landlock) and macOS (Seatbelt).
 - **Sessions & compaction** — Durable JSONL/WAL session storage (`--resume`) and local context compaction with bounded recent tails.
@@ -42,7 +42,7 @@ Always keep `--locked` when building or installing so Cargo uses the pinned depe
 
 ### First-Run Setup
 
-Run `sparrow` in a project directory. When `~/.config/sparrow/models.json` is absent, an interactive two-step setup wizard configures a provider preset or custom OpenAI-compatible endpoint, discovers available models, and saves `~/.config/sparrow/config.json` and `models.json`.
+Run `sparrow` in a project directory. When `~/.config/sparrow/models.json` is absent, an interactive two-step setup wizard configures a provider preset or custom OpenAI/Anthropic endpoint, discovers available models, and saves `~/.config/sparrow/config.json` and `models.json`.
 
 - **API keys**: Prefer `$ENV_VAR` or `${ENV_VAR}` references over literal secrets in `models.json`.
 - **Headless ACP**: Complete interactive setup or create `models.json` before running `sparrow --acp`.

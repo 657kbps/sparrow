@@ -152,17 +152,21 @@ async fn the_third_retry_can_succeed_for_timeouts_and_unfinished_sse() {
 async fn missing_terminal_events_retry_original_requests_for_every_protocol() {
     use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
     use std::sync::Arc;
-    for api in ["openai-completions", "openai-responses"] {
+    for api in [
+        "openai-completions",
+        "openai-responses",
+        "anthropic-messages",
+    ] {
         for done_marker in [false, true] {
             let home = tempfile::tempdir().unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
             let captured = requests.clone();
-            let path = if api == "openai-completions" {
-                "/chat/completions"
-            } else {
-                "/responses"
+            let path = match api {
+                "openai-completions" => "/chat/completions",
+                "anthropic-messages" => "/v1/messages",
+                _ => "/responses",
             };
             let app = Router::new().route(path, post(move |headers: HeaderMap, bytes: Bytes| {
                 let captured = captured.clone();
@@ -177,27 +181,52 @@ async fn missing_terminal_events_retry_original_requests_for_every_protocol() {
                         requests.len() == 1
                     };
                     let text = if title { "A title" } else { "done" };
-                    let events = if api == "openai-completions" {
-                        if first {
-                            vec![json!({"choices":[{"delta":{"content":"discarded text","reasoning_content":"discarded reasoning",
-                                "tool_calls":[{"index":0,"id":"discarded_call","function":{"name":"bash","arguments":"{\"command\":\"touch should-not-run.txt\"}"}}]}}],
-                                "usage":{"prompt_tokens":100,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":80}}})]
-                        } else { vec![json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}],
-                            "usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25,"prompt_tokens_details":{"cached_tokens":12}}})] }
-                    } else if first {
-                        vec![
+                    let events = match (api, first) {
+                        ("openai-completions", true) => vec![json!({"choices":[{"delta":{"content":"discarded text","reasoning_content":"discarded reasoning",
+                            "tool_calls":[{"index":0,"id":"discarded_call","function":{"name":"bash","arguments":"{\"command\":\"touch should-not-run.txt\"}"}}]}}],
+                            "usage":{"prompt_tokens":100,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":80}}})],
+                        ("openai-completions", false) => vec![json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25,"prompt_tokens_details":{"cached_tokens":12}}})],
+                        ("anthropic-messages", true) => vec![
+                            json!({"type":"message_start","message":{"id":"msg_discarded","type":"message","role":"assistant","model":"model","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":100,"output_tokens":0}}}),
+                            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"discarded text"}}),
+                            json!({"type":"content_block_stop","index":0}),
+                            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"discarded_call","name":"bash","input":{}}}),
+                            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"touch should-not-run.txt\"}"}}),
+                            json!({"type":"content_block_stop","index":1}),
+                        ],
+                        ("anthropic-messages", false) => vec![
+                            json!({"type":"message_start","message":{"id":"msg_success","type":"message","role":"assistant","model":"model","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":8,"cache_read_input_tokens":12,"cache_creation_input_tokens":0,"output_tokens":0}}}),
+                            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                            json!({"type":"content_block_stop","index":0}),
+                            json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}),
+                            json!({"type":"message_stop"}),
+                        ],
+                        (_, true) => vec![
                             json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"discarded_message","role":"assistant","content":[]}}),
                             json!({"type":"response.output_text.delta","output_index":0,"delta":"discarded text"}),
                             json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_discarded","call_id":"discarded_call","name":"bash","arguments":"{\"command\":\"touch should-not-run.txt\"}"}}),
-                        ]
-                    } else {
-                        let terminal = json!({"type":"response.completed","response":{"id":"resp_success","status":"completed",
+                        ],
+                        (_, false) => vec![json!({"type":"response.completed","response":{"id":"resp_success","status":"completed",
                             "output":[{"type":"message","id":"msg_success","role":"assistant","status":"completed","content":[{"type":"output_text","text":text}]}],
-                            "usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25,"input_tokens_details":{"cached_tokens":12}}}});
-                        vec![terminal]
+                            "usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25,"input_tokens_details":{"cached_tokens":12}}}})],
                     };
-                    let mut stream = events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
-                    if done_marker { stream.push_str("data: [DONE]\n\n"); }
+                    let mut stream = if api == "anthropic-messages" {
+                        events
+                            .iter()
+                            .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+                            .collect::<String>()
+                    } else {
+                        events
+                            .iter()
+                            .map(|event| format!("data: {event}\n\n"))
+                            .collect::<String>()
+                    };
+                    if done_marker && api != "anthropic-messages" {
+                        stream.push_str("data: [DONE]\n\n");
+                    }
                     ([("content-type", "text/event-stream")], stream)
                 }
             }));

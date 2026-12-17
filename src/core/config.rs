@@ -1155,18 +1155,78 @@ mod tests {
         let file = home.path().join(".config/sparrow/models.json");
         for (kind, api) in [
             ("unknown", "openai-completions"),
+            ("unknown", "anthropic-messages"),
             ("chatgpt", "openai-completions"),
             ("chatgpt", "openai-responses"),
+            ("chatgpt", "anthropic-messages"),
             ("deepseek", "openai-responses"),
+            ("deepseek", "anthropic-messages"),
             ("openai", "openai-codex-responses"),
+            ("openai", "anthropic-messages"),
             ("anthropic", "openai-completions"),
+            ("anthropic", "openai-responses"),
+            ("zai/openai", "anthropic-messages"),
+            ("zai/anthropic", "openai-completions"),
             ("gemini", "openai-completions"),
+            ("gemini", "anthropic-messages"),
         ] {
             let bytes = serde_json::to_vec(&serde_json::json!({"providers":{"example":{"rigProvider":kind,"api":api,"baseUrl":"http://localhost/v1","models":[]}}})).unwrap();
             tokio::fs::write(&file, &bytes).await.unwrap();
-            assert!(load(home.path()).await.is_err());
+            assert!(
+                load(home.path()).await.is_err(),
+                "expected ({kind}, {api}) to be rejected"
+            );
             assert_eq!(tokio::fs::read(&file).await.unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn accepts_anthropic_messages_dialects() {
+        let overrides = json!({
+            "providers": {
+                "claude": {
+                    "rigProvider": "anthropic",
+                    "api": "anthropic-messages",
+                    "baseUrl": "https://api.anthropic.com",
+                    "apiKey": "$ANTHROPIC_API_KEY",
+                    "models": [{
+                        "id": "claude-sonnet-4-6",
+                        "name": "Claude Sonnet 4.6",
+                        "reasoning": true,
+                        "contextWindow": 200000,
+                        "maxTokens": 16384
+                    }]
+                },
+                "zai-anthropic": {
+                    "rigProvider": "zai",
+                    "api": "anthropic-messages",
+                    "baseUrl": "https://api.z.ai/api/anthropic",
+                    "apiKey": "$ZAI_API_KEY",
+                    "models": [{
+                        "id": "glm-5",
+                        "name": "GLM-5",
+                        "reasoning": true,
+                        "contextWindow": 128000,
+                        "maxTokens": 8192
+                    }]
+                },
+                "custom-anthropic": {
+                    "api": "anthropic-messages",
+                    "baseUrl": "http://127.0.0.1:4000",
+                    "models": [{
+                        "id": "claude-proxy",
+                        "name": "Claude Proxy",
+                        "reasoning": false,
+                        "contextWindow": 100000,
+                        "maxTokens": 4096
+                    }]
+                }
+            }
+        });
+        let models = catalog_models(&overrides).unwrap();
+        assert!(models.providers.contains_key("claude"));
+        assert!(models.providers.contains_key("zai-anthropic"));
+        assert!(models.providers.contains_key("custom-anthropic"));
     }
 
     #[test]

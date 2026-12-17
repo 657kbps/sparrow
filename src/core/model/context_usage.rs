@@ -2,6 +2,7 @@
 //! 31434401fa3cd111866acdc1bba2a73b561f53d5 (OpenAI, Apache-2.0).
 //! IDs, signatures and transmission escaping are not plaintext token costs.
 use super::*;
+use crate::core::provider_registry::Protocol;
 use rig_core::message::{AssistantContent, AssistantMessage};
 
 #[cfg(test)]
@@ -31,23 +32,37 @@ fn native_bytes(state: &ProviderState) -> Option<u64> {
     if state.format_version != 1 || state.items.len() != 1 {
         return None;
     }
+    let protocol = Protocol::parse(&state.protocol).ok()?;
     let head: AssistantMessage = serde_json::from_value(state.items[0].clone()).ok()?;
     head.content.iter().try_fold(0u64, |total, part| {
         let bytes = match part {
             AssistantContent::Text(text) => text.text.len() as u64,
-            AssistantContent::Reasoning(reasoning) if state.protocol == "openai-completions" => {
-                reasoning.text.len() as u64
-            }
-            AssistantContent::Reasoning(reasoning) => reasoning
-                .native
-                .as_ref()
-                .and_then(|native| native.item["encrypted_content"].as_str())
-                .map_or(0, |encoded| {
-                    (encoded.len() as u64)
-                        .saturating_mul(3)
-                        .div_euclid(4)
-                        .saturating_sub(650)
-                }),
+            AssistantContent::Reasoning(reasoning) => match protocol {
+                Protocol::OpenAiCompletions => reasoning.text.len() as u64,
+                Protocol::OpenAiResponses => reasoning
+                    .native
+                    .as_ref()
+                    .and_then(|native| native.item["encrypted_content"].as_str())
+                    .map_or(0, |encoded| {
+                        (encoded.len() as u64)
+                            .saturating_mul(3)
+                            .div_euclid(4)
+                            .saturating_sub(650)
+                    }),
+                Protocol::AnthropicMessages => {
+                    if reasoning.redacted {
+                        reasoning
+                            .native
+                            .as_ref()
+                            .and_then(|native| native.item["data"].as_str())
+                            .map_or(0, |encoded| {
+                                (encoded.len() as u64).saturating_mul(3).div_euclid(4)
+                            })
+                    } else {
+                        reasoning.text.len() as u64
+                    }
+                }
+            },
             AssistantContent::ToolCall(call) => (call.function.name.as_str().len() as u64)
                 .saturating_add(
                     serde_json::to_string(&call.function.arguments)
@@ -85,12 +100,14 @@ pub(super) fn input_bytes(input: &Input, origin: &super::super::compaction::Sour
             {
                 return native_bytes(state);
             }
-            // Chat Completions dialects can send reasoning_content; plaintext
+            // Chat Completions replays reasoning_content, and Anthropic Messages
+            // replays unredacted reasoning as text when native state is absent;
             // Responses reasoning does not replay without its native ciphertext.
-            let reasoning_bytes = if origin.protocol == "openai-completions" {
-                reasoning.len() as u64
-            } else {
-                0
+            let reasoning_bytes = match Protocol::parse(&origin.protocol).ok() {
+                Some(Protocol::OpenAiCompletions | Protocol::AnthropicMessages) => {
+                    reasoning.len() as u64
+                }
+                Some(Protocol::OpenAiResponses) | None => 0,
             };
             calls.iter().fold(
                 (text.len() as u64).saturating_add(reasoning_bytes),

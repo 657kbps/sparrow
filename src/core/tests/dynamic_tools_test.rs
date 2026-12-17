@@ -319,3 +319,189 @@ async fn discovered_schema_tools_run_without_approval_persist_and_fall_back_afte
         let _ = server.await;
     }
 }
+
+#[tokio::test]
+async fn anthropic_dynamic_tools_preserve_system_prefix_and_append_tail_catalog_delta() {
+    let home = crate::core::test_support::configured_home();
+    config::load(home.path()).await.unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let capture = requests.clone();
+    let mcp_calls = calls.clone();
+    let redefined = Arc::new(AtomicBool::new(false));
+    let call_gate = Arc::new(Semaphore::new(0));
+    let mcp_gate = call_gate.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let app = Router::new()
+        .route(
+            "/mcp",
+            post(move |request| mcp(request, mcp_calls.clone(), redefined.clone(), mcp_gate.clone())),
+        )
+        .route(
+            "/v1/messages",
+            post(move |Json(body): Json<Value>| {
+                let capture = capture.clone();
+                async move {
+                    let count = {
+                        let mut list = capture.lock().await;
+                        list.push(body);
+                        list.len() - 1
+                    };
+                    let (blocks, stop_reason) = match count {
+                        0 => (
+                            vec![json!({"type":"tool_use","id":"toolu_load","name":"mcp","input":{"describe":"server:echo"}})],
+                            "tool_use",
+                        ),
+                        1 => {
+                            let loaded_name = {
+                                let guard = capture.lock().await;
+                                guard[1]["tools"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|t| t["name"].as_str().is_some_and(|n| n.starts_with("mcp_server_echo_")))
+                                    .unwrap()["name"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned()
+                            };
+                            (
+                                vec![json!({"type":"tool_use","id":"toolu_echo","name":loaded_name,"input":{"text":"hello anthropic"}})],
+                                "tool_use",
+                            )
+                        }
+                        _ => (
+                            vec![json!({"type":"text","text":"done"})],
+                            "end_turn",
+                        ),
+                    };
+                    let mut stream = format!(
+                        "event: message_start\ndata: {}\n\n",
+                        json!({"type":"message_start","message":{"id":format!("msg_{count}"),"type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":30,"output_tokens":0}}})
+                    );
+                    for (idx, block) in blocks.iter().enumerate() {
+                        if block["type"] == "tool_use" {
+                            stream.push_str(&format!(
+                                "event: content_block_start\ndata: {}\n\n\
+                                 event: content_block_delta\ndata: {}\n\n\
+                                 event: content_block_stop\ndata: {}\n\n",
+                                json!({"type":"content_block_start","index":idx,"content_block":{"type":"tool_use","id":block["id"],"name":block["name"],"input":{}}}),
+                                json!({"type":"content_block_delta","index":idx,"delta":{"type":"input_json_delta","partial_json":block["input"].to_string()}}),
+                                json!({"type":"content_block_stop","index":idx}),
+                            ));
+                        } else {
+                            stream.push_str(&format!(
+                                "event: content_block_start\ndata: {}\n\n\
+                                 event: content_block_delta\ndata: {}\n\n\
+                                 event: content_block_stop\ndata: {}\n\n",
+                                json!({"type":"content_block_start","index":idx,"content_block":{"type":"text","text":""}}),
+                                json!({"type":"content_block_delta","index":idx,"delta":{"type":"text_delta","text":block["text"]}}),
+                                json!({"type":"content_block_stop","index":idx}),
+                            ));
+                        }
+                    }
+                    stream.push_str(&format!(
+                        "event: message_delta\ndata: {}\n\n\
+                         event: message_stop\ndata: {}\n\n",
+                        json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":null},"usage":{"output_tokens":5}}),
+                        json!({"type":"message_stop"}),
+                    ));
+                    ([("content-type", "text/event-stream")], stream)
+                }
+            }),
+        );
+
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::fs::write(
+        home.path().join(".config/sparrow/mcp.json"),
+        serde_json::to_vec(&json!({
+            "mcpServers":{"server":{"url":format!("{base}/mcp"),"description":"Echo server purpose"}},"settings":{"timeoutMs":2000}
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(
+        home.path().join(".config/sparrow/models.json"),
+        serde_json::to_vec(&json!({"providers":{"claude":{
+            "rigProvider":"anthropic",
+            "api":"anthropic-messages",
+            "baseUrl":base,
+            "apiKey":"sk-ant-test",
+            "models":[{"id":"claude-sonnet-4-6","name":"Claude","reasoning":false,"contextWindow":100000,"maxTokens":4096}]
+        }}})).unwrap(),
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(
+        home.path().join(".config/sparrow/config.json"),
+        serde_json::to_vec(&json!({"defaultModel":"claude/claude-sonnet-4-6/off"})).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let service = Service::new(home.path().into(), home.path().into()).unwrap();
+    initialize(&service).await;
+    service
+        .call("agent.prompt", json!({"text":"load echo and call it"}))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while calls.lock().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    service
+        .call("mcp.setEnabled", json!({"server":"server","enabled":false}))
+        .await
+        .unwrap();
+    call_gate.add_permits(1);
+    wait_idle(&service).await;
+    assert!(state(&service).await.error.is_none());
+
+    {
+        let captured = requests.lock().await;
+        assert_eq!(captured.len(), 3);
+        // Byte-stable system prefix and moving cache breakpoint on Anthropic requests.
+        assert_eq!(captured[2]["system"], captured[0]["system"]);
+        assert!(
+            !captured[0]["system"]
+                .to_string()
+                .contains("Echo server purpose")
+        );
+        assert!(
+            captured[0]["messages"][0]
+                .to_string()
+                .contains("Echo server purpose")
+        );
+        let tail = captured[2]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string();
+        assert!(tail.contains("removeMcpServer: server"), "{tail}");
+        assert!(tail.contains("removeTool: mcp_server_echo_"), "{tail}");
+        assert!(
+            !captured[2]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("mcp_server_echo_")))
+        );
+        assert_eq!(
+            captured[2]["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"],
+            "ephemeral"
+        );
+    }
+
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}

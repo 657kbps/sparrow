@@ -380,13 +380,18 @@ mod interactive {
     fn provider_picker_short_labels_navigation_and_preset_autofill() {
         let _serial = PTY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut wizard = Wizard::start();
+        let mut seen = std::collections::HashSet::new();
         let ids = ProviderId::all()
-            .filter(|id| id.format() == Some(Format::OpenAi))
+            .filter(|id| {
+                matches!(id.format(), Some(Format::OpenAi | Format::Anthropic))
+                    && id.vendor() != "chatgpt"
+                    && seen.insert(id.vendor())
+            })
             .collect::<Vec<_>>();
         let screen = setup_screen::text(&wizard.output);
         assert!(screen.contains("› custom"));
         assert!(!screen.contains("/openai") && !screen.contains("openai-completions"));
-        assert!(!screen.contains("anthropic") && !screen.contains("gemini"));
+        assert!(!screen.contains("chatgpt") && !screen.contains("gemini"));
         wizard.send(b"\x1b[F");
         wizard.wait_screen(&format!("› {}", ids.last().unwrap().vendor()));
         wizard.wait("list scrolled beyond custom", |w| {

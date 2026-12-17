@@ -92,6 +92,18 @@ fn provider_normalizes_valid_inputs_and_env_references() {
 
     let slashed = provider("my/provider", "http://localhost", "openai-completions", "").unwrap();
     assert_eq!(slashed.rig_provider.as_deref(), Some("openai"));
+
+    let anthropic = provider(
+        "claude",
+        "https://api.anthropic.com/",
+        "anthropic-messages",
+        "$ANTHROPIC_API_KEY",
+    )
+    .unwrap();
+    assert_eq!(anthropic.rig_provider.as_deref(), Some("anthropic"));
+    assert_eq!(anthropic.api, "anthropic-messages");
+    assert_eq!(anthropic.base_url, "https://api.anthropic.com");
+    assert_eq!(anthropic.api_key.as_deref(), Some("$ANTHROPIC_API_KEY"));
 }
 
 #[test]
@@ -132,7 +144,7 @@ fn provider_rejects_invalid_urls() {
 
 #[test]
 fn provider_rejects_unsupported_apis() {
-    for api in ["openai-codex-responses", "anthropic-messages"] {
+    for api in ["openai-codex-responses", "gemini-generate-content"] {
         assert!(
             provider("p", "http://localhost", api, "").is_err(),
             "API {api:?} must be rejected"
@@ -776,20 +788,126 @@ async fn discovery_saved_base_url_matches_completion_requests() {
         );
 
         // Use the reloaded base and the same Rig routing as the runtime.
+        let protocol = crate::core::provider_registry::Protocol::parse(api).unwrap();
         let route = if api == "openai-completions" {
             Route::Chat
         } else {
             Route::Responses
         };
-        let config = crate::core::provider_registry::config(dialect, "together-key")
-            .unwrap()
-            .with_base_url(&provider.base_url)
-            .with_route(route);
+        let rig_core::providers::registry::ProviderConfig::OpenAi(config) =
+            crate::core::provider_registry::config(dialect, protocol, "together-key").unwrap()
+        else {
+            panic!("expected OpenAi config for {dialect}");
+        };
+        let config = config.with_base_url(&provider.base_url).with_route(route);
         let encoded = OpenAiWire::new(config, &selection.model.id)
             .encode(CompletionRequest::new("hello"), Mode::Streaming)
             .unwrap();
         assert_eq!(encoded.request.uri().path(), completion_path);
     }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn discover_anthropic_paginates_uses_x_api_key_normalizes_urls_and_reads_display_name() {
+    let seen_headers = Arc::new(Mutex::new(Vec::new()));
+    let seen_paths = Arc::new(Mutex::new(Vec::new()));
+    let headers_clone = seen_headers.clone();
+    let paths_clone = seen_paths.clone();
+
+    let app = axum::Router::new().route(
+        "/gateway/v1/models",
+        axum::routing::get(
+            move |headers: axum::http::HeaderMap, uri: axum::http::Uri| {
+                let headers_clone = headers_clone.clone();
+                let paths_clone = paths_clone.clone();
+                async move {
+                    let api_key = headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let version = headers
+                        .get("anthropic-version")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    headers_clone.lock().await.push((api_key, version));
+                    let query = uri.query().unwrap_or("");
+                    paths_clone.lock().await.push(uri.to_string());
+                    if query.contains("after_id=claude-sonnet-4-6") {
+                        axum::Json(json!({
+                            "data": [{
+                                "id": "claude-haiku-4-5",
+                                "display_name": "Claude Haiku 4.5"
+                            }],
+                            "has_more": false,
+                            "first_id": "claude-haiku-4-5",
+                            "last_id": "claude-haiku-4-5"
+                        }))
+                    } else {
+                        axum::Json(json!({
+                            "data": [{
+                                "id": "claude-sonnet-4-6",
+                                "display_name": "Claude Sonnet 4.6"
+                            }],
+                            "has_more": true,
+                            "first_id": "claude-sonnet-4-6",
+                            "last_id": "claude-sonnet-4-6"
+                        }))
+                    }
+                }
+            },
+        ),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    for input_url in [
+        format!("http://{addr}/gateway"),
+        format!("http://{addr}/gateway/v1"),
+        format!("http://{addr}/gateway/v1/models"),
+        format!("http://{addr}/gateway/v1/messages"),
+    ] {
+        seen_headers.lock().await.clear();
+        seen_paths.lock().await.clear();
+        let prov = provider("claude", &input_url, "anthropic-messages", "sk-ant-test").unwrap();
+        let discovered = discover(&prov).await.unwrap();
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].id, "claude-sonnet-4-6");
+        assert_eq!(discovered[0].name, "Claude Sonnet 4.6");
+        assert_eq!(discovered[1].id, "claude-haiku-4-5");
+        assert_eq!(discovered[1].name, "Claude Haiku 4.5");
+
+        let headers = seen_headers.lock().await.clone();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(
+            headers[0],
+            (Some("sk-ant-test".into()), Some("2023-06-01".into()))
+        );
+        let paths = seen_paths.lock().await.clone();
+        assert_eq!(paths[0], "/gateway/v1/models");
+        assert_eq!(paths[1], "/gateway/v1/models?after_id=claude-sonnet-4-6");
+
+        let (_, saved) = documents(
+            "claude",
+            {
+                let mut p = prov.clone();
+                p.models = discovered;
+                p
+            },
+            &[true, false],
+        )
+        .unwrap();
+        assert_eq!(
+            saved["providers"]["claude"]["baseUrl"],
+            format!("http://{addr}/gateway")
+        );
+    }
+
     server.abort();
     let _ = server.await;
 }

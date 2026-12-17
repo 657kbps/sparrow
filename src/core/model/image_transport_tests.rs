@@ -15,6 +15,8 @@ async fn tool_images_survive_reload_and_follow_each_protocols_tool_group_rules()
         ("openai-completions", "xiaomimimo", "mimo-v2.5-pro"),
         ("openai-completions", "xiaomimimo", "mimo-v2.6-pro"),
         ("openai-completions", "xiaomimimo", "mimo-v2.6-flash"),
+        ("anthropic-messages", "anthropic", "claude-sonnet-4-6"),
+        ("anthropic-messages", "zai", "glm-5"),
     ] {
         let home = configured_home();
         let (_, models) = config::load(home.path()).await.unwrap();
@@ -36,24 +38,41 @@ async fn tool_images_survive_reload_and_follow_each_protocols_tool_group_rules()
         let requests = captured.clone();
         let handler = move |Json(body): Json<Value>| {
             let requests = requests.clone();
+            let model = model.to_owned();
             async move {
                 requests.lock().await.push(body);
-                let event = if api == "openai-completions" {
-                    json!({"id":"reply","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]})
+                let stream = if api == "anthropic-messages" {
+                    format!(
+                        "event: message_start\ndata: {}\n\n\
+                         event: content_block_start\ndata: {}\n\n\
+                         event: content_block_delta\ndata: {}\n\n\
+                         event: content_block_stop\ndata: {}\n\n\
+                         event: message_delta\ndata: {}\n\n\
+                         event: message_stop\ndata: {}\n\n",
+                        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}),
+                        json!({"type":"message_stop"}),
+                    )
                 } else {
-                    json!({"type":"response.completed","response":{"id":"reply","status":"completed","output":[
-                        {"type":"message","id":"answer","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}]}
-                    ]}})
+                    let event = if api == "openai-completions" {
+                        json!({"id":"reply","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]})
+                    } else {
+                        json!({"type":"response.completed","response":{"id":"reply","status":"completed","output":[
+                            {"type":"message","id":"answer","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}]}
+                        ]}})
+                    };
+                    format!("data: {event}\n\n")
                 };
-                (
-                    [("content-type", "text/event-stream")],
-                    format!("data: {event}\n\n"),
-                )
+                ([("content-type", "text/event-stream")], stream)
             }
         };
         let app = Router::new()
             .route("/responses", post(handler.clone()))
-            .route("/chat/completions", post(handler));
+            .route("/chat/completions", post(handler.clone()))
+            .route("/v1/messages", post(handler));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         provider.base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -122,17 +141,55 @@ async fn tool_images_survive_reload_and_follow_each_protocols_tool_group_rules()
             let requests = captured.lock().await;
             let sent = requests.last().unwrap();
             assert_eq!(
-                sent.to_string().contains(url),
+                sent.to_string().contains("iVBORw0KGgo="),
                 images,
                 "{api}/{dialect}/{model}: {sent}"
             );
             assert_eq!(
-                sent.to_string().contains(user_url),
+                sent.to_string().contains("/9j/4A=="),
                 images,
                 "{api}/{dialect}/{model}"
             );
             assert!(!sent.to_string().contains("model does not support images"));
-            if api == "openai-completions" {
+            if api == "anthropic-messages" {
+                let messages = sent["messages"].as_array().unwrap();
+                let user_parts = messages[0]["content"].as_array().unwrap();
+                assert_eq!(
+                    user_parts.iter().any(|p| p["type"] == "image"
+                        && p["source"]["type"] == "base64"
+                        && p["source"]["media_type"] == "image/jpeg"
+                        && p["source"]["data"] == "/9j/4A=="),
+                    images
+                );
+                let result_msg = messages
+                    .iter()
+                    .find(|m| {
+                        m["role"] == "user"
+                            && m["content"]
+                                .as_array()
+                                .is_some_and(|c| c.iter().any(|p| p["tool_use_id"] == "call_image"))
+                    })
+                    .unwrap();
+                let results = result_msg["content"].as_array().unwrap();
+                let img_result = results
+                    .iter()
+                    .find(|p| p["tool_use_id"] == "call_image")
+                    .unwrap();
+                assert!(results.iter().any(|p| p["tool_use_id"] == "call_text"));
+                if images {
+                    let parts = img_result["content"].as_array().unwrap();
+                    assert_eq!(parts[0]["text"], "Image: image.png");
+                    assert_eq!(parts[1]["type"], "image");
+                    assert_eq!(parts[1]["source"]["type"], "base64");
+                    assert_eq!(parts[1]["source"]["media_type"], "image/png");
+                    assert_eq!(parts[1]["source"]["data"], "iVBORw0KGgo=");
+                } else {
+                    assert!(
+                        !img_result.to_string().contains("\"type\":\"image\""),
+                        "{img_result}"
+                    );
+                }
+            } else if api == "openai-completions" {
                 let messages = sent["messages"].as_array().unwrap();
                 let first = messages
                     .iter()

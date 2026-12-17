@@ -1,16 +1,17 @@
 //! Rig owns provider encoding, response folding and stream framing. This module
 //! projects Sparrow's persisted conversation and maps provisional/final UI content.
+use super::super::provider_registry::Protocol;
 use super::*;
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
-use rig_core::message::MimeType;
+use rig_core::message::{ImageMediaType, MimeType};
 use rig_core::{
     completion::{CompletionRequest as RigRequest, CompletionResponse, ToolDefinition},
     message::{
         AssistantContent, AssistantMessage, DocumentMediaType, Message as RigMessage, ToolFunction,
         ToolName, UserContent,
     },
-    providers::openai::OpenAIConfig,
+    providers::registry::ProviderConfig,
     streaming::{Item, StreamEvent as RigEvent},
 };
 use std::collections::HashMap;
@@ -29,10 +30,46 @@ fn fingerprint(provider: &Provider, name: &str, identity: Option<&str>) -> Strin
     ))
 }
 
+fn parse_data_url(
+    url: &str,
+) -> (
+    rig_core::message::DocumentSourceKind,
+    Option<ImageMediaType>,
+) {
+    let Some(rest) = url.strip_prefix("data:") else {
+        return (
+            rig_core::message::DocumentSourceKind::Url(url.to_owned()),
+            None,
+        );
+    };
+    let Some((mime, data)) = rest.split_once(";base64,") else {
+        return (
+            rig_core::message::DocumentSourceKind::Base64(String::new()),
+            None,
+        );
+    };
+    if data.is_empty() {
+        return (
+            rig_core::message::DocumentSourceKind::Base64(String::new()),
+            None,
+        );
+    }
+    let normalized = match mime.trim().to_ascii_lowercase().as_str() {
+        "image/jpg" => "image/jpeg".to_owned(),
+        other => other.to_owned(),
+    };
+    let media_type = ImageMediaType::from_mime_type(&normalized);
+    (
+        rig_core::message::DocumentSourceKind::Base64(data.to_owned()),
+        media_type,
+    )
+}
+
 fn image_part(image: &types::Image) -> rig_core::message::Image {
+    let (data, media_type) = parse_data_url(&image.url);
     rig_core::message::Image {
-        data: rig_core::message::DocumentSourceKind::Url(image.url.clone()),
-        media_type: None,
+        data,
+        media_type,
         detail: serde_json::from_value(json!(image.detail)).ok(),
         native: None,
     }
@@ -200,10 +237,10 @@ fn project_with_source(
         let reasoning = if matches!(effort.as_str(), "off" | "none") {
             Reasoning::Off
         } else {
-            Reasoning::Effort(
-                serde_json::from_value::<Effort>(json!(effort))
-                    .context("Unsupported reasoning effort")?,
-            )
+            let parsed = serde_json::from_value::<Effort>(json!(effort))
+                .context("Unsupported reasoning effort")?;
+            anthropic_budget_reasoning(provider, request, parsed)
+                .unwrap_or(Reasoning::Effort(parsed))
         };
         result.options.reasoning = Some(reasoning);
         result.options.on_unsupported = Some(OnUnsupported::Ignore);
@@ -211,39 +248,120 @@ fn project_with_source(
     Ok(result)
 }
 
-async fn client(provider: &Provider, name: &str) -> Result<(OpenAIConfig, String)> {
+fn anthropic_budget_reasoning(
+    provider: &Provider,
+    request: &CompletionRequest,
+    effort: rig_core::completion::Effort,
+) -> Option<rig_core::completion::Reasoning> {
+    use rig_core::completion::{Effort, Reasoning};
+    if Protocol::parse(&provider.api).ok()? != Protocol::AnthropicMessages {
+        return None;
+    }
+    let dialect = provider.rig_provider.as_deref().unwrap_or_else(|| {
+        super::super::provider_registry::default_dialect(
+            &request.provider_name,
+            Protocol::AnthropicMessages,
+        )
+    });
+    let vendor = super::super::provider_registry::resolve(dialect, Protocol::AnthropicMessages)
+        .ok()?
+        .vendor();
+    if vendor != "anthropic" {
+        return None;
+    }
+    let spec = rig_core::providers::anthropic::completion::claude_spec(&request.model)?;
+    if !spec.reasoning.levels.is_empty() {
+        return None;
+    }
+    let range = spec.reasoning.budget.as_ref()?;
+    let max_allowed =
+        u32::try_from(request.max_output_tokens.saturating_sub(1)).unwrap_or(u32::MAX);
+    let upper = (*range.end()).min(max_allowed);
+    let lower = (*range.start()).max(1024);
+    if lower > upper {
+        return None;
+    }
+    let desired = match effort {
+        Effort::Minimal | Effort::Low => request.max_output_tokens / 4,
+        Effort::Medium => request.max_output_tokens / 2,
+        Effort::High => request.max_output_tokens.saturating_mul(3) / 4,
+        Effort::XHigh | Effort::Max => request.max_output_tokens.saturating_mul(4) / 5,
+        _ => request.max_output_tokens / 2,
+    };
+    let tokens = u32::try_from(desired)
+        .unwrap_or(u32::MAX)
+        .clamp(lower, upper);
+    Some(Reasoning::Budget { tokens })
+}
+
+async fn client(provider: &Provider, name: &str) -> Result<(ProviderConfig, String)> {
+    let protocol = Protocol::parse(&provider.api)?;
     let identity = super::super::config::credential(provider.api_key.as_deref())?;
     let key = identity.clone().unwrap_or_default();
-    let dialect = if let Some(kind) = provider.rig_provider.as_deref() {
-        kind
-    } else {
-        match name {
-            "deepseek" => "deepseek",
-            "xiaomi" | "xiaomimimo" => "xiaomimimo",
-            _ => "openai",
+    let dialect = provider
+        .rig_provider
+        .as_deref()
+        .unwrap_or_else(|| super::super::provider_registry::default_dialect(name, protocol));
+    let config = super::super::provider_registry::config(dialect, protocol, &key)?;
+    let config = match config {
+        ProviderConfig::OpenAi(mut cfg) => {
+            cfg = cfg.with_base_url(&provider.base_url);
+            // Some dialects (Copilot) choose Chat vs Responses from the model ID.
+            // Preserve that SDK default for their completions preset instead of forcing
+            // every discovered model onto Chat; an explicit Responses selection wins.
+            let model_routing = cfg
+                .dialect
+                .quirks
+                .hooks
+                .is_some_and(|hooks| hooks.model_route.is_some());
+            if !model_routing || protocol != Protocol::OpenAiCompletions {
+                cfg = cfg.with_route(match protocol {
+                    Protocol::OpenAiCompletions => rig_core::providers::openai::Route::Chat,
+                    Protocol::OpenAiResponses => rig_core::providers::openai::Route::Responses,
+                    Protocol::AnthropicMessages => {
+                        bail!("OpenAI configuration cannot be used with anthropic-messages")
+                    }
+                });
+            }
+            ProviderConfig::OpenAi(cfg)
         }
+        ProviderConfig::Anthropic(cfg) => {
+            ProviderConfig::Anthropic(cfg.with_base_url(&provider.base_url))
+        }
+        _ => bail!("Unsupported Rig provider configuration family"),
     };
-    let config = super::super::provider_registry::config(dialect, &key)?;
-    let mut config = config.with_base_url(&provider.base_url);
-    // Some dialects (Copilot) choose Chat vs Responses from the model ID.
-    // Preserve that SDK default for their completions preset instead of forcing
-    // every discovered model onto Chat; an explicit Responses selection wins.
-    let model_routing = config
-        .dialect
-        .quirks
-        .hooks
-        .is_some_and(|hooks| hooks.model_route.is_some());
-    if !model_routing || provider.api != "openai-completions" {
-        config = config.with_route(if provider.api == "openai-completions" {
-            rig_core::providers::openai::Route::Chat
-        } else {
-            rig_core::providers::openai::Route::Responses
-        });
-    }
     // The cache/environment may change while this request is running. Replay
     // and persisted state must use the identity of the actual resolved credential.
     let request_source = fingerprint(provider, name, identity.as_deref());
     Ok((config, request_source))
+}
+
+fn build_model(
+    config: ProviderConfig,
+    model_name: &str,
+    supports_images: bool,
+    timed: super::rig_http::TimedClient,
+) -> Result<rig_core::driver::DynModel<rig_core::operation::Completion>> {
+    use rig_core::driver::Model;
+    match config {
+        ProviderConfig::OpenAi(cfg) => {
+            let wire = super::rig_wire::ConfiguredWire::new(
+                rig_core::providers::openai::wire::OpenAiWire::new(cfg, model_name),
+                supports_images,
+            );
+            Ok(Model::new(wire, timed).erase())
+        }
+        ProviderConfig::Anthropic(cfg) => {
+            let prompt_caching = matches!(cfg.dialect.name, "anthropic" | "minimax");
+            let mut wire = cfg.connect(timed.clone()).completion(model_name).wire;
+            if prompt_caching {
+                wire = wire.with_prompt_caching();
+            }
+            let wire = super::rig_wire::ConfiguredWire::new(wire, supports_images);
+            Ok(Model::new(wire, timed).erase())
+        }
+        _ => bail!("Unsupported Rig provider configuration family"),
+    }
 }
 
 pub(super) async fn run<F, Fut>(
@@ -268,11 +386,7 @@ where
     };
     let body = project_with_source(&request, provider, &request_source)?;
     let timed = super::rig_http::TimedClient::new(client_http.clone(), timeouts);
-    let wire = super::rig_wire::ConfiguredWire::new(
-        rig_core::providers::openai::wire::OpenAiWire::new(config, &request.model),
-        request.supports_images,
-    );
-    let model = rig_core::driver::Model::new(wire, timed);
+    let model = build_model(config, &request.model, request.supports_images, timed)?;
     // Rig owns framing; TimedClient bounds headers and raw bytes, not the
     // decoded content events (which may omit lifecycle frames and keepalives).
     let mut stream = model.stream(body).map_err(request_error)?;
@@ -412,10 +526,10 @@ fn request_error(error: rig_core::error::ProviderError) -> anyhow::Error {
     ) {
         // Keep the exact upstream body for the user, not just its classification.
         // This typed error must never be turned into model-facing tool feedback.
+        let body = error.provider_response_body().unwrap_or(&report.message);
         message.push('\n');
-        message.push_str(error.provider_response_body().unwrap_or(&report.message));
-        let input_limit = report.http_status != Some(429)
-            && report.code.as_deref() == Some("context_length_exceeded");
+        message.push_str(body);
+        let input_limit = is_input_limit_error(&report, body);
         let failure = ProviderFailure {
             message,
             http_status: report.http_status,
@@ -438,6 +552,22 @@ fn request_error(error: rig_core::error::ProviderError) -> anyhow::Error {
     } else {
         anyhow::anyhow!(message)
     }
+}
+
+fn is_input_limit_error(report: &rig_core::error::ErrorReport, body: &str) -> bool {
+    if report.http_status == Some(429) {
+        return false;
+    }
+    if report.code.as_deref() == Some("context_length_exceeded") {
+        return true;
+    }
+    if report.code.as_deref() == Some("invalid_request_error") {
+        let lower = body.to_ascii_lowercase();
+        return lower.contains("prompt is too long")
+            || lower.contains("exceed context limit")
+            || lower.contains("context_length_exceeded");
+    }
+    false
 }
 
 /// Classify typed transport causes without logging URLs, headers or bodies.
@@ -583,7 +713,11 @@ mod registry_tests {
                 api_key: Some("test-key".into()),
                 models: vec![],
             };
-            let (config, _) = client(&provider, "custom-label").await.unwrap();
+            let (ProviderConfig::OpenAi(config), _) =
+                client(&provider, "custom-label").await.unwrap()
+            else {
+                panic!("expected OpenAi config for {kind}");
+            };
             assert_eq!(config.dialect.name, kind);
             assert_eq!(config.base_url, provider.base_url);
             assert_eq!(config.route, route);
@@ -593,5 +727,170 @@ mod registry_tests {
                 assert_eq!(route("gpt-5.3-codex"), Route::Responses);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn anthropic_client_normalizes_urls_and_resolves_defaults() {
+        for (rig_provider, name, base_url, expected_dialect, expected_url) in [
+            (
+                Some("anthropic"),
+                "claude",
+                "https://api.anthropic.com/v1/messages",
+                "anthropic",
+                "https://api.anthropic.com",
+            ),
+            (
+                Some("zai"),
+                "glm",
+                "https://api.z.ai/api/anthropic/v1",
+                "zai",
+                "https://api.z.ai/api/anthropic",
+            ),
+            (
+                Some("xiaomi"),
+                "mimo",
+                "https://api.xiaomimimo.com/anthropic/",
+                "xiaomimimo",
+                "https://api.xiaomimimo.com/anthropic",
+            ),
+            (
+                None,
+                "custom",
+                "http://127.0.0.1:4000/v1",
+                "anthropic",
+                "http://127.0.0.1:4000",
+            ),
+            (
+                None,
+                "minimax",
+                "https://api.minimax.io/anthropic/messages",
+                "minimax",
+                "https://api.minimax.io/anthropic",
+            ),
+        ] {
+            let provider = Provider {
+                rig_provider: rig_provider.map(str::to_string),
+                api: "anthropic-messages".into(),
+                base_url: base_url.into(),
+                api_key: Some("test-key".into()),
+                models: vec![],
+            };
+            let (ProviderConfig::Anthropic(config), _) = client(&provider, name).await.unwrap()
+            else {
+                panic!("expected Anthropic config for {name}");
+            };
+            assert_eq!(config.dialect.name, expected_dialect);
+            assert_eq!(config.base_url, expected_url);
+        }
+    }
+
+    #[test]
+    fn anthropic_reasoning_projects_budget_for_legacy_claude_and_effort_for_adaptive() {
+        use crate::core::config::{Model as ConfigModel, Selection};
+        use rig_core::completion::{Effort, Reasoning};
+        let provider = Provider {
+            rig_provider: Some("anthropic".into()),
+            api: "anthropic-messages".into(),
+            base_url: "https://api.anthropic.com".into(),
+            api_key: Some("test-key".into()),
+            models: vec![],
+        };
+        let make_selection = |id: &str, thinking: &str| Selection {
+            provider: "anthropic".into(),
+            model: ConfigModel {
+                id: id.into(),
+                name: id.into(),
+                reasoning: true,
+                context_window: 200_000,
+                auto_compact_token_limit: None,
+                effective_context_window_percent: 90,
+                max_tokens: 16384,
+                input: vec!["text".into()],
+                thinking_level_map: Default::default(),
+                input_limits: None,
+            },
+            thinking: thinking.into(),
+        };
+
+        let legacy_sel = make_selection("claude-sonnet-4-5", "medium");
+        let legacy = CompletionRequest::new(&legacy_sel, &provider, 16384);
+        let projected = project_with_source(&legacy, &provider, "src").unwrap();
+        assert_eq!(
+            projected.options.reasoning,
+            Some(Reasoning::Budget { tokens: 8192 })
+        );
+
+        let short_cap = CompletionRequest::new(&legacy_sel, &provider, 256);
+        let projected_short = project_with_source(&short_cap, &provider, "src").unwrap();
+        assert_eq!(
+            projected_short.options.reasoning,
+            Some(Reasoning::Effort(Effort::Medium))
+        );
+
+        let adaptive_sel = make_selection("claude-sonnet-4-6", "high");
+        let adaptive = CompletionRequest::new(&adaptive_sel, &provider, 16384);
+        let projected_adaptive = project_with_source(&adaptive, &provider, "src").unwrap();
+        assert_eq!(
+            projected_adaptive.options.reasoning,
+            Some(Reasoning::Effort(Effort::High))
+        );
+    }
+
+    #[test]
+    fn anthropic_prompt_too_long_maps_to_input_context_limit_unless_rate_limited() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 215420 tokens > 200000 maximum"}}"#;
+        let too_long = request_error(rig_core::error::ProviderError::from_http_response(
+            reqwest::StatusCode::BAD_REQUEST,
+            body,
+        ));
+        assert!(too_long.is::<super::super::InputContextLimit>());
+        assert!(super::super::is_provider_error(&too_long));
+        assert!(!super::super::is_retryable_error(&too_long));
+
+        let rate_limited = request_error(rig_core::error::ProviderError::from_http_response(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            body,
+        ));
+        assert!(!rate_limited.is::<super::super::InputContextLimit>());
+        assert!(!super::super::is_retryable_error(&rate_limited));
+    }
+
+    #[test]
+    fn image_part_decodes_data_urls_and_keeps_http_urls() {
+        let png = image_part(&types::Image {
+            url: "data:image/png;base64,iVBORw0KGgo=".into(),
+            detail: "auto".into(),
+        });
+        assert_eq!(
+            png.data,
+            rig_core::message::DocumentSourceKind::Base64("iVBORw0KGgo=".into())
+        );
+        assert_eq!(png.media_type, Some(ImageMediaType::PNG));
+
+        let jpg = image_part(&types::Image {
+            url: "data:image/jpg;base64,/9j/4AAQ".into(),
+            detail: "high".into(),
+        });
+        assert_eq!(
+            jpg.data,
+            rig_core::message::DocumentSourceKind::Base64("/9j/4AAQ".into())
+        );
+        assert_eq!(jpg.media_type, Some(ImageMediaType::JPEG));
+
+        let unknown = image_part(&types::Image {
+            url: "data:image/tiff;base64,SUkqAA==".into(),
+            detail: "auto".into(),
+        });
+        assert_eq!(unknown.media_type, None);
+
+        let remote = image_part(&types::Image {
+            url: "https://example.com/cat.png".into(),
+            detail: "low".into(),
+        });
+        assert_eq!(
+            remote.data,
+            rig_core::message::DocumentSourceKind::Url("https://example.com/cat.png".into())
+        );
+        assert_eq!(remote.media_type, None);
     }
 }

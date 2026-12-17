@@ -431,3 +431,258 @@ async fn responses_requests_carry_no_session_header() {
         assert!(!headers[0].contains_key(name));
     }
 }
+
+fn anthropic_sse(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn anthropic_replay_preserves_thinking_signatures_prompt_caching_and_usage() {
+    use axum::Json;
+    let home = configured_home();
+    let headers_seen = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+    let bodies_seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let h = headers_seen.clone();
+    let b = bodies_seen.clone();
+
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let h = h.clone();
+            let b = b.clone();
+            async move {
+                let turn = {
+                    let mut list = b.lock().await;
+                    list.push(body);
+                    list.len()
+                };
+                h.lock().await.push(headers);
+                let events = if turn == 1 {
+                    vec![
+                        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":100,"cache_read_input_tokens":800,"cache_creation_input_tokens":100,"output_tokens":0}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Plan carefully."}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-exact-123"}}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}}),
+                        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\"}"}}),
+                        json!({"type":"content_block_stop","index":1}),
+                        json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":40}}),
+                        json!({"type":"message_stop"}),
+                    ]
+                } else {
+                    vec![
+                        json!({"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":50,"cache_read_input_tokens":950,"cache_creation_input_tokens":0,"output_tokens":0}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All done"}}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":12}}),
+                        json!({"type":"message_stop"}),
+                    ]
+                };
+                ([("content-type", "text/event-stream")], anthropic_sse(&events))
+            }
+        }),
+    );
+
+    let mut fixture = fixture(home.path(), app).await;
+    fixture.provider.rig_provider = Some("anthropic".into());
+    fixture.provider.api = "anthropic-messages".into();
+    fixture.provider.api_key = Some("sk-ant-test".into());
+    fixture.selection.provider = "anthropic".into();
+    fixture.selection.model.id = "claude-sonnet-4-6".into();
+    fixture.selection.model.reasoning = true;
+    fixture.selection.thinking = "medium".into();
+
+    let mut session = Session::new(home.path(), &fixture.selection, "You are helpful.".into());
+    session.messages.push(Message::user("read a.txt".into()));
+
+    let assistant_msg = Arc::new(Mutex::new(Message::assistant()));
+    stream_response(
+        &reqwest::Client::new(),
+        &fixture.provider,
+        request(&session, &fixture.selection, &fixture.provider),
+        timeouts(2000, Some(2000)),
+        &CancellationToken::new(),
+        |event| {
+            let assistant_msg = assistant_msg.clone();
+            async move { apply_event(&mut *assistant_msg.lock().await, &event) }
+        },
+    )
+    .await
+    .unwrap();
+    let mut assistant_msg = assistant_msg.lock().await.clone();
+    assistant_msg.finished_at = Some(now());
+
+    let usage = assistant_msg.usage.as_ref().unwrap();
+    assert_eq!(usage.input_tokens, Some(1000));
+    assert_eq!(usage.cached_input_tokens, Some(800));
+    assert_eq!(usage.cache_hit_rate(), Some(80.0));
+    assert_eq!(
+        assistant_msg.provider_state.as_ref().unwrap().protocol,
+        "anthropic-messages"
+    );
+
+    session.messages.push(assistant_msg);
+    session.messages.push(Message {
+        role: "tool".into(),
+        text: "hello".into(),
+        tool_call_id: "toolu_1".into(),
+        tool_name: "read".into(),
+        finished_at: Some(now()),
+        ..Message::default()
+    });
+
+    let store = Store::new(home.path(), home.path());
+    store.save(&session).await.unwrap();
+    let restored = store.load(Some(&session.id)).await.unwrap().unwrap();
+
+    let turn2 = Arc::new(Mutex::new(Message::assistant()));
+    stream_response(
+        &reqwest::Client::new(),
+        &fixture.provider,
+        request(&restored, &fixture.selection, &fixture.provider),
+        timeouts(2000, Some(2000)),
+        &CancellationToken::new(),
+        |event| {
+            let turn2 = turn2.clone();
+            async move { apply_event(&mut *turn2.lock().await, &event) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(turn2.lock().await.text, "All done");
+
+    let headers = headers_seen.lock().await;
+    assert_eq!(headers[0].get("x-api-key").unwrap(), "sk-ant-test");
+    assert_eq!(headers[0].get("anthropic-version").unwrap(), "2023-06-01");
+    for name in ["session_id", "session-id", "x-client-request-id"] {
+        assert!(!headers[0].contains_key(name));
+    }
+
+    let bodies = bodies_seen.lock().await;
+    assert_eq!(bodies.len(), 2);
+    // Prompt caching marks final tool, system block, and trailing non-assistant message.
+    let tools = bodies[0]["tools"].as_array().unwrap();
+    assert_eq!(tools.last().unwrap()["cache_control"]["type"], "ephemeral");
+    let sys = bodies[0]["system"].as_array().unwrap();
+    assert_eq!(sys.last().unwrap()["cache_control"]["type"], "ephemeral");
+    assert_eq!(bodies[1]["system"], bodies[0]["system"]);
+
+    let replay_assistant = &bodies[1]["messages"][1];
+    assert_eq!(replay_assistant["role"], "assistant");
+    assert_eq!(replay_assistant["content"][0]["type"], "thinking");
+    assert_eq!(
+        replay_assistant["content"][0]["thinking"],
+        "Plan carefully."
+    );
+    assert_eq!(replay_assistant["content"][0]["signature"], "sig-exact-123");
+    assert_eq!(replay_assistant["content"][1]["type"], "tool_use");
+    assert_eq!(replay_assistant["content"][1]["id"], "toolu_1");
+
+    let replay_tool_result = &bodies[1]["messages"][2];
+    assert_eq!(replay_tool_result["role"], "user");
+    assert_eq!(replay_tool_result["content"][0]["type"], "tool_result");
+    assert_eq!(replay_tool_result["content"][0]["tool_use_id"], "toolu_1");
+    assert_eq!(
+        replay_tool_result["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_max_tokens_and_529_vs_429_retry_policies_are_enforced() {
+    let home = configured_home();
+    let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let route_mode = mode.clone();
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let route_mode = route_mode.clone();
+            async move {
+                use axum::{http::StatusCode, response::IntoResponse};
+                match route_mode.load(std::sync::atomic::Ordering::Relaxed) {
+                    0 => {
+                        let events = vec![
+                            json!({"type":"message_start","message":{"id":"msg_cut","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_cut","name":"read","input":{}}}),
+                            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\"}"}}),
+                            json!({"type":"content_block_stop","index":0}),
+                            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},"usage":{"output_tokens":50}}),
+                            json!({"type":"message_stop"}),
+                        ];
+                        ([("content-type", "text/event-stream")], anthropic_sse(&events))
+                            .into_response()
+                    }
+                    1 => (
+                        StatusCode::from_u16(529).unwrap(),
+                        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+                    )
+                        .into_response(),
+                    _ => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+                    )
+                        .into_response(),
+                }
+            }
+        }),
+    );
+    let mut fixture = fixture(home.path(), app).await;
+    fixture.provider.rig_provider = Some("anthropic".into());
+    fixture.provider.api = "anthropic-messages".into();
+    fixture.provider.api_key = Some("sk-ant-test".into());
+    fixture.selection.provider = "anthropic".into();
+    fixture.selection.model.id = "claude-sonnet-4-6".into();
+
+    let mut session = Session::new(home.path(), &fixture.selection, String::new());
+    session.messages.push(Message::user("hi".into()));
+    let err = stream_response(
+        &reqwest::Client::new(),
+        &fixture.provider,
+        request(&session, &fixture.selection, &fixture.provider),
+        timeouts(2000, Some(2000)),
+        &CancellationToken::new(),
+        |_| async { Ok(()) },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.is::<OutputTokenLimit>());
+
+    mode.store(1, std::sync::atomic::Ordering::Relaxed);
+    let overloaded = stream_response(
+        &reqwest::Client::new(),
+        &fixture.provider,
+        request(&session, &fixture.selection, &fixture.provider),
+        timeouts(2000, Some(2000)),
+        &CancellationToken::new(),
+        |_| async { Ok(()) },
+    )
+    .await
+    .unwrap_err();
+    assert!(is_provider_error(&overloaded));
+    assert!(is_retryable_error(&overloaded));
+
+    mode.store(2, std::sync::atomic::Ordering::Relaxed);
+    let rate_limit = stream_response(
+        &reqwest::Client::new(),
+        &fixture.provider,
+        request(&session, &fixture.selection, &fixture.provider),
+        timeouts(2000, Some(2000)),
+        &CancellationToken::new(),
+        |_| async { Ok(()) },
+    )
+    .await
+    .unwrap_err();
+    assert!(is_provider_error(&rate_limit));
+    assert!(is_rate_limit_error(&rate_limit));
+    assert!(!is_retryable_error(&rate_limit));
+}

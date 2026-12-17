@@ -11,11 +11,17 @@ use std::{
     time::Duration,
 };
 
-use crate::core::config::{
-    Config, Model, Provider, catalog_models, credential, format_model_reference, model_identity,
+use crate::core::{
+    config::{
+        Config, Model, Provider, catalog_models, credential, format_model_reference, model_identity,
+    },
+    provider_registry::{self, Protocol},
 };
+use rig_core::providers::registry::ProviderConfig;
 
 const DISCOVERY_BODY_LIMIT: usize = 4 * 1024 * 1024;
+const MAX_DISCOVERY_MODELS: usize = 1024;
+const MAX_DISCOVERY_PAGES: usize = 32;
 
 /// Returns true when `models.json` is missing, indicating setup is needed.
 /// An existing `models.json` skips the wizard even if `config.json` is absent.
@@ -30,8 +36,8 @@ pub(super) async fn needed(home: &Path) -> Result<bool> {
 
 /// Validates and constructs a Provider definition for first-run setup.
 ///
-/// Supported APIs: `openai-completions` and `openai-responses`.
-/// Dialect is pinned to `Some("openai")`.
+/// Supported APIs: `openai-completions`, `openai-responses`, and `anthropic-messages`.
+/// Dialect defaults to `Some("openai")` for OpenAI APIs and `Some("anthropic")` for Anthropic.
 /// Empty API key is normalized to `None`; non-empty keys are validated as
 /// environment variable references (`$VAR` or `${VAR}`) or non-control literals.
 pub(super) fn provider(name: &str, base_url: &str, api: &str, api_key: &str) -> Result<Provider> {
@@ -70,11 +76,12 @@ pub(super) fn provider(name: &str, base_url: &str, api: &str, api_key: &str) -> 
     );
     let clean_base_url = trimmed_url.trim_end_matches('/').to_string();
 
-    ensure!(
-        api == "openai-completions" || api == "openai-responses",
-        "Unsupported API '{}'; setup supports openai-completions and openai-responses",
-        api
-    );
+    let protocol = Protocol::parse(api).map_err(|_| {
+        anyhow::anyhow!(
+            "Unsupported API '{}'; setup supports openai-completions, openai-responses, and anthropic-messages",
+            api
+        )
+    })?;
 
     let key = api_key.trim();
     let api_key = if key.is_empty() {
@@ -103,9 +110,13 @@ pub(super) fn provider(name: &str, base_url: &str, api: &str, api_key: &str) -> 
         Some(key.to_string())
     };
 
+    let rig_provider = match protocol {
+        Protocol::OpenAiCompletions | Protocol::OpenAiResponses => "openai",
+        Protocol::AnthropicMessages => "anthropic",
+    };
     Ok(Provider {
-        rig_provider: Some("openai".into()),
-        api: api.to_string(),
+        rig_provider: Some(rig_provider.into()),
+        api: protocol.as_str().to_string(),
         base_url: clean_base_url,
         api_key,
         models: Vec::new(),
@@ -117,65 +128,83 @@ pub(super) fn provider(name: &str, base_url: &str, api: &str, api_key: &str) -> 
 /// Dialects whose paths already include `/v1` need that suffix removed as well;
 /// OpenAI's paths do not, so its base must retain the version and proxy prefix.
 fn normalized_base_url(provider: &Provider) -> Result<String> {
-    let config = crate::core::provider_registry::config(
-        provider.rig_provider.as_deref().unwrap_or("openai"),
-        "",
-    )?;
-    let prefix = config
-        .dialect
-        .quirks
-        .models_path
-        .strip_suffix("/models")
-        .context("Unsupported SDK model discovery path")?;
+    let protocol = Protocol::parse(&provider.api)?;
+    let dialect = provider.rig_provider.as_deref().unwrap_or(match protocol {
+        Protocol::OpenAiCompletions | Protocol::OpenAiResponses => "openai",
+        Protocol::AnthropicMessages => "anthropic",
+    });
+    let config = provider_registry::config(dialect, protocol, "")?;
     let mut url = reqwest::Url::parse(&provider.base_url).context("Invalid base URL")?;
-    let path = url.path().trim_end_matches('/');
-    let path = path.strip_suffix("/models").unwrap_or(path);
-    let path = if prefix.is_empty() {
-        path
-    } else {
-        path.strip_suffix(prefix).unwrap_or(path)
+    match config {
+        ProviderConfig::OpenAi(cfg) => {
+            let prefix = cfg
+                .dialect
+                .quirks
+                .models_path
+                .strip_suffix("/models")
+                .context("Unsupported SDK model discovery path")?;
+            let path = url.path().trim_end_matches('/');
+            let path = path.strip_suffix("/models").unwrap_or(path);
+            let path = if prefix.is_empty() {
+                path
+            } else {
+                path.strip_suffix(prefix).unwrap_or(path)
+            }
+            .to_owned();
+            url.set_path(&path);
+            Ok(url.as_str().trim_end_matches('/').to_owned())
+        }
+        ProviderConfig::Anthropic(cfg) => {
+            let path = url.path().trim_end_matches('/');
+            let path = path.strip_suffix("/models").unwrap_or(path).to_owned();
+            url.set_path(&path);
+            Ok(cfg.with_base_url(url.as_str()).base_url)
+        }
+        _ => bail!("Unsupported provider configuration family"),
     }
-    .to_owned();
-    url.set_path(&path);
-    Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-/// Discovers available models from the provider endpoint.
-///
-/// Queries the SDK models path against the normalized base with a 30s deadline
-/// and no redirects.
-/// Validates models against standard constraints, dedups by ID, and rejects empty responses.
-/// Errors avoid reflecting server response bodies or credentials.
-pub(super) async fn discover(provider: &Provider) -> Result<Vec<Model>> {
-    let dialect = provider.rig_provider.as_deref().unwrap_or("openai");
+enum DiscoveryAuth<'a> {
+    OpenAi {
+        auth: rig_core::providers::openai::wire::Auth,
+        key: Option<&'a str>,
+    },
+    Anthropic {
+        version: &'a str,
+        key: Option<&'a str>,
+    },
+}
 
-    let resolved_key = credential(provider.api_key.as_deref())?;
-    let key_str = resolved_key.as_deref().unwrap_or("");
-    let sdk_cfg = crate::core::provider_registry::config(dialect, key_str)?;
-    let base_url = normalized_base_url(provider)?;
-    let mut url = reqwest::Url::parse(&format!("{base_url}{}", sdk_cfg.dialect.quirks.models_path))
-        .context("Invalid discovery endpoint URL")?;
-    if let Some(version) = &sdk_cfg.api_version {
-        url.query_pairs_mut().append_pair("api-version", version);
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("Failed to build HTTP client")?;
-
+async fn fetch_discovery_json(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    auth: DiscoveryAuth<'_>,
+) -> Result<Value> {
     let mut request = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json");
 
-    if let Some(key) = &resolved_key {
-        use rig_core::providers::openai::wire::Auth;
-        request = match sdk_cfg.auth {
-            Auth::ApiKeyHeader => request.header("api-key", key),
-            Auth::Bearer | Auth::OptionalBearer => request.bearer_auth(key),
-        };
-    }
+    request = match auth {
+        DiscoveryAuth::OpenAi { auth, key } => {
+            use rig_core::providers::openai::wire::Auth;
+            if let Some(key) = key {
+                match auth {
+                    Auth::ApiKeyHeader => request.header("api-key", key),
+                    Auth::Bearer | Auth::OptionalBearer => request.bearer_auth(key),
+                }
+            } else {
+                request
+            }
+        }
+        DiscoveryAuth::Anthropic { version, key } => {
+            let req = request.header("anthropic-version", version);
+            if let Some(key) = key {
+                req.header("x-api-key", key)
+            } else {
+                req
+            }
+        }
+    };
 
     let response = request
         .send()
@@ -210,9 +239,16 @@ pub(super) async fn discover(provider: &Provider) -> Result<Vec<Model>> {
         bytes.extend_from_slice(&chunk);
     }
 
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("Invalid JSON response from model discovery endpoint"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("Invalid JSON response from model discovery endpoint"))
+}
 
+fn parse_discovered_models(
+    value: &Value,
+    total_items: &mut usize,
+    seen: &mut HashSet<String>,
+    models: &mut Vec<Model>,
+) -> Result<()> {
     let items = if let Some(data) = value.get("data").and_then(Value::as_array) {
         data
     } else if let Some(arr) = value.as_array() {
@@ -221,12 +257,11 @@ pub(super) async fn discover(provider: &Provider) -> Result<Vec<Model>> {
         bail!("Model discovery response missing 'data' array");
     };
 
+    *total_items = total_items.saturating_add(items.len());
     ensure!(
-        items.len() <= 1024,
+        *total_items <= MAX_DISCOVERY_MODELS,
         "Too many discovered models (maximum 1024)"
     );
-    let mut models = Vec::new();
-    let mut seen = HashSet::new();
 
     for item in items {
         let id = item
@@ -246,6 +281,7 @@ pub(super) async fn discover(provider: &Provider) -> Result<Vec<Model>> {
 
         let name = item
             .get("name")
+            .or_else(|| item.get("display_name"))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().to_string())
@@ -307,6 +343,96 @@ pub(super) async fn discover(provider: &Provider) -> Result<Vec<Model>> {
         if seen.insert(model.id.clone()) {
             models.push(model);
         }
+    }
+
+    Ok(())
+}
+
+/// Discovers available models from the provider endpoint.
+///
+/// Queries the SDK models path against the normalized base with a 30s deadline
+/// and no redirects (following cursor pagination for Anthropic `/v1/models`).
+/// Validates models against standard constraints, dedups by ID, and rejects empty responses.
+/// Errors avoid reflecting server response bodies or credentials.
+pub(super) async fn discover(provider: &Provider) -> Result<Vec<Model>> {
+    let protocol = Protocol::parse(&provider.api)?;
+    let dialect = provider.rig_provider.as_deref().unwrap_or(match protocol {
+        Protocol::OpenAiCompletions | Protocol::OpenAiResponses => "openai",
+        Protocol::AnthropicMessages => "anthropic",
+    });
+
+    let resolved_key = credential(provider.api_key.as_deref())?;
+    let key_str = resolved_key.as_deref().unwrap_or("");
+    let sdk_cfg = provider_registry::config(dialect, protocol, key_str)?;
+    let base_url = normalized_base_url(provider)?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("Failed to build HTTP client")?;
+
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total_items = 0usize;
+
+    match sdk_cfg {
+        ProviderConfig::OpenAi(cfg) => {
+            let mut url =
+                reqwest::Url::parse(&format!("{base_url}{}", cfg.dialect.quirks.models_path))
+                    .context("Invalid discovery endpoint URL")?;
+            if let Some(version) = &cfg.api_version {
+                url.query_pairs_mut().append_pair("api-version", version);
+            }
+            let value = fetch_discovery_json(
+                &client,
+                url,
+                DiscoveryAuth::OpenAi {
+                    auth: cfg.auth,
+                    key: resolved_key.as_deref(),
+                },
+            )
+            .await?;
+            parse_discovered_models(&value, &mut total_items, &mut seen, &mut models)?;
+        }
+        ProviderConfig::Anthropic(cfg) => {
+            let mut after_id: Option<String> = None;
+            for _ in 0..MAX_DISCOVERY_PAGES {
+                let mut url = reqwest::Url::parse(&format!("{base_url}/v1/models"))
+                    .context("Invalid discovery endpoint URL")?;
+                if let Some(cursor) = &after_id {
+                    url.query_pairs_mut().append_pair("after_id", cursor);
+                }
+                let value = fetch_discovery_json(
+                    &client,
+                    url,
+                    DiscoveryAuth::Anthropic {
+                        version: &cfg.version,
+                        key: resolved_key.as_deref(),
+                    },
+                )
+                .await?;
+                let has_more = value.get("has_more").and_then(Value::as_bool) == Some(true);
+                let next_cursor = value
+                    .get("last_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                parse_discovered_models(&value, &mut total_items, &mut seen, &mut models)?;
+                if !has_more {
+                    break;
+                }
+                let Some(cursor) = next_cursor else {
+                    break;
+                };
+                if after_id.as_deref() == Some(cursor.as_str()) {
+                    break;
+                }
+                after_id = Some(cursor);
+            }
+        }
+        _ => bail!("Unsupported provider configuration family"),
     }
 
     ensure!(!models.is_empty(), "No models discovered");

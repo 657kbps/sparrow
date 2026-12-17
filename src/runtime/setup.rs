@@ -60,6 +60,7 @@ enum Action {
 }
 
 struct Form {
+    custom: bool,
     rig_provider: String,
     name: String,
     url: String,
@@ -83,6 +84,7 @@ impl Form {
             3
         };
         Self {
+            custom: preset.label == "custom",
             rig_provider: preset.rig_provider.clone(),
             name: preset.name.clone(),
             url: preset.base_url.clone(),
@@ -94,12 +96,47 @@ impl Form {
     }
     fn provider(&self) -> Result<Provider> {
         // Reuse URL/name/key validation, then bind the explicitly selected dialect.
-        let mut provider =
-            setup_config::provider(&self.name, &self.url, "openai-completions", &self.key)?;
-        provider.rig_provider = Some(self.rig_provider.clone());
-        provider.api.clone_from(&self.api);
+        let mut provider = setup_config::provider(&self.name, &self.url, &self.api, &self.key)?;
+        if !self.custom {
+            provider.rig_provider = Some(self.rig_provider.clone());
+        }
         provider_registry::validate(provider.rig_provider.as_deref(), &provider.api)?;
         Ok(provider)
+    }
+    fn cycle_api(&mut self, reverse: bool) {
+        let options = provider_registry::supported_protocols(
+            (!self.custom).then_some(self.rig_provider.as_str()),
+        );
+        if options.len() <= 1 {
+            return;
+        }
+        let current = provider_registry::Protocol::parse(&self.api).ok();
+        let idx = current
+            .and_then(|cur| options.iter().position(|p| *p == cur))
+            .unwrap_or(0);
+        let next = if reverse {
+            options[(idx + options.len() - 1) % options.len()]
+        } else {
+            options[(idx + 1) % options.len()]
+        };
+        if !self.custom
+            && let Some(old_proto) = current
+            && let Some(old_url) =
+                provider_registry::default_base_url(&self.rig_provider, old_proto)
+            && self.url == old_url
+            && let Some(new_url) = provider_registry::default_base_url(&self.rig_provider, next)
+        {
+            self.url = new_url;
+        }
+        self.api = next.as_str().into();
+        if self.custom {
+            self.rig_provider = match next {
+                provider_registry::Protocol::OpenAiCompletions
+                | provider_registry::Protocol::OpenAiResponses => "openai",
+                provider_registry::Protocol::AnthropicMessages => "anthropic",
+            }
+            .into();
+        }
     }
     fn text(&mut self) -> Option<&mut String> {
         match self.field {
@@ -117,15 +154,7 @@ impl Form {
             KeyCode::Tab | KeyCode::Down => self.field = (self.field + 1) % 4,
             KeyCode::BackTab | KeyCode::Up => self.field = (self.field + 3) % 4,
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.field == 2 => {
-                if provider_registry::validate(Some(&self.rig_provider), "openai-responses").is_ok()
-                {
-                    self.api = if self.api == "openai-completions" {
-                        "openai-responses"
-                    } else {
-                        "openai-completions"
-                    }
-                    .into();
-                }
+                self.cycle_api(key.code == KeyCode::Left);
             }
             KeyCode::Enter if self.field == 3 => return Action::Discover,
             KeyCode::Enter => self.field += 1,
@@ -620,5 +649,60 @@ mod tests {
         let mut key = KeyEvent::from(KeyCode::Esc);
         key.kind = KeyEventKind::Release;
         assert!(!cancelled(&Event::Key(key)));
+    }
+
+    #[test]
+    fn custom_and_dual_protocol_presets_toggle_anthropic_and_update_default_url() {
+        let presets = setup_presets::all();
+        let mut custom = Form::from_preset(&presets[0]);
+        custom.name = "my-claude".into();
+        custom.url = "https://proxy.example.com".into();
+        custom.field = 2;
+        custom.key(KeyCode::Right.into());
+        assert_eq!(custom.api, "openai-responses");
+        custom.key(KeyCode::Right.into());
+        assert_eq!(custom.api, "anthropic-messages");
+        assert_eq!(
+            custom.provider().unwrap().rig_provider.as_deref(),
+            Some("anthropic")
+        );
+        custom.key(KeyCode::Right.into());
+        assert_eq!(custom.api, "openai-completions");
+        assert_eq!(
+            custom.provider().unwrap().rig_provider.as_deref(),
+            Some("openai")
+        );
+
+        let zai = presets.iter().find(|preset| preset.name == "zai").unwrap();
+        let mut zai_form = Form::from_preset(zai);
+        zai_form.key.clear();
+        assert_eq!(zai_form.url, "https://api.z.ai/api/paas/v4");
+        zai_form.field = 2;
+        zai_form.key(KeyCode::Char(' ').into());
+        assert_eq!(zai_form.api, "anthropic-messages");
+        assert_eq!(zai_form.url, "https://api.z.ai/api/anthropic");
+        assert_eq!(
+            zai_form.provider().unwrap().rig_provider.as_deref(),
+            Some("zai")
+        );
+
+        // User-customized URL must not be overwritten when cycling protocol.
+        zai_form.url = "https://custom.proxy/v1".into();
+        zai_form.key(KeyCode::Char(' ').into());
+        assert_eq!(zai_form.api, "openai-completions");
+        assert_eq!(zai_form.url, "https://custom.proxy/v1");
+
+        let anthropic = presets
+            .iter()
+            .find(|preset| preset.name == "anthropic")
+            .unwrap();
+        let mut anthropic_form = Form::from_preset(anthropic);
+        anthropic_form.key.clear();
+        assert_eq!(anthropic_form.api, "anthropic-messages");
+        assert_eq!(anthropic_form.url, "https://api.anthropic.com");
+        assert!(anthropic_form.items()[3].text.contains("ANTHROPIC_API_KEY"));
+        anthropic_form.field = 2;
+        anthropic_form.key(KeyCode::Right.into());
+        assert_eq!(anthropic_form.api, "anthropic-messages");
     }
 }

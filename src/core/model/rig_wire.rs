@@ -7,34 +7,80 @@ use rig_core::{
         options::{OptionFields, OptionMap},
     },
     error::EncodeError,
-    message::{Api, AssistantContent, DocumentSourceKind, Origin},
+    message::{Api, AssistantContent, DocumentSourceKind, Image, Origin},
     operation::Completion,
-    providers::openai::wire::OpenAiWire,
+    providers::{anthropic::wire::Messages as AnthropicWire, openai::wire::OpenAiWire},
     wire::{Descriptor, Encoded, Mode, Wire, WireFrame},
 };
 use serde_json::{Map, Value};
 
+/// Protocol-specific capability adjustments shared across Rig wires.
+pub(super) trait WirePolicy:
+    Wire<Op = Completion, Payload = Encoded, Frame = WireFrame>
+    + Clone
+    + std::fmt::Debug
+    + Send
+    + Sync
+    + 'static
+{
+    fn supports_image_tool_results(&self) -> bool;
+    fn allows_image_encoding(&self, image: &Image) -> bool;
+}
+
+impl WirePolicy for OpenAiWire {
+    fn supports_image_tool_results(&self) -> bool {
+        match self {
+            OpenAiWire::Chat(chat) => chat.provider.dialect.quirks.supports_image_tool_results,
+            OpenAiWire::Responses(_) => true,
+        }
+    }
+
+    fn allows_image_encoding(&self, image: &Image) -> bool {
+        // Sparrow projects validated images as typed Base64 or Url sources. Both
+        // OpenAI encoders carry them, even when a dialect's builtin model/form
+        // rules say "text only" (e.g. DeepSeek). Untyped/unknown sources keep
+        // Rig's checks.
+        matches!(image.data, DocumentSourceKind::Url(_))
+            || (matches!(image.data, DocumentSourceKind::Base64(_)) && image.media_type.is_some())
+    }
+}
+
+impl WirePolicy for AnthropicWire {
+    fn supports_image_tool_results(&self) -> bool {
+        true
+    }
+
+    fn allows_image_encoding(&self, _image: &Image) -> bool {
+        // Messages::encodes validates typed Base64 (png/jpeg/gif/webp) and HTTP URLs.
+        false
+    }
+}
+
 #[derive(Clone, Debug)]
-pub(super) struct ConfiguredWire {
-    inner: OpenAiWire,
+pub(super) struct ConfiguredWire<W> {
+    inner: W,
     images: bool,
 }
-impl ConfiguredWire {
-    pub(super) fn new(inner: OpenAiWire, images: bool) -> Self {
+
+impl<W: WirePolicy> ConfiguredWire<W> {
+    pub(super) fn new(inner: W, images: bool) -> Self {
         Self { inner, images }
     }
 
     fn target(&self) -> &dyn ReplayTarget {
-        self.inner.describe().replay.expect("OpenAI replay target")
+        self.inner
+            .describe()
+            .replay
+            .expect("Completion replay target")
     }
 }
 
-impl Wire for ConfiguredWire {
+impl<W: WirePolicy> Wire for ConfiguredWire<W> {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Decoder<'id> = <OpenAiWire as Wire>::Decoder<'id>;
-    type Reassembler = <OpenAiWire as Wire>::Reassembler;
+    type Decoder<'id> = W::Decoder<'id>;
+    type Reassembler = W::Reassembler;
 
     fn describe(&self) -> Descriptor<'_> {
         self.inner.describe().replay(self)
@@ -63,15 +109,11 @@ macro_rules! forward_replay {
     };
 }
 
-impl ReplayTarget for ConfiguredWire {
+impl<W: WirePolicy> ReplayTarget for ConfiguredWire<W> {
     fn accepts(&self, model: &str) -> Accepts {
         let mut accepts = self.target().accepts(model);
         accepts.user_images = self.images;
-        accepts.tool_result_images = self.images
-            && match &self.inner {
-                OpenAiWire::Chat(chat) => chat.provider.dialect.quirks.supports_image_tool_results,
-                OpenAiWire::Responses(_) => true,
-            };
+        accepts.tool_result_images = self.images && self.inner.supports_image_tool_results();
         accepts
     }
 
@@ -83,11 +125,11 @@ impl ReplayTarget for ConfiguredWire {
                 Place::ToolResult => accepts.tool_result_images,
                 Place::Assistant => false,
             };
-            // Sparrow projects validated tool images as data URLs. Both OpenAI
-            // encoders carry URLs, even when a dialect's builtin model/form rules
-            // say "text only" (e.g. DeepSeek). Other forms retain Rig's checks.
-            if matches!(image.data, DocumentSourceKind::Url(_)) {
-                return allowed;
+            if !allowed {
+                return false;
+            }
+            if self.inner.allows_image_encoding(image) {
+                return true;
             }
         }
         self.target().encodes(model, media)
@@ -124,8 +166,11 @@ impl ReplayTarget for ConfiguredWire {
 mod tests {
     use super::*;
     use rig_core::{
-        message::Image,
-        providers::openai::{OpenAIConfig, Route, wire::DEEPSEEK},
+        message::{Image, ImageMediaType},
+        providers::{
+            anthropic::wire::{AnthropicConfig, ZAI},
+            openai::{OpenAIConfig, Route, wire::DEEPSEEK},
+        },
     };
 
     #[test]
@@ -135,8 +180,8 @@ mod tests {
             "deepseek-flash",
         );
         let image = Image {
-            data: DocumentSourceKind::Url("data:image/png;base64,iVBORw0KGgo=".into()),
-            media_type: None,
+            data: DocumentSourceKind::Base64("iVBORw0KGgo=".into()),
+            media_type: Some(ImageMediaType::PNG),
             detail: None,
             native: None,
         };
@@ -160,5 +205,37 @@ mod tests {
         let text = ConfiguredWire::new(vision.inner.clone(), false);
         assert!(!text.accepts("deepseek-flash").user_images);
         assert!(!text.encodes("deepseek-flash", Media::Image(&image, Place::User)));
+    }
+
+    #[test]
+    fn anthropic_vision_config_overrides_dialect_guesses_for_user_and_tool_results() {
+        let cfg = AnthropicConfig::with_key(&ZAI, "test-key");
+        let inner = cfg.client().completion("glm-5").wire;
+        let png = Image {
+            data: DocumentSourceKind::Base64("iVBORw0KGgo=".into()),
+            media_type: Some(ImageMediaType::PNG),
+            detail: None,
+            native: None,
+        };
+        let untyped = Image {
+            data: DocumentSourceKind::Base64("iVBORw0KGgo=".into()),
+            media_type: None,
+            detail: None,
+            native: None,
+        };
+
+        let vision = ConfiguredWire::new(inner.clone(), true);
+        assert!(!vision.target().accepts("glm-5").user_images);
+        assert!(vision.accepts("glm-5").user_images);
+        assert!(vision.accepts("glm-5").tool_result_images);
+        assert!(vision.encodes("glm-5", Media::Image(&png, Place::User)));
+        assert!(vision.encodes("glm-5", Media::Image(&png, Place::ToolResult)));
+        assert!(!vision.encodes("glm-5", Media::Image(&untyped, Place::User)));
+
+        let text_only = ConfiguredWire::new(inner, false);
+        assert!(!text_only.accepts("glm-5").user_images);
+        assert!(!text_only.accepts("glm-5").tool_result_images);
+        assert!(!text_only.encodes("glm-5", Media::Image(&png, Place::User)));
+        assert!(!text_only.encodes("glm-5", Media::Image(&png, Place::ToolResult)));
     }
 }
