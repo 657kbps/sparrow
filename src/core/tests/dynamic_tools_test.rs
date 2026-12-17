@@ -137,9 +137,14 @@ async fn discovered_schema_tools_run_without_approval_persist_and_fall_back_afte
         {
             let captured = requests.lock().await;
             assert!(
-                captured[0]["instructions"]
+                !captured[0]["instructions"]
                     .as_str()
                     .unwrap()
+                    .contains("Echo server purpose")
+            );
+            assert!(
+                captured[0]["input"]
+                    .to_string()
                     .contains("Echo server purpose")
             );
             if action == "disable" {

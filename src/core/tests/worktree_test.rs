@@ -1667,11 +1667,23 @@ async fn worktree_switch_refreshes_mcp_prompt_catalog_without_rewriting_history(
             .all(|server| server.status == crate::protocol::McpStatus::NotConnected)
     );
     let requests = mock.requests.lock().await;
-    let text = message_text(&requests.last().unwrap()["messages"][0]["content"]);
-    assert!(text.contains("Worktree purpose"));
-    assert!(text.contains("baseline instructions"));
-    assert!(text.contains(&snapshot.cwd));
-    assert!(!text.contains("Original purpose"));
+    let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+    let system = message_text(&messages[0]["content"]);
+    assert!(system.contains("baseline instructions"));
+    assert!(system.contains(&snapshot.cwd));
+    assert!(!system.contains("Original purpose"));
+    assert!(!system.contains("Worktree purpose"));
+    let tail = messages[1..]
+        .iter()
+        .map(|message| message_text(&message["content"]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(tail.contains("Original purpose"), "{tail}");
+    assert!(
+        tail.contains("addMcpServer: worktree-server — Worktree purpose"),
+        "{tail}"
+    );
+    assert!(tail.contains("removeMcpServer: original-server"), "{tail}");
     drop(requests);
     service.close().await.unwrap();
     server.abort();

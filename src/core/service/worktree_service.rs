@@ -3,8 +3,8 @@ use crate::core::session::WorkspaceChange;
 
 impl Service {
     /// Prepares the session for its working directory. The returned skills are
-    /// the discovery the refreshed instructions advertise, so callers install
-    /// the same catalog the prompt describes.
+    /// synced to the session's skill catalog so `/skill:` commands and prompt
+    /// projection advertise the same skills.
     pub(super) async fn prepare_environment(
         &self,
         session: &mut Session,
@@ -25,7 +25,7 @@ impl Service {
                 session.git_branch.clone()
             };
             session.sync_workspace(session.cwd.clone(), branch);
-            let loaded_instructions = instructions(&self.shared.home, cwd, &skills).await?;
+            let loaded_instructions = instructions(&self.shared.home, cwd).await?;
             session.sync_instructions(loaded_instructions);
             Ok::<_, anyhow::Error>(())
         }
@@ -51,6 +51,7 @@ impl Service {
         )
         .await?;
         session.sync_mcp_catalog(manager.prompt_catalog());
+        session.sync_skills(skills.prompt_catalog());
         Ok((manager, error, skills))
     }
 
@@ -232,7 +233,7 @@ impl Service {
         ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
         let skills = skills::load(&self.shared.home, &path).await;
         log_skill_warnings(&skills);
-        let instructions = instructions(&self.shared.home, &path, &skills).await?;
+        let instructions = instructions(&self.shared.home, &path).await?;
         let prompts = prompts::load(&self.shared.home, &path).await?;
         ensure!(!cancel.is_cancelled(), "Worktree creation cancelled");
         let manager = Manager::load_with_servers(
@@ -266,6 +267,7 @@ impl Service {
             next.worktree_identity = Some(identity);
             next.sync_instructions(instructions);
             next.sync_mcp_catalog(manager.prompt_catalog());
+            next.sync_skills(skills.prompt_catalog());
             next.sync_tools(available_tools(&active.config, &manager)?);
             next.restored_input = None;
             next.restored_images.clear();

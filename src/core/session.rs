@@ -171,6 +171,8 @@ pub struct SessionRecord<M, C> {
     pub initial_workspace: Option<super::context::Workspace>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initial_mcp_catalog: Vec<super::mcp::PromptServer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_skills: Vec<super::skills::PromptSkill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_tools: Option<Vec<super::registry::Declaration>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -221,6 +223,7 @@ impl Session {
             initial_instructions: None,
             initial_workspace: None,
             initial_mcp_catalog: vec![],
+            initial_skills: vec![],
             initial_tools: None,
             context_changes: vec![],
             summary: String::new(),

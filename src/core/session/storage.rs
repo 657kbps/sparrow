@@ -685,6 +685,7 @@ impl<M, C> SessionRecord<M, C> {
             initial_instructions: self.initial_instructions,
             initial_workspace: self.initial_workspace,
             initial_mcp_catalog: self.initial_mcp_catalog,
+            initial_skills: self.initial_skills,
             initial_tools: self.initial_tools,
             context_changes: self.context_changes,
             summary: self.summary,

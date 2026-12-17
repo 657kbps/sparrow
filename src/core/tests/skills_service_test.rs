@@ -110,3 +110,95 @@ async fn skill_catalog_commands_and_expansion_reach_the_model() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn reloading_skills_mid_session_appends_user_deltas_and_preserves_prefix() {
+    let (home, service, mock, server) = fixture("plain", json!({"*":"allow"})).await;
+    write(
+        home.path(),
+        ".config/sparrow/skills/alpha/SKILL.md",
+        "---\nname: alpha\ndescription: Initial alpha.\n---\nAlpha body.\n",
+    )
+    .await;
+    service.call("agent.reload", json!({})).await.unwrap();
+    prompt_and_wait(&service, "first turn").await;
+
+    let first_messages = mock.requests.lock().await[0]["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        !message_text(&first_messages[0]["content"]).contains("<available_skills>"),
+        "system prompt must not include skills"
+    );
+    assert!(
+        message_text(&first_messages[1]["content"]).starts_with("## Available skills\n\n")
+            && message_text(&first_messages[1]["content"]).contains("Initial alpha.")
+    );
+
+    // Update alpha and add beta mid-session, then reload.
+    write(
+        home.path(),
+        ".config/sparrow/skills/alpha/SKILL.md",
+        "---\nname: alpha\ndescription: Updated alpha.\n---\nAlpha body.\n",
+    )
+    .await;
+    write(
+        home.path(),
+        ".config/sparrow/skills/beta/SKILL.md",
+        "---\nname: beta\ndescription: Added beta.\n---\nBeta body.\n",
+    )
+    .await;
+    service.call("agent.reload", json!({})).await.unwrap();
+    prompt_and_wait(&service, "second turn").await;
+
+    let second_messages = mock.requests.lock().await[1]["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        second_messages[..first_messages.len()],
+        first_messages[..],
+        "skill reload must keep the system prompt and prior prefix byte-identical"
+    );
+    let second_tail = second_messages[first_messages.len()..]
+        .iter()
+        .map(|message| message_text(&message["content"]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        second_tail.contains("[Available skills changed]"),
+        "{second_tail}"
+    );
+    assert!(
+        second_tail.contains("updateSkill: alpha — Updated alpha."),
+        "{second_tail}"
+    );
+    assert!(
+        second_tail.contains("addSkill: beta — Added beta."),
+        "{second_tail}"
+    );
+
+    // Remove alpha mid-session, reload, and verify rewind keeps live skills.
+    tokio::fs::remove_dir_all(home.path().join(".config/sparrow/skills/alpha"))
+        .await
+        .unwrap();
+    service.call("agent.reload", json!({})).await.unwrap();
+    prompt_and_wait(&service, "third turn").await;
+
+    let third_messages = mock.requests.lock().await[2]["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(third_messages[0], first_messages[0]);
+    let third_tail = third_messages[second_messages.len()..]
+        .iter()
+        .map(|message| message_text(&message["content"]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(third_tail.contains("removeSkill: alpha"), "{third_tail}");
+
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}

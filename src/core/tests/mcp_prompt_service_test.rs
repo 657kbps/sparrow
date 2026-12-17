@@ -53,10 +53,10 @@ async fn mcp_catalog_changes_append_notices_and_never_rewrite_the_session_prompt
     initialize(&service).await;
     let (prompt, tail) = send(&service, &mock, "use available tools").await;
     assert!(prompt.contains("You are a coding assistant"));
-    for value in ["alpha", "Web search", "Keep project instructions"] {
-        assert!(prompt.contains(value), "missing {value}: {prompt}");
-    }
+    assert!(prompt.contains("Keep project instructions"), "{prompt}");
     for value in [
+        "alpha",
+        "Web search",
         "hidden",
         "private-env",
         "private-endpoint",
@@ -64,8 +64,20 @@ async fn mcp_catalog_changes_append_notices_and_never_rewrite_the_session_prompt
     ] {
         assert!(!prompt.contains(value), "unexpected {value}: {prompt}");
     }
+    assert!(tail.contains("## Available MCP servers"), "{tail}");
+    for value in ["alpha", "Web search"] {
+        assert!(tail.contains(value), "missing {value}: {tail}");
+    }
+    for value in [
+        "hidden",
+        "private-env",
+        "private-endpoint",
+        "must-not-start",
+    ] {
+        assert!(!tail.contains(value), "unexpected {value}: {tail}");
+    }
     // A session that never changed its catalog carries no delta notice.
-    assert!(!tail.contains("[runtime tools notice"), "{tail}");
+    assert!(!tail.contains("[Available MCP tools changed]"), "{tail}");
     assert_no_connections(&service).await;
 
     // Disabling a server mid-session appends a delta instead of rewriting the prompt.
@@ -185,16 +197,17 @@ async fn mcp_catalog_changes_append_notices_and_never_rewrite_the_session_prompt
     let (fresh_prompt, tail) = send(&resumed, &mock, "start over").await;
     for value in ["gamma", "delta", "Pre-first-turn server"] {
         assert!(
-            fresh_prompt.contains(value),
-            "missing {value}: {fresh_prompt}"
+            !fresh_prompt.contains(value),
+            "unexpected {value} in system prompt: {fresh_prompt}"
         );
+        assert!(tail.contains(value), "missing {value} in tail: {tail}");
     }
     for value in ["alpha", "beta"] {
         assert!(!fresh_prompt.contains(value), "{value}: {fresh_prompt}");
         assert!(!tail.contains(value), "{value}: {tail}");
     }
     // A fresh session starts from the live configuration, so it appends no delta.
-    assert!(!tail.contains("[runtime tools notice"), "{tail}");
+    assert!(!tail.contains("[Available MCP tools changed]"), "{tail}");
     let fresh = store.load(None).await.unwrap().unwrap();
     assert_ne!(fresh.id, recovered.id);
     assert_eq!(

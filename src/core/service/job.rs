@@ -52,6 +52,7 @@ struct TurnRollback {
     messages_before: usize,
     runtime_context_before: Vec<crate::core::RuntimeContextNotice>,
     initial_mcp_catalog_before: Vec<mcp::PromptServer>,
+    initial_skills_before: Vec<skills::PromptSkill>,
     initial_tools_before: Option<Vec<registry::Declaration>>,
     context_changes_before: usize,
     had_worktree_notice: bool,
@@ -65,6 +66,7 @@ impl TurnRollback {
             messages_before: active.session.messages.len(),
             runtime_context_before: active.session.runtime_context.clone(),
             initial_mcp_catalog_before: active.session.initial_mcp_catalog.clone(),
+            initial_skills_before: active.session.initial_skills.clone(),
             initial_tools_before: active.session.initial_tools.clone(),
             context_changes_before: active.session.context_changes.len(),
             had_worktree_notice: false,
@@ -75,6 +77,7 @@ impl TurnRollback {
         session.messages.truncate(self.messages_before);
         session.runtime_context = self.runtime_context_before;
         session.initial_mcp_catalog = self.initial_mcp_catalog_before;
+        session.initial_skills = self.initial_skills_before;
         session.initial_tools = self.initial_tools_before;
         session
             .context_changes
@@ -585,6 +588,8 @@ impl Service {
             .context("Message not found")?;
         let previous = active.session.clone();
         active.session.rewind_to(cut);
+        // Keep reloaded skills live across rewind without rewriting history.
+        active.session.sync_skills(active.skills.prompt_catalog());
         active.retry_notices.clear();
         active.compactions.clear();
         active.permissions.pending = None;

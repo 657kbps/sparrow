@@ -80,7 +80,10 @@ fn transcript_entry(input: Input) -> Option<String> {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let label = if text.starts_with(super::super::RUNTIME_CONTEXT_PREFIX) {
+            let label = if text.starts_with(super::super::RUNTIME_CONTEXT_PREFIX)
+                || text.starts_with("[Available MCP tools changed]")
+                || text.starts_with("[Available skills changed]")
+            {
                 "[Runtime notice]"
             } else {
                 "[User]"

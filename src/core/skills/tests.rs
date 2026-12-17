@@ -326,7 +326,7 @@ fn catalog_advertises_model_invocable_skills_with_locations() {
         ],
         warnings: vec![],
     };
-    let catalog = discovery.catalog();
+    let catalog = render_catalog(&discovery.prompt_catalog());
     assert!(catalog.starts_with("## Available skills\n\n"), "{catalog}");
     assert!(catalog.contains("<available_skills>"), "{catalog}");
     assert!(
@@ -339,12 +339,12 @@ fn catalog_advertises_model_invocable_skills_with_locations() {
     assert!(catalog.ends_with("</available_skills>"), "{catalog}");
 
     // No skills, or only skills the model may not invoke: omit the section.
-    assert_eq!(Discovery::default().catalog(), "");
+    assert_eq!(render_catalog(&Discovery::default().prompt_catalog()), "");
     let hidden = Discovery {
         entries: vec![discovery.entries[1].clone()],
         warnings: vec![],
     };
-    assert_eq!(hidden.catalog(), "");
+    assert_eq!(render_catalog(&hidden.prompt_catalog()), "");
 }
 
 #[test]
@@ -417,7 +417,7 @@ async fn frontmatter_accepts_quotes_crlf_and_ignores_unknown_fields() {
     assert_eq!(skill.description, "Use when: it matters.");
     assert!(skill.disable_model_invocation);
     assert_eq!(skill.body, "Body.");
-    assert!(discovery.catalog().is_empty());
+    assert!(discovery.prompt_catalog().is_empty());
     assert!(
         discovery
             .expand("/skill:quoted now")
@@ -532,5 +532,5 @@ async fn unparsable_booleans_warn_and_disable_nothing() {
         "{:?}",
         discovery.warnings
     );
-    assert!(!discovery.catalog().is_empty());
+    assert!(!discovery.prompt_catalog().is_empty());
 }

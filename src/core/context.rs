@@ -1,5 +1,7 @@
 //! Instruction, workspace and tool changes are anchored between messages, not mixed into UI history.
-use super::{mcp::PromptServer, registry::Declaration, session::Session, tools};
+use super::{
+    mcp::PromptServer, registry::Declaration, session::Session, skills::PromptSkill, tools,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -24,6 +26,8 @@ pub struct Change {
     pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_catalog: Option<Vec<PromptServer>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<PromptSkill>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -142,8 +146,8 @@ impl Session {
             .unwrap_or(&self.initial_mcp_catalog)
     }
     /// Record a server directory transition. The prompt is rebuilt only at
-    /// instruction or workspace boundaries; catalog changes are appended to
-    /// the conversation as a catalog notice without rewriting the prompt.
+    /// instruction or workspace boundaries; catalog changes are emitted as
+    /// separate user messages without rewriting the system prompt.
     pub fn sync_mcp_catalog(&mut self, catalog: Vec<PromptServer>) -> bool {
         if self.mcp_catalog_at(self.messages.len()) == catalog {
             return false;
@@ -154,6 +158,32 @@ impl Session {
             self.context_changes.push(Change {
                 at: self.messages.len(),
                 mcp_catalog: Some(catalog),
+                ..Change::default()
+            });
+        }
+        true
+    }
+    /// The recorded model-invocable skills at `at`, for history and skill updates.
+    /// A skills change never re-emits the system prompt.
+    pub fn skills_at(&self, at: usize) -> &[PromptSkill] {
+        self.context_changes
+            .iter()
+            .rev()
+            .find(|change| change.at <= at && change.skills.is_some())
+            .and_then(|change| change.skills.as_deref())
+            .unwrap_or(&self.initial_skills)
+    }
+    /// Record a skill directory transition without rewriting the system prompt.
+    pub fn sync_skills(&mut self, skills: Vec<PromptSkill>) -> bool {
+        if self.skills_at(self.messages.len()) == skills {
+            return false;
+        }
+        if self.messages.is_empty() {
+            self.initial_skills = skills;
+        } else {
+            self.context_changes.push(Change {
+                at: self.messages.len(),
+                skills: Some(skills),
                 ..Change::default()
             });
         }

@@ -275,6 +275,7 @@ fn legacy_sessions_use_current_instructions_without_inventing_history() {
     for key in [
         "initial_instructions",
         "initial_mcp_catalog",
+        "initial_skills",
         "initial_tools",
         "context_changes",
     ] {
@@ -297,6 +298,16 @@ fn legacy_sessions_use_current_instructions_without_inventing_history() {
     assert!(session.mcp_catalog_at(0).is_empty());
     assert_eq!(session.mcp_catalog_at(1), catalog);
     assert!(!session.sync_mcp_catalog(catalog));
+    assert!(session.skills_at(0).is_empty());
+    let skills = vec![super::super::skills::PromptSkill {
+        name: "pdf".into(),
+        description: "Handle PDFs".into(),
+        location: "/skills/pdf/SKILL.md".into(),
+    }];
+    assert!(session.sync_skills(skills.clone()));
+    assert!(session.skills_at(0).is_empty());
+    assert_eq!(session.skills_at(1), skills);
+    assert!(!session.sync_skills(skills));
 }
 #[tokio::test]
 async fn recovery_preserves_context_change_positions_and_grammar_metadata() {
@@ -328,6 +339,12 @@ async fn recovery_preserves_context_change_positions_and_grammar_metadata() {
         description: Some("Useful metadata".into()),
     }];
     session.sync_mcp_catalog(catalog.clone());
+    let skills = vec![super::super::skills::PromptSkill {
+        name: "pdf".into(),
+        description: "Handle PDFs".into(),
+        location: "/skills/pdf/SKILL.md".into(),
+    }];
+    session.sync_skills(skills.clone());
     session.messages.push(Message::user("second".into()));
     session.first_kept = 2;
     repair_calls(&mut session, 1);
@@ -345,6 +362,8 @@ async fn recovery_preserves_context_change_positions_and_grammar_metadata() {
     assert_eq!(restored.instructions_at(3), "new");
     assert!(restored.mcp_catalog_at(2).is_empty());
     assert_eq!(restored.mcp_catalog_at(3), catalog);
+    assert!(restored.skills_at(2).is_empty());
+    assert_eq!(restored.skills_at(3), skills);
     assert_eq!(
         restored.context_changes.len(),
         session.context_changes.len()

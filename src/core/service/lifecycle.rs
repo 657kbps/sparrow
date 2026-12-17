@@ -181,7 +181,7 @@ impl Service {
         worktree::available(&cwd, None).await?;
         let skills = skills::load(&self.shared.home, &cwd).await;
         log_skill_warnings(&skills);
-        let instructions = instructions(&self.shared.home, &cwd, &skills).await?;
+        let instructions = instructions(&self.shared.home, &cwd).await?;
         let prompts = prompts::load(&self.shared.home, &cwd).await?;
         let manager = Manager::load_with_servers(
             &self.shared.home,
@@ -211,11 +211,13 @@ impl Service {
             active.session.instructions.clone(),
             active.session.initial_instructions.clone(),
             active.session.initial_mcp_catalog.clone(),
+            active.session.initial_skills.clone(),
             active.session.initial_tools.clone(),
             active.session.context_changes.clone(),
         );
         active.session.sync_instructions(instructions);
         active.session.sync_mcp_catalog(manager.prompt_catalog());
+        active.session.sync_skills(skills.prompt_catalog());
         active.session.sync_tools(declarations);
         active.session.select(&selection);
         if let Err(error) = active.store.save(&active.session).await {
@@ -228,6 +230,7 @@ impl Service {
                 active.session.instructions,
                 active.session.initial_instructions,
                 active.session.initial_mcp_catalog,
+                active.session.initial_skills,
                 active.session.initial_tools,
                 active.session.context_changes,
             ) = previous_context;
@@ -367,18 +370,9 @@ async fn instruction_sections(home: &Path, cwd: &Path) -> Result<Vec<String>> {
     Ok(sections)
 }
 
-/// Instructions for one working directory. The catalog comes from the discovery
-/// that also produced the `/skill:` commands, so the prompt and the commands
-/// can never advertise different skills.
-pub(super) async fn instructions(home: &Path, cwd: &Path, skills: &Discovery) -> Result<String> {
-    let mut sections = instruction_sections(home, cwd).await?;
-    // Skills ride along with the instructions so every historical prompt
-    // projection carries the catalog that was live at its boundary.
-    let catalog = skills.catalog();
-    if !catalog.is_empty() {
-        sections.push(catalog);
-    }
-    Ok(sections.join("\n\n"))
+/// Instructions for one working directory.
+pub(super) async fn instructions(home: &Path, cwd: &Path) -> Result<String> {
+    Ok(instruction_sections(home, cwd).await?.join("\n\n"))
 }
 
 /// Discovery problems never block loading, but the user should see them.

@@ -1,7 +1,7 @@
 //! Agent Skills (https://agentskills.io/specification) discovered on disk.
-//! Only names, descriptions and locations reach the
-//! system prompt, and the full instructions load on demand through
-//! `/skill:<name>` or by reading the listed `SKILL.md` with the shell tool.
+//! Only names, descriptions and locations reach the prompt directory, and the
+//! full instructions load on demand through `/skill:<name>` or by reading the
+//! listed `SKILL.md` with the file/shell tools.
 //!
 //! Locations mirror the prompt template and instruction directories plus the
 //! cross-client `.agents/skills` convention:
@@ -17,6 +17,7 @@
 //! malformed `SKILL.md` files are skipped with a warning. Name collisions keep
 //! the first discovered skill and warn.
 use super::prompts::split_frontmatter;
+use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 use std::{
     collections::HashSet,
@@ -87,6 +88,36 @@ impl Skill {
     }
 }
 
+/// Prompt-safe skill metadata for the model directory and reload deltas.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptSkill {
+    pub name: String,
+    pub description: String,
+    pub location: String,
+}
+
+/// Render a prompt directory for the given model-invocable skills, or an empty
+/// string when none are present.
+pub fn render_catalog(skills: &[PromptSkill]) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let mut catalog = String::from(
+        "## Available skills\n\nThe following skills provide specialized instructions for specific tasks. When a task matches a skill's description, read the SKILL.md at the listed location before proceeding. When a skill references relative paths, resolve them against the skill's directory (the parent of SKILL.md) and use absolute paths in tool calls.\n\n<available_skills>",
+    );
+    for skill in skills {
+        catalog.push_str(&format!(
+            "\n  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>",
+            escape(&skill.name),
+            escape(&skill.description),
+            escape(&skill.location),
+        ));
+    }
+    catalog.push_str("\n</available_skills>");
+    catalog
+}
+
 /// Discovered skills plus lenient-validation warnings. Discovery never fails
 /// on a bad skill file; it warns and keeps going.
 #[derive(Clone, Debug, Default)]
@@ -96,30 +127,17 @@ pub struct Discovery {
 }
 
 impl Discovery {
-    /// The system-prompt section advertising model-invocable skills, empty when
-    /// none may be loaded automatically (Agent Skills progressive disclosure).
-    pub fn catalog(&self) -> String {
-        let mut entries = self
-            .entries
+    /// Model-invocable skill metadata for session history and prompt projection.
+    pub fn prompt_catalog(&self) -> Vec<PromptSkill> {
+        self.entries
             .iter()
             .filter(|skill| !skill.disable_model_invocation)
-            .peekable();
-        if entries.peek().is_none() {
-            return String::new();
-        }
-        let mut catalog = String::from(
-            "## Available skills\n\nThe following skills provide specialized instructions for specific tasks. When a task matches a skill's description, use bash to read the SKILL.md at the listed location before proceeding. When a skill references relative paths, resolve them against the skill's directory (the parent of SKILL.md) and use absolute paths in tool calls.\n\n<available_skills>",
-        );
-        for skill in entries {
-            catalog.push_str(&format!(
-                "\n  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>",
-                escape(&skill.name),
-                escape(&skill.description),
-                escape(&skill.location.display().to_string()),
-            ));
-        }
-        catalog.push_str("\n</available_skills>");
-        catalog
+            .map(|skill| PromptSkill {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                location: skill.location.display().to_string(),
+            })
+            .collect()
     }
 
     /// `/skill:<name> [request]` loads a skill's instructions and appends the

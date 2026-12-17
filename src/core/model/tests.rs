@@ -754,7 +754,8 @@ async fn system_prompt_and_projection_include_workspace_and_tool_guidance() {
         "Use read, write, edit, and {} to inspect files",
         crate::core::tools::SHELL_TOOL
     )));
-    assert!(prompt.contains("[runtime tools notice]"));
+    assert!(prompt.contains("[Available MCP tools changed]"));
+    assert!(prompt.contains("[Available skills changed]"));
     assert!(prompt.contains(environment::prompt()));
     assert!(prompt.contains("Custom base instructions"));
     let req = projection(&session, &selection, provider, 8192);
@@ -856,26 +857,37 @@ fn instructions_texts(request: &CompletionRequest) -> Vec<String> {
         .collect()
 }
 
-/// The appended tool-catalog notices, in request order.
-fn catalog_notices(request: &CompletionRequest) -> Vec<String> {
+fn user_texts(request: &CompletionRequest) -> Vec<String> {
     request
         .inputs
         .iter()
-        .flat_map(|input| match input {
-            Input::User(parts) => parts
-                .iter()
-                .filter_map(|part| match part {
-                    Content::Text(text)
-                        if text.starts_with(crate::core::RUNTIME_CONTEXT_PREFIX)
-                            && text.contains("tool catalog changed") =>
-                    {
-                        Some(text.clone())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
+        .filter_map(|input| match input {
+            Input::User(parts) => Some(
+                parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        Content::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+            ),
+            _ => None,
         })
+        .collect()
+}
+
+/// The appended tool-catalog notices, in request order.
+fn catalog_notices(request: &CompletionRequest) -> Vec<String> {
+    user_texts(request)
+        .into_iter()
+        .filter(|text| text.starts_with("[Available MCP tools changed]"))
+        .collect()
+}
+
+fn skills_notices(request: &CompletionRequest) -> Vec<String> {
+    user_texts(request)
+        .into_iter()
+        .filter(|text| text.starts_with("[Available skills changed]"))
         .collect()
 }
 
@@ -1041,6 +1053,131 @@ async fn tool_catalog_changes_append_notices_and_keep_the_prompt_frozen() {
         serde_json::to_value(&disabled.inputs[..before.inputs.len()]).unwrap(),
         before_inputs
     );
+}
+
+#[tokio::test]
+async fn initial_mcp_and_skills_directories_are_plain_user_messages_not_system_prompt() {
+    let home = configured_home();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, "rules".into());
+    session.sync_mcp_catalog(vec![crate::core::mcp::PromptServer {
+        name: "alpha".into(),
+        description: Some("Web search".into()),
+    }]);
+    session.sync_skills(vec![crate::core::skills::PromptSkill {
+        name: "pdf-tools".into(),
+        description: "Extract PDF text".into(),
+        location: "/skills/pdf-tools/SKILL.md".into(),
+    }]);
+    session.sync_runtime_context(RuntimeContextUpdate::state(
+        RuntimeContextSource::PermissionMode,
+        "workspace_write",
+        PermissionMode::WorkspaceWrite.notice(),
+    ));
+    session.messages.push(Message::user("hello".into()));
+
+    let prompt = system_prompt(&session, 0);
+    assert!(!prompt.contains("## Available MCP servers"));
+    assert!(!prompt.contains("## Available skills"));
+    assert!(!prompt.contains("Web search"));
+    assert!(!prompt.contains("Extract PDF text"));
+
+    let request = projection(&session, &selection, provider, 8192);
+    let users = user_texts(&request);
+    assert_eq!(users.len(), 4);
+    assert!(users[0].starts_with("## Available MCP servers\n\n"));
+    assert!(users[0].contains("Web search"));
+    assert!(users[1].starts_with("## Available skills\n\n"));
+    assert!(users[1].contains("Extract PDF text"));
+    assert!(users[2].contains("Active permission mode: `workspace_write`"));
+    assert_eq!(users[3], "hello");
+
+    let summary_req = compaction_request(&session, &selection, provider, 8192);
+    let summary_text = user_texts(&summary_req).join("\n");
+    assert!(!summary_text.contains("## Available MCP servers"));
+    assert!(!summary_text.contains("## Available skills"));
+}
+
+#[tokio::test]
+async fn skill_catalog_changes_append_user_deltas_and_keep_the_prompt_frozen() {
+    let home = configured_home();
+    let (config, models) = crate::core::config::load(home.path()).await.unwrap();
+    let selection = models.default_selection(&config).unwrap();
+    let provider = &models.providers[&selection.provider];
+    let mut session = Session::new(home.path(), &selection, "rules".into());
+    session.sync_skills(vec![crate::core::skills::PromptSkill {
+        name: "alpha".into(),
+        description: "Initial alpha".into(),
+        location: "/skills/alpha/SKILL.md".into(),
+    }]);
+    session
+        .messages
+        .push(Message::user("ordinary history".into()));
+    let before = projection(&session, &selection, provider, 8192);
+    let before_inputs = serde_json::to_value(&before.inputs).unwrap();
+    let before_prompt = instructions_texts(&before);
+
+    assert!(session.sync_skills(vec![
+        crate::core::skills::PromptSkill {
+            name: "alpha".into(),
+            description: "Updated alpha".into(),
+            location: "/skills/alpha/SKILL.md".into(),
+        },
+        crate::core::skills::PromptSkill {
+            name: "beta".into(),
+            description: "New beta".into(),
+            location: "/skills/beta/SKILL.md".into(),
+        },
+    ]));
+    let updated = projection(&session, &selection, provider, 8192);
+    assert_eq!(instructions_texts(&updated), before_prompt);
+    assert_eq!(
+        serde_json::to_value(&updated.inputs[..before.inputs.len()]).unwrap(),
+        before_inputs
+    );
+    let notices = skills_notices(&updated);
+    assert_eq!(notices.len(), 1);
+    assert!(!notices[0].contains("not a user request"), "{notices:?}");
+    assert!(
+        notices[0].contains("updateSkill: alpha — Updated alpha"),
+        "{notices:?}"
+    );
+    assert!(
+        notices[0].contains("addSkill: beta — New beta"),
+        "{notices:?}"
+    );
+
+    session.messages.push(Message::user("remove alpha".into()));
+    assert!(session.sync_skills(vec![crate::core::skills::PromptSkill {
+        name: "beta".into(),
+        description: "New beta".into(),
+        location: "/skills/beta/SKILL.md".into(),
+    }]));
+    let removed = projection(&session, &selection, provider, 8192);
+    assert_eq!(instructions_texts(&removed), before_prompt);
+    assert_eq!(
+        serde_json::to_value(&removed.inputs[..before.inputs.len()]).unwrap(),
+        before_inputs
+    );
+    let notices = skills_notices(&removed);
+    assert_eq!(notices.len(), 2);
+    assert!(notices[1].contains("removeSkill: alpha"), "{notices:?}");
+
+    // Advancing first_kept to 2 after compaction drops the earlier deltas and
+    // emits the live skill directory as of boundary 2.
+    session.messages.push(Message::user("after removal".into()));
+    session.summary = "Compacted earlier turns".into();
+    session.first_kept = 2;
+    let compacted = projection(&session, &selection, provider, 8192);
+    let users = user_texts(&compacted);
+    assert!(users[0].contains("Compacted earlier turns"));
+    assert!(users[1].starts_with("## Available skills\n\n"));
+    assert!(users[1].contains("New beta"));
+    assert!(!users[1].contains("alpha"));
+    assert_eq!(users[2], "after removal");
+    assert!(skills_notices(&compacted).is_empty());
 }
 
 #[tokio::test]
