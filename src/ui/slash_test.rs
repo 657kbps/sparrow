@@ -891,6 +891,62 @@ fn skill_commands_join_the_menu_and_complete_like_builtins() {
 }
 
 #[test]
+fn unprefixed_queries_match_prompt_and_skill_names_and_rank_by_specificity() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.prompts = vec![
+        PromptCommand {
+            name: "/prompt:code-review".into(),
+            description: "Review a diff".into(),
+            argument_hint: None,
+        },
+        PromptCommand {
+            name: "/prompt:review".into(),
+            description: "General review".into(),
+            argument_hint: None,
+        },
+    ];
+    app.state.skills = vec![PromptCommand {
+        name: "/skill:pdf-tools".into(),
+        description: "Extract PDF text".into(),
+        argument_hint: None,
+    }];
+
+    // Unprefixed `/code-review` matches `/prompt:code-review` and completes/submits it.
+    app.editor.insert_str("/code-review");
+    let text = screen(&draw(&mut app));
+    assert!(text.contains("/prompt:code-review"), "{text}");
+    press(&mut app, &tx, KeyCode::Tab);
+    assert_eq!(app.editor.lines(), &["/prompt:code-review"]);
+    assert!(rx.try_recv().is_err());
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(
+        matches!(rx.try_recv().unwrap(), Command::Prompt(sent) if sent == "/prompt:code-review")
+    );
+    app.update(Update::Applied(Action::Prompt, app.state.clone()));
+
+    // Unprefixed `/pdf` matches `/skill:pdf-tools` and Enter submits the matched command.
+    app.editor = super::input::draft();
+    app.editor.insert_str("/pdf");
+    assert!(screen(&draw(&mut app)).contains("/skill:pdf-tools"));
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(sent) if sent == "/skill:pdf-tools"));
+    app.update(Update::Applied(Action::Prompt, app.state.clone()));
+
+    // `/re` ranks full-name prefixes (/reload, /resume, /rewind) ahead of
+    // namespace-stripped prefixes (/prompt:review) and word-boundary matches
+    // (/prompt:code-review), without matching mid-word letters like /worktree.
+    app.editor = super::input::draft();
+    app.editor.insert_str("/re");
+    let text = screen(&draw(&mut app));
+    let reload = text.find("/reload").unwrap();
+    let review = text.find("/prompt:review").unwrap();
+    let code_review = text.find("/prompt:code-review").unwrap();
+    assert!(reload < review && review < code_review, "{text}");
+    assert!(!text.contains("/worktree"), "{text}");
+}
+
+#[test]
 fn copy_command_uses_clipboard_without_sending_or_changing_history() {
     for command in ["/copy", "  /copy now", "/cop"] {
         let (tx, mut rx) = mpsc::channel(8);

@@ -122,6 +122,24 @@ pub(super) fn action(text: &str) -> Option<Action> {
     })
 }
 
+/// Ranks how `name` matches `needle` (without leading `/`):
+/// 0 = full command prefix, 1 = local name prefix after `:`, 2 = `-`/`_` word prefix.
+fn match_rank(name: &str, needle: &str) -> Option<u8> {
+    let cmd = name.strip_prefix('/').unwrap_or(name);
+    if needle.is_empty() || cmd.starts_with(needle) {
+        return Some(0);
+    }
+    let local = cmd.split_once(':').map(|(_, tail)| tail);
+    if local.is_some_and(|tail| tail.starts_with(needle)) {
+        return Some(1);
+    }
+    let target = local.unwrap_or(cmd);
+    target
+        .match_indices(['-', '_'])
+        .any(|(idx, sep)| target[idx + sep.len()..].starts_with(needle))
+        .then_some(2)
+}
+
 /// Commands the menu must never send on their own: selecting one only completes
 /// the name, because the user still has to type the required trailing input.
 fn needs_input(name: &str) -> bool {
@@ -190,10 +208,14 @@ impl Menu {
         let Some(query) = self.query.as_deref() else {
             return vec![];
         };
-        self.rows()
+        let needle = query.strip_prefix('/').unwrap_or(query);
+        let mut matched: Vec<(u8, Entry)> = self
+            .rows()
             .into_iter()
-            .filter(|entry| entry.name.starts_with(query))
-            .collect()
+            .filter_map(|entry| match_rank(&entry.name, needle).map(|rank| (rank, entry)))
+            .collect();
+        matched.sort_by_key(|(rank, _)| *rank);
+        matched.into_iter().map(|(_, entry)| entry).collect()
     }
 
     /// Every command the menu can show. The name column derives from this full
