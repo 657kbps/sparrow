@@ -39,6 +39,15 @@ pub(crate) enum Subcommands {
         #[command(subcommand)]
         action: McpAction,
     },
+    /// Remove cached files.
+    Clean {
+        /// Remove cached pasted images.
+        #[arg(long)]
+        images: bool,
+        /// Remove log files.
+        #[arg(long)]
+        logs: bool,
+    },
 }
 #[derive(Subcommand)]
 pub(crate) enum McpAction {

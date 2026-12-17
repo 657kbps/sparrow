@@ -1,3 +1,4 @@
+mod clean;
 mod exit_hint;
 mod options;
 mod setup;
@@ -46,6 +47,15 @@ async fn run_mcp_auth(home: &std::path::Path, action: &options::McpAction) -> Re
         }
     }
     Ok(())
+}
+
+/// Clean must run before logging initialization so it can remove every log file.
+pub(crate) fn clean_before_logging() -> Option<Result<()>> {
+    let options = Options::try_parse().ok()?;
+    match options.command {
+        Some(options::Subcommands::Clean { images, logs }) => Some(clean::run(images, logs)),
+        _ => None,
+    }
 }
 
 pub(crate) async fn run() -> Result<()> {

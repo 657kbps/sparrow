@@ -902,3 +902,31 @@ fn finishing_a_turn_reclaims_the_band_rows_under_the_tasks_menu() {
     let buffer = terminal.backend().buffer();
     assert!(row(buffer, app.message_area.bottom() - 2).contains("end-marker"));
 }
+
+#[test]
+fn queued_image_prompt_keeps_its_attachment_until_dequeued() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = app();
+    app.state.busy = true;
+    app.editor.insert_str("look ");
+    app.finish_clipboard_paste(Ok(super::paste::Paste::Image(super::paste::PastedImage {
+        url: "data:image/png;base64,AA==".into(),
+    })));
+    press(&mut app, &tx, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.queue.messages.len(), 1);
+    assert_eq!(app.queue.messages[0].expanded_text(), "look [image #1]");
+    let mut idle = app.state.clone();
+    idle.busy = false;
+    app.update(Update::State(idle));
+    app.drain_queue(&tx);
+    let super::Command::QueuedPromptContent { content, steer } = rx.try_recv().unwrap() else {
+        panic!("expected queued prompt content");
+    };
+    assert!(!steer);
+    assert_eq!(content.text, "look [image #1]");
+    assert_eq!(content.attachments.len(), 1);
+    assert_eq!(
+        content.attachments[0]["image_url"]["url"],
+        "data:image/png;base64,AA=="
+    );
+}

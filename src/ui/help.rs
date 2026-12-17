@@ -38,6 +38,7 @@ pub(super) fn item() -> ConversationItem {
     ConversationItem {
         kind: ItemKind::Notice,
         text: "Keyboard shortcuts".into(),
+        images: vec![],
         tool_name: None,
         command: None,
         output: None,

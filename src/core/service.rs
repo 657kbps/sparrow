@@ -321,6 +321,7 @@ impl Service {
                 session_title: active.session.title(),
                 cwd: active.session.cwd.clone(),
                 restored_input: active.session.restored_input.clone(),
+                restored_images: active.session.restored_images.clone(),
                 revision,
                 busy: active.busy,
                 items,
@@ -409,7 +410,7 @@ impl Service {
             .operations
             .try_lock()
             .context("Wait for the active operation to finish")?;
-        let steering = matches!(operation, Operation::Steer(_));
+        let steering = matches!(operation, Operation::Steer(_) | Operation::SteerContent(_));
         match operation {
             Operation::Initialize { resume } => self.initialize(resume, None).await?,
             Operation::InitializeSession(id) => self.initialize(true, Some(&id)).await?,
@@ -422,6 +423,10 @@ impl Service {
                 self.start_job(Job::Prompt(Prompt::text(text))).await?
             }
             Operation::PromptContent(prompt) => self.start_job(Job::Prompt(prompt)).await?,
+            Operation::SteerContent(prompt) => {
+                self.cancel().await?;
+                self.start_job(Job::Prompt(prompt)).await?
+            }
             Operation::Compact => self.start_job(Job::Compact).await?,
             Operation::Cancel => self.abort_prompt().await?,
             Operation::Rewind { index } => self.rewind(index).await?,

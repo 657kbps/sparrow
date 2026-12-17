@@ -234,9 +234,15 @@ impl App {
         let Some(draft) = self.queue.messages.get(index) else {
             return;
         };
-        let command = Command::QueuedPrompt {
-            text: draft.expanded_text(),
-            steer,
+        let text = draft.expanded_text();
+        let attachments = draft.attachments();
+        let command = if attachments.is_empty() {
+            Command::QueuedPrompt { text, steer }
+        } else {
+            Command::QueuedPromptContent {
+                content: super::PromptContent { text, attachments },
+                steer,
+            }
         };
         if self.send(commands, command) {
             self.queue.in_flight = self

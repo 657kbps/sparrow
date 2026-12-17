@@ -42,6 +42,15 @@ async fn run() -> ExitCode {
     {
         return ui::run_clipboard_helper();
     }
+    if let Some(result) = runtime::clean_before_logging() {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                diagnostic(format_args!("Sparrow: {error:#}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Err(error) = logging::initialize() {
         diagnostic(format_args!("Cannot initialize Sparrow logging: {error:#}"));
         return ExitCode::FAILURE;

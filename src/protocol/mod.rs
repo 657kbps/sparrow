@@ -31,6 +31,8 @@ pub struct AgentState {
     pub cwd: String,
     #[serde(default)]
     pub restored_input: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_images: Vec<UserImage>,
     pub revision: u64,
     pub busy: bool,
     pub items: Vec<ConversationItem>,
@@ -96,9 +98,20 @@ pub enum McpStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserImage {
+    /// Content-addressed file name under `~/.local/share/sparrow/images`.
+    pub file: String,
+    /// Visible marker text the image replaced, e.g. `[image #1]`.
+    pub placeholder: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct ConversationItem {
     pub kind: ItemKind,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<UserImage>,
     #[serde(default, rename = "toolName")]
     pub tool_name: Option<String>,
     #[serde(default)]

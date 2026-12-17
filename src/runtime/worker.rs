@@ -17,11 +17,27 @@ impl Request {
         let (operation, action) = match command {
             Some(Command::Prompt(text)) => (Operation::Prompt(text), Some(Action::Prompt)),
             Some(Command::Steer(text)) => (Operation::Steer(text), Some(Action::Prompt)),
+            Some(Command::PromptContent(content)) => (
+                Operation::PromptContent(content.into_prompt()),
+                Some(Action::Prompt),
+            ),
+            Some(Command::SteerContent(content)) => (
+                Operation::SteerContent(content.into_prompt()),
+                Some(Action::Prompt),
+            ),
             Some(Command::QueuedPrompt { text, steer }) => (
                 if steer {
                     Operation::Steer(text)
                 } else {
                     Operation::Prompt(text)
+                },
+                Some(Action::QueuedPrompt),
+            ),
+            Some(Command::QueuedPromptContent { content, steer }) => (
+                if steer {
+                    Operation::SteerContent(content.into_prompt())
+                } else {
+                    Operation::PromptContent(content.into_prompt())
                 },
                 Some(Action::QueuedPrompt),
             ),

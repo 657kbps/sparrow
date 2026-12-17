@@ -391,6 +391,9 @@ pub(super) async fn run(home: &Path) -> Result<Outcome> {
                         form.paste(&text);
                         error.clear();
                     }
+                    Ok(crate::ui::ClipboardPaste::Image(_)) => {
+                        error = "Images cannot be pasted here".into();
+                    }
                     Ok(crate::ui::ClipboardPaste::UnsupportedImage) => {
                         error = "Unsupported image format".into();
                     }

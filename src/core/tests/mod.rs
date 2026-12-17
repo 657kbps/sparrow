@@ -1704,3 +1704,79 @@ async fn cancels_hanging_model_without_waiting_for_http_timeout() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn prompt_content_caches_user_images_and_exposes_history_references() {
+    let (home, service, _mock, server) = fixture("normal", json!({"*":"allow"})).await;
+    let bytes = b"\x89PNG\r\n\x1a\ncached image".to_vec();
+    let url = crate::core::images::data_url(&bytes, "image/png");
+    let file = crate::core::images::asset_name(&url).unwrap();
+    let part = json!({
+        "type": "image_url",
+        "image_url": {"url": url},
+        "sparrow": {"placeholder": "[image #1]"},
+    });
+    service
+        .execute(crate::core::Operation::PromptContent(crate::core::Prompt {
+            text: "look [image #1]".into(),
+            display_text: None,
+            attachments: vec![part.clone()],
+        }))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert_eq!(snapshot.error, None);
+    let user = snapshot
+        .items
+        .iter()
+        .find(|item| item.kind == crate::protocol::ItemKind::User)
+        .unwrap();
+    assert_eq!(user.text, "look [image #1]");
+    assert_eq!(
+        user.images,
+        vec![crate::protocol::UserImage {
+            file: file.clone(),
+            placeholder: "[image #1]".into(),
+        }]
+    );
+    let path = crate::core::images::asset_directory(home.path()).join(&file);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // A transport attachment without a CLI placeholder is still cached in the same
+    // directory, but contributes no history marker.
+    let other_bytes = b"\x89PNG\r\n\x1a\nsecond image".to_vec();
+    let other_url = crate::core::images::data_url(&other_bytes, "image/png");
+    let other_file = crate::core::images::asset_name(&other_url).unwrap();
+    service
+        .execute(crate::core::Operation::PromptContent(crate::core::Prompt {
+            text: "from acp".into(),
+            display_text: None,
+            attachments: vec![json!({"type":"image_url","image_url":{"url":other_url}})],
+        }))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    let user = snapshot
+        .items
+        .iter()
+        .rev()
+        .find(|item| item.kind == crate::protocol::ItemKind::User)
+        .unwrap();
+    assert_eq!(user.text, "from acp");
+    assert!(user.images.is_empty());
+    assert_eq!(
+        std::fs::read(crate::core::images::asset_directory(home.path()).join(other_file)).unwrap(),
+        other_bytes
+    );
+    let saved = crate::core::session::Store::new(home.path(), home.path())
+        .load(None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.messages[0].images, vec![part]);
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}

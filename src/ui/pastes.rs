@@ -1,4 +1,6 @@
+use crate::protocol::UserImage;
 use ratatui_textarea::{CursorMove, Input, Key, TextArea};
+use serde_json::{Value, json};
 use std::{collections::VecDeque, ops::Deref, ops::Range, sync::Arc};
 
 const MAX_INLINE_LINES: usize = 10;
@@ -8,6 +10,23 @@ const MAX_INLINE_CHARS: usize = 1000;
 #[derive(Default)]
 pub(super) struct Pastes {
     latest: u64,
+    latest_image: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ImageAttachment {
+    pub placeholder: String,
+    pub url: String,
+}
+
+impl ImageAttachment {
+    fn part(&self) -> Value {
+        json!({
+            "type": "image_url",
+            "image_url": {"url": self.url},
+            "sparrow": {"placeholder": self.placeholder},
+        })
+    }
 }
 
 impl Pastes {
@@ -23,7 +42,7 @@ impl Pastes {
         let end = editor.cursor_offset();
         editor.spans.push(Span {
             range: end - marker.len()..end,
-            text: Arc::from(text),
+            hidden: Hidden::Text(Arc::from(text)),
         });
         editor.spans.sort_by_key(|span| span.range.start);
         // Redo of the insertion must restore its metadata as well as its visible text.
@@ -31,13 +50,84 @@ impl Pastes {
             edit.after = editor.spans.clone();
         }
     }
+
+    pub(super) fn insert_image(&mut self, editor: &mut Draft, url: String) {
+        self.latest_image += 1;
+        let placeholder = format!("[image #{}]", self.latest_image);
+        editor.insert_image(Arc::new(ImageAttachment { placeholder, url }));
+    }
+
+    fn observe_image(&mut self, placeholder: &str) {
+        if let Some(id) = placeholder
+            .strip_prefix("[image #")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|id| id.parse::<u64>().ok())
+        {
+            self.latest_image = self.latest_image.max(id);
+        }
+    }
+}
+
+/// Rebuild a draft from an item or restored input. Images missing on disk stay as
+/// literal placeholders and report the loss instead of silently dropping text.
+pub(super) fn restore_message(
+    area: &mut Draft,
+    pastes: &mut Pastes,
+    text: &str,
+    images: &[UserImage],
+    directory: &std::path::Path,
+) -> bool {
+    if images.is_empty() {
+        pastes.insert(area, text);
+        return false;
+    }
+    let mut rest = text;
+    let mut missing = false;
+    for image in images {
+        pastes.observe_image(&image.placeholder);
+        let Some(index) = rest.find(&image.placeholder) else {
+            continue;
+        };
+        let (before, marker_and_after) = rest.split_at(index);
+        if !before.is_empty() {
+            pastes.insert(area, before);
+        }
+        rest = &marker_and_after[image.placeholder.len()..];
+        let loaded = (|| {
+            let path = directory.join(&image.file);
+            let bytes = std::fs::read(path).ok()?;
+            let extension = std::path::Path::new(&image.file).extension()?.to_str()?;
+            let mime = crate::core::images::user_image_mime(extension)?;
+            Some(ImageAttachment {
+                placeholder: image.placeholder.clone(),
+                url: crate::core::images::data_url(&bytes, mime),
+            })
+        })();
+        match loaded {
+            Some(attachment) => area.insert_image(Arc::new(attachment)),
+            None => {
+                missing = true;
+                area.insert_str(&image.placeholder);
+            }
+        }
+    }
+    if !rest.is_empty() {
+        pastes.insert(area, rest);
+    }
+    missing
+}
+
+#[derive(Clone)]
+enum Hidden {
+    Text(Arc<str>),
+    Image(Arc<ImageAttachment>),
 }
 
 #[derive(Clone)]
 struct Span {
     /// UTF-8 byte offsets in the editor's lines joined with newlines.
     range: Range<usize>,
-    text: Arc<str>,
+    hidden: Hidden,
 }
 
 #[derive(Clone)]
@@ -92,11 +182,40 @@ impl Draft {
         let mut start = 0;
         for span in &self.spans {
             expanded.push_str(&visible[start..span.range.start]);
-            expanded.push_str(&span.text);
+            match &span.hidden {
+                Hidden::Text(text) => expanded.push_str(text),
+                Hidden::Image(_) => {
+                    expanded.push_str(&visible[span.range.start..span.range.end]);
+                }
+            }
             start = span.range.end;
         }
         expanded.push_str(&visible[start..]);
         expanded
+    }
+
+    pub(super) fn attachments(&self) -> Vec<Value> {
+        self.spans
+            .iter()
+            .filter_map(|span| match &span.hidden {
+                Hidden::Image(image) => Some(image.part()),
+                Hidden::Text(_) => None,
+            })
+            .collect()
+    }
+
+    fn insert_image(&mut self, image: Arc<ImageAttachment>) {
+        self.insert_str(&image.placeholder);
+        let end = self.cursor_offset();
+        let start = end - image.placeholder.len();
+        self.spans.push(Span {
+            range: start..end,
+            hidden: Hidden::Image(image),
+        });
+        self.spans.sort_by_key(|span| span.range.start);
+        if let Some(edit) = self.edits.back_mut() {
+            edit.after = self.spans.clone();
+        }
     }
 
     pub fn insert_str(&mut self, text: impl AsRef<str>) -> bool {
@@ -380,6 +499,13 @@ mod tests {
         Draft::new(TextArea::default())
     }
 
+    fn span_text(span: &Span) -> &Arc<str> {
+        match &span.hidden {
+            Hidden::Text(text) => text,
+            Hidden::Image(_) => panic!("expected paste text"),
+        }
+    }
+
     #[test]
     fn pastes_up_to_the_thresholds_stay_inline() {
         for paste in [
@@ -607,6 +733,7 @@ mod tests {
         let items = vec![ConversationItem {
             kind: ItemKind::User,
             text: text(12),
+            images: vec![],
             tool_name: None,
             command: None,
             output: None,
@@ -617,13 +744,14 @@ mod tests {
         let mut pastes = Pastes::default();
         let mut area = draft();
         pastes.insert(&mut area, &text(13));
-        let original = Arc::downgrade(&area.spans[0].text);
+        let original = Arc::downgrade(span_text(&area.spans[0]));
         let mut history = InputHistory::default();
+        let directory = tempfile::tempdir().unwrap();
         for _ in 0..100 {
-            history.previous(&items, &mut area, &mut pastes);
-            let recalled = Arc::downgrade(&area.spans[0].text);
+            history.previous(&items, &mut area, &mut pastes, directory.path());
+            let recalled = Arc::downgrade(span_text(&area.spans[0]));
             assert_eq!(area.expanded_text(), text(12));
-            history.next(&items, &mut area, &mut pastes);
+            history.next(&items, &mut area, &mut pastes, directory.path());
             assert!(recalled.upgrade().is_none());
             assert_eq!(area.expanded_text(), text(13));
         }
@@ -637,9 +765,12 @@ mod tests {
         let mut pastes = Pastes::default();
         let mut area = draft();
         pastes.insert(&mut area, &text(12));
-        let content = Arc::downgrade(&area.spans[0].text);
+        let content = Arc::downgrade(span_text(&area.spans[0]));
         let backup = area.clone();
-        assert!(Arc::ptr_eq(&area.spans[0].text, &backup.spans[0].text));
+        assert!(Arc::ptr_eq(
+            span_text(&area.spans[0]),
+            span_text(&backup.spans[0])
+        ));
         drop(area);
         assert!(content.upgrade().is_some());
         drop(backup);
@@ -711,7 +842,14 @@ mod tests {
             for span in &area.spans {
                 assert!(span.range.start >= end);
                 let marker = &visible[span.range.clone()];
-                assert!(marker.starts_with("[paste #") && marker.ends_with(" lines]"));
+                match &span.hidden {
+                    Hidden::Text(_) => {
+                        assert!(marker.starts_with("[paste #") && marker.ends_with(" lines]"));
+                    }
+                    Hidden::Image(_) => {
+                        assert!(marker.starts_with("[image #") && marker.ends_with(']'));
+                    }
+                }
                 end = span.range.end;
             }
             if area.undo() {
@@ -727,7 +865,7 @@ mod tests {
         let mut pastes = Pastes::default();
         let mut area = draft();
         pastes.insert(&mut area, &text(12));
-        let content = Arc::downgrade(&area.spans[0].text);
+        let content = Arc::downgrade(span_text(&area.spans[0]));
         area.select_all();
         area.insert_str("literal");
         for _ in 0..area.max_histories() {
@@ -740,5 +878,127 @@ mod tests {
         while area.undo() {}
         while area.redo() {}
         assert!(area.expanded_text().ends_with('y'));
+    }
+
+    #[test]
+    fn image_markers_keep_attachments_bound_to_their_range_and_undo() {
+        let mut pastes = Pastes::default();
+        let mut area = draft();
+        area.insert_str("look ");
+        pastes.insert_image(&mut area, "data:image/png;base64,AA==".into());
+        area.insert_str(" please");
+        assert_eq!(area.lines().join("\n"), "look [image #1] please");
+        assert_eq!(area.expanded_text(), "look [image #1] please");
+        assert_eq!(
+            area.attachments(),
+            vec![json!({
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,AA=="},
+                "sparrow": {"placeholder": "[image #1]"},
+            })]
+        );
+        // Editing inside the marker makes it ordinary text; undo restores the attachment.
+        area.move_cursor(CursorMove::Jump(0, 8));
+        area.delete_char();
+        assert!(area.attachments().is_empty());
+        assert!(area.undo());
+        assert_eq!(area.attachments().len(), 1);
+        assert!(area.redo());
+        assert!(area.attachments().is_empty());
+        assert!(area.undo());
+        assert_eq!(area.attachments().len(), 1);
+        assert!(area.undo());
+        assert_eq!(area.lines().join("\n"), "look [image #1]");
+        assert!(area.undo());
+        assert_eq!(area.lines().join("\n"), "look ");
+        assert!(area.attachments().is_empty());
+        assert!(area.redo());
+        assert_eq!(area.attachments().len(), 1);
+        // Literal lookalikes never acquire attachment metadata.
+        area.insert_str(" [image #1]");
+        assert_eq!(area.attachments().len(), 1);
+    }
+
+    #[test]
+    fn image_attachments_survive_copy_yank_and_repeated_history_recall() {
+        let mut pastes = Pastes::default();
+        let mut area = draft();
+        pastes.insert_image(&mut area, "data:image/png;base64,AA==".into());
+        assert!(area.undo());
+        assert!(area.attachments().is_empty());
+        assert!(area.redo());
+        assert_eq!(area.attachments().len(), 1);
+        area.select_all();
+        assert!(area.input(control('x')));
+        assert!(area.attachments().is_empty());
+        assert!(area.input(control('y')));
+        assert_eq!(area.attachments().len(), 1);
+        assert_eq!(area.lines().join("\n"), "[image #1]");
+    }
+
+    #[test]
+    fn restored_messages_load_images_and_keep_missing_placeholders_with_a_warning() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = b"GIF89a".to_vec();
+        let url = crate::core::images::data_url(&bytes, "image/gif");
+        let file = crate::core::images::asset_name(&url).unwrap();
+        crate::core::images::write_asset(directory.path(), &url, &bytes).unwrap();
+        let images = vec![UserImage {
+            file: file.clone(),
+            placeholder: "[image #1]".into(),
+        }];
+        let mut pastes = Pastes::default();
+        let mut area = draft();
+        assert!(!restore_message(
+            &mut area,
+            &mut pastes,
+            "see [image #1] now",
+            &images,
+            directory.path()
+        ));
+        assert_eq!(area.lines().join("\n"), "see [image #1] now");
+        assert_eq!(area.attachments().len(), 1);
+        assert_eq!(area.attachments()[0]["image_url"]["url"], url);
+
+        let mut area = draft();
+        std::fs::remove_file(directory.path().join(&file)).unwrap();
+        assert!(restore_message(
+            &mut area,
+            &mut pastes,
+            "see [image #1] now",
+            &images,
+            directory.path()
+        ));
+        assert_eq!(area.lines().join("\n"), "see [image #1] now");
+        assert!(area.attachments().is_empty());
+    }
+
+    #[test]
+    fn restored_messages_collapse_long_text_around_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = b"GIF89a".to_vec();
+        let url = crate::core::images::data_url(&bytes, "image/gif");
+        let file = crate::core::images::asset_name(&url).unwrap();
+        crate::core::images::write_asset(directory.path(), &url, &bytes).unwrap();
+        let long_prefix = text(12);
+        let long_suffix = text(12);
+        let full = format!("{long_prefix}\n[image #1]\n{long_suffix}");
+        let mut pastes = Pastes::default();
+        let mut area = draft();
+        assert!(!restore_message(
+            &mut area,
+            &mut pastes,
+            &full,
+            &[UserImage {
+                file,
+                placeholder: "[image #1]".into(),
+            }],
+            directory.path()
+        ));
+        assert!(area.lines().join("\n").contains("[paste #1"));
+        assert!(area.lines().join("\n").contains("[image #1]"));
+        assert!(area.lines().join("\n").contains("[paste #2"));
+        assert_eq!(area.expanded_text(), full);
+        assert_eq!(area.attachments().len(), 1);
     }
 }

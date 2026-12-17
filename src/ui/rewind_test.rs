@@ -1,4 +1,4 @@
-use super::{Action, App, Command, Update, render_test::app, rewind::TAP_WINDOW};
+use super::{Action, App, Command, Update, rewind::TAP_WINDOW};
 use crate::protocol::ConversationItem;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use std::time::{Duration, Instant};
@@ -50,7 +50,7 @@ fn draw_menu(app: &mut App, height: u16) -> Vec<String> {
 #[test]
 fn menu_shows_at_most_ten_messages_and_scrolls_the_selection_into_view() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.items = (0..12)
         .map(|index| item("user", &format!("message{index:02}")))
         .collect();
@@ -85,7 +85,7 @@ fn menu_shows_at_most_ten_messages_and_scrolls_the_selection_into_view() {
 #[test]
 fn rewinding_drops_errors_anchored_after_the_selected_message() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.items = history()[..2].to_vec();
     app.record_error("error before the second turn".into());
     app.state.items = history();
@@ -132,7 +132,7 @@ fn rewinding_drops_errors_anchored_after_the_selected_message() {
 #[test]
 fn paging_flips_whole_pages_and_keeps_the_selection_on_its_screen_row() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.items = (0..30)
         .map(|index| item("user", &format!("message{index:02}")))
         .collect();
@@ -181,7 +181,7 @@ fn paging_clamps_at_boundaries_for_full_partial_and_short_lists() {
     ];
     for &(count, keys, expected) in cases {
         let (tx, mut rx) = mpsc::channel(8);
-        let mut app = app();
+        let mut app = super::render_test::app();
         app.state.items = (0..count)
             .map(|index| item("user", &format!("message{index:02}")))
             .collect();
@@ -209,7 +209,7 @@ fn paging_clamps_at_boundaries_for_full_partial_and_short_lists() {
 #[test]
 fn paging_uses_the_visible_row_count_after_terminal_resizes() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.items = (0..40)
         .map(|index| item("user", &format!("message{index:02}")))
         .collect();
@@ -246,7 +246,7 @@ fn paging_uses_the_visible_row_count_after_terminal_resizes() {
 #[test]
 fn menu_shrinks_to_the_available_height_and_keeps_the_selection_visible() {
     let (tx, _rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.items = (0..12)
         .map(|index| item("user", &format!("message{index:02}")))
         .collect();
@@ -266,7 +266,7 @@ fn menu_shrinks_to_the_available_height_and_keeps_the_selection_visible() {
 #[test]
 fn double_escape_opens_the_picker_and_never_interrupts_generation() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.items = history();
     app.state.busy = true;
     app.working.begin(1_000);
@@ -285,7 +285,7 @@ fn double_escape_opens_the_picker_and_never_interrupts_generation() {
 #[test]
 fn a_lone_escape_defers_the_abort_until_the_double_tap_window_passes() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.items = history();
     app.state.busy = true;
     app.working.begin(1_000);
@@ -309,7 +309,7 @@ fn a_lone_escape_defers_the_abort_until_the_double_tap_window_passes() {
 #[test]
 fn deferred_escape_does_not_cancel_the_next_queued_turn() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.busy = true;
     app.editor.insert_str("next task");
     press(&mut app, &tx, KeyCode::Enter);
@@ -333,7 +333,7 @@ fn deferred_escape_does_not_cancel_the_next_queued_turn() {
 #[test]
 fn starting_a_replacement_turn_disarms_the_old_escape() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.busy = true;
     let start = Instant::now();
     app.escape(start);
@@ -353,7 +353,7 @@ fn starting_a_replacement_turn_disarms_the_old_escape() {
 #[test]
 fn switching_sessions_disarms_the_old_escape() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.busy = true;
     let start = Instant::now();
     app.escape(start);
@@ -368,7 +368,7 @@ fn switching_sessions_disarms_the_old_escape() {
 #[test]
 fn escape_during_submission_still_cancels_the_acknowledged_turn() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.editor.insert_str("new task");
     press(&mut app, &tx, KeyCode::Enter);
     assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(_)));
@@ -384,7 +384,7 @@ fn escape_during_submission_still_cancels_the_acknowledged_turn() {
 #[test]
 fn rewind_command_selects_the_message_fills_the_input_and_sends_its_index() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.items = history();
     app.editor.insert_str("/rewind");
     press(&mut app, &tx, KeyCode::Enter);
@@ -406,7 +406,7 @@ fn rewind_command_selects_the_message_fills_the_input_and_sends_its_index() {
 fn rewind_restores_long_messages_as_plain_editable_text() {
     for text in ["line\n".repeat(12), "x".repeat(1001)] {
         let (tx, mut rx) = mpsc::channel(8);
-        let mut app = app();
+        let mut app = super::render_test::app();
         app.state.items = vec![item("user", &text)];
         assert!(super::rewind::open(&mut app));
         press(&mut app, &tx, KeyCode::Enter);
@@ -427,7 +427,7 @@ fn rewind_restores_long_messages_as_plain_editable_text() {
 #[test]
 fn escape_closes_the_picker_without_cancelling_or_touching_the_draft() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.items = history();
     app.state.busy = true;
     app.editor.insert_str("draft");
@@ -445,7 +445,7 @@ fn escape_closes_the_picker_without_cancelling_or_touching_the_draft() {
 #[test]
 fn the_picker_is_modal_and_refuses_before_any_message_was_sent() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     let start = Instant::now();
     app.escape(start);
     app.escape(start + Duration::from_millis(150));
@@ -466,7 +466,7 @@ fn the_picker_is_modal_and_refuses_before_any_message_was_sent() {
 #[test]
 fn rewound_updates_keep_the_filled_message_and_skip_the_completion_notice() {
     let (tx, mut rx) = mpsc::channel(8);
-    let mut app = app();
+    let mut app = super::render_test::app();
     app.state.items = history();
     app.state.busy = true;
     app.working.begin(1_000);
@@ -489,4 +489,60 @@ fn rewound_updates_keep_the_filled_message_and_skip_the_completion_notice() {
     assert!(app.notifications.is_empty());
     settle(&mut app, &tx);
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn rewinding_restores_cached_image_attachments_and_warns_when_missing() {
+    use crate::protocol::UserImage;
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = b"GIF89a".to_vec();
+    let url = crate::core::images::data_url(&bytes, "image/gif");
+    let file = crate::core::images::asset_name(&url).unwrap();
+    crate::core::images::write_asset(directory.path(), &url, &bytes).unwrap();
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = super::render_test::app();
+    app.images_dir = directory.path().to_path_buf();
+    let mut entry = item("user", "inspect [image #1]");
+    entry.images = vec![UserImage {
+        file: file.clone(),
+        placeholder: "[image #1]".into(),
+    }];
+    app.state.items = vec![entry.clone()];
+
+    assert!(super::rewind::open(&mut app));
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Rewind { index: 0 }
+    ));
+    assert_eq!(app.editor.lines().join("\n"), "inspect [image #1]");
+
+    let mut rewound = app.state.clone();
+    rewound.items.clear();
+    app.update(Update::Applied(Action::Rewind, rewound));
+    press(&mut app, &tx, KeyCode::Enter);
+    let super::Command::PromptContent(content) = rx.try_recv().unwrap() else {
+        panic!("expected rewound prompt content");
+    };
+    assert_eq!(content.text, "inspect [image #1]");
+    assert_eq!(content.attachments.len(), 1);
+    assert_eq!(content.attachments[0]["image_url"]["url"], url);
+
+    std::fs::remove_file(directory.path().join(&file)).unwrap();
+    let mut app = super::render_test::app();
+    app.images_dir = directory.path().to_path_buf();
+    app.state.items = vec![entry];
+    assert!(super::rewind::open(&mut app));
+    press(&mut app, &tx, KeyCode::Enter);
+    assert_eq!(app.notice(Instant::now()), Some("Image file missing"));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Rewind { index: 0 }
+    ));
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Prompt(text) if text == "inspect [image #1]"
+    ));
 }

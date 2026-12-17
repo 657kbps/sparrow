@@ -32,6 +32,7 @@ pub enum Operation {
     Prompt(String),
     PromptContent(Prompt),
     Steer(String),
+    SteerContent(Prompt),
     Compact,
     Reload,
     Cancel,
@@ -67,7 +68,7 @@ impl Operation {
                 !text.trim().is_empty() && text.encode_utf16().count() <= 1_000_000,
                 "Prompt must contain between 1 and 1000000 characters"
             ),
-            Self::PromptContent(prompt) => {
+            Self::PromptContent(prompt) | Self::SteerContent(prompt) => {
                 ensure!(
                     !prompt.text.trim().is_empty() || !prompt.attachments.is_empty(),
                     "Prompt must contain text or attachments"

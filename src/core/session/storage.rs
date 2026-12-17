@@ -676,6 +676,7 @@ impl<M, C> SessionRecord<M, C> {
             runtime_context: self.runtime_context,
             worktree_attempt: self.worktree_attempt,
             restored_input: self.restored_input,
+            restored_images: self.restored_images,
             provider: self.provider,
             model: self.model,
             thinking_level: self.thinking_level,

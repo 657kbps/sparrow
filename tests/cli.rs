@@ -318,3 +318,48 @@ async fn shutdown_signals_exit_with_stdin_pipe_still_open() {
         assert!(status.success(), "Signal {signal}: {status}");
     }
 }
+
+#[test]
+fn clean_removes_cached_images_and_old_logs_without_model_setup() {
+    let home = tempfile::tempdir().unwrap();
+    let images = home.path().join(".local/share/sparrow/images");
+    std::fs::create_dir_all(&images).unwrap();
+    std::fs::write(images.join("one.png"), b"image").unwrap();
+    std::fs::write(images.join("two.png"), b"image").unwrap();
+    let logs = home.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("old.log"), b"old log").unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sparrow"));
+    common::isolate_std_cmd(&mut cmd, home.path());
+    let output = cmd.args(["clean", "--images"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Removed 2 images"));
+    assert_eq!(std::fs::read_dir(&images).unwrap().count(), 0);
+    assert!(logs.join("old.log").exists());
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sparrow"));
+    common::isolate_std_cmd(&mut cmd, home.path());
+    let output = cmd.args(["clean", "--logs"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Removed 1 logs"));
+    assert!(!logs.join("old.log").exists());
+    // Cleaning runs before log initialization, so no fresh log is created.
+    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 0);
+
+    std::fs::write(images.join("keep.png"), b"image").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sparrow"));
+    common::isolate_std_cmd(&mut cmd, home.path());
+    let output = cmd.arg("clean").output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Specify --images or --logs"));
+    assert!(images.join("keep.png").exists());
+}

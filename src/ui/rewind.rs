@@ -82,6 +82,7 @@ struct Entry {
     index: usize,
     /// The message as it would refill the input box.
     text: String,
+    images: Vec<crate::protocol::UserImage>,
     preview: String,
 }
 
@@ -110,6 +111,7 @@ impl Menu {
                     &item.text.split_whitespace().collect::<Vec<_>>().join(" "),
                 ),
                 text: item.text.clone(),
+                images: item.images.clone(),
             })
             .collect();
         let count = entries.len();
@@ -190,10 +192,24 @@ fn select(app: &mut App, commands: &mpsc::Sender<Command>) {
     };
     let entry = &menu.entries[menu.selected.min(menu.entries.len() - 1)];
     let text = entry.text.clone();
+    let images = entry.images.clone();
     let index = entry.index;
-    // Restore plain text so even long messages remain directly editable.
+    // Restore plain text so even long text-only messages remain directly editable.
     app.editor = super::input::draft();
-    app.editor.insert_str(&text);
+    if images.is_empty() {
+        app.editor.insert_str(&text);
+    } else {
+        let text = super::paste::normalize_newlines(&text);
+        if super::pastes::restore_message(
+            &mut app.editor,
+            &mut app.pastes,
+            &text,
+            &images,
+            &app.images_dir,
+        ) {
+            app.show_notice("Image file missing", Instant::now());
+        }
+    }
     app.slash = super::slash::Menu::default();
     app.scroll_from_bottom = 0;
     app.send(commands, Command::Rewind { index });

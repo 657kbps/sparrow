@@ -979,6 +979,7 @@ async fn successful_creation_clears_preparation_notices_but_keeps_conversation_h
         let mut historical = crate::protocol::ConversationItem {
             kind: crate::protocol::ItemKind::Notice,
             text: "PREPARATION_NOTICE".into(),
+            images: vec![],
             status: None,
             started_at: Some(100),
             finished_at: Some(200),
@@ -2021,6 +2022,93 @@ async fn branch_generation_cancellation_aborts_immediately_without_retries() {
     .await;
     assert!(result.is_err());
     assert_eq!(mock.count.load(Ordering::Relaxed), 0);
+    server.abort();
+    let _ = server.await;
+}
+
+fn image_prompt(text: &str, bytes: &[u8]) -> (crate::core::Prompt, serde_json::Value, String) {
+    let url = crate::core::images::data_url(bytes, "image/png");
+    let file = crate::core::images::asset_name(&url).unwrap();
+    let part = json!({
+        "type": "image_url",
+        "image_url": {"url": url},
+        "sparrow": {"placeholder": "[image #1]"},
+    });
+    (
+        crate::core::Prompt {
+            text: text.into(),
+            display_text: None,
+            attachments: vec![part.clone()],
+        },
+        part,
+        file,
+    )
+}
+
+#[tokio::test]
+async fn worktree_switch_carries_the_user_image_into_the_first_message() {
+    let _git_slot = git_test_slot().await;
+    let (home, repo, service, _, server) = repo_fixture("worktree").await;
+    let bytes = b"\x89PNG\r\n\x1a\nworktree image".to_vec();
+    let (prompt, part, file) = image_prompt("/worktree title task [image #1]", &bytes);
+    service
+        .execute(crate::core::Operation::PromptContent(prompt))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert_eq!(snapshot.error, None);
+    let user = snapshot
+        .items
+        .iter()
+        .find(|item| item.kind == crate::protocol::ItemKind::User)
+        .unwrap();
+    assert_eq!(user.text, "/worktree title task [image #1]");
+    assert_eq!(
+        user.images,
+        vec![crate::protocol::UserImage {
+            file: file.clone(),
+            placeholder: "[image #1]".into(),
+        }]
+    );
+    let saved = saved(home.path(), &repo).await;
+    assert_eq!(saved.messages[0].images, vec![part]);
+    assert_eq!(
+        std::fs::read(crate::core::images::asset_directory(home.path()).join(file)).unwrap(),
+        bytes
+    );
+    service.close().await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn failed_worktree_restores_the_image_draft_reference() {
+    let _git_slot = git_test_slot().await;
+    let (home, _repo, service, _, server) = repo_fixture("worktree-http-error").await;
+    let bytes = b"\x89PNG\r\n\x1a\nfailed worktree image".to_vec();
+    let input = "/worktree title task [image #1]";
+    let (prompt, _part, file) = image_prompt(input, &bytes);
+    service
+        .execute(crate::core::Operation::PromptContent(prompt))
+        .await
+        .unwrap();
+    wait_idle(&service).await;
+    let snapshot = state(&service).await;
+    assert_eq!(snapshot.restored_input.as_deref(), Some(input));
+    assert_eq!(
+        snapshot.restored_images,
+        vec![crate::protocol::UserImage {
+            file: file.clone(),
+            placeholder: "[image #1]".into(),
+        }]
+    );
+    assert!(
+        crate::core::images::asset_directory(home.path())
+            .join(file)
+            .is_file()
+    );
+    service.close().await.unwrap();
     server.abort();
     let _ = server.await;
 }

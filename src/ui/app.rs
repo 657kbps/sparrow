@@ -60,6 +60,8 @@ pub struct App {
     pub(super) working: super::working::Working,
     /// Monotonic paste IDs; the editor owns the hidden content of its draft.
     pub(super) pastes: Pastes,
+    /// Cached user-image directory; resolved once so tests can isolate it.
+    pub(super) images_dir: std::path::PathBuf,
     pub(super) slash: super::slash::Menu,
     pub(super) mention: super::mention::Menu,
     /// Open rewind picker; modal over the conversation while set.
@@ -117,6 +119,13 @@ pub struct App {
 
 impl App {
     pub fn new(state: AgentState) -> Self {
+        let images_dir = crate::paths::home()
+            .map(|home| crate::core::images::asset_directory(&home))
+            .unwrap_or_default();
+        Self::with_images_dir(state, images_dir)
+    }
+
+    pub(super) fn with_images_dir(state: AgentState, images_dir: std::path::PathBuf) -> Self {
         let initial_error = state.error.clone();
         let mut app = Self {
             state,
@@ -126,6 +135,7 @@ impl App {
             tasks: super::tasks::Menu::default(),
             working: super::working::Working::default(),
             pastes: Pastes::default(),
+            images_dir,
             slash: super::slash::Menu::default(),
             mention: super::mention::Menu::default(),
             rewind: None,
@@ -162,7 +172,8 @@ impl App {
             notifications: Vec::new(),
         };
         if let Some(input) = app.state.restored_input.clone() {
-            app.insert_paste(&input);
+            let images = app.state.restored_images.clone();
+            app.restore_draft(&input, &images);
         }
         if let Some(request) = &app.state.permission_request {
             app.notifications.push(Notification::permission(request));
@@ -580,6 +591,21 @@ impl App {
         full_invalidate
     }
 
+    fn restore_draft(&mut self, input: &str, images: &[crate::protocol::UserImage]) {
+        self.editor = editor();
+        self.input_history.reset();
+        let text = super::paste::normalize_newlines(input);
+        if super::pastes::restore_message(
+            &mut self.editor,
+            &mut self.pastes,
+            &text,
+            images,
+            &self.images_dir,
+        ) {
+            self.show_notice("Image file missing", std::time::Instant::now());
+        }
+    }
+
     fn sync_restored_input(
         &mut self,
         state: &AgentState,
@@ -590,11 +616,11 @@ impl App {
             || action == Some(Action::Session)
             || matches!(action, Some(Action::Prompt | Action::Compact))
             || (action != Some(Action::QueuedPrompt)
-                && state.restored_input != self.state.restored_input))
+                && (state.restored_input != self.state.restored_input
+                    || state.restored_images != self.state.restored_images)))
             && let Some(input) = &state.restored_input
         {
-            self.editor = editor();
-            self.insert_paste(input);
+            self.restore_draft(input, &state.restored_images);
         }
     }
 
@@ -699,6 +725,7 @@ impl App {
             item: ConversationItem {
                 kind: ItemKind::Notice,
                 text: error,
+                images: vec![],
                 tool_name: None,
                 command: None,
                 output: None,
@@ -853,6 +880,9 @@ impl App {
                         reason.insert_str(super::paste::normalize_newlines(&text));
                         self.permission.reason_error = false;
                     }
+                    Ok(super::paste::Paste::Image(_)) => {
+                        self.show_notice("Images cannot be pasted here", std::time::Instant::now());
+                    }
                     Ok(super::paste::Paste::UnsupportedImage) => {
                         self.show_notice("Unsupported image format", std::time::Instant::now());
                     }
@@ -871,6 +901,10 @@ impl App {
         }
         match result {
             Ok(super::paste::Paste::Text(text)) => self.insert_paste(&text),
+            Ok(super::paste::Paste::Image(image)) => {
+                self.input_history.reset();
+                self.pastes.insert_image(&mut self.editor, image.url);
+            }
             Ok(super::paste::Paste::UnsupportedImage) => {
                 self.show_notice("Unsupported image format", std::time::Instant::now());
             }
@@ -925,10 +959,23 @@ impl App {
     }
 
     pub(super) fn send(&mut self, commands: &mpsc::Sender<Command>, command: Command) -> bool {
-        let submits_editor = matches!(&command, Command::Prompt(_) | Command::Steer(_));
+        let submits_editor = matches!(
+            &command,
+            Command::Prompt(_)
+                | Command::Steer(_)
+                | Command::PromptContent(_)
+                | Command::SteerContent(_)
+        );
         let text = match &command {
-            Command::Prompt(text) | Command::Steer(text) | Command::QueuedPrompt { text, .. } => {
-                Some(text.clone())
+            Command::Prompt(text)
+            | Command::Steer(text)
+            | Command::QueuedPrompt { text, .. }
+            | Command::QueuedPromptContent {
+                content: super::PromptContent { text, .. },
+                ..
+            } => Some(text.clone()),
+            Command::PromptContent(content) | Command::SteerContent(content) => {
+                Some(content.text.clone())
             }
             _ => None,
         };
@@ -946,6 +993,7 @@ impl App {
                         item: ConversationItem {
                             kind: ItemKind::User,
                             text,
+                            images: vec![],
                             status: Some("pending".into()),
                             tool_name: None,
                             command: None,

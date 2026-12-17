@@ -42,12 +42,13 @@ impl Default for JobSlot {
 struct PreparedTurn {
     manual_compaction: bool,
     first_prompt: bool,
-    worktree_input: Option<String>,
+    worktree_input: Option<Prompt>,
     message: Option<Message>,
 }
 
 struct TurnRollback {
     previous_input: Option<String>,
+    previous_images: Vec<crate::protocol::UserImage>,
     messages_before: usize,
     runtime_context_before: Vec<crate::core::RuntimeContextNotice>,
     initial_mcp_catalog_before: Vec<mcp::PromptServer>,
@@ -60,6 +61,7 @@ impl TurnRollback {
     fn capture(active: &Active) -> Self {
         Self {
             previous_input: active.session.restored_input.clone(),
+            previous_images: active.session.restored_images.clone(),
             messages_before: active.session.messages.len(),
             runtime_context_before: active.session.runtime_context.clone(),
             initial_mcp_catalog_before: active.session.initial_mcp_catalog.clone(),
@@ -82,6 +84,7 @@ impl TurnRollback {
             session.worktree_attempt = None;
         }
         session.restored_input = self.previous_input;
+        session.restored_images = self.previous_images;
     }
 }
 
@@ -187,7 +190,10 @@ impl Service {
             "Working directory is unavailable; restore it or start a new session"
         );
         let prepared = prepare_job_turn(active, job).await?;
-        let worktree_input = prepared.worktree_input.clone();
+        let worktree_input = prepared
+            .worktree_input
+            .as_ref()
+            .map(|prompt| prompt.text.clone());
         let manual_compaction = prepared.manual_compaction;
         self.commit_job_start(active, prepared).await?;
         // Closing can race the awaited prompt checkpoint. Do not reset the
@@ -229,8 +235,10 @@ impl Service {
         }
         if !prepared.manual_compaction {
             active.session.restored_input = None;
+            active.session.restored_images.clear();
         }
-        if let Some(ref input) = prepared.worktree_input {
+        if let Some(ref prompt) = prepared.worktree_input {
+            crate::core::images::ensure_assets(&self.shared.home, &prompt.attachments);
             let mut notice = item(ItemKind::Notice, "Creating worktree".into());
             notice.status = Some("creatingWorktree".into());
             notice.started_at = Some(now());
@@ -240,13 +248,16 @@ impl Service {
                 .notices
                 .push((active.session.messages.len(), notice));
             active.session.worktree_attempt = Some(super::super::session::WorktreeAttempt {
-                input: input.clone(),
+                input: prompt.text.clone(),
+                display_text: prompt.display_text.clone(),
+                attachments: prompt.attachments.clone(),
                 original_cwd: active.session.cwd.clone(),
                 notice_index,
                 ..Default::default()
             });
             rollback.had_worktree_notice = true;
         } else if let Some(message) = prepared.message {
+            crate::core::images::ensure_assets(&self.shared.home, &message.images);
             active.session.messages.push(message);
         }
         active.session.select(&active.selection);
@@ -598,7 +609,7 @@ async fn prepare_job_turn(active: &mut Active, job: Job) -> Result<PreparedTurn>
                     !requirement.trim().is_empty(),
                     "Missing requirement description after /worktree"
                 );
-                Some(prompt.text.clone())
+                Some(prompt.clone())
             }
             None => None,
         },

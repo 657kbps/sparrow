@@ -1,17 +1,11 @@
 use anyhow::{Context, Result, bail};
 use clipboard_rs::{Clipboard, ClipboardContext};
-use rand::{
-    SeedableRng,
-    distr::{Alphanumeric, SampleString},
-    rngs::StdRng,
-};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::OpenOptions,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     process::{ExitCode, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{io::AsyncReadExt, process::Command};
 
@@ -30,8 +24,14 @@ pub(super) fn normalize_newlines(text: &str) -> String {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct PastedImage {
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) enum Paste {
     Text(String),
+    Image(PastedImage),
     UnsupportedImage,
 }
 
@@ -135,6 +135,7 @@ fn read_clipboard() -> Result<Paste> {
         .available_formats()
         .map_err(anyhow::Error::from_boxed)
         .context("Cannot list clipboard formats")?;
+    let directory = crate::core::images::asset_directory(&crate::paths::home()?);
     contents(
         &formats,
         |format| {
@@ -143,7 +144,7 @@ fn read_clipboard() -> Result<Paste> {
                 .map_err(anyhow::Error::from_boxed)
         },
         || clipboard.get_text().map_err(anyhow::Error::from_boxed),
-        &std::env::temp_dir(),
+        &directory,
     )
 }
 
@@ -252,12 +253,10 @@ fn contents(
         // Determine the extension from the actual bytes, not a possibly wrong MIME label.
         let extension = infer::get(&bytes).and_then(|kind| format_extension(kind.mime_type()));
         return match extension {
-            Some(extension) => Ok(Paste::Text(
-                save_image(&bytes, extension, directory)?
-                    .to_string_lossy()
-                    .into_owned(),
-            )),
-            None => Ok(Paste::UnsupportedImage),
+            Some(extension @ ("png" | "jpg" | "gif" | "webp")) => {
+                save_image(bytes, extension, directory)
+            }
+            Some(_) | None => Ok(Paste::UnsupportedImage),
         };
     }
     if formats.iter().any(|format| is_image_format(format)) {
@@ -268,75 +267,60 @@ fn contents(
         .context("Cannot read clipboard text")
 }
 
-fn cleanup_failed_image(path: &Path, extension: &str) {
-    if let Ok(home) = crate::paths::home() {
-        let trash = home.join(".local/share/Trash/files");
-        if std::fs::create_dir_all(&trash).is_ok() {
-            let destination = trash.join(format!(
-                "sparrow-image-{}.{extension}",
-                uuid::Uuid::new_v4()
-            ));
-            if std::fs::rename(path, &destination).is_ok() {
-                return;
-            }
-            // /tmp and home can be on different filesystems.
-            if std::process::Command::new("mv")
-                .arg("-n")
-                .arg(path)
-                .arg(&destination)
-                .status()
-                .is_ok_and(|status| status.success())
-            {
-                return;
-            }
-        }
-    }
-    let _ = std::fs::remove_file(path);
-}
-
-fn save_image(bytes: &[u8], extension: &str, directory: &Path) -> Result<PathBuf> {
-    let seed = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-    let mut random = StdRng::seed_from_u64(seed);
-    loop {
-        let name = format!(
-            "image-{}.{extension}",
-            Alphanumeric.sample_string(&mut random, 64)
-        );
-        let path = directory.join(name);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
-            Ok(mut file) => {
-                let written = file.write_all(bytes);
-                drop(file);
-                if written.is_err() {
-                    cleanup_failed_image(&path, extension);
-                }
-                written.with_context(|| {
-                    format!("Cannot save clipboard image to {}", path.display())
-                })?;
-                return Ok(path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("Cannot create clipboard image file"),
-        }
-    }
+fn save_image(bytes: Vec<u8>, extension: &str, directory: &Path) -> Result<Paste> {
+    let mime =
+        crate::core::images::user_image_mime(extension).context("Unsupported image format")?;
+    let (bytes, mime) = crate::core::images::prepare_user_image(bytes, mime)?;
+    let url = crate::core::images::data_url(&bytes, mime);
+    crate::core::images::write_asset(directory, &url, &bytes)?;
+    Ok(Paste::Image(PastedImage { url }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn text(result: Result<Paste>) -> String {
         match result.unwrap() {
             Paste::Text(text) => text,
+            Paste::Image(_) => panic!("unexpected image"),
             Paste::UnsupportedImage => panic!("unexpected unsupported format"),
         }
+    }
+
+    fn image(result: Result<Paste>) -> PastedImage {
+        match result.unwrap() {
+            Paste::Image(image) => image,
+            Paste::Text(_) => panic!("unexpected text"),
+            Paste::UnsupportedImage => panic!("unexpected unsupported format"),
+        }
+    }
+
+    fn sample(mime: &str) -> Vec<u8> {
+        match mime {
+            "image/png" => {
+                let mut cursor = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::new_rgb8(2, 2)
+                    .write_to(&mut cursor, image::ImageFormat::Png)
+                    .unwrap();
+                cursor.into_inner()
+            }
+            "image/jpeg" => {
+                let mut bytes = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
+                    .encode_image(&image::DynamicImage::new_rgb8(2, 2).to_rgb8())
+                    .unwrap();
+                bytes
+            }
+            "image/gif" => b"GIF89a".to_vec(),
+            "image/webp" => b"RIFF\x24\x00\x00\x00WEBP".to_vec(),
+            _ => panic!("unsupported sample {mime}"),
+        }
+    }
+
+    fn asset_path(directory: &Path, image: &PastedImage) -> PathBuf {
+        directory.join(crate::core::images::asset_name(&image.url).unwrap())
     }
 
     #[test]
@@ -355,21 +339,18 @@ mod tests {
     }
 
     #[test]
-    fn supported_images_keep_original_bytes_and_format_with_random_names() {
+    fn supported_images_keep_original_bytes_and_deduplicate_content_addressed_names() {
         let directory = tempfile::tempdir().unwrap();
-        // Representative encoded headers plus an opaque payload: no decoder or
-        // encoder should touch any byte (including metadata and animation data).
-        for (format, extension, header) in [
-            ("image/png", "png", b"\x89PNG\r\n\x1a\n".as_slice()),
-            ("image/jpeg", "jpg", b"\xff\xd8\xff\xdb".as_slice()),
-            ("image/gif", "gif", b"GIF89a".as_slice()),
-            ("image/webp", "webp", b"RIFF\x24\x00\x00\x00WEBP".as_slice()),
-            ("image/bmp", "bmp", b"BM".as_slice()),
+        for (format, extension, mime) in [
+            ("image/png", "png", "image/png"),
+            ("image/jpeg", "jpg", "image/jpeg"),
+            ("image/gif", "gif", "image/gif"),
+            ("image/webp", "webp", "image/webp"),
         ] {
-            let bytes = [header, b"original metadata and image payload"].concat();
+            let bytes = sample(mime);
             let mut paths = Vec::new();
             for _ in 0..2 {
-                let path = PathBuf::from(text(contents(
+                let pasted = image(contents(
                     &[format.into()],
                     |requested| {
                         assert_eq!(requested, format);
@@ -377,18 +358,11 @@ mod tests {
                     },
                     || panic!("image takes priority"),
                     directory.path(),
-                )));
-                assert_eq!(path.parent(), Some(directory.path()));
+                ));
+                assert!(pasted.url.starts_with(&format!("data:{mime};base64,")));
+                let path = asset_path(directory.path(), &pasted);
                 assert_eq!(path.extension().unwrap(), extension);
-                let name = path
-                    .file_stem()
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .strip_prefix("image-")
-                    .unwrap();
-                assert_eq!(name.len(), 64);
-                assert!(name.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+                assert_eq!(path.file_stem().unwrap().len(), 64);
                 assert_eq!(std::fs::read(&path).unwrap(), bytes);
                 #[cfg(unix)]
                 {
@@ -397,8 +371,9 @@ mod tests {
                 }
                 paths.push(path);
             }
-            assert_ne!(paths[0], paths[1]);
+            assert_eq!(paths[0], paths[1]);
         }
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 4);
     }
 
     #[test]
@@ -424,6 +399,17 @@ mod tests {
                 Paste::UnsupportedImage
             ));
         }
+        // BMP remains recognized but is deliberately unsupported.
+        assert!(matches!(
+            contents(
+                &["image/bmp".into(), "text/plain".into()],
+                |_| Ok(b"BM unsupported bmp payload".to_vec()),
+                || panic!("do not paste alternate text"),
+                directory.path()
+            )
+            .unwrap(),
+            Paste::UnsupportedImage
+        ));
         for bytes in [
             b"".as_slice(),
             b"not an image",
@@ -446,17 +432,20 @@ mod tests {
     #[test]
     fn macos_uti_formats_and_mislabeled_buffers_keep_actual_encoding() {
         let directory = tempfile::tempdir().unwrap();
+        let bytes = sample("image/jpeg");
         for format in ["public.jpeg", "image/png"] {
-            let bytes = b"\xff\xd8\xff\xdboriginal JPEG bytes";
-            let path = text(contents(
+            let pasted = image(contents(
                 &[format.into()],
-                |_| Ok(bytes.to_vec()),
+                |_| Ok(bytes.clone()),
                 || panic!("image takes priority"),
                 directory.path(),
             ));
-            assert_eq!(Path::new(&path).extension().unwrap(), "jpg");
+            assert!(pasted.url.starts_with("data:image/jpeg;base64,"));
+            let path = asset_path(directory.path(), &pasted);
+            assert_eq!(path.extension().unwrap(), "jpg");
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -489,7 +478,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(save_image(b"data", "png", &directory.path().join("missing")).is_err());
+        assert!(save_image(b"data".to_vec(), "png", directory.path()).is_err());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
@@ -508,8 +497,14 @@ mod tests {
             ("WEBP", "webp", b"RIFF\x24\x00\x00\x00WEBP".as_slice()),
             ("webp", "webp", b"RIFF\x24\x00\x00\x00WEBP".as_slice()),
         ] {
-            let bytes = [header, b"windows registered image payload".as_slice()].concat();
-            let path = PathBuf::from(text(contents(
+            let bytes = if extension == "png" {
+                sample("image/png")
+            } else if extension == "jpg" {
+                sample("image/jpeg")
+            } else {
+                [header, b"windows registered image payload".as_slice()].concat()
+            };
+            let pasted = image(contents(
                 &[format.into()],
                 |requested| {
                     assert_eq!(requested, format);
@@ -517,7 +512,8 @@ mod tests {
                 },
                 || panic!("image takes priority"),
                 directory.path(),
-            )));
+            ));
+            let path = asset_path(directory.path(), &pasted);
             assert_eq!(path.extension().unwrap(), extension);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
@@ -551,12 +547,8 @@ mod tests {
         }
 
         // 2. When CF_DIB comes before PNG in formats, PNG is selected and saved
-        let png_bytes = [
-            b"\x89PNG\r\n\x1a\n".as_slice(),
-            b"valid png bytes".as_slice(),
-        ]
-        .concat();
-        let path = PathBuf::from(text(contents(
+        let png_bytes = sample("image/png");
+        let pasted = image(contents(
             &["CF_DIB".into(), "CF_BITMAP".into(), "PNG".into()],
             |requested| {
                 assert_eq!(requested, "PNG");
@@ -564,11 +556,12 @@ mod tests {
             },
             || panic!("image takes priority"),
             directory.path(),
-        )));
+        ));
+        let path = asset_path(directory.path(), &pasted);
         assert_eq!(path.extension().unwrap(), "png");
         assert_eq!(std::fs::read(&path).unwrap(), png_bytes);
 
-        // 3. Raw DIB bytes provided under an image format fail infer (no BM header) and return UnsupportedImage
+        // 3. Raw DIB bytes provided under an image format fail infer and return UnsupportedImage
         let raw_dib = [
             &[
                 0x28u8, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
@@ -621,39 +614,20 @@ mod tests {
     }
 
     #[test]
-    fn contents_saves_supported_image_to_native_temp_dir() {
-        let temp_dir = std::env::temp_dir();
-        let bytes = b"\x89PNG\r\n\x1a\nvalid png payload".to_vec();
-        let result = contents(
+    fn contents_saves_supported_image_to_the_sparrow_images_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = sample("image/png");
+        let pasted = image(contents(
             &["PNG".into()],
             |_| Ok(bytes.clone()),
             || panic!("text should not be called"),
-            &temp_dir,
-        );
-        let path_str = text(result);
-        let path = PathBuf::from(&path_str);
+            directory.path(),
+        ));
+        let path = asset_path(directory.path(), &pasted);
         assert!(path.exists());
-        assert_eq!(path.parent(), Some(temp_dir.as_path()));
+        assert_eq!(path.parent(), Some(directory.path()));
         assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("png"));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn failed_image_cleanup_removes_file_without_deleting_unrelated_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let unrelated = directory.path().join("unrelated.txt");
-        std::fs::write(&unrelated, b"do not delete").unwrap();
-
-        let failed_file = directory.path().join("image-failed-temp.png");
-        std::fs::write(&failed_file, b"incomplete bytes").unwrap();
-        assert!(failed_file.exists());
-
-        cleanup_failed_image(&failed_file, "png");
-
-        assert!(!failed_file.exists());
-        assert!(unrelated.exists());
-        assert_eq!(std::fs::read(&unrelated).unwrap(), b"do not delete");
     }
 
     #[cfg(unix)]
@@ -723,6 +697,19 @@ mod tests {
                     text(read_command(response_command(&response), Duration::from_secs(2)).await),
                     value
                 );
+            }
+            let pasted = PastedImage {
+                url: "data:image/png;base64,AA==".into(),
+            };
+            let response = serde_json::to_string(&Ok::<_, String>(Paste::Image(pasted))).unwrap();
+            match read_command(response_command(&response), Duration::from_secs(2))
+                .await
+                .unwrap()
+            {
+                Paste::Image(image) => {
+                    assert_eq!(image.url, "data:image/png;base64,AA==");
+                }
+                _ => panic!("expected image"),
             }
             let response =
                 serde_json::to_string(&Ok::<_, String>(Paste::UnsupportedImage)).unwrap();

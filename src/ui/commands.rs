@@ -1,11 +1,33 @@
 use crate::protocol::{AgentState, PermissionDecision, SessionSummary};
 
+#[derive(Clone, Debug)]
+pub(crate) struct PromptContent {
+    pub text: String,
+    pub attachments: Vec<serde_json::Value>,
+}
+
+impl PromptContent {
+    pub(crate) fn into_prompt(self) -> crate::core::Prompt {
+        crate::core::Prompt {
+            text: self.text,
+            display_text: None,
+            attachments: self.attachments,
+        }
+    }
+}
+
 /// Local UI/worker messages. Explicit acknowledgements never confuse polls with submitted input.
 pub(crate) enum Command {
     Prompt(String),
     Steer(String),
+    PromptContent(PromptContent),
+    SteerContent(PromptContent),
     QueuedPrompt {
         text: String,
+        steer: bool,
+    },
+    QueuedPromptContent {
+        content: PromptContent,
         steer: bool,
     },
     Compact,

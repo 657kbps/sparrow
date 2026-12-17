@@ -87,6 +87,7 @@ impl Service {
         // raising the transient error would repeat them as a second message.
         notice.output = Some(details);
         active.session.restored_input = Some(attempt.input);
+        active.session.restored_images = crate::core::images::user_image_refs(&attempt.attachments);
         log(
             Level::Warn,
             &notice.text,
@@ -267,6 +268,7 @@ impl Service {
             next.sync_mcp_catalog(manager.prompt_catalog());
             next.sync_tools(available_tools(&active.config, &manager)?);
             next.restored_input = None;
+            next.restored_images.clear();
             next.workspace_changes.push(WorkspaceChange {
                 at: next.messages.len(),
                 from: cwd.to_string_lossy().into_owned(),
@@ -278,7 +280,9 @@ impl Service {
             notice.finished_at = Some(now());
             next.notices.push((at, notice));
             let mut message = Message::user(requirement.into());
-            message.display_text = Some(input.into());
+            message.display_text = Some(attempt.display_text.unwrap_or_else(|| input.to_owned()));
+            message.images = attempt.attachments;
+            crate::core::images::ensure_assets(&self.shared.home, &message.images);
             let first_message = !next.messages.iter().any(|m| m.role == "user");
             next.messages.push(message);
             // This single snapshot commits directory, notice, model input and display text together.

@@ -91,7 +91,7 @@ mod working;
 const SCROLL_LINES: u16 = 6;
 
 pub(crate) use app::{App, Screen};
-pub(crate) use commands::{Action, Command, Update};
+pub(crate) use commands::{Action, Command, PromptContent, Update};
 pub(crate) use paste::{
     CLIPBOARD_HELPER_ARG, Paste as ClipboardPaste, read as read_clipboard, run_clipboard_helper,
 };

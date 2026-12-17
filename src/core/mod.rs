@@ -10,7 +10,7 @@ pub(crate) fn digest_hex(bytes: impl AsRef<[u8]>) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes.as_ref()))
 }
-mod images;
+pub(crate) mod images;
 pub(crate) mod mcp;
 pub(crate) mod model;
 mod model_scope;

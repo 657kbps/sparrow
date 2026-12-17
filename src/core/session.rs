@@ -104,6 +104,10 @@ impl Message {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct WorktreeAttempt {
     pub input: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<serde_json::Value>,
     pub original_cwd: String,
     pub baseline: Option<String>,
     pub branch: Option<String>,
@@ -150,6 +154,8 @@ pub struct SessionRecord<M, C> {
     pub worktree_attempt: Option<WorktreeAttempt>,
     #[serde(default)]
     pub restored_input: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_images: Vec<crate::protocol::UserImage>,
     pub provider: String,
     pub model: String,
     #[serde(rename = "thinkingLevel")]
@@ -205,6 +211,7 @@ impl Session {
             runtime_context: vec![],
             worktree_attempt: None,
             restored_input: None,
+            restored_images: vec![],
             provider: selection.provider.clone(),
             model: selection.model.id.clone(),
             thinking_level: selection.thinking.clone(),
@@ -390,14 +397,18 @@ impl Session {
         let mut items = Vec::new();
         for (index, message) in self.messages.iter().enumerate().take(end).skip(start) {
             match message.role.as_str() {
-                "user" => items.push(item(
-                    ItemKind::User,
-                    message
-                        .display_text
-                        .as_ref()
-                        .unwrap_or(&message.text)
-                        .clone(),
-                )),
+                "user" => {
+                    let mut entry = item(
+                        ItemKind::User,
+                        message
+                            .display_text
+                            .as_ref()
+                            .unwrap_or(&message.text)
+                            .clone(),
+                    );
+                    entry.images = super::images::user_image_refs(&message.images);
+                    items.push(entry);
+                }
                 "assistant" => {
                     if !message.reasoning.is_empty() {
                         let mut thinking = item(ItemKind::Thinking, message.reasoning.clone());
@@ -519,6 +530,7 @@ pub fn item(kind: ItemKind, text: String) -> ConversationItem {
     ConversationItem {
         kind,
         text,
+        images: vec![],
         tool_name: None,
         command: None,
         output: None,
@@ -959,6 +971,7 @@ impl Store {
             }
             session.cwd = attempt.original_cwd;
             session.restored_input = Some(attempt.input);
+            session.restored_images = super::images::user_image_refs(&attempt.attachments);
         }
         repair_calls(&mut session, interrupted_at);
         session.ensure_message_ids();

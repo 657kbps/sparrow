@@ -133,7 +133,7 @@ impl Log for FileLogger {
     }
 }
 
-pub(crate) fn initialize() -> Result<PathBuf> {
+pub(crate) fn directory() -> Result<PathBuf> {
     let directory = match std::env::var_os("SPARROW_LOG_DIR") {
         Some(path) => PathBuf::from(path),
         None => {
@@ -152,6 +152,11 @@ pub(crate) fn initialize() -> Result<PathBuf> {
     if !directory.is_absolute() {
         bail!("SPARROW_LOG_DIR must be an absolute path");
     }
+    Ok(directory)
+}
+
+pub(crate) fn initialize() -> Result<PathBuf> {
+    let directory = directory()?;
     let level = std::env::var("SPARROW_LOG_LEVEL").unwrap_or_else(|_| "info".into());
     if !["debug", "info", "warn", "error"].contains(&level.as_str()) {
         bail!("Invalid SPARROW_LOG_LEVEL");

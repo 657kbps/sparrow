@@ -257,8 +257,14 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
         {
             if app.editor.screen_cursor().row == 0 {
                 if app.editor.cursor().1 == 0 || app.input_history.browsing() {
-                    app.input_history
-                        .previous(&app.state.items, &mut app.editor, &mut app.pastes);
+                    if app.input_history.previous(
+                        &app.state.items,
+                        &mut app.editor,
+                        &mut app.pastes,
+                        &app.images_dir,
+                    ) {
+                        app.show_notice("Image file missing", std::time::Instant::now());
+                    }
                 } else {
                     app.editor.move_cursor(CursorMove::Head);
                 }
@@ -271,9 +277,16 @@ fn conversation(app: &mut App, key: KeyEvent, commands: &mpsc::Sender<Command>) 
         {
             let before = app.editor.cursor();
             app.editor.input(key);
-            if app.editor.cursor() == before && app.input_history.browsing() {
-                app.input_history
-                    .next(&app.state.items, &mut app.editor, &mut app.pastes);
+            if app.editor.cursor() == before
+                && app.input_history.browsing()
+                && app.input_history.next(
+                    &app.state.items,
+                    &mut app.editor,
+                    &mut app.pastes,
+                    &app.images_dir,
+                )
+            {
+                app.show_notice("Image file missing", std::time::Instant::now());
             }
         }
         _ if !app.input_pending() && app.editor.input(key) => app.input_history.reset(),
@@ -306,8 +319,17 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
         return;
     }
     let text = app.editor.expanded_text();
+    let attachments = app.editor.attachments();
     if steer {
-        if !text.trim().is_empty() && app.send(commands, Command::Steer(text)) {
+        let command = if attachments.is_empty() {
+            Command::Steer(text.clone())
+        } else {
+            Command::SteerContent(super::PromptContent {
+                text: text.clone(),
+                attachments,
+            })
+        };
+        if !text.trim().is_empty() && app.send(commands, command) {
             app.queue.release();
             app.pending_prompt = true;
             app.begin_working();
@@ -370,9 +392,10 @@ fn submit(app: &mut App, commands: &mpsc::Sender<Command>, steer: bool) {
         let command = match action {
             Some(SlashAction::Compact) => Command::Compact,
             Some(SlashAction::Reload) => Command::Reload,
-            _ => Command::Prompt(text),
+            _ if attachments.is_empty() => Command::Prompt(text),
+            _ => Command::PromptContent(super::PromptContent { text, attachments }),
         };
-        let message = matches!(&command, Command::Prompt(_));
+        let message = matches!(&command, Command::Prompt(_) | Command::PromptContent(_));
         if app.send(commands, command) {
             if reload {
                 app.pending_reload = true;

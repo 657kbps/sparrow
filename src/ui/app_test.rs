@@ -12,6 +12,7 @@ fn state() -> AgentState {
         session_title: "New session".into(),
         cwd: "/project".into(),
         restored_input: None,
+        restored_images: vec![],
         revision: 0,
         busy: false,
         items: vec![],
@@ -85,6 +86,7 @@ fn worktree_creation_keeps_cancel_and_exit_but_disables_hidden_controls() {
     app.state.items.push(ConversationItem {
         kind: ItemKind::Notice,
         text: "Creating worktree".into(),
+        images: vec![],
         status: Some("creatingWorktree".into()),
         started_at: Some(100),
         finished_at: None,
@@ -151,6 +153,7 @@ fn failed_worktree_creation_is_not_announced_as_completion() {
     failed.items.push(ConversationItem {
         kind: ItemKind::Notice,
         text: "Worktree creation failed".into(),
+        images: vec![],
         status: Some("worktreeError".into()),
         started_at: Some(100),
         finished_at: Some(200),
@@ -750,4 +753,204 @@ fn handles_newlines_scroll_cancel_and_exit() {
     assert!(!app.handle(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
     assert!(!app.handle(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
     assert!(app.handle(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx));
+}
+
+#[test]
+fn pasted_image_marker_is_attached_to_prompt_steer_and_restored_after_failure() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    app.editor.insert_str("look ");
+    app.handle(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &tx);
+    assert!(app.clipboard_paste_pending);
+    app.finish_clipboard_paste(Ok(super::paste::Paste::Image(super::paste::PastedImage {
+        url: "data:image/png;base64,AA==".into(),
+    })));
+    assert_eq!(app.editor.lines().join("\n"), "look [image #1]");
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let command = rx.try_recv().unwrap();
+    let super::Command::PromptContent(content) = command else {
+        panic!("expected prompt content");
+    };
+    assert_eq!(content.text, "look [image #1]");
+    assert_eq!(
+        content.attachments,
+        vec![serde_json::json!({
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,AA=="},
+            "sparrow": {"placeholder": "[image #1]"},
+        })]
+    );
+    assert_eq!(
+        app.pending_message.as_ref().unwrap().item.text,
+        "look [image #1]"
+    );
+
+    // A rejected submission restores the marker with its attachment still bound.
+    app.update(Update::Error(Some(Action::Prompt), "network".into()));
+    assert_eq!(app.editor.lines().join("\n"), "look [image #1]");
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let super::Command::PromptContent(content) = rx.try_recv().unwrap() else {
+        panic!("expected restored prompt content");
+    };
+    assert_eq!(content.attachments.len(), 1);
+
+    // Alt+Enter steering also carries the image.
+    app.update(Update::Error(Some(Action::Prompt), "network".into()));
+    app.state.busy = true;
+    app.handle(key(KeyCode::Enter, KeyModifiers::ALT), &tx);
+    let super::Command::SteerContent(content) = rx.try_recv().unwrap() else {
+        panic!("expected steer content");
+    };
+    assert_eq!(content.text, "look [image #1]");
+    assert_eq!(content.attachments.len(), 1);
+}
+
+#[test]
+fn image_only_prompt_sends_its_marker_and_attachment() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    app.finish_clipboard_paste(Ok(super::paste::Paste::Image(super::paste::PastedImage {
+        url: "data:image/png;base64,AA==".into(),
+    })));
+    assert_eq!(app.editor.lines().join("\n"), "[image #1]");
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let super::Command::PromptContent(content) = rx.try_recv().unwrap() else {
+        panic!("expected prompt content");
+    };
+    assert_eq!(content.text, "[image #1]");
+    assert_eq!(content.attachments.len(), 1);
+    assert_eq!(app.editor.lines().join("\n"), "");
+}
+
+#[test]
+fn history_recall_reloads_images_from_the_cache_and_warns_when_missing() {
+    use crate::protocol::{ItemKind, UserImage};
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = b"GIF89a".to_vec();
+    let url = crate::core::images::data_url(&bytes, "image/gif");
+    let file = crate::core::images::asset_name(&url).unwrap();
+    crate::core::images::write_asset(directory.path(), &url, &bytes).unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    app.images_dir = directory.path().to_path_buf();
+    app.state.items.push(crate::protocol::ConversationItem {
+        kind: ItemKind::User,
+        text: "see [image #1]".into(),
+        images: vec![UserImage {
+            file: file.clone(),
+            placeholder: "[image #1]".into(),
+        }],
+        tool_name: None,
+        command: None,
+        output: None,
+        status: None,
+        started_at: None,
+        finished_at: None,
+    });
+    app.handle(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+    assert_eq!(app.editor.lines().join("\n"), "see [image #1]");
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let super::Command::PromptContent(content) = rx.try_recv().unwrap() else {
+        panic!("expected recalled prompt content");
+    };
+    assert_eq!(content.attachments.len(), 1);
+    assert_eq!(content.attachments[0]["image_url"]["url"], url);
+
+    // Missing files leave the placeholder in place and raise a notice.
+    std::fs::remove_file(directory.path().join(&file)).unwrap();
+    let mut app = App::new(state());
+    app.images_dir = directory.path().to_path_buf();
+    app.state.items.push(crate::protocol::ConversationItem {
+        kind: ItemKind::User,
+        text: "see [image #1]".into(),
+        images: vec![UserImage {
+            file,
+            placeholder: "[image #1]".into(),
+        }],
+        tool_name: None,
+        command: None,
+        output: None,
+        status: None,
+        started_at: None,
+        finished_at: None,
+    });
+    app.handle(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+    assert_eq!(app.editor.lines().join("\n"), "see [image #1]");
+    assert_eq!(
+        app.notice(std::time::Instant::now()),
+        Some("Image file missing")
+    );
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Prompt(text) if text == "see [image #1]"));
+}
+
+#[test]
+fn restored_input_restores_cached_image_attachments() {
+    use crate::protocol::UserImage;
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = b"GIF89a".to_vec();
+    let url = crate::core::images::data_url(&bytes, "image/gif");
+    let file = crate::core::images::asset_name(&url).unwrap();
+    crate::core::images::write_asset(directory.path(), &url, &bytes).unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::new(state());
+    app.images_dir = directory.path().to_path_buf();
+    let mut restored = state();
+    restored.restored_input = Some("/worktree task [image #1]".into());
+    restored.restored_images = vec![UserImage {
+        file,
+        placeholder: "[image #1]".into(),
+    }];
+    app.update(Update::State(restored));
+    assert_eq!(app.editor.lines().join("\n"), "/worktree task [image #1]");
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let super::Command::PromptContent(content) = rx.try_recv().unwrap() else {
+        panic!("expected restored prompt content");
+    };
+    assert_eq!(content.attachments.len(), 1);
+    assert_eq!(content.attachments[0]["image_url"]["url"], url);
+}
+
+#[test]
+fn startup_restores_cached_image_attachments_on_initial_state() {
+    use crate::protocol::UserImage;
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = b"GIF89a".to_vec();
+    let url = crate::core::images::data_url(&bytes, "image/gif");
+    let file = crate::core::images::asset_name(&url).unwrap();
+    crate::core::images::write_asset(directory.path(), &url, &bytes).unwrap();
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut initial = state();
+    initial.restored_input = Some("/worktree resume [image #1]".into());
+    initial.restored_images = vec![UserImage {
+        file: file.clone(),
+        placeholder: "[image #1]".into(),
+    }];
+    let mut app = App::with_images_dir(initial, directory.path().to_path_buf());
+    assert_eq!(app.editor.lines().join("\n"), "/worktree resume [image #1]");
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let super::Command::PromptContent(content) = rx.try_recv().unwrap() else {
+        panic!("expected restored prompt content");
+    };
+    assert_eq!(content.attachments.len(), 1);
+    assert_eq!(content.attachments[0]["image_url"]["url"], url);
+
+    std::fs::remove_file(directory.path().join(&file)).unwrap();
+    let mut missing = state();
+    missing.restored_input = Some("/worktree resume [image #1]".into());
+    missing.restored_images = vec![UserImage {
+        file,
+        placeholder: "[image #1]".into(),
+    }];
+    let mut app = App::with_images_dir(missing, directory.path().to_path_buf());
+    assert_eq!(
+        app.notice(std::time::Instant::now()),
+        Some("Image file missing")
+    );
+    app.handle(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Command::Prompt(text) if text == "/worktree resume [image #1]"
+    ));
 }
