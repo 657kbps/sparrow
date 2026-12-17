@@ -316,7 +316,7 @@ async fn encrypted_reasoning_survives_save_and_is_isolated_by_model_and_provider
     selection.provider = "openai-responses".into();
     selection.model.id = "gpt-5".into();
     let mut provider = models.providers["deepseek"].clone();
-    provider.rig_provider = Some("openai".into());
+    provider.dialect = Some("openai".into());
     provider.api = "openai-responses".into();
     provider.api_key = Some("test-key".into());
     let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));

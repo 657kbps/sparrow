@@ -61,7 +61,7 @@ enum Action {
 
 struct Form {
     custom: bool,
-    rig_provider: String,
+    dialect: String,
     name: String,
     url: String,
     api: String,
@@ -85,7 +85,7 @@ impl Form {
         };
         Self {
             custom: preset.label == "custom",
-            rig_provider: preset.rig_provider.clone(),
+            dialect: preset.dialect.clone(),
             name: preset.name.clone(),
             url: preset.base_url.clone(),
             api: preset.api.clone(),
@@ -98,15 +98,14 @@ impl Form {
         // Reuse URL/name/key validation, then bind the explicitly selected dialect.
         let mut provider = setup_config::provider(&self.name, &self.url, &self.api, &self.key)?;
         if !self.custom {
-            provider.rig_provider = Some(self.rig_provider.clone());
+            provider.dialect = Some(self.dialect.clone());
         }
-        provider_registry::validate(provider.rig_provider.as_deref(), &provider.api)?;
+        provider_registry::validate(provider.dialect.as_deref(), &provider.api)?;
         Ok(provider)
     }
     fn cycle_api(&mut self, reverse: bool) {
-        let options = provider_registry::supported_protocols(
-            (!self.custom).then_some(self.rig_provider.as_str()),
-        );
+        let options =
+            provider_registry::supported_protocols((!self.custom).then_some(self.dialect.as_str()));
         if options.len() <= 1 {
             return;
         }
@@ -121,16 +120,15 @@ impl Form {
         };
         if !self.custom
             && let Some(old_proto) = current
-            && let Some(old_url) =
-                provider_registry::default_base_url(&self.rig_provider, old_proto)
+            && let Some(old_url) = provider_registry::default_base_url(&self.dialect, old_proto)
             && self.url == old_url
-            && let Some(new_url) = provider_registry::default_base_url(&self.rig_provider, next)
+            && let Some(new_url) = provider_registry::default_base_url(&self.dialect, next)
         {
             self.url = new_url;
         }
         self.api = next.as_str().into();
         if self.custom {
-            self.rig_provider = match next {
+            self.dialect = match next {
                 provider_registry::Protocol::OpenAiCompletions
                 | provider_registry::Protocol::OpenAiResponses => "openai",
                 provider_registry::Protocol::AnthropicMessages => "anthropic",
@@ -597,7 +595,7 @@ mod tests {
         let mut form = Form::from_preset(preset);
         form.key.clear();
         assert_eq!(
-            form.provider().unwrap().rig_provider.as_deref(),
+            form.provider().unwrap().dialect.as_deref(),
             Some("deepseek")
         );
         assert_eq!(form.url, "https://api.deepseek.com");
@@ -606,7 +604,7 @@ mod tests {
         assert!(
             form.items()
                 .iter()
-                .all(|row| !row.text.contains("Rig provider"))
+                .all(|row| !row.text.to_ascii_lowercase().contains("dialect"))
         );
         assert!(form.items()[3].text.contains("DEEPSEEK_API_KEY"));
         form.key = "$DEEPSEEK_API_KEY".into();
@@ -663,13 +661,13 @@ mod tests {
         custom.key(KeyCode::Right.into());
         assert_eq!(custom.api, "anthropic-messages");
         assert_eq!(
-            custom.provider().unwrap().rig_provider.as_deref(),
+            custom.provider().unwrap().dialect.as_deref(),
             Some("anthropic")
         );
         custom.key(KeyCode::Right.into());
         assert_eq!(custom.api, "openai-completions");
         assert_eq!(
-            custom.provider().unwrap().rig_provider.as_deref(),
+            custom.provider().unwrap().dialect.as_deref(),
             Some("openai")
         );
 
@@ -681,10 +679,7 @@ mod tests {
         zai_form.key(KeyCode::Char(' ').into());
         assert_eq!(zai_form.api, "anthropic-messages");
         assert_eq!(zai_form.url, "https://api.z.ai/api/anthropic");
-        assert_eq!(
-            zai_form.provider().unwrap().rig_provider.as_deref(),
-            Some("zai")
-        );
+        assert_eq!(zai_form.provider().unwrap().dialect.as_deref(), Some("zai"));
 
         // User-customized URL must not be overwritten when cycling protocol.
         zai_form.url = "https://custom.proxy/v1".into();

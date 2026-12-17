@@ -65,7 +65,7 @@ async fn compacting_service(
             .get_mut(&active.selection.provider)
             .unwrap();
         provider.base_url = url;
-        provider.rig_provider = Some("openai".into());
+        provider.dialect = Some("openai".into());
         provider.api_key = Some("test".into());
         let provider = provider.clone();
         active.selection.thinking = "off".into();

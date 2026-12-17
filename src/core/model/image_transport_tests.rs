@@ -31,7 +31,7 @@ async fn tool_images_survive_reload_and_follow_each_protocols_tool_group_rules()
         selection.provider = "openai-responses".into();
         let mut provider = models.providers["deepseek"].clone();
         provider.api = api.into();
-        provider.rig_provider = Some(dialect.into());
+        provider.dialect = Some(dialect.into());
         provider.api_key = Some("test-key".into());
         selection.model.id = model.into();
         let captured = Arc::new(Mutex::new(Vec::<Value>::new()));

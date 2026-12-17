@@ -110,12 +110,12 @@ pub(super) fn provider(name: &str, base_url: &str, api: &str, api_key: &str) -> 
         Some(key.to_string())
     };
 
-    let rig_provider = match protocol {
+    let dialect = match protocol {
         Protocol::OpenAiCompletions | Protocol::OpenAiResponses => "openai",
         Protocol::AnthropicMessages => "anthropic",
     };
     Ok(Provider {
-        rig_provider: Some(rig_provider.into()),
+        dialect: Some(dialect.into()),
         api: protocol.as_str().to_string(),
         base_url: clean_base_url,
         api_key,
@@ -129,7 +129,7 @@ pub(super) fn provider(name: &str, base_url: &str, api: &str, api_key: &str) -> 
 /// OpenAI's paths do not, so its base must retain the version and proxy prefix.
 fn normalized_base_url(provider: &Provider) -> Result<String> {
     let protocol = Protocol::parse(&provider.api)?;
-    let dialect = provider.rig_provider.as_deref().unwrap_or(match protocol {
+    let dialect = provider.dialect.as_deref().unwrap_or(match protocol {
         Protocol::OpenAiCompletions | Protocol::OpenAiResponses => "openai",
         Protocol::AnthropicMessages => "anthropic",
     });
@@ -356,7 +356,7 @@ fn parse_discovered_models(
 /// Errors avoid reflecting server response bodies or credentials.
 pub(super) async fn discover(provider: &Provider) -> Result<Vec<Model>> {
     let protocol = Protocol::parse(&provider.api)?;
-    let dialect = provider.rig_provider.as_deref().unwrap_or(match protocol {
+    let dialect = provider.dialect.as_deref().unwrap_or(match protocol {
         Protocol::OpenAiCompletions | Protocol::OpenAiResponses => "openai",
         Protocol::AnthropicMessages => "anthropic",
     });
@@ -607,7 +607,7 @@ fn validate_manual_provider(name: &str, provider: &Provider) -> Result<()> {
         "Provider name cannot be round-tripped in a model reference"
     );
 
-    crate::core::provider_registry::validate(provider.rig_provider.as_deref(), &provider.api)?;
+    provider_registry::validate(provider.dialect.as_deref(), &provider.api)?;
 
     let parsed_url = reqwest::Url::parse(&provider.base_url).context("Invalid base URL")?;
     ensure!(

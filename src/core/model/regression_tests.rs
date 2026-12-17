@@ -29,7 +29,7 @@ async fn fixture(home: &Path, app: Router) -> Fixture {
     selection.provider = "openai-responses".into();
     selection.model.id = "gpt-5".into();
     let mut provider = models.providers["deepseek"].clone();
-    provider.rig_provider = Some("openai".into());
+    provider.dialect = Some("openai".into());
     provider.api = "openai-responses".into();
     provider.api_key = Some("test-key".into());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -494,7 +494,7 @@ async fn anthropic_replay_preserves_thinking_signatures_prompt_caching_and_usage
     );
 
     let mut fixture = fixture(home.path(), app).await;
-    fixture.provider.rig_provider = Some("anthropic".into());
+    fixture.provider.dialect = Some("anthropic".into());
     fixture.provider.api = "anthropic-messages".into();
     fixture.provider.api_key = Some("sk-ant-test".into());
     fixture.selection.provider = "anthropic".into();
@@ -637,7 +637,7 @@ async fn anthropic_max_tokens_and_529_vs_429_retry_policies_are_enforced() {
         }),
     );
     let mut fixture = fixture(home.path(), app).await;
-    fixture.provider.rig_provider = Some("anthropic".into());
+    fixture.provider.dialect = Some("anthropic".into());
     fixture.provider.api = "anthropic-messages".into();
     fixture.provider.api_key = Some("sk-ant-test".into());
     fixture.selection.provider = "anthropic".into();

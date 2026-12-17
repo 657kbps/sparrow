@@ -103,9 +103,9 @@ async fn custom_thinking_labels_follow_the_selected_model_in_responses_and_updat
     save_models(
         home.path(),
         &json!({"providers":{
-            "cpa":{"rigProvider":"openai","api":"openai-completions","baseUrl":"http://127.0.0.1:1","models":[gemini]},
-            "xiaomi":{"rigProvider":"xiaomimimo","api":"openai-completions","baseUrl":"http://127.0.0.1:1","models":[mimo]},
-            "deepseek":{"rigProvider":"deepseek","api":"openai-completions","baseUrl":"http://127.0.0.1:1","models":[deepseek]}
+            "cpa":{"dialect":"openai","api":"openai-completions","baseUrl":"http://127.0.0.1:1","models":[gemini]},
+            "xiaomi":{"dialect":"xiaomimimo","api":"openai-completions","baseUrl":"http://127.0.0.1:1","models":[mimo]},
+            "deepseek":{"dialect":"deepseek","api":"openai-completions","baseUrl":"http://127.0.0.1:1","models":[deepseek]}
         }}),
     );
     let mut core = Core::start(home.path()).await;

@@ -426,7 +426,7 @@ async fn anthropic_dynamic_tools_preserve_system_prefix_and_append_tail_catalog_
     tokio::fs::write(
         home.path().join(".config/sparrow/models.json"),
         serde_json::to_vec(&json!({"providers":{"claude":{
-            "rigProvider":"anthropic",
+            "dialect":"anthropic",
             "api":"anthropic-messages",
             "baseUrl":base,
             "apiKey":"sk-ant-test",

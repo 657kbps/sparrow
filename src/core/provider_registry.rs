@@ -62,7 +62,7 @@ fn normalize_vendor(raw: &str) -> &str {
     }
 }
 
-/// Resolve the default dialect name when `rigProvider` is omitted in `models.json`.
+/// Resolve the default dialect name when `dialect` is omitted in `models.json`.
 pub(crate) fn default_dialect(provider_name: &str, protocol: Protocol) -> &str {
     let candidate = normalize_vendor(provider_name);
     if candidate != "chatgpt" && ProviderId::new(candidate, protocol.format()).is_some() {
@@ -74,56 +74,56 @@ pub(crate) fn default_dialect(provider_name: &str, protocol: Protocol) -> &str {
     }
 }
 
-/// Resolve a provider dialect string for a given [`Protocol`] to a registered [`ProviderId`].
+/// Resolve a dialect string for a given [`Protocol`] to a registered [`ProviderId`].
 ///
 /// Accepts bare vendor names (including aliases `xiaomi` and `azure`, and
 /// dual-protocol vendors such as `zai`, `minimax`, `moonshot`, `xiaomimimo`),
 /// or canonical `vendor/openai` and `vendor/anthropic` identifiers.
 ///
 /// Native Gemini, the ChatGPT subscription dialect, cross-protocol mismatches,
-/// and unknown providers are rejected.
+/// and unknown dialects are rejected.
 pub(crate) fn resolve(kind: &str, protocol: Protocol) -> Result<ProviderId> {
     let mut parts = kind.split('/');
     let raw_vendor = parts.next().filter(|s| !s.is_empty());
     let raw_format = parts.next();
     if parts.next().is_some() || raw_format.is_some_and(str::is_empty) {
-        bail!("Unsupported Rig provider `{kind}`");
+        bail!("Unsupported provider dialect `{kind}`");
     }
     let Some(raw_vendor) = raw_vendor else {
-        bail!("Unsupported Rig provider `{kind}`");
+        bail!("Unsupported provider dialect `{kind}`");
     };
 
     let vendor = normalize_vendor(raw_vendor);
     if vendor == "chatgpt" {
         bail!(
-            "Unsupported Rig provider `{kind}`: ChatGPT subscription responses are not supported"
+            "Unsupported provider dialect `{kind}`: ChatGPT subscription responses are not supported"
         );
     }
 
     match raw_format {
         Some("openai") => {
             let id = ProviderId::new(vendor, Format::OpenAi)
-                .ok_or_else(|| anyhow::anyhow!("Unsupported Rig provider `{kind}`"))?;
+                .ok_or_else(|| anyhow::anyhow!("Unsupported provider dialect `{kind}`"))?;
             ensure!(
                 protocol.format() == Format::OpenAi,
-                "Rig provider `{kind}` requires an OpenAI API (openai-completions or openai-responses)"
+                "Provider dialect `{kind}` requires an OpenAI API (openai-completions or openai-responses)"
             );
             Ok(id)
         }
         Some("anthropic") => {
             let id = ProviderId::new(vendor, Format::Anthropic)
-                .ok_or_else(|| anyhow::anyhow!("Unsupported Rig provider `{kind}`"))?;
+                .ok_or_else(|| anyhow::anyhow!("Unsupported provider dialect `{kind}`"))?;
             ensure!(
                 protocol == Protocol::AnthropicMessages,
-                "Rig provider `{kind}` requires anthropic-messages"
+                "Provider dialect `{kind}` requires anthropic-messages"
             );
             Ok(id)
         }
         Some("gemini") => {
-            bail!("Unsupported Rig provider `{kind}`: native Gemini protocol is not supported")
+            bail!("Unsupported provider dialect `{kind}`: native Gemini protocol is not supported")
         }
         Some(other) => {
-            bail!("Unsupported Rig provider `{kind}`: unsupported protocol family `{other}`")
+            bail!("Unsupported provider dialect `{kind}`: unsupported protocol family `{other}`")
         }
         None => {
             if let Some(id) = ProviderId::new(vendor, protocol.format()) {
@@ -131,20 +131,22 @@ pub(crate) fn resolve(kind: &str, protocol: Protocol) -> Result<ProviderId> {
             }
             match protocol.format() {
                 Format::Anthropic if ProviderId::new(vendor, Format::OpenAi).is_some() => {
-                    bail!("Rig provider `{kind}` does not support anthropic-messages");
+                    bail!("Provider dialect `{kind}` does not support anthropic-messages");
                 }
                 Format::OpenAi
                     if vendor == "anthropic"
                         || ProviderId::new(vendor, Format::Anthropic).is_some() =>
                 {
-                    bail!("Rig provider `{kind}` requires anthropic-messages");
+                    bail!("Provider dialect `{kind}` requires anthropic-messages");
                 }
                 _ => {}
             }
             if vendor == "gemini" || ProviderId::new(vendor, Format::Gemini).is_some() {
-                bail!("Unsupported Rig provider `{kind}`: native Gemini protocol is not supported");
+                bail!(
+                    "Unsupported provider dialect `{kind}`: native Gemini protocol is not supported"
+                );
             }
-            bail!("Unsupported Rig provider `{kind}`")
+            bail!("Unsupported provider dialect `{kind}`")
         }
     }
 }
@@ -185,7 +187,7 @@ pub(crate) fn validate(kind: Option<&str>, api: &str) -> Result<()> {
         };
         ensure!(
             is_responses_dialect,
-            "Selected Rig provider requires openai-completions"
+            "Selected provider dialect requires openai-completions"
         );
     }
 
@@ -319,7 +321,7 @@ mod tests {
         assert!(validate(Some("zai/anthropic"), "anthropic-messages").is_ok());
         assert!(validate(Some("zai/anthropic"), "openai-completions").is_err());
 
-        // Default dialect inference when rigProvider is omitted.
+        // Default dialect inference when dialect is omitted.
         assert_eq!(
             default_dialect("custom", Protocol::AnthropicMessages),
             "anthropic"

@@ -356,7 +356,7 @@ mod interactive {
         let models: Value =
             serde_json::from_slice(&fs::read(wizard.models_path()).unwrap()).unwrap();
         assert!(models["providers"]["deepseek"].is_null());
-        assert_eq!(models["providers"]["custom"]["rigProvider"], "openai");
+        assert_eq!(models["providers"]["custom"]["dialect"], "openai");
         assert_eq!(
             models["providers"]["custom"]["models"]
                 .as_array()
@@ -422,7 +422,11 @@ mod interactive {
         ] {
             wizard.wait_screen(text);
         }
-        assert!(!setup_screen::text(&wizard.output).contains("Rig provider"));
+        assert!(
+            !setup_screen::text(&wizard.output)
+                .to_ascii_lowercase()
+                .contains("dialect")
+        );
         wizard.send(b"\x10"); // Ctrl+P reopens the picker without a hidden field.
         wizard.wait_screen("1/2 · Choose a provider");
         wizard.send(b"b");

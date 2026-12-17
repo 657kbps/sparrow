@@ -426,7 +426,7 @@ async fn local_compaction_uses_standalone_transcript_without_changing_thinking()
     service.close().await.unwrap();
     let (mut config, mut models) = config::load(home.path()).await.unwrap();
     // Match the failing session's DeepSeek dialect and foreground Max effort.
-    models.providers.get_mut("test").unwrap().rig_provider = Some("deepseek".into());
+    models.providers.get_mut("test").unwrap().dialect = Some("deepseek".into());
     tokio::fs::write(
         home.path().join(".config/sparrow/models.json"),
         serde_json::to_vec(&models).unwrap(),

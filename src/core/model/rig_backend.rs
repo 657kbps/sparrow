@@ -26,7 +26,7 @@ pub(super) fn source(provider: &Provider, name: &str) -> String {
 fn fingerprint(provider: &Provider, name: &str, identity: Option<&str>) -> String {
     crate::core::digest_hex(format!(
         "{name}:{}:{}:{:?}:{identity:?}",
-        provider.api, provider.base_url, provider.rig_provider
+        provider.api, provider.base_url, provider.dialect
     ))
 }
 
@@ -257,7 +257,7 @@ fn anthropic_budget_reasoning(
     if Protocol::parse(&provider.api).ok()? != Protocol::AnthropicMessages {
         return None;
     }
-    let dialect = provider.rig_provider.as_deref().unwrap_or_else(|| {
+    let dialect = provider.dialect.as_deref().unwrap_or_else(|| {
         super::super::provider_registry::default_dialect(
             &request.provider_name,
             Protocol::AnthropicMessages,
@@ -299,7 +299,7 @@ async fn client(provider: &Provider, name: &str) -> Result<(ProviderConfig, Stri
     let identity = super::super::config::credential(provider.api_key.as_deref())?;
     let key = identity.clone().unwrap_or_default();
     let dialect = provider
-        .rig_provider
+        .dialect
         .as_deref()
         .unwrap_or_else(|| super::super::provider_registry::default_dialect(name, protocol));
     let config = super::super::provider_registry::config(dialect, protocol, &key)?;
@@ -328,7 +328,7 @@ async fn client(provider: &Provider, name: &str) -> Result<(ProviderConfig, Stri
         ProviderConfig::Anthropic(cfg) => {
             ProviderConfig::Anthropic(cfg.with_base_url(&provider.base_url))
         }
-        _ => bail!("Unsupported Rig provider configuration family"),
+        _ => bail!("Unsupported provider configuration family"),
     };
     // The cache/environment may change while this request is running. Replay
     // and persisted state must use the identity of the actual resolved credential.
@@ -360,7 +360,7 @@ fn build_model(
             let wire = super::rig_wire::ConfiguredWire::new(wire, supports_images);
             Ok(Model::new(wire, timed).erase())
         }
-        _ => bail!("Unsupported Rig provider configuration family"),
+        _ => bail!("Unsupported provider configuration family"),
     }
 }
 
@@ -707,7 +707,7 @@ mod registry_tests {
             ("xai", "openai-responses", Some(Route::Responses)),
         ] {
             let provider = Provider {
-                rig_provider: Some(kind.into()),
+                dialect: Some(kind.into()),
                 api: api.into(),
                 base_url: "https://example.com/prefix".into(),
                 api_key: Some("test-key".into()),
@@ -731,7 +731,7 @@ mod registry_tests {
 
     #[tokio::test]
     async fn anthropic_client_normalizes_urls_and_resolves_defaults() {
-        for (rig_provider, name, base_url, expected_dialect, expected_url) in [
+        for (dialect, name, base_url, expected_dialect, expected_url) in [
             (
                 Some("anthropic"),
                 "claude",
@@ -769,7 +769,7 @@ mod registry_tests {
             ),
         ] {
             let provider = Provider {
-                rig_provider: rig_provider.map(str::to_string),
+                dialect: dialect.map(str::to_string),
                 api: "anthropic-messages".into(),
                 base_url: base_url.into(),
                 api_key: Some("test-key".into()),
@@ -789,7 +789,7 @@ mod registry_tests {
         use crate::core::config::{Model as ConfigModel, Selection};
         use rig_core::completion::{Effort, Reasoning};
         let provider = Provider {
-            rig_provider: Some("anthropic".into()),
+            dialect: Some("anthropic".into()),
             api: "anthropic-messages".into(),
             base_url: "https://api.anthropic.com".into(),
             api_key: Some("test-key".into()),

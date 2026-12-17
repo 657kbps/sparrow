@@ -7,7 +7,7 @@ use rig_core::providers::{
 pub(super) struct Preset {
     pub label: String,
     pub name: String,
-    pub rig_provider: String,
+    pub dialect: String,
     pub base_url: String,
     pub api: String,
     pub key_env: String,
@@ -17,7 +17,7 @@ pub(super) fn all() -> Vec<Preset> {
     let mut presets = vec![Preset {
         label: "custom".into(),
         name: String::new(),
-        rig_provider: "openai".into(),
+        dialect: "openai".into(),
         base_url: String::new(),
         api: "openai-completions".into(),
         key_env: "SPARROW_API_KEY".into(),
@@ -40,7 +40,7 @@ pub(super) fn all() -> Vec<Preset> {
                     Some(Preset {
                         label: id.vendor().into(),
                         name: id.vendor().into(),
-                        rig_provider: id.vendor().into(),
+                        dialect: id.vendor().into(),
                         base_url: config.base_url,
                         api: api.into(),
                         key_env: id.api_key_env().unwrap_or("SPARROW_API_KEY").into(),
@@ -49,7 +49,7 @@ pub(super) fn all() -> Vec<Preset> {
                 ProviderConfig::Anthropic(config) => Some(Preset {
                     label: id.vendor().into(),
                     name: id.vendor().into(),
-                    rig_provider: id.vendor().into(),
+                    dialect: id.vendor().into(),
                     base_url: config.base_url,
                     api: "anthropic-messages".into(),
                     key_env: id.api_key_env().unwrap_or("SPARROW_API_KEY").into(),
@@ -105,11 +105,10 @@ mod tests {
             assert_eq!(preset.label, id.vendor());
             assert!(!preset.label.contains('/'));
             assert!(!preset.label.contains('·'));
-            assert_eq!(preset.rig_provider, id.vendor());
+            assert_eq!(preset.dialect, id.vendor());
             assert_eq!(preset.base_url, id.config("").unwrap().base_url());
             assert_eq!(preset.key_env, id.api_key_env().unwrap());
-            crate::core::provider_registry::validate(Some(&preset.rig_provider), &preset.api)
-                .unwrap();
+            crate::core::provider_registry::validate(Some(&preset.dialect), &preset.api).unwrap();
         }
         assert!(presets.iter().any(|p| p.name == "deepseek"));
         assert!(

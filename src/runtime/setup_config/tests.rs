@@ -75,7 +75,7 @@ fn provider_normalizes_valid_inputs_and_env_references() {
         "sk-secret",
     )
     .unwrap();
-    assert_eq!(openai.rig_provider.as_deref(), Some("openai"));
+    assert_eq!(openai.dialect.as_deref(), Some("openai"));
     assert_eq!(openai.api, "openai-completions");
     assert_eq!(openai.base_url, "https://api.openai.com/v1");
     assert_eq!(openai.api_key.as_deref(), Some("sk-secret"));
@@ -91,7 +91,7 @@ fn provider_normalizes_valid_inputs_and_env_references() {
     }
 
     let slashed = provider("my/provider", "http://localhost", "openai-completions", "").unwrap();
-    assert_eq!(slashed.rig_provider.as_deref(), Some("openai"));
+    assert_eq!(slashed.dialect.as_deref(), Some("openai"));
 
     let anthropic = provider(
         "claude",
@@ -100,7 +100,7 @@ fn provider_normalizes_valid_inputs_and_env_references() {
         "$ANTHROPIC_API_KEY",
     )
     .unwrap();
-    assert_eq!(anthropic.rig_provider.as_deref(), Some("anthropic"));
+    assert_eq!(anthropic.dialect.as_deref(), Some("anthropic"));
     assert_eq!(anthropic.api, "anthropic-messages");
     assert_eq!(anthropic.base_url, "https://api.anthropic.com");
     assert_eq!(anthropic.api_key.as_deref(), Some("$ANTHROPIC_API_KEY"));
@@ -691,7 +691,7 @@ fn normalized_bases_preserve_proxy_prefixes_and_follow_sdk_paths() {
             "",
         )
         .unwrap();
-        provider.rig_provider = Some(dialect.into());
+        provider.dialect = Some(dialect.into());
         assert_eq!(
             normalized_base_url(&provider).unwrap(),
             format!("https://example.com{expected}"),
@@ -772,7 +772,7 @@ async fn discovery_saved_base_url_matches_completion_requests() {
             "together-key",
         )
         .unwrap();
-        provider.rig_provider = Some(dialect.into());
+        provider.dialect = Some(dialect.into());
         provider.models = discover(&provider).await.unwrap();
         assert_eq!(provider.models[0].id, "model");
 
@@ -953,7 +953,7 @@ async fn discover_quirks_azure() {
         "azure-secret",
     )
     .unwrap();
-    azure_prov.rig_provider = Some("azure".into());
+    azure_prov.dialect = Some("azure".into());
 
     let models = discover(&azure_prov).await.unwrap();
     assert_eq!(models.len(), 1);
@@ -978,7 +978,7 @@ async fn discover_quirks_azure() {
         "azure-secret",
     )
     .unwrap();
-    prov_trailing.rig_provider = Some("azure".into());
+    prov_trailing.dialect = Some("azure".into());
     let models_trailing = discover(&prov_trailing).await.unwrap();
     assert_eq!(models_trailing.len(), 1);
 

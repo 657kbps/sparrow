@@ -297,9 +297,9 @@ fn text_input() -> Vec<String> {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
-    /// Rig dialect, independent of this provider's user-visible catalog name.
+    /// API dialect quirks, independent of this provider's user-visible catalog name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rig_provider: Option<String>,
+    pub dialect: Option<String>,
     pub api: String,
     pub base_url: String,
     pub api_key: Option<String>,
@@ -840,7 +840,7 @@ pub(crate) fn catalog_models(overrides: &Value) -> Result<Models> {
         .map_err(|_| anyhow::anyhow!("Invalid model configuration fields"))?;
     models.overrides = overrides.clone();
     for provider in models.providers.values_mut() {
-        super::provider_registry::validate(provider.rig_provider.as_deref(), &provider.api)?;
+        super::provider_registry::validate(provider.dialect.as_deref(), &provider.api)?;
         ensure!(
             super::model::supported_api(&provider.api),
             "Unsupported provider API"
@@ -1115,7 +1115,7 @@ mod tests {
         json!({
             "providers": {
                 "openai-responses": {
-                    "rigProvider": "openai",
+                    "dialect": "openai",
                     "api": "openai-responses",
                     "baseUrl": "https://api.openai.com/v1",
                     "apiKey": "$OPENAI_API_KEY",
@@ -1170,7 +1170,7 @@ mod tests {
             ("gemini", "openai-completions"),
             ("gemini", "anthropic-messages"),
         ] {
-            let bytes = serde_json::to_vec(&serde_json::json!({"providers":{"example":{"rigProvider":kind,"api":api,"baseUrl":"http://localhost/v1","models":[]}}})).unwrap();
+            let bytes = serde_json::to_vec(&serde_json::json!({"providers":{"example":{"dialect":kind,"api":api,"baseUrl":"http://localhost/v1","models":[]}}})).unwrap();
             tokio::fs::write(&file, &bytes).await.unwrap();
             assert!(
                 load(home.path()).await.is_err(),
@@ -1185,7 +1185,7 @@ mod tests {
         let overrides = json!({
             "providers": {
                 "claude": {
-                    "rigProvider": "anthropic",
+                    "dialect": "anthropic",
                     "api": "anthropic-messages",
                     "baseUrl": "https://api.anthropic.com",
                     "apiKey": "$ANTHROPIC_API_KEY",
@@ -1198,7 +1198,7 @@ mod tests {
                     }]
                 },
                 "zai-anthropic": {
-                    "rigProvider": "zai",
+                    "dialect": "zai",
                     "api": "anthropic-messages",
                     "baseUrl": "https://api.z.ai/api/anthropic",
                     "apiKey": "$ZAI_API_KEY",
@@ -1234,7 +1234,7 @@ mod tests {
         let overrides = json!({
             "providers": {
                 "groq-provider": {
-                    "rigProvider": "groq",
+                    "dialect": "groq",
                     "api": "openai-completions",
                     "baseUrl": "https://api.groq.com/openai/v1",
                     "apiKey": "$GROQ_API_KEY",
