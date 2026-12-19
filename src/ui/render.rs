@@ -16,7 +16,6 @@ use ratatui::{
     Frame,
     buffer::Buffer,
     layout::{Alignment, Margin, Position, Rect},
-    style::Style,
     widgets::{Block, Paragraph},
 };
 
@@ -379,10 +378,10 @@ fn draw_notice(frame: &mut Frame, app: &mut App) {
         let surface = Theme::text()
             .bg
             .expect("surface background must be defined");
-        let half = Style::default().fg(bright).bg(surface);
         for (offset, symbol) in [(0, "▄"), (2, "▀")] {
+            let (glyph, half) = super::input::half_block(symbol, bright, surface);
             frame.render_widget(
-                Paragraph::new(symbol.repeat(usize::from(width))).style(half),
+                Paragraph::new(glyph.repeat(usize::from(width))).style(half),
                 Rect::new(x, area.y + offset, width, 1),
             );
         }
@@ -416,6 +415,7 @@ pub(super) fn erase_split_wide_symbol(buffer: &mut Buffer, x: u16, y: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Style;
 
     fn buffer(text: &str) -> Buffer {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));

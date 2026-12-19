@@ -6,7 +6,7 @@ use crate::protocol::ItemKind;
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Margin, Position, Rect},
-    style::Modifier,
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Padding, Paragraph},
 };
@@ -399,6 +399,29 @@ fn scroll_overshoot(editor: &TextArea<'_>, area: Rect, rows: usize) -> Option<us
     Some(usize::from(top).saturating_sub(last_top).min(limit)).filter(|overshoot| *overshoot > 0)
 }
 
+/// Flip a half-block paired with the terminal's default background so the
+/// visible color renders via the background channel (using `REVERSED`), while
+/// the empty half stays the true default background (`49m`). On macOS
+/// Terminal.app, dark foregrounds drawn directly on `49m` are brightened,
+/// whereas reversed cells keep both halves exact across terminals, SSH, and tmux.
+pub(super) fn half_block(symbol: &str, color: Color, surface: Color) -> (&str, Style) {
+    if color != Color::Reset && surface == Color::Reset {
+        let flipped = match symbol {
+            "▀" => "▄",
+            "▄" => "▀",
+            other => other,
+        };
+        return (
+            flipped,
+            Style::default()
+                .fg(color)
+                .bg(surface)
+                .add_modifier(Modifier::REVERSED),
+        );
+    }
+    (symbol, Style::default().fg(color).bg(surface))
+}
+
 /// Half-block row blending one panel edge into the surface beyond it. `▀` fills
 /// the upper half with the panel background, as a panel closing downward does;
 /// `▄` fills the lower half, as a panel opening upward does.
@@ -406,19 +429,17 @@ pub(super) fn draw_edge(frame: &mut Frame, area: Rect, symbol: &str) {
     let panel_background = Theme::panel()
         .bg
         .expect("input background must be resolved");
+    let surface = Theme::text()
+        .bg
+        .expect("surface background must be defined");
     // Reset as a foreground means the terminal's default *text* color, not
     // its background. With no palette reply yet, a half block would become a
     // bright line instead of a panel edge. Leave that row blank until known.
-    let symbol = if panel_background == ratatui::style::Color::Reset {
-        " "
+    let (symbol, style) = if panel_background == Color::Reset {
+        (" ", Style::default().fg(panel_background).bg(surface))
     } else {
-        symbol
+        half_block(symbol, panel_background, surface)
     };
-    let style = ratatui::style::Style::default()
-        .fg(panel_background)
-        .bg(Theme::text()
-            .bg
-            .expect("surface background must be defined"));
     frame.render_widget(
         Paragraph::new(symbol.repeat(usize::from(area.width))).style(style),
         area,
@@ -625,5 +646,35 @@ mod tests {
             buffer[(HORIZONTAL_PADDING + 10, 0)].bg,
             Theme::panel().bg.unwrap()
         );
+    }
+
+    #[test]
+    fn half_block_reverses_only_concrete_colors_against_default_background() {
+        let panel = Color::Indexed(236);
+        let concrete_surface = Color::Indexed(234);
+
+        let (glyph, style) = half_block("▄", panel, Color::Reset);
+        assert_eq!(glyph, "▀");
+        assert_eq!(style.fg, Some(panel));
+        assert_eq!(style.bg, Some(Color::Reset));
+        assert!(style.add_modifier.contains(Modifier::REVERSED));
+
+        let (glyph, style) = half_block("▀", panel, Color::Reset);
+        assert_eq!(glyph, "▄");
+        assert_eq!(style.fg, Some(panel));
+        assert_eq!(style.bg, Some(Color::Reset));
+        assert!(style.add_modifier.contains(Modifier::REVERSED));
+
+        let (glyph, style) = half_block("▄", panel, concrete_surface);
+        assert_eq!(glyph, "▄");
+        assert_eq!(style.fg, Some(panel));
+        assert_eq!(style.bg, Some(concrete_surface));
+        assert!(!style.add_modifier.contains(Modifier::REVERSED));
+
+        let (glyph, style) = half_block("▄", Color::Reset, Color::Reset);
+        assert_eq!(glyph, "▄");
+        assert_eq!(style.fg, Some(Color::Reset));
+        assert_eq!(style.bg, Some(Color::Reset));
+        assert!(!style.add_modifier.contains(Modifier::REVERSED));
     }
 }

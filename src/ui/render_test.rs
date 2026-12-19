@@ -53,10 +53,20 @@ pub(crate) fn rendered_screen(app: &mut App) -> String {
 ///
 /// When the terminal palette is unknown (`Theme::panel().bg == Color::Reset`),
 /// edges render as spaces to avoid a bright line from the text-colored Reset
-/// foreground. Known concrete panel backgrounds preserve the half-block glyph.
+/// foreground. Known concrete panel backgrounds against the default `Reset`
+/// surface flip the glyph with `REVERSED` so the panel paints via the
+/// background channel.
 pub(crate) fn edge_symbol(symbol: &str) -> &str {
-    if super::theme::Theme::panel().bg == Some(Color::Reset) {
+    let panel = super::theme::Theme::panel().bg;
+    let surface = super::theme::Theme::text().bg;
+    if panel == Some(Color::Reset) {
         " "
+    } else if surface == Some(Color::Reset) {
+        match symbol {
+            "▀" => "▄",
+            "▄" => "▀",
+            other => other,
+        }
     } else {
         symbol
     }

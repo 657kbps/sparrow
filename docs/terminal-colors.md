@@ -71,10 +71,22 @@ keep the terminal background and selection uses reverse video rather than a
 coarsely quantized panel color.
 
 `COLORTERM=truecolor|24bit` and `TERM=*-direct` are explicit RGB hints;
-`xterm-256color` by itself is not. Do not force `COLORTERM=truecolor` unless the
-**entire** terminal/SSH/tmux path supports RGB output. Color queries currently
-run on Unix; elsewhere, or when OSC replies are unavailable, the same unprobed
-behavior and explicit modes apply.
+`xterm-256color` by itself is not. When neither explicit RGB hint is set,
+Sparrow also reads the active compiled `term(5)` terminfo file directly (no
+external command) for `max_colors`, `Tc`/`RGB`, or `setrgbf`+`setrgbb`, so SSH sessions whose `TERM`
+omits `256`/`-direct` (such as `xterm-ghostty` with its terminfo installed)
+still preserve their declared palette depth and RGB support when `sshd` drops
+`COLORTERM`. Do not force `COLORTERM=truecolor` unless the **entire**
+terminal/SSH/tmux path supports RGB output. Color queries currently run on Unix;
+elsewhere, or when OSC replies are unavailable, the same unprobed behavior and
+explicit modes apply.
+
+Half-block panel and toast edges paired with the terminal's default background
+(`49m`) flip `▄`/`▀` and set `Modifier::REVERSED` (`half_block` in
+`src/ui/input.rs`) so the visible color paints via the background channel while
+the empty half stays the true default background. This avoids macOS
+`Terminal.app`'s foreground brightening on `49m` without non-standard escape
+sequences or terminal-specific output filtering, including over SSH and tmux.
 
 ## Regression coverage
 
